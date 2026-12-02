@@ -6,6 +6,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vites
 
 vi.mock('../../src/api/client.js', () => ({
   getPaper: vi.fn(async () => ({ recid: '1' })),
+  getPaperExplained: vi.fn(async () => ({ recid: '1' })),
   getReferences: vi.fn(async () => []),
   getByDoi: vi.fn(async () => ({ recid: '1' })),
   getByArxiv: vi.fn(async () => ({ recid: '1' })),
@@ -13,19 +14,21 @@ vi.mock('../../src/api/client.js', () => ({
   search: vi.fn(async () => ({ total: 0, papers: [], has_more: false })),
   getBibtex: vi.fn(async () => '@article{Example, title={Example}}'),
   getAuthor: vi.fn(async () => ({ bai: 'Example.1' })),
+  getAuthorPapers: vi.fn(async () => ({ author: { bai: 'Example.1', name: 'Ann Example' }, total: 0, papers: [], has_more: false })),
 }));
 
 import * as api from '../../src/api/client.js';
 import { getToolSpec, getTools, handleToolCall } from '../../src/tools/index.js';
 
 const cases = [
-  { mode: 'get_paper', args: { recid: '1', size: 2 }, method: 'getPaper', call: ['1'], forbidden: { sort: 'mostrecent' } },
+  { mode: 'get_paper', args: { recid: '1', size: 2 }, method: 'getPaperExplained', call: ['1'], forbidden: { sort: 'mostrecent' } },
   { mode: 'get_references', args: { recid: '1', size: 2 }, method: 'getReferences', call: ['1', 2], forbidden: { sort: 'mostrecent' } },
   { mode: 'lookup_by_id', args: { identifier: '10.1000/example', size: 2 }, method: 'getByDoi', call: ['10.1000/example'], forbidden: { sort: 'mostrecent' } },
   { mode: 'get_citations', args: { recid: '1', size: 2, sort: 'mostrecent' }, method: 'getCitations', call: ['1', { size: 2, sort: 'mostrecent' }], forbidden: { identifier: '1' } },
   { mode: 'search_affiliation', args: { affiliation: 'Example', size: 2, sort: 'mostrecent' }, method: 'search', call: ['aff:Example', { size: 2, sort: 'mostrecent' }], forbidden: { recid: '1' } },
   { mode: 'get_bibtex', args: { recids: ['1'] }, method: 'getBibtex', call: [['1']], forbidden: { size: 2 } },
   { mode: 'get_author', args: { identifier: 'Example.1', size: 2 }, method: 'getAuthor', call: ['Example.1'], forbidden: { sort: 'mostrecent' } },
+  { mode: 'get_author_papers', args: { identifier: 'Example.1', size: 2, sort: 'mostrecent' }, method: 'getAuthorPapers', call: ['Example.1', { size: 2, sort: 'mostrecent' }], forbidden: { recid: '1' } },
 ] as const;
 
 describe('INSPIRE literature common project_root contract', () => {
@@ -77,12 +80,12 @@ describe('INSPIRE literature common project_root contract', () => {
   });
 
   it.each([
-    { mode: 'get_paper', args: { recid: 123 }, method: 'getPaper', call: ['123'] },
+    { mode: 'get_paper', args: { recid: 123 }, method: 'getPaperExplained', call: ['123'] },
     { mode: 'get_references', args: { recid: 456, size: 2 }, method: 'getReferences', call: ['456', 2] },
     { mode: 'get_citations', args: { recid: 789 }, method: 'getCitations', call: ['789', { size: 25, sort: undefined }] },
-    { mode: 'lookup_by_id', args: { identifier: 123 }, method: 'getPaper', call: ['123'] },
-    { mode: 'lookup_by_id', args: { identifier: ' 123 ' }, method: 'getPaper', call: ['123'] },
-    { mode: 'get_paper', args: { recid: '9007199254740993' }, method: 'getPaper', call: ['9007199254740993'] },
+    { mode: 'lookup_by_id', args: { identifier: 123 }, method: 'getPaperExplained', call: ['123'] },
+    { mode: 'lookup_by_id', args: { identifier: ' 123 ' }, method: 'getPaperExplained', call: ['123'] },
+    { mode: 'get_paper', args: { recid: '9007199254740993' }, method: 'getPaperExplained', call: ['9007199254740993'] },
     { mode: 'get_bibtex', args: { recids: 123 }, method: 'getBibtex', call: [['123']] },
     { mode: 'get_bibtex', args: { recids: [123, '9007199254740993'] }, method: 'getBibtex', call: [['123', '9007199254740993']] },
     { mode: 'get_bibtex', args: { recids: '123, 456' }, method: 'getBibtex', call: [['123', '456']] },
@@ -119,10 +122,14 @@ describe('INSPIRE literature common project_root contract', () => {
     expect(api.getByArxiv).not.toHaveBeenCalled();
   });
 
-  it('keeps author identifiers textual', async () => {
-    const result = await handleToolCall('inspire_literature', { mode: 'get_author', identifier: 123 });
-    expect(JSON.parse(result.content[0]!.text).error.code).toBe('INVALID_PARAMS');
+  it.each([
+    { mode: 'get_author', args: { identifier: 123 } },
+    { mode: 'get_author_papers', args: { identifier: 123 } },
+  ] as const)('keeps author identifiers textual for $mode', async ({ mode, args }) => {
+    const result = await handleToolCall('inspire_literature', { mode, ...args });
+    expect(JSON.parse(result.content[0]?.text).error.code).toBe('INVALID_PARAMS');
     expect(api.getAuthor).not.toHaveBeenCalled();
+    expect(api.getAuthorPapers).not.toHaveBeenCalled();
   });
 
   it('rejects non-string project_root at the shared schema boundary', () => {

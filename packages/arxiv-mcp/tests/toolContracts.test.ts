@@ -192,6 +192,14 @@ describe('Tool metadata drift regressions', () => {
     expect((tool?.inputSchema as any).properties.max_content_kb).toBeUndefined();
   });
 
+  it('arxiv_search metadata states the throttle behaviour without routing to another provider', () => {
+    const tool = getTools('standard').find(t => t.name === ARXIV_SEARCH);
+    expect(tool?.description).toContain('no disambiguation');
+    expect(tool?.description).toContain('RATE_LIMIT or UPSTREAM_ERROR within about 20 seconds');
+    // This provider package is domain-neutral: it does not point callers at a field-specific index.
+    expect(tool?.description).not.toMatch(/INSPIRE/i);
+  });
+
   it('arxiv_search metadata no longer marks defaulted fields as required', () => {
     const tool = getTools('standard').find(t => t.name === ARXIV_SEARCH);
     expect(tool).toBeDefined();

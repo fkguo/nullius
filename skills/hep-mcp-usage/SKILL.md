@@ -37,7 +37,8 @@ This skill is an agent-facing operating contract. It does not replace `research-
 3. For arXiv papers, prefer source retrieval and LaTeX/source-level reading over abstract-only summaries or PDF-only skim when the claim is load-bearing.
 4. Treat metadata resolution as identification, not verification. A paper, DOI, recid, arXiv id, or citekey match does not prove the cited content supports the claim.
 5. Check author/name collisions, year/topic outliers, and suspicious citation mappings explicitly. Report collisions instead of silently accepting a mixed result set.
-6. For source-backed claims, record enough provenance for a later reader to locate the supporting section, equation, figure, table, or extracted source span.
+6. Identify a person before using their name as a search filter. Many indexes hold several authors with the same name, and INSPIRE also keeps auto-generated placeholder records for bare name signatures. For an author's publication list, resolve the person with `inspire_literature` `mode=get_author` from a BAI, an author record id or author-page URL, an ORCID, or an exact name, then list the papers with `mode=get_author_papers` or search with `a:<bai>`. A name lookup that returns `ambiguous: true` names several people: choose among `candidates` by affiliation or advisor, and do not search with the name alone. Type names as printed, accents included: INSPIRE's author search keeps accents as written (the tool covers the other spellings itself), and its query syntax for author records is the Elasticsearch query-string syntax, not the SPIRES-style syntax of the literature search. Do not build a publication list from the arXiv API's `au:` field; it matches plain text with no disambiguation and its underscored `Last_First` form misses hyphenated names.
+7. For source-backed claims, record enough provenance for a later reader to locate the supporting section, equation, figure, table, or extracted source span.
 
 ## Provider Composition
 
@@ -49,7 +50,9 @@ This skill is an agent-facing operating contract. It does not replace `research-
 
 Standalone provider MCPs remain valid bounded atoms. For HEP work, `hep-mcp` is the composed entrypoint unless there is a concrete reason to bypass it. For non-HEP scholarly work, use only the general provider capabilities exposed through the stack and avoid HEP-specific inference unless the source evidence warrants it.
 
-Query sizing: a single MCP tool call is bounded by the host's per-call timeout (host-dependent — as low as about two minutes by default on some CLI hosts, hours on others), and broad full-text literature searches have been observed to hit such ceilings. Decompose wide questions into several narrow metadata or citation-graph queries (then follow up on specific records) instead of one exhaustive full-text sweep, and prefer paginated continuation over raising result counts. Large source downloads that stall are better fetched through the host's page-fetch fallback than retried through the same MCP call.
+Query sizing: a single MCP tool call is bounded by the host's per-call timeout (host-dependent — as low as about thirty seconds on some desktop hosts and two minutes on some CLI hosts, hours on others), and broad full-text literature searches have been observed to hit such ceilings. Decompose wide questions into several narrow metadata or citation-graph queries (then follow up on specific records) instead of one exhaustive full-text sweep, and prefer paginated continuation over raising result counts. Large source downloads that stall are better fetched through the host's page-fetch fallback than retried through the same MCP call.
+
+Provider throttling: the arXiv API rate-limits by client and can hold a request for tens of seconds before answering 429 or 503. `arxiv_search` and `arxiv_get_metadata` return such a throttle as `RATE_LIMIT` or `UPSTREAM_ERROR` within about 20 seconds. Treat that as a signal to switch provider (INSPIRE covers the same preprints by arXiv id or record) or to wait before retrying, not to repeat the same call in a loop.
 
 ## Routing to Neighbor Skills
 

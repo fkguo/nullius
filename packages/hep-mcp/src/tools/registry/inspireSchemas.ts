@@ -47,6 +47,7 @@ const InspireLiteratureModeSchema = z.enum([
   'search_affiliation',
   'get_bibtex',
   'get_author',
+  'get_author_papers',
 ]);
 
 // BibTeX and citekey lookups also accept a single ID or a delimited list.
@@ -57,22 +58,24 @@ const InspireLiteratureRecidsSchema = z.union([
     .transform(ids => ids.split(/[,\s]+/).filter(Boolean)),
 ]);
 
+const AUTHOR_IDENTIFIER_DOC = 'For get_author and get_author_papers, use an INSPIRE BAI, an author record id (digit string), an author-page URL, an ORCID, or a name; pass it as text';
+
 export const InspireLiteratureToolSchema = z
   .object({
     mode: InspireLiteratureModeSchema.describe(
-      "Operation to run. Mode contracts: get_paper={recid} (size tolerated only for compatibility), lookup_by_id={identifier only; accidental size ignored}, get_references={recid,size?}, get_citations={recid,size?,sort?}, search_affiliation={affiliation,size?,sort?}, get_bibtex={recids}, get_author={identifier only; accidental size ignored}."
+      "Operation to run. Mode contracts: get_paper={recid} (size tolerated only for compatibility), lookup_by_id={identifier only; accidental size ignored}, get_references={recid,size?}, get_citations={recid,size?,sort?}, search_affiliation={affiliation,size?,sort?}, get_bibtex={recids}, get_author={identifier only; accidental size ignored}, get_author_papers={identifier,size?,sort?}."
     ),
     recid: InspireRecidSchema.optional().describe(
       "INSPIRE literature record id as a digit string or a positive safe integer. Required for get_paper, get_references, and get_citations."
     ),
     size: optionalBudgetInt({ min: 1, max: 1000 }).optional().describe(
-      "Page size / result limit. Only used by get_references, get_citations, and search_affiliation. Ignored by lookup_by_id, get_paper, and get_author for agent-call compatibility."
+      "Page size / result limit. Used by get_references, get_citations, search_affiliation, and get_author_papers. Ignored by lookup_by_id, get_paper, and get_author for agent-call compatibility."
     ),
     identifier: z.union([z.string().trim().min(1), NumericRecidSchema]).optional().describe(
-      "Lookup identifier for lookup_by_id or get_author. For lookup_by_id and get_author, pass identifier; accidental size is tolerated and ignored, but sort/page/options are not part of these modes. For lookup_by_id, identifier can be a recid (digit string or positive safe integer), DOI, or arXiv id. For get_author, use text containing an INSPIRE BAI, ORCID, or name query."
+      `Lookup identifier for lookup_by_id, get_author, or get_author_papers. For lookup_by_id and get_author, pass identifier alone: accidental size is tolerated and ignored, and sort/page/options are not part of these modes. For get_author_papers, size and sort select the page of papers. For lookup_by_id, identifier can be a recid (digit string or positive safe integer), DOI, or arXiv id. ${AUTHOR_IDENTIFIER_DOC}; a name that matches several authors returns the candidates instead of choosing one, and so does a name whose search was cut off at the record cap.`
     ),
     sort: SortSchema.optional().describe(
-      "Optional INSPIRE sort order. Only for get_citations and search_affiliation."
+      "Optional INSPIRE sort order. For get_citations, search_affiliation, and get_author_papers."
     ),
     affiliation: z.string().min(1).optional().describe(
       "Affiliation query string. Required only for search_affiliation."
@@ -99,6 +102,8 @@ export const InspireLiteratureToolSchema = z
           return new Set(['recids']);
         case 'get_author':
           return new Set(['identifier', 'size']);
+        case 'get_author_papers':
+          return new Set(['identifier', 'size', 'sort']);
         default:
           return new Set<string>();
       }
@@ -125,6 +130,14 @@ export const InspireLiteratureToolSchema = z
       }
     };
 
+    // Author identifiers are text: a BAI, ORCID, URL, name, or an author record id as a digit string.
+    const requireTextIdentifier = (mode: 'get_author' | 'get_author_papers') => {
+      if (typeof v.identifier === 'number') {
+        ctx.addIssue({ code: 'custom', message: `${mode} requires a text identifier`, path: ['identifier'] });
+      }
+      requireKey('identifier', `mode='${mode}' requires identifier`);
+    };
+
     switch (v.mode) {
       case 'get_paper':
       case 'get_references':
@@ -135,10 +148,8 @@ export const InspireLiteratureToolSchema = z
         requireKey('affiliation', "mode='search_affiliation' requires affiliation");
         break;
       case 'get_author':
-        if (typeof v.identifier === 'number') {
-          ctx.addIssue({ code: 'custom', message: 'get_author requires a text identifier', path: ['identifier'] });
-        }
-        requireKey('identifier', "mode='get_author' requires identifier");
+      case 'get_author_papers':
+        requireTextIdentifier(v.mode);
         break;
       case 'lookup_by_id':
         if (typeof v.identifier === 'string' && /^0+$/.test(v.identifier)) {

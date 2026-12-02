@@ -7,6 +7,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { invalidParams } from '@nullius/shared';
 
 // Mock the API client
 vi.mock('../src/api/client.js', () => ({
@@ -14,6 +15,7 @@ vi.mock('../src/api/client.js', () => ({
   searchAll: vi.fn(),
   searchByUrl: vi.fn(),
   getPaper: vi.fn(),
+  getPaperExplained: vi.fn(),
   getByDoi: vi.fn(),
   getByArxiv: vi.fn(),
   getReferences: vi.fn(),
@@ -21,6 +23,7 @@ vi.mock('../src/api/client.js', () => ({
   getBibtex: vi.fn(),
   batchGetPapers: vi.fn(),
   getAuthor: vi.fn(),
+  getAuthorPapers: vi.fn(),
 }));
 
 // Mock individual research modules for lazy loading
@@ -371,28 +374,28 @@ describe('Tool Handlers (current exposure)', () => {
     expect(payload.papers.map(p => p.recid)).toEqual(['3', '2']);
   });
 
-  it('inspire_literature(get_paper) should call api.getPaper', async () => {
-    vi.mocked(api.getPaper).mockResolvedValueOnce({ recid: '1' } as any);
+  it('inspire_literature(get_paper) should call api.getPaperExplained', async () => {
+    vi.mocked(api.getPaperExplained).mockResolvedValueOnce({ recid: '1' } as any);
     const res = await handleToolCall('inspire_literature', { mode: 'get_paper', recid: '1' });
-    expect(api.getPaper).toHaveBeenCalledWith('1');
+    expect(api.getPaperExplained).toHaveBeenCalledWith('1');
     expect(res.isError).toBeFalsy();
   });
 
   it('inspire_literature(get_paper) should tolerate size for compatibility', async () => {
-    vi.mocked(api.getPaper).mockResolvedValueOnce({ recid: '854586' } as any);
+    vi.mocked(api.getPaperExplained).mockResolvedValueOnce({ recid: '854586' } as any);
     const res = await handleToolCall('inspire_literature', {
       mode: 'get_paper',
       recid: '854586',
       size: 1,
     });
-    expect(api.getPaper).toHaveBeenCalledWith('854586');
+    expect(api.getPaperExplained).toHaveBeenCalledWith('854586');
     expect(res.isError).toBeFalsy();
   });
 
   it('inspire_literature(lookup_by_id) should route by identifier type', async () => {
-    vi.mocked(api.getPaper).mockResolvedValueOnce({ recid: '2' } as any);
+    vi.mocked(api.getPaperExplained).mockResolvedValueOnce({ recid: '2' } as any);
     await handleToolCall('inspire_literature', { mode: 'lookup_by_id', identifier: '2' });
-    expect(api.getPaper).toHaveBeenCalledWith('2');
+    expect(api.getPaperExplained).toHaveBeenCalledWith('2');
 
     vi.mocked(api.getByDoi).mockResolvedValueOnce({ recid: '3' } as any);
     await handleToolCall('inspire_literature', { mode: 'lookup_by_id', identifier: '10.123/abc' });
@@ -502,8 +505,8 @@ describe('Tool Handlers (current exposure)', () => {
 
   it('inspire_literature(get_author) should call api.getAuthor', async () => {
     vi.mocked(api.getAuthor).mockResolvedValueOnce({} as any);
-    await handleToolCall('inspire_literature', { mode: 'get_author', identifier: 'E.Witten.1' });
-    expect(api.getAuthor).toHaveBeenCalledWith('E.Witten.1');
+    await handleToolCall('inspire_literature', { mode: 'get_author', identifier: 'Ann.Example.1' });
+    expect(api.getAuthor).toHaveBeenCalledWith('Ann.Example.1');
   });
 
   it('inspire_literature(get_author) should tolerate and ignore size for agent-call compatibility', async () => {
@@ -516,6 +519,41 @@ describe('Tool Handlers (current exposure)', () => {
 
     expect(result.isError).toBeFalsy();
     expect(api.getAuthor).toHaveBeenCalledWith('Guo, Feng-Kun');
+  });
+
+  it('inspire_literature(get_author_papers) passes the identifier with size and sort', async () => {
+    vi.mocked(api.getAuthorPapers).mockResolvedValueOnce({} as any);
+    const result = await handleToolCall('inspire_literature', {
+      mode: 'get_author_papers',
+      identifier: 'Example.1',
+      size: 5,
+      sort: 'mostrecent',
+    });
+    expect(result.isError).toBeFalsy();
+    expect(api.getAuthorPapers).toHaveBeenCalledExactlyOnceWith('Example.1', { size: 5, sort: 'mostrecent' });
+  });
+
+  it('inspire_literature(get_author_papers) defaults size and sort to undefined', async () => {
+    vi.mocked(api.getAuthorPapers).mockResolvedValueOnce({} as any);
+    await handleToolCall('inspire_literature', { mode: 'get_author_papers', identifier: 'https://inspirehep.net/authors/123456' });
+    expect(api.getAuthorPapers).toHaveBeenCalledExactlyOnceWith('https://inspirehep.net/authors/123456', { size: undefined, sort: undefined });
+  });
+
+  it('inspire_literature(get_author_papers) surfaces an ambiguous author as INVALID_PARAMS with the candidates', async () => {
+    vi.mocked(api.getAuthorPapers).mockRejectedValueOnce(
+      invalidParams('The identifier matches 2 INSPIRE authors', { candidates: [{ bai: 'Example.1' }, { bai: 'Example.2' }] }),
+    );
+    const result = await handleToolCall('inspire_literature', { mode: 'get_author_papers', identifier: 'Example, Ann' });
+    expect(result.isError).toBe(true);
+    const error = JSON.parse(result.content[0]?.text ?? '{}').error;
+    expect(error.code).toBe('INVALID_PARAMS');
+    expect(error.data.candidates.map((candidate: { bai: string }) => candidate.bai)).toEqual(['Example.1', 'Example.2']);
+  });
+
+  it('inspire_literature(get_author_papers) refuses a numeric identifier before contacting INSPIRE', async () => {
+    const result = await handleToolCall('inspire_literature', { mode: 'get_author_papers', identifier: 123 });
+    expect(JSON.parse(result.content[0]?.text).error.code).toBe('INVALID_PARAMS');
+    expect(api.getAuthorPapers).not.toHaveBeenCalled();
   });
 
   it('inspire_resolve_citekey should resolve citekey + bibtex for a single recid', async () => {

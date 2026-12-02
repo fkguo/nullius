@@ -7,7 +7,8 @@
  * Reference: https://arxiv.org/help/api/user-manual
  */
 
-import { arxivFetch } from './rateLimiter.js';
+import { invalidParams, notFound, upstreamError } from '@nullius/shared';
+import { ARXIV_SEARCH_FETCH_POLICY, ARXIV_SEARCH_TIMEOUT_MS, arxivFetch } from './rateLimiter.js';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Constants
@@ -200,31 +201,58 @@ export function parseArxivAtomEntry(xml: string): ArxivMetadata | null {
 // ─────────────────────────────────────────────────────────────────────────────
 
 /**
- * Search the arXiv API and return parsed results.
+ * The fallback probe waits for its rate-limit slot before it is sent, so it is
+ * started only when at least this much of the budget remains (or at least half
+ * the budget when the configured budget is under 10 s).
+ */
+const FALLBACK_MIN_MS = 5_000;
+
+/** Whether a fetch failed on the budget it was given, as opposed to an answer of arXiv. */
+function ranOutOfBudget(error: unknown): boolean {
+  return typeof error === 'object' && error !== null
+    && 'code' in error && error.code === 'UPSTREAM_ERROR'
+    && 'data' in error && typeof error.data === 'object' && error.data !== null && 'timeout_ms' in error.data;
+}
+
+/**
+ * Search the arXiv API and return parsed results. The search runs under one
+ * time budget: a fallback probe after a 5xx gets only what remains of it, is
+ * not started on too little of it, and leaves the primary answer as the report
+ * when it runs out of its share.
  */
 export async function searchArxiv(params: SearchParams): Promise<ArxivSearchResult> {
+  const startedAt = Date.now();
   const primary = buildSearchUrl(params);
 
-  let response = await arxivFetch(primary.url);
+  let response = await arxivFetch(primary.url, undefined, ARXIV_SEARCH_FETCH_POLICY);
   if (!response.ok
     && response.status >= 500
     && response.status < 600
     && primary.includesDateFilter
   ) {
     const fallback = buildSearchUrl(params, { includeDateFilter: false });
-    if (fallback.url !== primary.url) {
-      const fallbackResponse = await arxivFetch(fallback.url);
-      if (fallbackResponse.ok) {
-        throw new Error(
+    const remainingMs = ARXIV_SEARCH_TIMEOUT_MS - (Date.now() - startedAt);
+    if (fallback.url !== primary.url && remainingMs >= Math.min(FALLBACK_MIN_MS, ARXIV_SEARCH_TIMEOUT_MS / 2)) {
+      let probe: Response | undefined;
+      try {
+        // Only the status of the probe matters, so its body is not waited for.
+        probe = await arxivFetch(fallback.url, undefined, { ...ARXIV_SEARCH_FETCH_POLICY, timeoutMs: remainingMs, bufferBody: false });
+      } catch (error) {
+        // A probe that ran out of its share of the budget is no answer of arXiv.
+        if (!ranOutOfBudget(error)) throw error;
+      }
+      if (probe?.ok) {
+        throw upstreamError(
           'arXiv API could not satisfy the requested date-constrained search; retry without date filters to allow a broader fallback query',
+          { status: response.status },
         );
       }
-      response = fallbackResponse;
+      if (probe) response = probe;
     }
   }
 
   if (!response.ok) {
-    throw new Error(`arXiv API error: ${response.status} ${response.statusText}`);
+    throw apiError(response);
   }
 
   const xml = await response.text();
@@ -253,26 +281,41 @@ export async function searchArxiv(params: SearchParams): Promise<ArxivSearchResu
 // ─────────────────────────────────────────────────────────────────────────────
 
 /**
- * Fetch metadata for a single paper by arXiv ID.
+ * Fetch metadata for a single paper by arXiv ID. Returns null only when arXiv
+ * has no such record; rate limits and transport failures are raised, so that
+ * a throttled arXiv is not mistaken for a missing paper.
  */
 export async function fetchArxivMetadata(arxivId: string): Promise<ArxivMetadata | null> {
   const url = `${ARXIV_API_BASE}?id_list=${encodeURIComponent(arxivId)}`;
 
-  try {
-    const response = await arxivFetch(url);
-    if (!response.ok) return null;
+  const response = await arxivFetch(url, undefined, ARXIV_SEARCH_FETCH_POLICY);
+  if (!response.ok) {
+    throw apiError(response);
+  }
 
-    const xml = await response.text();
+  const xml = await response.text();
 
-    if (xml.includes('<opensearch:totalResults>0</opensearch:totalResults>')) {
-      return null;
-    }
-
-    const entryMatch = xml.match(/<entry>([\s\S]*?)<\/entry>/);
-    if (!entryMatch) return null;
-
-    return parseArxivAtomEntry(entryMatch[0]);
-  } catch {
+  if (xml.includes('<opensearch:totalResults>0</opensearch:totalResults>')) {
     return null;
   }
+
+  const entryMatch = xml.match(/<entry>([\s\S]*?)<\/entry>/);
+  if (!entryMatch) return null;
+
+  return parseArxivAtomEntry(entryMatch[0]);
+}
+
+/**
+ * Map an HTTP error from arXiv to an MCP error: 404 is NOT_FOUND, other
+ * non-408/non-429 4xx responses are caller-side parameter errors (not
+ * retryable), and 5xx / 408 are retryable provider failures.
+ */
+function apiError(response: Response): Error {
+  const message = `arXiv API error: ${response.status} ${response.statusText}`;
+  const data = { status: response.status };
+  if (response.status === 404) return notFound(message, data);
+  if (response.status >= 400 && response.status < 500 && response.status !== 408 && response.status !== 429) {
+    return invalidParams(message, data);
+  }
+  return upstreamError(message, data);
 }

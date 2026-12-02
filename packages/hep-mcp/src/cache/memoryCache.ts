@@ -30,6 +30,12 @@ interface PaperSummaryCacheEntry {
   timestamp: number;
 }
 
+/** BAI of an INSPIRE author record; absent when the record has none. */
+interface AuthorRecordCacheEntry {
+  bai?: string;
+  timestamp: number;
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Cache Instances
 // ─────────────────────────────────────────────────────────────────────────────
@@ -37,6 +43,7 @@ interface PaperSummaryCacheEntry {
 export const searchCache = new LRUCache<string, SearchCacheEntry>(CACHE_SIZE.SEARCH);
 export const paperCache = new LRUCache<string, PaperCacheEntry>(CACHE_SIZE.PAPER);
 export const paperSummaryCache = new LRUCache<string, PaperSummaryCacheEntry>(CACHE_SIZE.PAPER_SUMMARY);
+export const authorRecordCache = new LRUCache<string, AuthorRecordCacheEntry>(CACHE_SIZE.PAPER_SUMMARY);
 export const referencesCache = new LRUCache<string, ReferencesCacheEntry>(CACHE_SIZE.REFERENCES);
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -112,6 +119,18 @@ export function clearAllCaches(): void {
   paperCache.clear();
   paperSummaryCache.clear();
   referencesCache.clear();
+  authorRecordCache.clear();
+}
+
+/** BAI cached for an author record id; `null` when a cached lookup found none, `undefined` when not cached. */
+export function getAuthorBaiFromCache(recid: string): string | null | undefined {
+  const entry = authorRecordCache.get(recid);
+  if (!entry || isExpired(entry.timestamp, CACHE_TTL.METADATA)) return undefined;
+  return entry.bai ?? null;
+}
+
+export function setAuthorBaiToCache(recid: string, bai: string | undefined): void {
+  authorRecordCache.set(recid, { timestamp: Date.now(), ...(bai ? { bai } : {}) });
 }
 
 export function getCacheStats() {

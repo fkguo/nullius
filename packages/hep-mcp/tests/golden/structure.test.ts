@@ -20,6 +20,10 @@ vi.mock('../../src/api/client.js', () => ({
     ...MOCK_PAPER_SUMMARIES[0],
     abstract: 'Test abstract',
   }),
+  getPaperExplained: vi.fn().mockResolvedValue({
+    ...MOCK_PAPER_SUMMARIES[0],
+    abstract: 'Test abstract',
+  }),
   getReferences: vi.fn().mockResolvedValue(MOCK_PAPER_SUMMARIES),
   getCitations: vi.fn().mockResolvedValue({
     total: 10,

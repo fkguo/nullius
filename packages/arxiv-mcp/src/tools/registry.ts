@@ -13,6 +13,7 @@ import {
   DiscoveryProviderDescriptorSchema,
   type DiscoveryProviderDescriptor,
   optionalBudgetInt,
+  notFound,
   toolAnnotationsFor,
 } from '@nullius/shared';
 import { ARXIV_TOOL_HINTS, ARXIV_TOOL_RISK_LEVELS } from './annotations.js';
@@ -96,7 +97,10 @@ export const TOOL_SPECS: ToolSpec[] = [
   {
     name: ARXIV_SEARCH,
     title: 'Search arXiv',
-    description: 'Search arXiv papers by query, categories, and date range',
+    description:
+      'Search arXiv papers by query, categories, and date range (arXiv API search_query syntax). ' +
+      'Author names are matched as plain text with no disambiguation, so an author\'s publication list belongs in an author-aware index. ' +
+      'A throttled or slow arXiv API is reported as a RATE_LIMIT or UPSTREAM_ERROR within about 20 seconds instead of a hung call; retry later.',
     exposure: 'standard',
     zodSchema: ArxivSearchSchema,
     handler: async (args) => {
@@ -120,7 +124,7 @@ export const TOOL_SPECS: ToolSpec[] = [
     handler: async (args) => {
       const metadata = await fetchArxivMetadata(args.arxiv_id);
       if (!metadata) {
-        throw new Error(`No metadata found for arXiv ID: ${args.arxiv_id}`);
+        throw notFound(`No metadata found for arXiv ID: ${args.arxiv_id}`, { arxiv_id: args.arxiv_id });
       }
       return metadata;
     },

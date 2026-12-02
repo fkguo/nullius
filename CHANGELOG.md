@@ -13,6 +13,52 @@ the version to cite.
 ### Added
 - `cursor-runner` sends a file-based prompt through the local Cursor Agent CLI
   with an explicit model ID, a deadline and final-text capture.
+- `inspire_literature` gains `mode=get_author_papers`, which lists the
+  literature signed with one author's BAI. `get_author` and the new mode accept
+  an INSPIRE author record id or author-page URL besides BAI, ORCID and name.
+- `inspire_search` resolves author-operator record-id operands (`a:`, `au:`,
+  `author:`, `fa:`, `first-author:`, `firstauthor:`, `ea:`, with optional `+` or
+  `-` prefix) to the author's BAI, the only author identifier INSPIRE's
+  literature search accepts, and returns a warning when the id cannot be
+  resolved or points to a placeholder record.
+
+### Fixed
+- `inspire_literature(mode=get_author)` resolved a name to the first record of
+  a loose INSPIRE author search. That search returns auto-generated placeholder
+  records first and the matching person anywhere in a large result set, so the
+  tool could hand back another person's BAI with made-up `stats`. A name is now
+  matched exactly against real author records; one match is resolved, several
+  are returned as `candidates` with `ambiguous: true` and no `bai`, and paper
+  counts come from the literature index. A record is matched by the split of
+  its "Last, First" index, so a middle name may be typed in full, as an
+  initial (also written joined, as "M.E.") or left out, a compound family
+  name may be typed with a space, a comma states the family name, and a name
+  suffix is ignored (with Roman-numeral suffixes recognized only in upper case),
+  a name typed family name first matches a record whose preferred name is
+  written given name first, and records under both readings of a name are
+  listed. A search cut off at its record cap is never reported as a resolution;
+  given names typed as initials are found through leading spelled given-name
+  prefixes and by family name, under every reading of it. A record stored with
+  other accents than the typed name, under one of its name variants in use, or
+  under a documented previous name is found through the query-string syntax
+  that INSPIRE documents for its author search, with a bounded per-lookup
+  request cap. At most twenty candidates are listed, with the number left out.
+- `lookup_by_id` and `get_paper` report when a digit identifier that misses the
+  literature is an INSPIRE author record, instead of suggesting a title search.
+  Batch tools that look up many records keep to one request per record.
+- `arxiv_search` and `arxiv_get_metadata` run under a short time budget
+  (`ARXIV_SEARCH_TIMEOUT_MS`, default 20 s) and return a 429 as `RATE_LIMIT`
+  at once, instead of retrying inside the call until the MCP client's call
+  limit turned the throttle into an opaque timeout. `arxiv_get_metadata` no
+  longer reports a throttled or failing arXiv API as "No metadata found". The
+  budget covers waiting in the rate-limit queue, the answer body and the whole
+  search including a fallback probe, which is sent only on enough of the budget left and leaves
+  the primary answer as the report when it runs out of its share; arXiv HTTP 5xx
+  and 408 errors are retryable `UPSTREAM_ERROR`, 404 is `NOT_FOUND`, and other
+  caller-side 4xx responses are non-retryable `INVALID_PARAMS`. `SerialIntervalGate`
+  in `@nullius/shared` takes an optional abort signal: a caller can give up
+  while queued or while spacing out without taking a rate-limit slot or
+  breaking the order of the queue.
 
 ## [0.6.1] - 2026-11-22
 

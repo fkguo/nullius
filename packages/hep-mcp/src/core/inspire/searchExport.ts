@@ -245,7 +245,11 @@ export async function hepInspireSearchExport(params: {
       largestTotal = Math.max(largestTotal, page.total);
       if (page.warning) {
         warnings.push(page.warning);
-        budget.warn({ severity: 'warning', code: 'inspire_api_limit', message: page.warning });
+        budget.warn({
+          severity: 'warning',
+          code: page.warning.startsWith('Results exceed INSPIRE API limit') ? 'inspire_api_limit' : 'inspire_search_warning',
+          message: page.warning,
+        });
       }
       // Count every record INSPIRE returned, before max_results cuts a page:
       // more records than the reported total means pages repeated.

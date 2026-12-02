@@ -114,6 +114,26 @@ describe('Tool registry contracts (M2)', () => {
     expect((tool?.inputSchema as any).properties.identifier.description).toContain('size is tolerated and ignored');
   });
 
+  // A name alone does not identify a person in INSPIRE. The advertised contract
+  // has to say that several authors come back as candidates and that no BAI is
+  // chosen for them, and it has to offer the mode that lists one author's papers.
+  it('inspire_literature metadata states how author names and author record ids are resolved', () => {
+    const tool = getTools('standard').find(t => t.name === 'inspire_literature');
+    expect(tool?.description).toContain('get_author_papers: { identifier, size?, sort? }');
+    expect(tool?.description).toContain('`ambiguous: true` with `candidates`');
+    expect(tool?.description).toContain('author record id (digit string) or author-page URL');
+    const properties = (tool?.inputSchema as any).properties;
+    expect(properties.mode.enum).toContain('get_author_papers');
+    expect(properties.identifier.description).toContain('a name that matches several authors returns the candidates instead of choosing one');
+    expect(properties.sort.description).toContain('get_author_papers');
+  });
+
+  it('inspire_search metadata points at get_author for disambiguation instead of a bare name query', () => {
+    const tool = getTools('standard').find(t => t.name === 'inspire_search');
+    expect(tool?.description).toContain('`ambiguous: true` with the matching `candidates` and no `bai`');
+    expect(tool?.description).toContain('`a:<author record id>` (or `author:<id>`) is resolved to the BAI when it stands as its own field operand');
+  });
+
   // The tools that write output files refuse a limit that is not a whole
   // number in range instead of replacing it by the default; a digit string is
   // still read as its number.

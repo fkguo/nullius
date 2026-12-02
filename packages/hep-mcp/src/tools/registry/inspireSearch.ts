@@ -31,9 +31,10 @@ Note: Some MCP clients prefix tool names (e.g. \`mcp__hep__inspire_search\`); al
 
 Author search: Use "a:lastname, firstname" or BAI format "a:Feng.Kun.Guo.1". Do NOT use quotes around author names.
 
-Author disambiguation tip (IMPORTANT for common names):
+Author disambiguation (needed for common names; INSPIRE holds many authors with the same name):
 - Prefer INSPIRE BAI when available: \`a:E.Witten.1\` (stable unique author identifier).
-- If you only have a name, first call \`inspire_literature\` with \`mode=get_author\` to obtain \`bai\`, then search with \`a:<bai>\`.
+- If you only have a name or an author-page URL, call \`inspire_literature\` with \`mode=get_author\` (BAI, author record id, URL, ORCID, or name). It returns one author, or \`ambiguous: true\` with the matching \`candidates\` and no \`bai\`; choose by affiliation or advisor.
+- To list one author's publications, use \`inspire_literature\` with \`mode=get_author_papers\`, or search with \`a:<bai>\`. \`a:<author record id>\` (or \`author:<id>\`) is resolved to the BAI when it stands as its own field operand.
 
 Full-text search: Use "fulltext:" (short form "ft:") to search paper content (not just metadata).
 - fulltext:"dark matter detection" - search for exact phrase in paper text
@@ -184,24 +185,27 @@ Modes + required args:
 - get_citations: { recid, size?, sort? } // IMPORTANT: use recid (not identifier); use size (not options.limit)
 - search_affiliation: { affiliation, size?, sort? }
 - get_bibtex: { recids }
-- get_author: { identifier } only. Do not pass size, sort, page, or options; accidental size is ignored. identifier can be INSPIRE BAI (e.g. E.Witten.1), ORCID, or a name query; returns \`bai\` for disambiguation.
+- get_author: { identifier } only. Do not pass size, sort, page, or options; accidental size is ignored. identifier can be INSPIRE BAI (e.g. Ann.Example.1), an author record id (digit string) or author-page URL, ORCID, or a name ("First Last" or "Last, First"; given names may be typed as initials or shortened to the first one, the family name must be the record's whole family name, and a comma states it; a name without a comma is also read family name first, as East Asian names often are, and the records under both readings are listed; the name is also asked with accents left open and of the record's name variants, as INSPIRE documents them, so that a record stored with other accents or under another spelling in use is not missed). Returns \`resolved: true\` with \`bai\` for one record, or \`ambiguous: true\` with \`candidates\` (affiliation, advisors, paper_count; at most 20 are listed and \`omitted_candidates\` says how many more) and no \`bai\` when several authors share the name or the search was cut off at its record cap.
+- get_author_papers: { identifier, size?, sort? } // lists the literature signed with one author's BAI; a name is accepted only when it matches exactly one author
 
 Examples:
 - get_paper: \`{ mode: "get_paper", recid: 854586 }\`
 - lookup_by_id: \`{ mode: "lookup_by_id", identifier: "2109.01038" }\`
 - get_citations: \`{ mode: "get_citations", recid: "854586", size: 10, sort: "mostcited" }\`
+- get_author: \`{ mode: "get_author", identifier: "Ann.Example.1" }\` or \`{ mode: "get_author", identifier: "https://inspirehep.net/authors/123456" }\`
+- get_author_papers: \`{ mode: "get_author_papers", identifier: "Ann.Example.1", size: 25 }\`
 
-Tip: For ambiguous names, call \`get_author\` first, then use \`inspire_search\` with \`query=\"a:<bai>\"\`.`,
+Tip: For an author's publication list, use get_author then get_author_papers; the arXiv API has no author disambiguation.`,
     zodSchema: InspireLiteratureToolSchema,
     handler: async params => {
       switch (params.mode) {
         case 'get_paper':
-          return api.getPaper(params.recid!);
+          return api.getPaperExplained(params.recid!);
         case 'get_references':
           return api.getReferences(params.recid!, params.size);
         case 'lookup_by_id': {
           const identifier = String(params.identifier!);
-          if (/^\d+$/.test(identifier)) return api.getPaper(identifier);
+          if (/^\d+$/.test(identifier)) return api.getPaperExplained(identifier);
           if (identifier.startsWith('10.')) return api.getByDoi(identifier);
           return api.getByArxiv(identifier);
         }
@@ -213,6 +217,8 @@ Tip: For ambiguous names, call \`get_author\` first, then use \`inspire_search\`
           return api.getBibtex(params.recids!);
         case 'get_author':
           return api.getAuthor(params.identifier!);
+        case 'get_author_papers':
+          return api.getAuthorPapers(params.identifier!, { size: params.size, sort: params.sort });
         default:
           throw new Error(`Unknown inspire_literature mode: ${String((params as { mode?: unknown }).mode)}`);
       }

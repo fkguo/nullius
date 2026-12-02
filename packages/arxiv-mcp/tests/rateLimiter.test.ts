@@ -85,6 +85,164 @@ describe('arXiv rate limiter retry behavior', () => {
   });
 });
 
+// A throttled arXiv holds a request for tens of seconds before answering 429
+// or 503. The default 90 s budget with in-call retries then outlives the MCP
+// client's call limit and surfaces as an opaque timeout, so searches and
+// metadata lookups run under a short budget that reports the throttle at once.
+describe('arXiv search fetch policy', () => {
+  const fetchSpy = vi.fn();
+  const url = 'https://export.arxiv.org/api/query?max_results=1';
+
+  beforeEach(() => {
+    vi.stubGlobal('fetch', fetchSpy);
+    vi.resetModules();
+  });
+
+  afterEach(() => {
+    fetchSpy.mockReset();
+    vi.unstubAllGlobals();
+    vi.resetModules();
+  });
+
+  it('returns a 429 at once instead of sleeping through retries inside the call', async () => {
+    fetchSpy.mockResolvedValue(new Response('Rate exceeded.', { status: 429 }));
+
+    const { arxivFetch, ARXIV_SEARCH_FETCH_POLICY } = await import('../src/api/rateLimiter.js');
+
+    await expect(arxivFetch(url, undefined, ARXIV_SEARCH_FETCH_POLICY)).rejects.toMatchObject({
+      code: 'RATE_LIMIT',
+    });
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('reports the 429 to other processes as a backoff even without a Retry-After header', async () => {
+    // Outside the test environment the cross-process backoff file is active.
+    const saved = {
+      VITEST: process.env.VITEST,
+      VITEST_WORKER_ID: process.env.VITEST_WORKER_ID,
+      VITEST_POOL_ID: process.env.VITEST_POOL_ID,
+      NODE_ENV: process.env.NODE_ENV,
+      ARXIV_DATA_DIR: process.env.ARXIV_DATA_DIR,
+    };
+    for (const key of ['VITEST', 'VITEST_WORKER_ID', 'VITEST_POOL_ID'] as const) delete process.env[key];
+    process.env.NODE_ENV = 'production';
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'arxiv-search-policy-'));
+    process.env.ARXIV_DATA_DIR = dataDir;
+
+    try {
+      fetchSpy.mockResolvedValue(new Response('Rate exceeded.', { status: 429 }));
+
+      const { arxivFetch, ARXIV_SEARCH_FETCH_POLICY, __testing__ } = await import('../src/api/rateLimiter.js');
+      const before = Date.now();
+
+      await expect(arxivFetch(url, undefined, ARXIV_SEARCH_FETCH_POLICY)).rejects.toMatchObject({ code: 'RATE_LIMIT' });
+
+      const deadline = await __testing__.readBackoffUntilMs(__testing__.getSharedGatePaths().backoffFile);
+      expect(deadline).toBeGreaterThanOrEqual(before);
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      for (const [key, value] of Object.entries(saved)) {
+        if (value !== undefined) process.env[key] = value;
+        else delete process.env[key];
+      }
+      fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it('gives up at the policy budget with an error that names the budget', async () => {
+    fetchSpy.mockImplementation((_target: string, init: RequestInit) => new Promise<Response>((_resolve, reject) => {
+      init.signal?.addEventListener('abort', () => {
+        reject(Object.assign(new Error('The operation was aborted'), { name: 'AbortError' }));
+      });
+    }));
+
+    const { arxivFetch } = await import('../src/api/rateLimiter.js');
+    const startedAt = Date.now();
+
+    await expect(arxivFetch(url, undefined, { timeoutMs: 100 })).rejects.toMatchObject({
+      code: 'UPSTREAM_ERROR',
+      message: `arXiv did not answer within 100 ms: ${url}`,
+      data: { timeout_ms: 100 },
+    });
+    expect(Date.now() - startedAt).toBeLessThan(5000);
+  });
+
+  // A signal from the caller replaces the budget: its abort is reported as the
+  // caller's, not as an expired budget.
+  it('follows a signal supplied by the caller in place of the budget', async () => {
+    fetchSpy.mockImplementation((_target: string, init: RequestInit) => new Promise<Response>((_resolve, reject) => {
+      init.signal?.addEventListener('abort', () => {
+        reject(Object.assign(new Error('The operation was aborted'), { name: 'AbortError' }));
+      });
+    }));
+
+    const { arxivFetch } = await import('../src/api/rateLimiter.js');
+    const controller = new AbortController();
+    const pending = arxivFetch(url, { signal: controller.signal }, { timeoutMs: 10_000 });
+    setTimeout(() => controller.abort(), 50);
+
+    await expect(pending).rejects.toMatchObject({
+      code: 'UPSTREAM_ERROR',
+      message: `arXiv request aborted: ${url}`,
+      data: undefined,
+    });
+  });
+
+  it('uses a budget that fits an interactive tool call', async () => {
+    const { ARXIV_SEARCH_FETCH_POLICY } = await import('../src/api/rateLimiter.js');
+
+    expect(ARXIV_SEARCH_FETCH_POLICY.retryOnRateLimit).toBe(false);
+    expect(ARXIV_SEARCH_FETCH_POLICY.timeoutMs).toBeLessThanOrEqual(25_000);
+  });
+
+  // Calls queue behind the per-process interval. The budget has to cover that
+  // wait too, or a burst of searches outlives the host's call limit.
+  it('expires while waiting in the rate-limit queue instead of after it', async () => {
+    const saved = {
+      VITEST: process.env.VITEST,
+      VITEST_WORKER_ID: process.env.VITEST_WORKER_ID,
+      VITEST_POOL_ID: process.env.VITEST_POOL_ID,
+      NODE_ENV: process.env.NODE_ENV,
+      ARXIV_DATA_DIR: process.env.ARXIV_DATA_DIR,
+      ARXIV_MIN_INTERVAL_MS: process.env.ARXIV_MIN_INTERVAL_MS,
+    };
+    for (const key of ['VITEST', 'VITEST_WORKER_ID', 'VITEST_POOL_ID'] as const) delete process.env[key];
+    process.env.NODE_ENV = 'production';
+    process.env.ARXIV_MIN_INTERVAL_MS = '200';
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'arxiv-queue-budget-'));
+    process.env.ARXIV_DATA_DIR = dataDir;
+
+    try {
+      fetchSpy.mockResolvedValue(new Response('{}', { status: 200 }));
+      const { arxivFetch } = await import('../src/api/rateLimiter.js');
+      const policy = { timeoutMs: 150 };
+
+      const startedAt = Date.now();
+      const results = await Promise.allSettled([
+        arxivFetch(url, undefined, policy),
+        arxivFetch(url, undefined, policy),
+        arxivFetch(url, undefined, policy),
+      ]);
+      const elapsed = Date.now() - startedAt;
+
+      expect(results[0]).toMatchObject({ status: 'fulfilled' });
+      for (const queued of results.slice(1)) {
+        expect(queued).toMatchObject({
+          status: 'rejected',
+          reason: { code: 'UPSTREAM_ERROR', message: `arXiv did not answer within 150 ms: ${url}` },
+        });
+      }
+      expect(elapsed).toBeLessThan(1000);
+    } finally {
+      for (const [key, value] of Object.entries(saved)) {
+        if (value !== undefined) process.env[key] = value;
+        else delete process.env[key];
+      }
+      fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+});
+
 describe('arXiv rate limiter interval gating', () => {
   const fetchSpy = vi.fn();
   let savedVitest: string | undefined;

@@ -50,6 +50,13 @@ function parseEnvPositiveInt(name: string, fallback: number): number {
 // for sanitization rules.
 const ARXIV_MIN_INTERVAL_MS = parseEnvPositiveInt('ARXIV_MIN_INTERVAL_MS', 3000);
 const REQUEST_TIMEOUT_MS = parseEnvPositiveInt('ARXIV_REQUEST_TIMEOUT_MS', 90_000);
+// Searches and metadata lookups are light requests that an MCP client waits
+// on interactively, usually under a 30 s call limit. A throttled arXiv can
+// hold such a request for tens of seconds before answering 429 or 503, which
+// the 90 s download budget would turn into an opaque client-side timeout. The
+// search path therefore keeps a short overall budget and returns a legible
+// error instead of sleeping through retries inside the call.
+export const ARXIV_SEARCH_TIMEOUT_MS = parseEnvPositiveInt('ARXIV_SEARCH_TIMEOUT_MS', 20_000);
 const DEFAULT_RETRY_AFTER_MS = 10_000;
 const NETWORK_RETRY_BASE_MS = 1_000;
 const NETWORK_RETRY_MAX_MS = 10_000;
@@ -235,7 +242,7 @@ async function isSharedLockStale(lockDir: string): Promise<boolean> {
   }
 }
 
-async function acquireSharedGateLock(signal?: AbortSignal): Promise<() => Promise<void>> {
+async function acquireSharedGateLock(signal?: AbortSignal, onAbort?: () => Error): Promise<() => Promise<void>> {
   const { stateDir, lockDir } = getSharedGatePaths();
   await fs.mkdir(stateDir, { recursive: true });
 
@@ -258,7 +265,7 @@ async function acquireSharedGateLock(signal?: AbortSignal): Promise<() => Promis
       await waitForDelay(
         SHARED_GATE_LOCK_POLL_MS,
         signal,
-        () => upstreamError('arXiv request aborted while waiting for shared rate-limit lock'),
+        onAbort ?? (() => upstreamError('arXiv request aborted while waiting for shared rate-limit lock')),
       );
     }
   }
@@ -316,11 +323,11 @@ async function writeBackoffUntilMs(backoffFile: string, deadlineMs: number): Pro
   }
 }
 
-async function acquireSharedIntervalGate(signal?: AbortSignal): Promise<void> {
+async function acquireSharedIntervalGate(signal?: AbortSignal, onAbort?: () => Error): Promise<void> {
   if (isTestEnv()) return;
 
   const { timestampFile, backoffFile } = getSharedGatePaths();
-  const releaseLock = await acquireSharedGateLock(signal);
+  const releaseLock = await acquireSharedGateLock(signal, onAbort);
 
   try {
     const lastAcquireMs = await readLastAcquireMs(timestampFile);
@@ -333,8 +340,13 @@ async function acquireSharedIntervalGate(signal?: AbortSignal): Promise<void> {
     await waitForDelay(
       waitMs,
       signal,
-      () => upstreamError('arXiv request aborted while waiting for shared rate-limit window'),
+      onAbort ?? (() => upstreamError('arXiv request aborted while waiting for shared rate-limit window')),
     );
+    // The signal may have fired during a wait that needed no time; a caller that
+    // gives up here must not take a slot in the cross-process window.
+    if (signal?.aborted) {
+      throw onAbort ? onAbort() : upstreamError('arXiv request aborted while waiting for shared rate-limit window');
+    }
     // Replaced by rename, never written through (see writeBackoffUntilMs).
     writeBytesAtomicDurable(timestampFile, String(Date.now()));
   } finally {
@@ -367,40 +379,103 @@ async function recordSharedBackoff(retryAfterMs: number): Promise<void> {
 // ArxivRateLimiter
 // ─────────────────────────────────────────────────────────────────────────────
 
+export interface ArxivFetchPolicy {
+  /**
+   * Overall budget for one fetch, covering the wait for the rate-limit window,
+   * the request itself and any in-request retries. Defaults to
+   * ARXIV_REQUEST_TIMEOUT_MS. A signal supplied by the caller in `options`
+   * takes the place of this budget.
+   */
+  timeoutMs?: number;
+  /**
+   * Sleep for Retry-After and retry inside the call after HTTP 429. Defaults to
+   * true. Off for light requests that must answer within a short budget: the
+   * 429 is recorded for other processes and returned to the caller at once.
+   */
+  retryOnRateLimit?: boolean;
+  /**
+   * Read the whole answer while the budget still runs, and hand back the body
+   * as text. For small text answers (searches, metadata) it keeps a body that
+   * stalls after the headers inside the budget; off for large downloads, which
+   * stream.
+   */
+  bufferBody?: boolean;
+}
+
+/** Statuses whose answer has no body, which the Response constructor refuses to rebuild. */
+const NULL_BODY_STATUSES = new Set([204, 205, 304]);
+
 class ArxivRateLimiter {
   private readonly intervalGate = new SerialIntervalGate(ARXIV_MIN_INTERVAL_MS, isTestEnv);
 
-  async acquire(signal?: AbortSignal): Promise<void> {
-    await this.intervalGate.acquire();
-    await acquireSharedIntervalGate(signal);
+  /**
+   * Wait for the in-process interval and the cross-process rate-limit window.
+   * An abort while waiting is reported with the caller's own error, so that a
+   * fetch budget covers the queueing as well as the request.
+   */
+  async acquire(signal: AbortSignal | undefined, onAbort?: () => Error): Promise<void> {
+    await this.intervalGate.acquire(signal, onAbort);
+    await acquireSharedIntervalGate(signal, onAbort);
   }
 
   async fetch(
     url: string,
-    options?: RequestInit & { signal?: AbortSignal }
+    options?: RequestInit & { signal?: AbortSignal },
+    policy: ArxivFetchPolicy = {},
   ): Promise<Response> {
     let timeout: ReturnType<typeof setTimeout> | undefined;
     let signal: AbortSignal;
 
+    const budgetMs = policy.timeoutMs ?? REQUEST_TIMEOUT_MS;
+    // Only a budget set here can be reported as expired; a caller's signal may abort for its own reasons.
+    const ownBudget = !options?.signal;
     if (options?.signal) {
       signal = options.signal;
     } else {
       const controller = new AbortController();
-      timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+      timeout = setTimeout(() => controller.abort(), budgetMs);
       signal = controller.signal;
     }
 
-    await this.acquire(signal);
+    const startedAt = Date.now();
+    const onAbort = () => (ownBudget
+      ? upstreamError(`arXiv did not answer within ${budgetMs} ms: ${url}`, { timeout_ms: budgetMs })
+      : upstreamError(`arXiv request aborted: ${url}`));
 
     try {
-      return await this.fetchWithRetry(
+      await this.acquire(signal, onAbort);
+      const response = await this.fetchWithRetry(
         url,
         options,
         signal,
         0,
-        Date.now(),
-        !options?.signal,
+        startedAt,
+        ownBudget,
+        policy.retryOnRateLimit ?? true,
+        budgetMs,
       );
+      // Only a successful answer is read here; an error answer is returned as it is for its status to be reported.
+      if (!policy.bufferBody || !response.ok || NULL_BODY_STATUSES.has(response.status)) return response;
+      // The timer is still running here, so a body that stalls ends as the same budget error.
+      if (signal.aborted) throw onAbort();
+      const onBodyAbort = (): void => rejectBudget(onAbort());
+      let rejectBudget: (error: Error) => void = () => undefined;
+      let body: string;
+      try {
+        body = await Promise.race([
+          response.text(),
+          new Promise<never>((_resolve, reject) => {
+            rejectBudget = reject;
+            signal.addEventListener('abort', onBodyAbort, { once: true });
+          }),
+        ]);
+      } catch (error) {
+        if (signal.aborted) throw onAbort();
+        throw error;
+      } finally {
+        signal.removeEventListener('abort', onBodyAbort);
+      }
+      return new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers });
     } finally {
       if (timeout) clearTimeout(timeout);
     }
@@ -413,6 +488,8 @@ class ArxivRateLimiter {
     attempt: number,
     startTime: number,
     enforceTimeoutBudget: boolean,
+    retryOnRateLimit: boolean,
+    budgetMs: number,
     redirectCount = 0,
   ): Promise<Response> {
     let response: Response;
@@ -422,13 +499,16 @@ class ArxivRateLimiter {
       response = await fetch(url, { ...options, signal, redirect: 'manual' });
     } catch (err) {
       if (err instanceof Error && err.name === 'AbortError') {
+        if (enforceTimeoutBudget) {
+          throw upstreamError(`arXiv did not answer within ${budgetMs} ms: ${url}`, { timeout_ms: budgetMs });
+        }
         throw upstreamError(`arXiv request aborted: ${url}`);
       }
       if (isRetryableFetchError(err) && attempt < MAX_RETRIES) {
         const retryAfterMs = networkRetryDelayMs(attempt);
         if (!isTestEnv()) {
           if (enforceTimeoutBudget) {
-            const remaining = REQUEST_TIMEOUT_MS - (Date.now() - startTime);
+            const remaining = budgetMs - (Date.now() - startTime);
             if (retryAfterMs >= remaining) {
               const failure = formatFetchFailure(err);
               throw upstreamError(`arXiv request failed: ${failure.message}`, {
@@ -440,10 +520,12 @@ class ArxivRateLimiter {
           await sleepWithAbort(
             retryAfterMs,
             signal,
-            () => upstreamError('arXiv request aborted during network retry wait'),
+            () => (enforceTimeoutBudget
+              ? upstreamError(`arXiv did not answer within ${budgetMs} ms: ${url}`, { timeout_ms: budgetMs })
+              : upstreamError('arXiv request aborted during network retry wait')),
           );
         }
-        return this.fetchWithRetry(url, options, signal, attempt + 1, startTime, enforceTimeoutBudget, redirectCount);
+        return this.fetchWithRetry(url, options, signal, attempt + 1, startTime, enforceTimeoutBudget, retryOnRateLimit, budgetMs, redirectCount);
       }
       const failure = formatFetchFailure(err);
       throw upstreamError(`arXiv request failed: ${failure.message}`, {
@@ -460,10 +542,10 @@ class ArxivRateLimiter {
       const location = response.headers.get('location');
       if (!location) throw upstreamError('arXiv redirect missing Location header');
       const safeLocation = validateArxivRedirectTarget(location, url);
-      return this.fetchWithRetry(safeLocation, options, signal, attempt, startTime, enforceTimeoutBudget, redirectCount + 1);
+      return this.fetchWithRetry(safeLocation, options, signal, attempt, startTime, enforceTimeoutBudget, retryOnRateLimit, budgetMs, redirectCount + 1);
     }
 
-    if (response.status === 429 && attempt < MAX_RETRIES) {
+    if (response.status === 429 && attempt < MAX_RETRIES && retryOnRateLimit) {
       const retryAfterMs = parseRetryAfterMs(response.headers.get('retry-after')) ?? DEFAULT_RETRY_AFTER_MS;
       // Cross-process 429 backoff (P0-hotfix): record the retry-after
       // deadline to the shared file so peer processes wait for it before
@@ -472,7 +554,7 @@ class ArxivRateLimiter {
       await recordSharedBackoff(retryAfterMs);
       if (!isTestEnv()) {
         if (enforceTimeoutBudget) {
-          const remaining = REQUEST_TIMEOUT_MS - (Date.now() - startTime);
+          const remaining = budgetMs - (Date.now() - startTime);
           if (retryAfterMs >= remaining) {
             throw rateLimit('arXiv rate limit: retry-after exceeds remaining timeout budget', retryAfterMs);
           }
@@ -480,19 +562,21 @@ class ArxivRateLimiter {
         await sleepWithAbort(
           retryAfterMs,
           signal,
-          () => upstreamError('arXiv request aborted during retry wait'),
+          () => (enforceTimeoutBudget
+            ? upstreamError(`arXiv did not answer within ${budgetMs} ms: ${url}`, { timeout_ms: budgetMs })
+            : upstreamError('arXiv request aborted during retry wait')),
         );
       }
-      return this.fetchWithRetry(url, options, signal, attempt + 1, startTime, enforceTimeoutBudget, redirectCount);
+      return this.fetchWithRetry(url, options, signal, attempt + 1, startTime, enforceTimeoutBudget, retryOnRateLimit, budgetMs, redirectCount);
     }
 
     if (response.status === 429) {
       const retryAfterMs = parseRetryAfterMs(response.headers.get('retry-after'));
       // Terminal 429: still record the backoff so peers don't immediately
-      // hammer arXiv after this process gives up.
-      if (retryAfterMs !== null && retryAfterMs !== undefined) {
-        await recordSharedBackoff(retryAfterMs);
-      }
+      // hammer arXiv after this process gives up. arXiv sends no Retry-After
+      // on its "Rate exceeded" page, so the same default as the retry path
+      // is recorded.
+      await recordSharedBackoff(retryAfterMs ?? DEFAULT_RETRY_AFTER_MS);
       throw rateLimit('arXiv rate limit exceeded', retryAfterMs);
     }
 
@@ -520,6 +604,16 @@ export const __testing__ = {
 // ─────────────────────────────────────────────────────────────────────────────
 
 /**
+ * Policy for the light search and metadata requests: a short overall budget
+ * and no in-request retry after HTTP 429.
+ */
+export const ARXIV_SEARCH_FETCH_POLICY: ArxivFetchPolicy = Object.freeze({
+  timeoutMs: ARXIV_SEARCH_TIMEOUT_MS,
+  retryOnRateLimit: false,
+  bufferBody: true,
+});
+
+/**
  * Fetch from arXiv API with rate limiting and timeout.
  * arXiv requires at least 3 seconds between requests.
  *
@@ -529,8 +623,9 @@ export const __testing__ = {
  */
 export async function arxivFetch(
   url: string,
-  options?: RequestInit & { signal?: AbortSignal }
+  options?: RequestInit & { signal?: AbortSignal },
+  policy?: ArxivFetchPolicy,
 ): Promise<Response> {
   validateArxivEntryUrl(url);
-  return arxivLimiter.fetch(url, options);
+  return arxivLimiter.fetch(url, options, policy);
 }
