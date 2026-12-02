@@ -137,6 +137,12 @@ G0 comes first because it sets how far every later check is run.
   could hide a relevant change. Do not force a correct exact result to move. Conversely, a knob that
   never reached the calculation supplies no convergence evidence and must be repaired. The ladder
   still owes the applicable error, precondition and independent-confirmation checks.
+  If a finite domain or an exterior continuation approximates the intended domain, refine the
+  interior resolution at fixed extent, then change or remove the artificial boundary and test the
+  continuation where it is used. An independent bound on the omitted contribution can serve instead.
+  Estimate the change in each quantity at its required accuracy and include the residual in G0.
+  Two solvers using the same truncated input or extrapolated exterior cannot measure this error.
+  A boundary prescribed by the scientific problem stays fixed when testing numerical convergence.
   For **sensitive**
   quantities also escalate floating-point precision and check the residual / backward error / condition
   number (or use interval / arbitrary-precision arithmetic) — a grid-refined value can still be wrong from
@@ -358,11 +364,21 @@ G0 comes first because it sets how far every later check is run.
   test and the as-printed falsification run certify that the model being solved IS the source's — only
   then does the number-level comparison here test agreement rather than coincidence. State in `notes`,
   alongside the `reference_match` record, whether that axis was gated; an ungated axis is a stated
-  limitation there, never a silent pass. The **strongest execution form** of this gate is the opt-in
-  independent reproduction check in [`research-harness`](../research-harness/SKILL.md): it reruns the
-  project's declared reproduction entry in a fresh, isolated checkout of committed state and
-  machine-compares each declared expected value under an explicit absolute/relative tolerance,
-  default-deny. It is adopted per project and changes no default workflow.
+  limitation there, never a silent pass. The opt-in independent reproduction check in
+  [research-harness](../research-harness/SKILL.md) reruns committed project code in a fresh checkout
+  and compares its outputs to the project's declared expectations. Establish the identity of those
+  expectations with the external source and the fidelity of the calculation separately.
+
+  Record the source and implemented approximations, including which contributions are retained,
+  how they are evaluated and the regime of validity. Trace the fitted inputs to their calibration
+  targets, objective, conventions and parameter set where these affect the comparison. Equivalent
+  formulations can reproduce the source after their equivalence has been established at the accuracy
+  claimed. A substitute for undocumented information yields a conditional reconstruction. An
+  intentionally different approximation or calibration yields a modified calculation. Either can
+  agree with a published number. Verify each claimed quantity against its own reference. For a
+  collective claim, declare its members before inspecting agreement, including independently
+  reported components or observables that the claim covers. A calibration target or the sum of
+  compensating differences cannot establish the accuracy of the other members.
 
   **Diagnosing an external difference.** Preserve the first comparison with the documented inputs
   fixed for that particular reference and case. A resolved numerical mismatch establishes the

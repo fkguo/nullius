@@ -50,6 +50,7 @@ and MUST equal the filename's `_vN` (ART-02). Write atomically (ART-03).
         { "setting": "grid=(12,10,10,8)", "value": "1.913" },
         { "setting": "grid=(24,16,16,10)", "value": "1.920" }
       ],
+      "boundary_checks": [],
       "converged": true,              // measured plateau, not assumed
       "mirage": false,                // true if a coarse-setting optimum did not survive refinement
 
@@ -119,8 +120,9 @@ and MUST equal the filename's `_vN` (ART-02). Write atomically (ART-03).
       // G8 — reference-number reproduction. null unless the result CLAIMS to match a published value;
       // else REQUIRED. When present:
       // { "published_value": "1.90", "source_locator": "<paper> Table 2",
+      //   "comparison_kind": "observable_comparison",
       //   "computed_value": "1.92", "comparable_regime": "<the state/regime compared on>",
-      //   "tolerance_or_rule": "abs <= 0.05", "ratio_or_signed_diff": "+0.02", "matched": true }
+      //   "tolerance_or_rule": {"kind":"absolute","value":0.05}, "ratio_or_signed_diff": 0.02, "matched": true }
       // A resolved +0.06 under the same tolerance gives matched=false and reference_mismatch.
       // An incomparable case or insufficient precision gives matched=false and reference_unresolved.
       // Here it is null because chi2_ref makes no published-value match claim (the populated object above
@@ -179,8 +181,10 @@ and MUST equal the filename's `_vN` (ART-02). Write atomically (ART-03).
         { "setting": "contour samples = 512", "value": "0.991" },
         { "setting": "contour samples = 2048", "value": "0.998" }
       ],
+      "boundary_checks": [],
       "converged": true,
       "mirage": false,
+      "reference_match": null,
       "cross_method": [
         { "method": "argument-principle winding of D(z)", "value": "1",
           "method_diversity": "a single contour integral of D'/D",
@@ -334,6 +338,22 @@ is a **labeled candidate** kept for follow-up or discarded — never silently pr
   keeps the values identical. A sensitive control can distinguish an ignored knob when applicable;
   different result values are not mandatory for an exact calculation. These checks do not replace the
   applicable error budget, method-precondition or independent-confirmation evidence.
+- On every `reliable` row, `boundary_checks` inventories the artificial boundaries and exterior
+  prescriptions that approximate the intended domain. Use `[]` when none affect the quantity.
+  A finite domain that defines the observable itself requires no artificial-boundary entry.
+  For each affected axis record the actual production boundary or continuation in `production`,
+  the replacement or removal in `tested`, and an `evidence` locator for the settings actually
+  consumed, the resulting quantity and its change. Give the resulting `residual_estimate` for
+  the production quantity in the G0 units. Explain how the evidence supports that estimate.
+  An independently derived upper bound may replace `tested` and `residual_estimate` with a numeric
+  `bound` in the same units. Give the derivation in `evidence`. In both cases
+  `error_source` names the G0 budget entry covering the residual. Mark a G0 source identified as
+  an artificial-boundary contribution with `"artificial_boundary": true`; it must have a control.
+  When several controls name the same source, its budget must cover the sum of their reported errors.
+  A tighter joint bound needs a single control naming all covered boundaries with evidence for their
+  combined effect. A comparison at a different
+  grid density or with a second solver that retains the same boundary supplies no such evidence.
+  Reviewers check this inventory against the actual evaluator and the claimed domain.
 - **G6 configuration provenance (when applicable)**: any connected line/trajectory, interpolation, fit,
   pooled statistic, or downstream summary assembled from more than one checkpoint/run MUST carry a
   `configuration_provenance` object. Every point must have a fingerprint computed from canonical
@@ -377,8 +397,7 @@ is a **labeled candidate** kept for follow-up or discarded — never silently pr
 - **G8 reference-match (when applicable)**: for any quantity reported as reproducing/matching a published
   reference number, record a `reference_match` object — `{ "published_value": …, "source_locator":
   "<paper + table/eq/figure>", "computed_value": <on the comparable regime>, "comparable_regime":
-  "<the regime compared on, and any gap to the reference's own regime>", "tolerance_or_rule": "<the
-  acceptance criterion: an abs/rel tolerance or the rule for what counts as a match>", "ratio_or_signed_diff":
+  "<the regime compared on, and any gap to the reference's own regime>", "tolerance_or_rule": <quantitative rule>, "ratio_or_signed_diff":
   …, "matched": true|false }`. Declare `tolerance_or_rule` before evaluating agreement. Use `matched: true`
   for a resolved match. Use `matched: false` and `reference_mismatch` for a resolved difference beyond the
   declared rule. For example, a comparable value of 1.96 against 1.90 gives a signed difference of +0.06 and
@@ -391,6 +410,36 @@ is a **labeled candidate** kept for follow-up or discarded — never silently pr
   comparison), the row MUST also state in `notes`, alongside `reference_match`, whether the transcription
   axis was gated (the frame-map elementwise identity and the as-printed run of G2's shared-model-definition
   clause); an ungated axis is a stated limitation there, never passed silently.
+  Every reliable row explicitly supplies `reference_match`, including `null` where inapplicable.
+  A comparison object records `comparison_kind`. Use `observable_comparison` for a comparison of
+  values alone. For claims about the published calculation, provide `prescription` and `fit`,
+  each with a `status` and an `evidence` locator identifying the source prescription and the settings
+  actually used. Inspect the retained contributions, their evaluation and any approximations, together
+  with the calibration data, objective and parameter set that affect the quantity. A demonstrated
+  equivalent prescription counts as `matched`. Use `not_applicable` for a fit that does not enter.
+  An intentional change (`changed`) on either axis yields `modified_calculation`. Otherwise an
+  undocumented consequential input or a substitution for it (`unknown`) yields
+  `conditional_reconstruction`. Only matched applicable axes support `source_reproduction`.
+  The `matched` flag reports agreement of the observable under the declared comparison rule.
+  For a scalar absolute or relative tolerance, use numeric published and computed values and
+  `"tolerance_or_rule": {"kind":"absolute","value":0.05}` (or `relative` with a nonzero published
+  denominator). Supply the signed computed minus published difference in `ratio_or_signed_diff`.
+  The checker recomputes the residual and comparison on the written numbers. A resolved mismatch
+  needs both numbers and a difference outside the declared rule. An unresolved comparison gives
+  the missing input, precision or comparability limit in `notes`; a missing value yields a null residual.
+  For a different quantitative rule, use `{"kind":"statistic","definition":"…","evidence":"…",
+  "statistic":1.4,"maximum":2.0}`. The statistic is accepted at or below its stated maximum.
+  The checker compares these two numbers; a reviewer verifies the statistic and its limit from
+  the cited evidence. A matched reliable row compares its own recorded value. A calculation
+  at another setting needs its own row. Retain full precision in the evidence and round for display.
+  Every matrix containing an external comparison declares `reproduced_together` at the top level.
+  Use `[]` for individual comparisons alone. For a collective source-reproduction claim, list the
+  predeclared quantity IDs covered by the statement. Every member needs its own reliable
+  source-reproduction row. Retain failed and unavailable comparisons when reporting narrower
+  conclusions. A reviewer checks the list against the scope of the actual statement.
+  The checker tests these declarations for consistency. Reading an older version-1 matrix requires
+  no change to the file. For the earlier G0 budget and bookkeeping checks, use `--budget-only`.
+  Reassessing a historical result against the current contract requires a new evidence record.
 - **G9 gate-validity (when applicable)**: for any `reliable` verdict whose trust rests on a purpose-built
   consistency gate / validation chain (rather than only on the G1–G8 evidence in the row itself), record a
   `gate_validity` object with the reference's provenance (and why it is independent of the assumption under

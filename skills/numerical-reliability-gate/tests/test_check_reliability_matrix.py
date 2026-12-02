@@ -50,6 +50,8 @@ def _row(**overrides):
         "verdict": "reliable",
         "recorded_value": "1.92",
         "recorded_setting": "converged setting",
+        "boundary_checks": [],
+        "reference_match": None,
         "required_accuracy": _acc(
             0.02,
             [
@@ -79,6 +81,7 @@ def _matrix(*rows):
     return {
         "schema_version": 1,
         "total": len(rows),
+        "reproduced_together": [],
         "reliable": sum(1 for r in rows if r.get("verdict") == "reliable"),
         "not_reliable": [r["id"] for r in rows if r.get("verdict") != "reliable"],
         "matrix": rows,
@@ -473,7 +476,8 @@ def test_verdict_vocabulary_and_unique_ids():
 
 @pytest.mark.parametrize("verdict", ["reference_mismatch", "reference_unresolved"])
 def test_unconfirmed_reference_verdict_stays_a_candidate(verdict):
-    assert _codes(_matrix(_candidate(verdict=verdict))) == []
+    comparison = _comparison(matched=False, computed_value=3, ratio_or_signed_diff=1)
+    assert _codes(_matrix(_candidate(verdict=verdict, notes="source precision is limited", reference_match=comparison))) == []
     assert "RECORDED_FIELD_MISMATCH" in _codes(_matrix(_row(verdict=verdict)))
 
 
@@ -617,6 +621,149 @@ def _contract_example():
     block = re.search(r"```jsonc\n(.*?)\n```", contract, re.S)
     assert block, "contract.md must keep its jsonc example matrix"
     return json.loads(_strip_line_comments(block.group(1)))
+
+
+def _comparison(**overrides):
+    match = {
+        "comparison_kind": "source_reproduction", "source_locator": "Table 1, column 2",
+        "comparable_regime": "same sample and interval",
+        "prescription": {"status": "matched", "evidence": "Eq. 1 evaluated with the terms of Table 1"},
+        "fit": {"status": "matched", "evidence": "Table 1 uses the fixed coefficients of Eq. 2"},
+        "published_value": 2, "computed_value": 2, "ratio_or_signed_diff": 0,
+        "tolerance_or_rule": {"kind": "absolute", "value": 0.01}, "matched": True,
+    }
+    return dict(match, **overrides)
+
+
+def test_shared_truncation_is_invisible_to_two_evaluators(tmp_path):
+    # Two ways of summing the geometric series agree exactly at each shared endpoint.
+    def truncated(n):
+        direct = sum(2 ** -k for k in range(1, n + 1))
+        assert direct == 1 - 2 ** -n
+        return direct
+
+    n = 4
+    control = {"production": "n=4", "tested": "n=4", "residual_estimate": 0,
+               "evidence": "direct sum and closed finite sum", "error_source": "omitted tail"}
+    budget = {"source": "omitted tail", "artificial_boundary": True, "dominant": True, "estimate": 0}
+    row = _row(recorded_value=truncated(n), boundary_checks=[control], error_budget=[budget],
+               total_error={"rule": "linear_sum", "value": 0}, methods_agree=True)
+    run = _run(tmp_path, _matrix(row), "--json")
+    assert run.returncode == 1
+    assert "UNTESTED_BOUNDARY" in {f["code"] for f in json.loads(run.stdout)["findings"]}
+    assert "UNTESTED_BOUNDARY" in _codes(_matrix(dict(row, boundary_checks=[])))
+
+    control.update(tested="infinite sum", residual_estimate=1 - truncated(n), evidence="geometric series remainder")
+    assert "BOUNDARY_BOUND_NOT_BUDGETED" in _codes(_matrix(row))
+    budget["estimate"] = row["total_error"]["value"] = control["residual_estimate"]
+    assert "TOTAL_ERROR_ABOVE_REQUIRED_ACCURACY" in _codes(_matrix(row))
+
+    n = 8
+    row["recorded_value"] = truncated(n)
+    control.update(production="n=8", residual_estimate=1 - truncated(n))
+    budget["estimate"] = row["total_error"]["value"] = control["residual_estimate"]
+    assert not _codes(_matrix(row))
+    del control["tested"], control["residual_estimate"]
+    control["bound"] = 2 ** -n
+    assert not _codes(_matrix(row))
+
+
+@pytest.mark.parametrize("axis,status,kind", [
+    ("prescription", "changed", "modified_calculation"), ("fit", "changed", "modified_calculation"),
+    ("prescription", "unknown", "conditional_reconstruction"), ("fit", "unknown", "conditional_reconstruction"),
+])
+def test_agreement_with_changed_or_unknown_source_setup(axis, status, kind):
+    comparison = _comparison()
+    comparison[axis] = {"status": status, "evidence": "Table 1 settings versus the comparison input"}
+    row = _row(recorded_value=2, reference_match=comparison)
+    assert "REFERENCE_SETUP_MISMATCH" in _codes(_matrix(row))
+    comparison["comparison_kind"] = kind
+    assert not _codes(_matrix(row))
+    assert "INCOMPLETE_REPRODUCTION_SCOPE" in _codes(dict(_matrix(row), reproduced_together=["q1"]))
+
+
+def test_no_fit_and_observable_only_comparisons():
+    assert not _codes(_matrix(_row(recorded_value=2, reference_match=_comparison(fit={"status": "not_applicable", "evidence": "Eq. 1 has no fitted inputs"}))))
+    match = _comparison(comparison_kind="observable_comparison")
+    del match["fit"], match["prescription"]
+    assert not _codes(_matrix(_row(recorded_value=2, reference_match=match)))
+    match["comparison_kind"] = "source_reproduction"
+    assert "UNSUPPORTED_REFERENCE_SETUP" in _codes(_matrix(_row(recorded_value=2, reference_match=match)))
+
+
+def test_equal_sum_cannot_certify_individual_components():
+    published, computed = [2, 3], [1, 4]
+    scope = ["sum", "first", "second"]
+    total = _row(id="sum", recorded_value=sum(computed), reference_match=_comparison(published_value=sum(published), computed_value=sum(computed)))
+    assert not _codes(dict(_matrix(total), reproduced_together=["sum"]))
+    assert "INCOMPLETE_REPRODUCTION_SCOPE" in _codes(dict(_matrix(total), reproduced_together=scope))
+    parts = [_row(id=name, recorded_value=c, reference_match=_comparison(published_value=p, computed_value=c, ratio_or_signed_diff=c-p))
+             for name, p, c in zip(scope[1:], published, computed)]
+    assert _codes(dict(_matrix(total, *parts), reproduced_together=scope)).count("REFERENCE_OUTSIDE_TOLERANCE") == 2
+    for part in parts:
+        part["recorded_value"] = part["reference_match"]["computed_value"] = part["reference_match"]["published_value"]
+        part["reference_match"]["ratio_or_signed_diff"] = 0
+    assert not _codes(dict(_matrix(total, *parts), reproduced_together=scope))
+    parts[1]["reference_match"] = None
+    assert "INCOMPLETE_REPRODUCTION_SCOPE" in _codes(dict(_matrix(total, *parts), reproduced_together=scope))
+
+
+def test_reference_decision_binds_input_residual_and_rule(tmp_path):
+    def codes(row):
+        run = _run(tmp_path, _matrix(row), "--json")
+        assert run.returncode == 1
+        return {f["code"] for f in json.loads(run.stdout)["findings"]}
+
+    assert "INVALID_REFERENCE_RULE" in codes(_row(recorded_value=1.2, reference_match=_comparison(
+        published_value=1, computed_value=1.2, tolerance_or_rule="abs <= 0.01")))
+    assert "DIFFERENT_REFERENCE_QUANTITY" in codes(_row(recorded_value=2, reference_match=_comparison(
+        published_value=1, computed_value=1.005, ratio_or_signed_diff=0.005)))
+    assert "INCORRECT_REFERENCE_RESIDUAL" in codes(_row(recorded_value=2, reference_match=_comparison(ratio_or_signed_diff=None)))
+    assert "REFERENCE_WITHIN_TOLERANCE" in codes(_candidate(verdict="reference_mismatch", reference_match=_comparison(matched=False)))
+    assert "INCOMPLETE_REFERENCE_MATCH" in codes(_candidate(verdict="reference_mismatch", reference_match=_comparison(
+        matched=False, published_value=None, computed_value=None)))
+    assert not _codes(_matrix(_candidate(verdict="reference_unresolved", notes="the source omits the input",
+                                         reference_match=_comparison(matched=False, computed_value=None, ratio_or_signed_diff=None))))
+
+
+def test_collective_intent_must_be_explicit_for_comparisons():
+    data = _matrix(_row(recorded_value=2, reference_match=_comparison()),
+                   _candidate(id="second", verdict="reference_mismatch",
+                              reference_match=_comparison(matched=False, computed_value=4, ratio_or_signed_diff=2)))
+    assert not _codes(data)
+    del data["reproduced_together"]
+    assert "INVALID_REPRODUCTION_SCOPE" in _codes(data)
+    data["reproduced_together"] = ["q1", "second"]
+    assert "INCOMPLETE_REPRODUCTION_SCOPE" in _codes(data)
+
+
+def test_distinct_boundary_errors_in_one_budget_entry():
+    controls = [{"production": setting, "bound": 0.006, "error_source": "integration grid",
+                 "evidence": "bound on the indicated omitted part"} for setting in ("left boundary", "right boundary")]
+    assert "BOUNDARY_BOUND_NOT_BUDGETED" in _codes(_matrix(_row(boundary_checks=controls)))
+    joint = dict(controls[0], production="both omitted regions", evidence="joint bound on both omitted regions")
+    assert not _codes(_matrix(_row(boundary_checks=[joint])))
+
+
+def test_reference_statistic_preserves_nonscalar_comparisons():
+    statistic = {"kind": "statistic", "definition": "sum of the squared component differences",
+                 "maximum": 2, "statistic": 1, "evidence": "component differences in Table 2"}
+    match = _comparison(published_value=[1, 1], computed_value=[1, 2], tolerance_or_rule=statistic,
+                        ratio_or_signed_diff=None)
+    row = _row(recorded_value=[1, 2], reference_match=match)
+    assert not _codes(_matrix(row))
+    statistic["maximum"] = 0.5
+    assert "REFERENCE_OUTSIDE_TOLERANCE" in _codes(_matrix(row))
+
+
+def test_missing_declarations_leave_old_budget_inspectable(tmp_path):
+    row = _row()
+    del row["boundary_checks"], row["reference_match"]
+    assert set(_codes(_matrix(row))) == {"MISSING_BOUNDARY_CHECKS", "MISSING_REFERENCE_MATCH"}
+    run = _run(tmp_path, _matrix(row), "--budget-only", "--json")
+    assert run.returncode == 0
+    assert json.loads(run.stdout)["scope"] == "budget_and_bookkeeping"
+    assert not _codes(_matrix(_row()))
 
 
 def test_contract_example_matrix_satisfies_the_checker():

@@ -13,8 +13,9 @@ strictest accuracy its uses require.
 
 It also checks the matrix bookkeeping the contract states (verdict vocabulary,
 unique ids, the summary counts, and that only `reliable` rows carry a recorded
-value). It does not re-judge G1-G10 evidence; that judgement stays with the gate
-and its reviewers.
+value), shared boundary controls, the declared basis for source comparisons, and
+coverage of collective reproduction claims. Scientific assessment of the evidence
+stays with the gate and its reviewers.
 
 A total error far below the required accuracy (more than three orders of
 magnitude) is reported as a non-blocking accuracy-margin warning. The margin
@@ -256,7 +257,9 @@ def _check_error_budget(row_id: str, row: dict[str, Any], findings: list[dict[st
             problems.append(f"{where}: `estimate` must be a finite non-negative number or null")
         if not isinstance(entry.get("dominant"), bool):
             problems.append(f"{where}: `dominant` must be true or false")
-        extra = set(entry) - {"source", "estimate", "dominant"}
+        if "artificial_boundary" in entry and not isinstance(entry["artificial_boundary"], bool):
+            problems.append(f"{where}: artificial_boundary must be true or false")
+        extra = set(entry) - {"source", "estimate", "dominant", "artificial_boundary"}
         if extra:
             problems.append(f"{where}: unknown field(s) {sorted(extra)}")
     if problems:
@@ -330,17 +333,171 @@ def _finding(row_id: str, code: str, message: str) -> dict[str, str]:
     return {"id": row_id, "code": code, "message": message}
 
 
-def check(data: dict[str, Any]) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
+def _check_boundaries(row: dict[str, Any], row_id: str, findings: list[dict[str, str]]) -> None:
+    checks = row.get("boundary_checks")
+    if not isinstance(checks, list):
+        findings.append(_finding(row_id, "MISSING_BOUNDARY_CHECKS",
+                                 "list the artificial boundaries and exterior prescriptions affecting this quantity; use [] if none"))
+        return
+    budget = row.get("error_budget")
+    sources = [item.get("source") for item in budget if isinstance(item, dict)] if isinstance(budget, list) else []
+    covered = [item.get("error_source") for item in checks if isinstance(item, dict)]
+    for entry in budget if isinstance(budget, list) else []:
+        if isinstance(entry, dict) and entry.get("artificial_boundary") is True and entry.get("source") not in covered:
+            findings.append(_finding(row_id, "UNTESTED_BOUNDARY", "a declared artificial-boundary error source has no control"))
+    totals: dict[str, Fraction] = {}
+    for index, item in enumerate(checks):
+        valid = isinstance(item, dict) and all(_is_text(item.get(k)) for k in ("production", "evidence", "error_source"))
+        if valid:
+            # A bound may be proved at the production setting. A comparison must change or remove it.
+            varied = (_is_text(item.get("tested")) and item["tested"].strip() != item["production"].strip()
+                      and _is_number(item.get("residual_estimate")) and _dec(item["residual_estimate"]) >= 0)
+            bounded = _is_number(item.get("bound")) and _dec(item["bound"]) >= 0
+            valid = ((varied and "bound" not in item) or (bounded and "tested" not in item and "residual_estimate" not in item)) and item["error_source"] in sources
+        if not valid:
+            findings.append(_finding(row_id, "UNTESTED_BOUNDARY",
+                                     f"boundary_checks[{index}] needs a changed setting or independent error bound, its evidence and a G0 error source"))
+        else:
+            contribution = item["bound"] if "bound" in item else item["residual_estimate"]
+            source = item["error_source"]
+            totals[source] = totals.get(source, Fraction(0)) + _q(contribution)
+    for source, total in totals.items():
+        entries = [e for e in budget if isinstance(e, dict) and e.get("source") == source]
+        if len(entries) != 1 or not _is_number(entries[0].get("estimate")) or _q(entries[0]["estimate"]) < total:
+            findings.append(_finding(row_id, "BOUNDARY_BOUND_NOT_BUDGETED",
+                                     f"{source}: one budget entry must cover the sum of its separate boundary errors"))
+
+
+def _reference_number(value: Any) -> Fraction | None:
+    """Recorded values may be formatted decimal strings; preserve their written precision."""
+    if isinstance(value, str):
+        if len(value) > _MAX_NUMBER_CHARS:
+            return None
+        try:
+            value = Decimal(value)
+        except decimal.InvalidOperation:
+            return None
+    return _q(value) if _is_number(value) else None
+
+
+def _reference_decision(match: dict[str, Any], row: dict[str, Any], row_id: str, findings: list[dict[str, str]]) -> None:
+    rule = match.get("tolerance_or_rule")
+    mismatch = row.get("verdict") == "reference_mismatch"
+    unresolved = row.get("verdict") == "reference_unresolved"
+    decided = match.get("matched") is True or mismatch
+    if unresolved and not _is_text(row.get("notes")):
+        findings.append(_finding(row_id, "UNEXPLAINED_REFERENCE_LIMIT", "identify the unavailable input, precision or comparability limit"))
+    if not isinstance(rule, dict):
+        findings.append(_finding(row_id, "INVALID_REFERENCE_RULE", "supply a quantitative rule for this comparison"))
+        return
+    kind = rule.get("kind")
+    pub, comp = match.get("published_value"), match.get("computed_value")
+    if decided and (pub is None or comp is None):
+        findings.append(_finding(row_id, "INCOMPLETE_REFERENCE_MATCH", "a resolved comparison requires both published and computed values"))
+        return
+    if _in(kind, ACCURACY_KINDS):
+        if not _is_number(rule.get("value")) or _dec(rule["value"]) < 0:
+            findings.append(_finding(row_id, "INVALID_REFERENCE_RULE", "a scalar rule needs a non-negative tolerance"))
+            return
+        p, c = _reference_number(pub), _reference_number(comp)
+        if p is None or c is None:
+            if match.get("ratio_or_signed_diff") is not None:
+                findings.append(_finding(row_id, "INCORRECT_REFERENCE_RESIDUAL", "an unavailable scalar input leaves its residual unknown"))
+            if decided:
+                findings.append(_finding(row_id, "INVALID_REFERENCE_RULE", "a resolved scalar comparison needs numeric inputs and a defined tolerance"))
+            return
+        residual = c - p
+        if residual != _reference_number(match.get("ratio_or_signed_diff")):
+            findings.append(_finding(row_id, "INCORRECT_REFERENCE_RESIDUAL", "supply the signed computed minus published difference for these scalar values"))
+        if kind == "relative" and p == 0:
+            if decided:
+                findings.append(_finding(row_id, "INVALID_REFERENCE_RULE", "a relative comparison requires a nonzero reference"))
+            return
+        limit = _q(rule["value"]) * (abs(p) if kind == "relative" else 1)
+        within = abs(residual) <= limit
+    elif kind == "statistic":
+        if not all(_is_text(rule.get(k)) for k in ("definition", "evidence")) or not _is_number(rule.get("maximum")):
+            findings.append(_finding(row_id, "INVALID_REFERENCE_RULE", "state the statistic, its evidence, and its numerical acceptance limit"))
+            return
+        if not _is_number(rule.get("statistic")):
+            if decided:
+                findings.append(_finding(row_id, "INVALID_REFERENCE_RULE", "a resolved comparison requires the computed statistic"))
+            return
+        within = _q(rule["statistic"]) <= _q(rule["maximum"])
+    else:
+        findings.append(_finding(row_id, "INVALID_REFERENCE_RULE", "rule kind must be absolute, relative, or statistic"))
+        return
+    if match.get("matched") is True and not within:
+        findings.append(_finding(row_id, "REFERENCE_OUTSIDE_TOLERANCE", "the comparison fails the declared rule"))
+    if mismatch and within:
+        findings.append(_finding(row_id, "REFERENCE_WITHIN_TOLERANCE", "the declared rule does not establish a discrepancy"))
+
+
+def _check_reference(row: dict[str, Any], row_id: str, findings: list[dict[str, str]]) -> None:
+    match = row.get("reference_match")
+    reliable = row.get("verdict") == "reliable"
+    unresolved = row.get("verdict") in ("reference_unresolved", "reference_mismatch")
+    if match is None:
+        if unresolved:
+            findings.append(_finding(row_id, "MISSING_REFERENCE_MATCH", "a reference verdict needs its comparison record"))
+        elif reliable and "reference_match" not in row:
+            findings.append(_finding(row_id, "MISSING_REFERENCE_MATCH", "state the published comparison, or null for no such claim"))
+        return
+    if not isinstance(match, dict):
+        findings.append(_finding(row_id, "INVALID_REFERENCE_MATCH", "reference_match must be an object or null"))
+        return
+    kind = match.get("comparison_kind")
+    if not _in(kind, frozenset({"source_reproduction", "conditional_reconstruction", "modified_calculation", "observable_comparison"})):
+        findings.append(_finding(row_id, "INVALID_COMPARISON_KIND", "record which comparison with the published source was made"))
+        return
+    if not isinstance(match.get("matched"), bool) or (reliable and not match["matched"]) or (unresolved and match["matched"]):
+        findings.append(_finding(row_id, "UNCONFIRMED_REFERENCE_MATCH", "a reliable external-match claim requires a resolved match"))
+    _reference_decision(match, row, row_id, findings)
+    if not all(_is_text(match.get(k)) for k in ("source_locator", "comparable_regime")):
+        findings.append(_finding(row_id, "INCOMPLETE_REFERENCE_MATCH", "record the source location and the regime compared"))
+    if reliable and match.get("matched") is True:
+        recorded, computed = row.get("recorded_value"), match.get("computed_value")
+        number = _reference_number(computed)
+        same = _reference_number(recorded) == number if number is not None else recorded == computed
+        if not same:
+            findings.append(_finding(row_id, "DIFFERENT_REFERENCE_QUANTITY", "compare the recorded production value; use a separate row for another setting"))
+    if kind == "observable_comparison":
+        return
+    statuses = []
+    for axis in ("prescription", "fit"):
+        entry = match.get(axis)
+        allowed = {"matched", "unknown", "changed"}
+        if axis == "fit":
+            allowed.add("not_applicable")
+        if not isinstance(entry, dict) or not _in(entry.get("status"), frozenset(allowed)) or not _is_text(entry.get("evidence")):
+            findings.append(_finding(row_id, "UNSUPPORTED_REFERENCE_SETUP",
+                                     f"identify the source and actual {axis} settings, with their status and evidence"))
+            return
+        statuses.append(entry["status"])
+    expected = "source_reproduction"
+    if "changed" in statuses:
+        expected = "modified_calculation"
+    elif "unknown" in statuses:
+        expected = "conditional_reconstruction"
+    if kind != expected:
+        findings.append(_finding(row_id, "REFERENCE_SETUP_MISMATCH",
+                                 f"the recorded prescription and fit support {expected}, not {kind}"))
+
+
+def check(data: dict[str, Any], *, budget_only: bool = False) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
     findings: list[dict[str, str]] = []
     warnings: list[dict[str, str]] = []
     seen: set[str] = set()
     reliable_ids: list[str] = []
     other_ids: list[str] = []
 
+    reproduced: set[str] = set()
+    has_comparison = False
     for index, row in enumerate(data["matrix"]):
         if not isinstance(row, dict):
             findings.append(_finding(f"row {index}", "INVALID_ROW", "each matrix row must be an object"))
             continue
+        initial_findings = len(findings)
         row_id = row.get("id")
         if not _is_text(row_id):
             findings.append(_finding(f"row {index}", "INVALID_ID", "`id` must be a non-empty one-line string"))
@@ -370,6 +527,13 @@ def check(data: dict[str, Any]) -> tuple[list[dict[str, str]], list[dict[str, st
                                          f"a present `{block}` carries a one-line `threshold_basis`: what its threshold must detect, "
                                          "or how a defect of that size propagates into the quantity"))
 
+        if not budget_only:
+            if reliable:
+                _check_boundaries(row, row_id, findings)
+            _check_reference(row, row_id, findings)
+            match = row.get("reference_match")
+            has_comparison = has_comparison or match is not None
+
         accuracy = _check_required_accuracy(row_id, row, findings)
         budget = _check_error_budget(row_id, row, findings)
         if budget is None:
@@ -392,6 +556,19 @@ def check(data: dict[str, Any]) -> tuple[list[dict[str, str]], list[dict[str, st
                                      f"required accuracy {accuracy['value']}; this margin does not establish wasted refinement. "
                                      "Keep naturally accurate results; further refinement needs a task-based reason"))
 
+        if not budget_only and reliable and len(findings) == initial_findings and isinstance(match, dict):
+            if match.get("comparison_kind") == "source_reproduction" and match.get("matched") is True:
+                reproduced.add(row_id)
+
+    if not budget_only and (has_comparison or "reproduced_together" in data):
+        scope = data.get("reproduced_together")
+        if not isinstance(scope, list) or not all(_is_text(i) for i in scope) or len(set(scope)) != len(scope):
+            findings.append(_finding("matrix", "INVALID_REPRODUCTION_SCOPE", "declare the distinct quantity ids covered by the collective claim, or [] for individual comparisons only"))
+        else:
+            missing = sorted(set(scope) - reproduced)
+            if missing:
+                findings.append(_finding("matrix", "INCOMPLETE_REPRODUCTION_SCOPE",
+                                         f"quantities lacking a reliable source-prescription match: {missing}"))
     rows = len(data["matrix"])
     for field, expected in (("total", rows), ("reliable", len(reliable_ids))):
         value = data.get(field)
@@ -411,7 +588,9 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("matrix", type=Path, help="path to numerical_reliability_matrix_v1.json")
     parser.add_argument("--json", action="store_true", help="print the result as JSON")
+    parser.add_argument("--budget-only", action="store_true", help="inspect the G0 budget and bookkeeping only, including historical matrices")
     args = parser.parse_args(argv)
+    scope = "budget_and_bookkeeping" if args.budget_only else "matrix_contract"
 
     try:
         data = load_matrix(args.matrix)
@@ -422,15 +601,15 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[check_reliability_matrix] invalid input: {exc}", file=sys.stderr)
         return 2
 
-    findings, warnings = check(data)
+    findings, warnings = check(data, budget_only=args.budget_only)
     if args.json:
-        print(json.dumps({"result": "findings" if findings else "pass", "findings": findings, "warnings": warnings}, indent=2))
+        print(json.dumps({"result": "findings" if findings else "pass", "scope": scope, "findings": findings, "warnings": warnings}, indent=2))
     else:
         for item in findings:
             print(f"FINDING {item['code']} [{item['id']}]: {item['message']}")
         for item in warnings:
             print(f"WARNING {item['code']} [{item['id']}]: {item['message']}")
-        print("[check_reliability_matrix] " + ("FAIL" if findings else "OK"))
+        print(f"[check_reliability_matrix] {scope}: " + ("FAIL" if findings else "OK"))
     return 1 if findings else 0
 
 

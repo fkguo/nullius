@@ -319,6 +319,8 @@ def test_numerical_gate_copy_ships_and_executes_documented_checker(tmp_path):
     row = {
         "id": "fixture", "verdict": "reliable",
         "recorded_value": "1.0", "recorded_setting": "fixture setting",
+        "boundary_checks": [],
+        "reference_match": None,
         "required_accuracy": {
             "kind": "absolute", "value": 0.1,
             "uses": [{"source": "display", "value": 0.1, "basis": "fixture display precision"}],
