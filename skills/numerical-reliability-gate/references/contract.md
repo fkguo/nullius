@@ -338,8 +338,9 @@ is a **labeled candidate** kept for follow-up or discarded — never silently pr
   keeps the values identical. A sensitive control can distinguish an ignored knob when applicable;
   different result values are not mandatory for an exact calculation. These checks do not replace the
   applicable error budget, method-precondition or independent-confirmation evidence.
-- On every `reliable` row, `boundary_checks` inventories the artificial boundaries and exterior
-  prescriptions that approximate the intended domain. Use `[]` when none affect the quantity.
+- Every `reliable` row and every resolved reference comparison (match or mismatch) supplies
+  `boundary_checks` listing the artificial boundaries and exterior prescriptions that approximate
+  the intended domain. Use `[]` when none affect the quantity.
   A finite domain that defines the observable itself requires no artificial-boundary entry.
   For each affected axis record the actual production boundary or continuation in `production`,
   the replacement or removal in `tested`, and an `evidence` locator for the settings actually
@@ -434,8 +435,10 @@ is a **labeled candidate** kept for follow-up or discarded — never silently pr
   the magnitude of the published value. Budgets without a scalar comparison can retain relative
   units throughout.
   Write $d$ for the magnitude of the signed difference and $L$ for the absolute comparison
-  tolerance. A match requires $d+e \le L$. A mismatch requires $d-e>L$. Otherwise use
-  `reference_unresolved` and identify the precision limit in `notes`. Missing inputs or
+  tolerance. A match requires $d+e \le L$. A mismatch requires $d-e>L$. For both decisions,
+  check that the G0 sources cover the boundary controls and that the total covers those sources.
+  A resolved discrepancy remains a candidate for follow-up. If the budget cannot distinguish the
+  outcomes, use `reference_unresolved` and identify the precision limit in `notes`. Missing inputs or
   comparability limits can also warrant this verdict. A missing scalar value yields a null residual.
   These tests assess resolution at the estimated numerical error scale. A rigorous bound or a
   confidence statement requires separate evidence. Include source precision in the declared

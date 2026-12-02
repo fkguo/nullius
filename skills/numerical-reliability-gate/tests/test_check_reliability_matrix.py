@@ -769,6 +769,37 @@ def test_budget_scale_and_reference_denominator_are_independent():
     assert not _codes(_matrix(row))
 
 
+def test_resolved_mismatch_must_budget_the_measured_boundary_error(tmp_path):
+    match = _comparison(published_value=4, computed_value=5, ratio_or_signed_diff=1, matched=False,
+                        tolerance_or_rule={"kind": "absolute", "value": 0.8})
+    source = {"source": "tail", "estimate": 0.04, "dominant": True, "artificial_boundary": True}
+    control = {"production": "extent 5", "tested": "extent 10", "residual_estimate": 0.7,
+               "evidence": "tail evaluated by integration", "error_source": "tail"}
+    row = _candidate(verdict="reference_mismatch", reference_match=match, error_budget=[source],
+                     boundary_checks=[control], total_error={"rule": "linear_sum", "value": 0.04})
+    data = _matrix(row)
+    run = _run(tmp_path, data, "--json")
+    assert run.returncode == 1
+    assert "BOUNDARY_BOUND_NOT_BUDGETED" in {f["code"] for f in json.loads(run.stdout)["findings"]}
+    row["boundary_checks"] = []
+    assert "UNTESTED_BOUNDARY" in _codes(data)
+    row.update(verdict="reference_unresolved", notes="exterior continuation is untested")
+    assert not _codes(data)
+
+    row.update(verdict="reference_mismatch", boundary_checks=[control])
+    source["estimate"] = 0.7
+    assert "TOTAL_ERROR_BELOW_ITS_RULE" in _codes(data)
+    row["total_error"]["value"] = 0.7
+    assert "UNRESOLVED_REFERENCE_PRECISION" in _codes(data)
+    # A larger difference is resolved even though this candidate cannot be promoted.
+    match.update(computed_value=6, ratio_or_signed_diff=2)
+    assert not _codes(data)
+    # Other candidate verdicts can report a comparison, but a claimed match also needs its control.
+    row.update(verdict="unconverged", boundary_checks=[])
+    match.update(computed_value=4, ratio_or_signed_diff=0, matched=True)
+    assert "UNTESTED_BOUNDARY" in _codes(data)
+
+
 def test_resolved_scalar_mismatch_requires_an_estimated_error():
     row = _candidate(verdict="reference_mismatch", total_error=None,
                      reference_match=_comparison(computed_value=3, ratio_or_signed_diff=1, matched=False))

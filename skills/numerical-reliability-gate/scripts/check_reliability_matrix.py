@@ -593,10 +593,11 @@ def check(data: dict[str, Any], *, budget_only: bool = False) -> tuple[list[dict
                                          "or how a defect of that size propagates into the quantity"))
 
         if not budget_only:
-            if reliable:
+            match = row.get("reference_match")
+            claims_match = isinstance(match, dict) and match.get("matched") is True
+            if reliable or claims_match or verdict == "reference_mismatch":
                 _check_boundaries(row, row_id, findings)
             _check_reference(row, row_id, findings)
-            match = row.get("reference_match")
             has_comparison = has_comparison or match is not None
 
         accuracy = _check_required_accuracy(row_id, row, findings)
