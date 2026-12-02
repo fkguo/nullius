@@ -324,7 +324,7 @@ is a **labeled candidate** kept for follow-up or discarded — never silently pr
   non-empty one-line `threshold_basis`.
   Checker: `python3 $SKILL_DIR/scripts/check_reliability_matrix.py numerical_reliability_matrix_v1.json`
   (exit 0 pass, 1 findings, 2 unreadable or malformed input; `--json` prints the findings). Accepted
-  numbers are written in at most 400 characters (an error estimate or accuracy carrying more digits
+  G0 inputs are written in at most 400 characters (an error estimate or accuracy carrying more digits
   than that has no physical meaning, and the limit keeps an extreme literal from crashing the reader)
   and are zero or between 1e-300 and 1e300 in magnitude; within that range every comparison is
   exact (exact rationals; a quadrature total is compared through squares). It also
@@ -424,13 +424,28 @@ is a **labeled candidate** kept for follow-up or discarded — never silently pr
   For a scalar absolute or relative tolerance, use numeric published and computed values and
   `"tolerance_or_rule": {"kind":"absolute","value":0.05}` (or `relative` with a nonzero published
   denominator). Supply the signed computed minus published difference in `ratio_or_signed_diff`.
-  The checker recomputes the residual and comparison on the written numbers. A resolved mismatch
-  needs both numbers and a difference outside the declared rule. An unresolved comparison gives
-  the missing input, precision or comparability limit in `notes`; a missing value yields a null residual.
+  The checker recomputes the residual exactly, including differences outside the input magnitude
+  range. Use a decimal string for an exact residual exceeding the JSON numeric literal length limit.
+  Use the same physical units for both scalar values and for absolute errors and tolerances.
+  In a resolved scalar comparison, supply the G0 total numerical error. If G0 uses a relative
+  budget, also give the positive normalization `required_accuracy.relative_scale` in the quantity's
+  units and identify its basis in the accuracy uses. Multiply the relative total by this scale to
+  obtain the absolute numerical error $e$. The G8 relative tolerance has its own denominator,
+  the magnitude of the published value. Budgets without a scalar comparison can retain relative
+  units throughout.
+  Write $d$ for the magnitude of the signed difference and $L$ for the absolute comparison
+  tolerance. A match requires $d+e \le L$. A mismatch requires $d-e>L$. Otherwise use
+  `reference_unresolved` and identify the precision limit in `notes`. Missing inputs or
+  comparability limits can also warrant this verdict. A missing scalar value yields a null residual.
+  These tests assess resolution at the estimated numerical error scale. A rigorous bound or a
+  confidence statement requires separate evidence. Include source precision in the declared
+  comparison rule and its evidence. Use a justified statistic when the decision depends on
+  correlations or a probability model.
   For a different quantitative rule, use `{"kind":"statistic","definition":"…","evidence":"…",
   "statistic":1.4,"maximum":2.0}`. The statistic is accepted at or below its stated maximum.
   The checker compares these two numbers; a reviewer verifies the statistic and its limit from
-  the cited evidence. A matched reliable row compares its own recorded value. A calculation
+  the cited evidence. A matched reliable row compares its own recorded value. Structured values retain
+  their JSON types, including the distinction between booleans and numbers. A calculation
   at another setting needs its own row. Retain full precision in the evidence and round for display.
   Every matrix containing an external comparison declares `reproduced_together` at the top level.
   Use `[]` for individual comparisons alone. For a collective source-reproduction claim, list the

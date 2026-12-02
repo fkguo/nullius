@@ -201,7 +201,11 @@ def _check_required_accuracy(row_id: str, row: dict[str, Any], findings: list[di
         problems.append(f"`kind` must be one of {sorted(ACCURACY_KINDS)}")
     if not _is_number(acc.get("value")) or _dec(acc.get("value")) <= 0:
         problems.append("`value` must be a finite positive number")
-    extra = set(acc) - {"kind", "value", "uses"}
+    if "relative_scale" in acc:
+        scale = acc["relative_scale"]
+        if acc.get("kind") != "relative" or not _is_number(scale) or _dec(scale) <= 0:
+            problems.append("`relative_scale` must be positive and applies only to relative budgets")
+    extra = set(acc) - {"kind", "value", "uses", "relative_scale"}
     if extra:
         problems.append(f"unknown field(s) {sorted(extra)}")
     uses = acc.get("uses")
@@ -368,16 +372,74 @@ def _check_boundaries(row: dict[str, Any], row_id: str, findings: list[dict[str,
                                      f"{source}: one budget entry must cover the sum of its separate boundary errors"))
 
 
-def _reference_number(value: Any) -> Fraction | None:
-    """Recorded values may be formatted decimal strings; preserve their written precision."""
+def _reference_decimal(value: Any, max_chars: int = _MAX_NUMBER_CHARS) -> Decimal | None:
+    """Preserve the precision of scalar values written as numbers or decimal strings."""
     if isinstance(value, str):
-        if len(value) > _MAX_NUMBER_CHARS:
+        if len(value) > max_chars:
             return None
         try:
             value = Decimal(value)
         except decimal.InvalidOperation:
             return None
-    return _q(value) if _is_number(value) else None
+    if isinstance(value, bool) or not isinstance(value, (int, float, Decimal)):
+        return None
+    number = _dec(value)
+    return number if number.is_finite() else None
+
+
+def _reference_number(value: Any) -> Fraction | None:
+    number = _reference_decimal(value)
+    if number is None or not _is_number(number):
+        return None
+    return Fraction(0) if number.is_zero() else Fraction(number)
+
+
+def _same_residual(value: Any, residual: Fraction) -> bool:
+    # Both operands were finite decimals. Their difference is also a terminating
+    # decimal, but can be smaller, larger or longer than either accepted operand.
+    # For denominator d = 2^a 5^b, at most d.bit_length() digits suffice to
+    # extend the numerator to the common power-of-ten denominator.
+    digits = len(str(abs(residual.numerator))) + residual.denominator.bit_length()
+    with decimal.localcontext() as ctx:
+        ctx.prec = digits
+        expected = Decimal(residual.numerator) / Decimal(residual.denominator)
+    written = _reference_decimal(value, max(_MAX_NUMBER_CHARS, digits + 16))
+    return written is not None and written == expected
+
+
+def _same_json_value(left: Any, right: Any) -> bool:
+    # JSON numbers may compare across numeric representations, while booleans
+    # remain distinct even inside arrays and objects.
+    if isinstance(left, bool) or isinstance(right, bool):
+        return left is right
+    if isinstance(left, list) and isinstance(right, list):
+        return len(left) == len(right) and all(_same_json_value(a, b) for a, b in zip(left, right))
+    if isinstance(left, dict) and isinstance(right, dict):
+        return left.keys() == right.keys() and all(_same_json_value(left[k], right[k]) for k in left)
+    return left == right
+
+
+def _check_reference_resolution(row: dict[str, Any], row_id: str, distance: Fraction, limit: Fraction,
+                                findings: list[dict[str, str]]) -> None:
+    accuracy, total = row.get("required_accuracy"), row.get("total_error")
+    if not isinstance(accuracy, dict) or not isinstance(total, dict) or not _is_number(total.get("value")):
+        findings.append(_finding(row_id, "UNRESOLVED_REFERENCE_PRECISION",
+                                 "supply the production numerical error to resolve a scalar reference comparison"))
+        return
+    error = _q(total["value"])
+    if accuracy.get("kind") == "relative":
+        scale = accuracy.get("relative_scale")
+        if not _is_number(scale) or _dec(scale) <= 0:
+            findings.append(_finding(row_id, "UNRESOLVED_REFERENCE_PRECISION",
+                                     "record the positive relative_scale used to normalize the production error"))
+            return
+        error *= _q(scale)
+    # A mismatch must remain strictly outside the inclusive acceptance tolerance.
+    resolved = distance + error <= limit if distance <= limit else distance - error > limit
+    if not resolved:
+        findings.append(_finding(row_id, "UNRESOLVED_REFERENCE_PRECISION",
+                                 "the G0 numerical error can change the scalar decision; record reference_unresolved "
+                                 "or supply a separately justified quantitative rule"))
 
 
 def _reference_decision(match: dict[str, Any], row: dict[str, Any], row_id: str, findings: list[dict[str, str]]) -> None:
@@ -407,14 +469,17 @@ def _reference_decision(match: dict[str, Any], row: dict[str, Any], row_id: str,
                 findings.append(_finding(row_id, "INVALID_REFERENCE_RULE", "a resolved scalar comparison needs numeric inputs and a defined tolerance"))
             return
         residual = c - p
-        if residual != _reference_number(match.get("ratio_or_signed_diff")):
+        if not _same_residual(match.get("ratio_or_signed_diff"), residual):
             findings.append(_finding(row_id, "INCORRECT_REFERENCE_RESIDUAL", "supply the signed computed minus published difference for these scalar values"))
         if kind == "relative" and p == 0:
             if decided:
                 findings.append(_finding(row_id, "INVALID_REFERENCE_RULE", "a relative comparison requires a nonzero reference"))
             return
         limit = _q(rule["value"]) * (abs(p) if kind == "relative" else 1)
-        within = abs(residual) <= limit
+        distance = abs(residual)
+        within = distance <= limit
+        if (match.get("matched") is True and within) or (mismatch and not within):
+            _check_reference_resolution(row, row_id, distance, limit, findings)
     elif kind == "statistic":
         if not all(_is_text(rule.get(k)) for k in ("definition", "evidence")) or not _is_number(rule.get("maximum")):
             findings.append(_finding(row_id, "INVALID_REFERENCE_RULE", "state the statistic, its evidence, and its numerical acceptance limit"))
@@ -458,7 +523,7 @@ def _check_reference(row: dict[str, Any], row_id: str, findings: list[dict[str, 
     if reliable and match.get("matched") is True:
         recorded, computed = row.get("recorded_value"), match.get("computed_value")
         number = _reference_number(computed)
-        same = _reference_number(recorded) == number if number is not None else recorded == computed
+        same = _reference_number(recorded) == number if number is not None else _same_json_value(recorded, computed)
         if not same:
             findings.append(_finding(row_id, "DIFFERENT_REFERENCE_QUANTITY", "compare the recorded production value; use a separate row for another setting"))
     if kind == "observable_comparison":

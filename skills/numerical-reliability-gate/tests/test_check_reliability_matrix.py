@@ -726,6 +726,70 @@ def test_reference_decision_binds_input_residual_and_rule(tmp_path):
                                          reference_match=_comparison(matched=False, computed_value=None, ratio_or_signed_diff=None))))
 
 
+@pytest.mark.parametrize(("computed", "residual", "matched", "resolved"), [
+    ("2", "0", True, False),
+    ("2.00002", "0.00002", False, False),
+    ("2.00801", "0.00801", False, False),  # The lower edge reaches the inclusive tolerance.
+    ("2.00802", "0.00802", False, True),
+])
+def test_scalar_reference_decision_has_numerical_resolution(computed, residual, matched, resolved):
+    match = _comparison(computed_value=computed, ratio_or_signed_diff=residual, matched=matched,
+                        tolerance_or_rule={"kind": "absolute", "value": 0.00001})
+    row = _row(recorded_value=computed) if matched else _candidate(verdict="reference_mismatch")
+    row["reference_match"] = match
+    row["error_budget"][0]["artificial_boundary"] = True
+    row["boundary_checks"] = [{"production": "extent 5", "tested": "extent 10",
+                               "evidence": "evaluated tail sum", "residual_estimate": 0.007,
+                               "error_source": "integration grid"}]
+    data = _matrix(row)
+    if matched:
+        data["reproduced_together"] = ["q1"]
+    codes = _codes(data)
+    assert ("UNRESOLVED_REFERENCE_PRECISION" in codes) == (not resolved)
+    assert ("INCOMPLETE_REPRODUCTION_SCOPE" in codes) == (matched and not resolved)
+    if not resolved:
+        row.update(verdict="reference_unresolved", notes="budget overlaps the tolerance", recorded_value=None,
+                   recorded_setting=None)
+        match["matched"] = False
+        assert not _codes(_matrix(row))
+
+
+def test_budget_scale_and_reference_denominator_are_independent():
+    # e = 0.008 x 10 = 0.08, while L = 0.001 x 100 = 0.1. The upper edge is included.
+    match = _comparison(published_value=100, computed_value="100.02", ratio_or_signed_diff="0.02",
+                        tolerance_or_rule={"kind": "relative", "value": 0.001})
+    accuracy = _acc(kind="relative", relative_scale=10)
+    row = _row(reference_match=match, recorded_value="100.02", required_accuracy=accuracy)
+    assert not _codes(_matrix(row))
+    accuracy["relative_scale"] = 11
+    assert "UNRESOLVED_REFERENCE_PRECISION" in _codes(_matrix(row))
+    del accuracy["relative_scale"]
+    assert "UNRESOLVED_REFERENCE_PRECISION" in _codes(_matrix(row))
+    row["reference_match"] = None
+    assert not _codes(_matrix(row))
+
+
+def test_resolved_scalar_mismatch_requires_an_estimated_error():
+    row = _candidate(verdict="reference_mismatch", total_error=None,
+                     reference_match=_comparison(computed_value=3, ratio_or_signed_diff=1, matched=False))
+    assert "UNRESOLVED_REFERENCE_PRECISION" in _codes(_matrix(row))
+
+
+@pytest.mark.parametrize(("pub", "comp", "delta"), [
+    ("1e-300", "1.1e-300", "1e-301"),
+    ("1e300", "-1e300", "-2e300"),
+])
+def test_exact_scalar_residual_can_extend_outside_operand_range(tmp_path, pub, comp, delta):
+    match = _comparison(published_value=pub, computed_value=comp, ratio_or_signed_diff=delta,
+                        tolerance_or_rule={"kind": "relative", "value": 2})
+    row = _row(recorded_value=comp, reference_match=match,
+               error_budget=[{"source": "exact arithmetic", "estimate": 0, "dominant": True}],
+               total_error={"rule": "linear_sum", "value": 0})
+    assert _run(tmp_path, _matrix(row)).returncode == 0
+    match["ratio_or_signed_diff"] = "0"
+    assert "INCORRECT_REFERENCE_RESIDUAL" in _codes(_matrix(row))
+
+
 def test_collective_intent_must_be_explicit_for_comparisons():
     data = _matrix(_row(recorded_value=2, reference_match=_comparison()),
                    _candidate(id="second", verdict="reference_mismatch",
@@ -754,6 +818,19 @@ def test_reference_statistic_preserves_nonscalar_comparisons():
     assert not _codes(_matrix(row))
     statistic["maximum"] = 0.5
     assert "REFERENCE_OUTSIDE_TOLERANCE" in _codes(_matrix(row))
+
+
+def test_statistic_compares_json_booleans_and_numbers_by_type():
+    value = {"series": [1, {"retained": False}]}
+    match = _comparison(published_value=value, computed_value=value, ratio_or_signed_diff=None,
+                        tolerance_or_rule={"kind": "statistic", "definition": "sum of component errors",
+                                           "evidence": "component table", "statistic": 0, "maximum": 0})
+    row = _row(recorded_value={"series": [1.0, {"retained": False}]}, reference_match=match)
+    assert not _codes(_matrix(row))
+    row["recorded_value"] = {"series": [True, {"retained": False}]}
+    assert "DIFFERENT_REFERENCE_QUANTITY" in _codes(_matrix(row))
+    row["recorded_value"] = {"series": [1.0, {"retained": 0}]}
+    assert "DIFFERENT_REFERENCE_QUANTITY" in _codes(_matrix(row))
 
 
 def test_missing_declarations_leave_old_budget_inspectable(tmp_path):
