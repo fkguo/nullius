@@ -63,6 +63,9 @@ The reviewer should:
   and does not support. Use the available source tools to obtain missing
   evidence when the task permits; if access is restricted or unavailable, make
   concrete evidence requests and keep the affected judgment unresolved.
+- Recommend methods, results or evidence from other work that could advance the
+  study, including findings that strengthen its argument. Cite the original
+  source, check its assumptions, and explain where and how the authors could use it.
 - Distinguish argument review from independent confirmation. A load-bearing
   formula requires the applicable [derivation-verify](../derivation-verify/SKILL.md)
   work; a computed quantity requires the applicable

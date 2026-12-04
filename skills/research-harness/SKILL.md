@@ -25,8 +25,9 @@ Report findings, uncertainty and the next step.
 1. Recover the project; identify the question, requested output and scope. Use
    the existing plan. A bounded question needs no new recipe or team cycle.
 2. Resolve the next important uncertainty through original-source reading,
-   derivation, computation or a diagnostic. Use available host tools and existing
-   Nullius capabilities. Survey literature when the question requires it.
+   derivation, computation or a diagnostic. Consider other approaches where they
+   could help. Use host and Nullius tools to find relevant work. Explain how its
+   methods, results or evidence apply.
 3. Delegate useful parallel work or independent checks with a question, original
    inputs, expected output and stopping condition; integrate the findings yourself.
    Calling a subagent does not by itself require adopting the formal `research-team` cycle.
@@ -68,21 +69,20 @@ or migration; for context and phase changes, use
 
 ## Route only the work that applies
 
-Use `research-team` when the project adopts its formal independent-member milestone
-and convergence workflow. Keep lifecycle/status/approval/export on `nullius`;
-provider MCPs supply capabilities. `nullius workflow-plan --recipe research_brainstorm`
-records planning when needed; it is not required for every question.
-Check a load-bearing result before dependent work relies on it; do not defer
-verification until an expensive downstream calculation or final writeup.
+Use `research-team` for an adopted independent-member milestone and convergence
+cycle. `nullius` owns lifecycle, status, approvals and export. Provider MCPs supply
+research capabilities. Use `nullius workflow-plan --recipe research_brainstorm`
+for durable planning when needed. Check a load-bearing result before dependent work relies on it.
+
+When reviewing a draft, assessing a research approach or adapting one from the literature, use the [research guidance](references/draft-review.md "nullius-guidance").
 
 Use the [result-specific routes](references/routing.md "nullius-guidance") when a
 formula, number, citation, figure or code result needs verification.
-Skills specify checks; the host supplies execution. When a skill is not installed
-but its requirements are readable, available capabilities may perform the same
-checks and retain their evidence. Unknown requirements or unavailable checks leave
-results unverified. Required executable gates, evidence formats and approvals
-cannot be replaced by a declaration of equivalence. Do not claim an unavailable
-tool ran. Assess model, method and input independence separately.
+If a skill is unavailable but its requirements are readable, the host can perform
+the same checks and retain evidence. Required executable gates, formats and
+approvals still apply. Report unknown requirements and unavailable checks as
+unverified. Credit only tools actually run. Assess model, method and input
+independence separately.
 
 ## Load operational detail when triggered
 
