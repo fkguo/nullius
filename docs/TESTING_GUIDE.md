@@ -145,7 +145,7 @@ python3 -m pytest -q skills/kimi-cli-runner/tests skills/opencode-cli-runner/tes
 
 Kimi/OpenCode/Qwen 需要 Python 3.10 或更新版本；不满足时在调用模型之前拒绝运行。`--max-attempts` 是包括 fallback/续写的总 CLI 调用数，`--timeout-secs` 是包括 backoff 的总期限。review launcher 的同名预算统计每个 seat 的 runner 进程调用；Gemini 没有内层尝试数控制，不能把该统计声称为准确的底层 HTTP 请求数。每次调用保留 trace；`OUT.partial` 不算完成的 `OUT`。复制安装须重新从当前源码构建/安装并验证；本地定向检查不更新其他安装或已有外部项目。
 
-review launcher 的单次 OpenCode 调用在收到 `length` 事件时最多续跑两次，原始会话与 seat 计数保持连续。测试覆盖正常完成、续跑耗尽、错误的会话或消息、报告原始字节绑定，以及续跑各步实际用量超出配置的上下文窗口时被来源评估容量门拒绝。
+review launcher 的单次 OpenCode 调用在收到 `length` 事件时最多续跑两次，所有响应使用同一会话并计作一个评审席位。科研笔记评阅按步骤核对开始与结束、原始输出和 token 用量。中间步骤缺少结束记录、已有输入计数却把实际输出记为零，或任一步超过配置窗口，均无法通过验收。同一消息可以包含多个完整步骤。只有一步且缺少用量时，仍可用原始请求的保守字节上界和输出预留量验证容量。
 
 #### 本地个人插件与项目 MCP
 

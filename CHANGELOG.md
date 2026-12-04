@@ -11,6 +11,9 @@ the version to cite.
 ## [Unreleased]
 
 ### Changed
+- Notebook review accepts complete OpenCode responses and same-session continuations
+  after checking the frozen report and each step's context usage. An unfinished
+  intermediate step or token counts that contradict visible output prevent acceptance.
 - Draft reviews through `research-harness` assess assumptions within the chosen
   framework, examine alternative methods, and explain how authors can use relevant
   work found through references, citing papers, and independent searches.

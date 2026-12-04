@@ -14,13 +14,15 @@ def _events(path: Path) -> list[dict]:
         if not isinstance(item, dict) or item.get("type") == "error" or item.get("error"):
             raise ValueError("unavailable: invalid OpenCode response event")
         part = item.get("part")
-        if item.get("type") == "compaction" or isinstance(part, dict) and part.get("type") == "compaction":
+        subtype = item.get("subtype")
+        if (item.get("type") == "compaction" or isinstance(part, dict) and part.get("type") == "compaction"
+                or item.get("type") == "system" and isinstance(subtype, str) and "compact" in subtype.lower()):
             raise ValueError("unavailable: observed OpenCode context compaction")
         events.append(item)
     return events
 
 
-def _step_usage(part: dict) -> dict | None:
+def _step_usage(part: dict, emitted_output: bool) -> dict | None:
     tokens = part.get("tokens")
     if tokens is None:
         return None
@@ -38,7 +40,35 @@ def _step_usage(part: dict) -> dict | None:
     window_tokens = max(total or 0, input_tokens + output_tokens)
     if window_tokens == 0:
         return None
+    if emitted_output and output_tokens == 0:
+        raise ValueError("unavailable: OpenCode step reports zero output tokens for nonempty output")
     return {"window_tokens": window_tokens, "input_tokens": input_tokens, "output_tokens": output_tokens}
+
+
+def _response_step_usage(activity: list[dict]) -> list[dict | None]:
+    """A compact stream may omit starts. Every observed step must still finish."""
+    usage = []
+    open_message = None
+    emitted_output = False
+    for event in activity:
+        kind = event["type"]
+        part = event.get("part")
+        message = part.get("messageID") if isinstance(part, dict) else None
+        if not isinstance(message, str) or not message:
+            raise ValueError("unavailable: missing OpenCode step message ID")
+        if open_message is not None and (message != open_message or kind == "step_start"):
+            raise ValueError("unavailable: OpenCode step has no matching finish")
+        if kind == "step_finish":
+            usage.append(_step_usage(part, emitted_output))
+            open_message = None
+            emitted_output = False
+        else:
+            open_message = message
+            if kind in ("text", "reasoning") and isinstance(part.get("text"), str) and part["text"]:
+                emitted_output = True
+    if open_message is not None:
+        raise ValueError("unavailable: OpenCode step has no matching finish")
+    return usage
 
 
 def validate_opencode_capture(root: Path, report: str) -> tuple[list[Path], dict]:
@@ -78,14 +108,13 @@ def validate_opencode_capture(root: Path, report: str) -> tuple[list[Path], dict
         message = finish_part.get("messageID")
         if not isinstance(message, str) or not message or message in messages:
             raise ValueError("unavailable: missing or replayed OpenCode terminal message ID")
-        messages.add(message)
         for item in events:
             part = item.get("part")
             part_id = part.get("sessionID") if isinstance(part, dict) else None
             if item.get("sessionID") not in (None, session) or part_id not in (None, session):
                 raise ValueError("unavailable: foreign event in OpenCode session")
-            if item.get("type") == "step_finish" and isinstance(part, dict):
-                usage.append(_step_usage(part))
+        usage.extend(_response_step_usage(activity))
+        messages.update(item["part"]["messageID"] for item in activity if item["type"] == "step_finish")
         if i == len(attempts):
             chunks = [item["part"]["text"] for item in events if item.get("type") == "text"
                       and isinstance(item.get("part"), dict) and isinstance(item["part"].get("text"), str)

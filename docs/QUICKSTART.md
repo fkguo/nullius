@@ -322,7 +322,7 @@ nullius notebook check --json
 
 Repeat `--dependency` for every required supporting file; omit it only when the
 notebook needs no such dependency. Review uses a default hard 1200-second total timeout across at most 64 calls,
-with one attempt per call (`--timeout-secs <N>` changes it), freezing SHA-256 for the
+with one reviewer invocation per call (`--timeout-secs <N>` changes the timeout), freezing SHA-256 for the
 entire UTF-8 notebook, and declared dependency bytes,
 including uncommitted edits.
 
@@ -352,6 +352,8 @@ enumeration. `--resume <run-id>` creates a new run, revalidates original receipt
 and material identity, retains explicit dependencies and storage budgets, and
 never rewrites old evidence. If the full joint input does not fit the backend,
 raise an available backend's request budget or leave the review incomplete.
+Within one reviewer attempt, OpenCode can continue a length-limited response in
+the same session. Each observed step must finish and fit the configured window.
 Only tool mode `none` is accepted. Multiple batches are one semantic review;
 they do not establish independent confirmations or a cross-family quorum.
 

@@ -226,6 +226,190 @@ function assessReceipt(root: string, originDir: string, originId: string, receip
   return { report, fresh: manifest.working_directory === root && freshness?.status === 'FRESH' && freshness.manifest_sha256 === receipt.manifest_ref.sha256, family: meta.agents[0].family_evidence,
     token_evidence: tokenEvidence };
 }
+type OpenCodeStepUsage = { input_tokens: number; output_tokens: number; window_tokens: number };
+type MeasuredTokenUsage = { input_tokens: number; output_tokens: number; window_tokens?: number; step_usage?: OpenCodeStepUsage[] };
+function parseOpenCodeStepUsage(part: Record<string, any>, emittedOutput: boolean): OpenCodeStepUsage | null {
+  const tokens = part.tokens;
+  if (tokens === undefined || tokens === null) return null;
+  if (!obj(tokens) || !obj(tokens.cache)) throw new NotebookRequestCapacityError('captured OpenCode step token usage is invalid');
+  const inputs = [tokens.input, tokens.cache.read, tokens.cache.write];
+  const outputs = [tokens.output, tokens.reasoning];
+  const total = tokens.total;
+  if ([...inputs, ...outputs].some(value => !Number.isSafeInteger(value) || value < 0)
+    || (total !== undefined && total !== null && (!Number.isSafeInteger(total) || total < 0))) {
+    throw new NotebookRequestCapacityError('captured OpenCode step token usage is invalid');
+  }
+  const input_tokens = inputs[0] + inputs[1] + inputs[2];
+  const output_tokens = outputs[0] + outputs[1];
+  const window_tokens = Math.max(total ?? 0, input_tokens + output_tokens);
+  if (window_tokens === 0) return null;
+  if (emittedOutput && output_tokens === 0) {
+    throw new NotebookRequestCapacityError('captured OpenCode step reports zero output tokens for nonempty output');
+  }
+  return { input_tokens, output_tokens, window_tokens };
+}
+function openCodeResponseUsage(activity: Record<string, any>[]): Array<OpenCodeStepUsage | null> {
+  const usage: Array<OpenCodeStepUsage | null> = [];
+  let openMessage: string | undefined;
+  let emittedOutput = false;
+  for (const event of activity) {
+    const part = event.part;
+    if (!obj(part) || typeof part.messageID !== 'string' || !part.messageID) {
+      throw new NotebookRequestCapacityError('missing OpenCode step message ID');
+    }
+    // A compact stream can begin with content or a finish in place of a start.
+    if (openMessage !== undefined && (part.messageID !== openMessage || event.type === 'step_start')) {
+      throw new NotebookRequestCapacityError('captured OpenCode step has no matching finish');
+    }
+    if (event.type === 'step_finish') {
+      usage.push(parseOpenCodeStepUsage(part, emittedOutput));
+      openMessage = undefined;
+      emittedOutput = false;
+    } else {
+      openMessage = part.messageID;
+      if ((event.type === 'text' || event.type === 'reasoning') && typeof part.text === 'string' && part.text.length > 0) emittedOutput = true;
+    }
+  }
+  if (openMessage !== undefined) throw new NotebookRequestCapacityError('captured OpenCode step has no matching finish');
+  return usage;
+}
+function sameOpenCodeStepUsage(expected: OpenCodeStepUsage | null, actual: unknown): boolean {
+  if (expected === null) return actual === null;
+  return obj(actual)
+    && actual.input_tokens === expected.input_tokens
+    && actual.output_tokens === expected.output_tokens
+    && actual.window_tokens === expected.window_tokens
+    && Object.keys(actual).length === 3;
+}
+function verifyOpenCodeCapture(runDir: string, runId: string, captureDir: string, capturedRefs: ArtifactRefV1[],
+  budget: Record<string, any>, completeOutput: Record<string, any>, rawBytes: Buffer, contextTokens: number): MeasuredTokenUsage | undefined {
+  if (completeOutput.provider_terminal_event !== true) {
+    throw new NotebookRequestCapacityError('complete original output is not bound to frozen runtime capture evidence');
+  }
+  if (typeof completeOutput.report_text_sha256 !== 'string' || completeOutput.report_text_sha256 !== digest(rawBytes)) {
+    throw new NotebookRequestCapacityError('captured OpenCode output digest differs from the frozen report bytes');
+  }
+  if (!Number.isSafeInteger(completeOutput.responses) || completeOutput.responses < 1
+    || typeof completeOutput.session_id !== 'string' || !completeOutput.session_id
+    || !Array.isArray(completeOutput.step_usage)) {
+    throw new NotebookRequestCapacityError('complete original output is not bound to frozen runtime capture evidence');
+  }
+  const attempts = budget?.attempts;
+  if (!Array.isArray(attempts) || attempts.length !== completeOutput.responses) {
+    throw new NotebookRequestCapacityError('complete original output is not bound to frozen runtime capture evidence');
+  }
+  const capturedByPath = new Map<string, Buffer>();
+  for (const ref of capturedRefs) {
+    const captured = resolveVerifiedRunArtifact(runDir, runId, ref, 'batch token evidence');
+    if (path.dirname(captured.filePath) === captureDir) capturedByPath.set(captured.filePath, captured.bytes);
+  }
+  const seenMessages = new Set<string>();
+  const parsedStepUsage: Array<OpenCodeStepUsage | null> = [];
+  let finalText = '';
+  for (let index = 0; index < attempts.length; index++) {
+    const attempt = attempts[index];
+    if (!obj(attempt) || attempt.index !== index + 1 || attempt.status !== 'exited' || attempt.exit_code !== 0
+      || typeof attempt.stdout !== 'string' || !attempt.stdout || path.basename(attempt.stdout) !== attempt.stdout) {
+      throw new NotebookRequestCapacityError('captured token usage is not bound to the exact successful original request');
+    }
+    const stdoutBytes = capturedByPath.get(path.join(captureDir, attempt.stdout));
+    if (!stdoutBytes) {
+      throw new NotebookRequestCapacityError('complete original output is not bound to frozen runtime capture evidence');
+    }
+    if (typeof attempt.stderr === 'string' && attempt.stderr
+      && (path.basename(attempt.stderr) !== attempt.stderr || !capturedByPath.has(path.join(captureDir, attempt.stderr)))) {
+      throw new NotebookRequestCapacityError('complete original output is not bound to frozen runtime capture evidence');
+    }
+    let streamText: string;
+    try { streamText = decode(stdoutBytes); }
+    catch { throw new NotebookRequestCapacityError('captured OpenCode stream is not valid UTF-8'); }
+    const events: Record<string, any>[] = [];
+    for (const line of streamText.split('\n')) {
+      if (!line.trim()) continue;
+      let event: unknown;
+      try { event = JSON.parse(line); }
+      catch { throw new NotebookRequestCapacityError('captured OpenCode stream contains invalid JSON event'); }
+      if (!obj(event) || event.type === 'error' || event.error) {
+        throw new NotebookRequestCapacityError('captured OpenCode stream contains an error event');
+      }
+      const part = obj(event.part) ? event.part : undefined;
+      if (event.type === 'compaction'
+        || (part && part.type === 'compaction')
+        || (event.type === 'system' && typeof event.subtype === 'string' && /compact/i.test(event.subtype))) {
+        throw new NotebookRequestCapacityError('backend compacted original review context; original-text coverage is unavailable');
+      }
+      if ((event.sessionID !== undefined && event.sessionID !== null && event.sessionID !== completeOutput.session_id)
+        || (part?.sessionID !== undefined && part.sessionID !== null && part.sessionID !== completeOutput.session_id)) {
+        throw new NotebookRequestCapacityError('captured OpenCode stream contains a foreign session event');
+      }
+      events.push(event);
+    }
+    const activity = events.filter(item => ['step_start', 'step_finish', 'text', 'reasoning', 'tool_use'].includes(item.type));
+    const finish = activity.at(-1);
+    const finishPart = finish && obj(finish.part) ? finish.part : undefined;
+    const expectedReason = index < attempts.length - 1 ? 'length' : 'stop';
+    if (!finish || finish.type !== 'step_finish' || !finishPart || finishPart.reason !== expectedReason
+      || finish.sessionID !== completeOutput.session_id) {
+      throw new NotebookRequestCapacityError('captured OpenCode stream lacks its expected terminal event');
+    }
+    const messageId = finishPart.messageID;
+    if (typeof messageId !== 'string' || !messageId || seenMessages.has(messageId)) {
+      throw new NotebookRequestCapacityError('captured OpenCode stream has missing or replayed terminal message ID');
+    }
+    for (const step of openCodeResponseUsage(activity)) parsedStepUsage.push(step);
+    for (const item of activity) {
+      if (item.type === 'step_finish') seenMessages.add(item.part.messageID);
+    }
+    if (index === attempts.length - 1) {
+      finalText = events
+        .filter(item => item.type === 'text' && obj(item.part) && typeof item.part.text === 'string' && item.part.messageID === messageId)
+        .map(item => item.part.text)
+        .join('');
+    }
+  }
+  if (attempts.length > 1) {
+    const continuation = capturedByPath.get(path.join(captureDir, 'continuation_prompt.log'));
+    let continuationText = '';
+    if (continuation) {
+      try { continuationText = decode(continuation); }
+      catch { throw new NotebookRequestCapacityError('captured OpenCode continuation prompt is not valid UTF-8'); }
+    }
+    if (!continuationText.trim()) {
+      throw new NotebookRequestCapacityError('complete original output is not bound to frozen runtime capture evidence');
+    }
+  }
+  if (!finalText.trim() || digest(Buffer.from(finalText, 'utf8')) !== completeOutput.report_text_sha256) {
+    throw new NotebookRequestCapacityError('captured OpenCode stream differs from the complete original output binding');
+  }
+  if (parsedStepUsage.length !== completeOutput.step_usage.length
+    || parsedStepUsage.some((step, index) => !sameOpenCodeStepUsage(step, completeOutput.step_usage[index]))) {
+    throw new NotebookRequestCapacityError('captured OpenCode step token usage differs from frozen stream events');
+  }
+  const validSteps: OpenCodeStepUsage[] = [];
+  for (const step of parsedStepUsage) {
+    if (!step) continue;
+    if (step.window_tokens > contextTokens || step.input_tokens + step.output_tokens > contextTokens) {
+      throw new NotebookRequestCapacityError('observed backend token usage exceeds the declared context window');
+    }
+    validSteps.push(step);
+  }
+  const hasMissingUsage = parsedStepUsage.some(step => step === null || step.input_tokens <= 0);
+  if (hasMissingUsage) {
+    if (parsedStepUsage.length > 1) {
+      throw new NotebookRequestCapacityError('multi-step OpenCode request has no complete per-step token usage evidence');
+    }
+    return undefined;
+  }
+  if (!validSteps.length) return undefined;
+  let peak = validSteps[0]!;
+  for (const step of validSteps.slice(1)) {
+    if (step.window_tokens > peak.window_tokens
+      || (step.window_tokens === peak.window_tokens && step.input_tokens + step.output_tokens > peak.input_tokens + peak.output_tokens)) {
+      peak = step;
+    }
+  }
+  return { input_tokens: peak.input_tokens, output_tokens: peak.output_tokens, window_tokens: peak.window_tokens, step_usage: validSteps };
+}
 export function assessNotebookRequestCapacity(runDir: string, runId: string, capturedRefs: ArtifactRefV1[], inputs: ArtifactRefV1[], contextTokens: number,
   binding: { report: ArtifactRefV1; meta: ArtifactRefV1; manifest: ArtifactRefV1 }): unknown {
   const raw = resolveVerifiedRunArtifact(runDir, runId, binding.report, 'actual capacity output');
@@ -248,51 +432,64 @@ export function assessNotebookRequestCapacity(runDir: string, runId: string, cap
   const observation = spawnSync('python3', [capacityRuntimeScript('verify_capture_observation.py')], {
     encoding: 'utf8', timeout: 10000,
     input: JSON.stringify({ budget_path: typeof receipt === 'string' ? path.resolve(receipt) : null,
-      report_path: raw.filePath, input_sha256: originalHashes, expected_working_directory: manifest.working_directory, expected_context_tokens: contextTokens }),
+      report_path: raw.filePath, input_sha256: originalHashes, expected_working_directory: manifest.working_directory,
+      expected_context_tokens: contextTokens, expected_backend: meta.agents[0].backend }),
   });
   let observed: any;
   try { observed = JSON.parse(observation.stdout); } catch { /* missing runtime origin is unavailable */ }
   if (observation.status !== 0 || observed?.valid !== true) throw new NotebookRequestCapacityError(`original reviewer invocation has no valid runtime observation: ${observed?.reason ?? observation.error?.message ?? 'verification unavailable'}`);
   let captureDir: string | undefined;
+  let budget: any;
   if (typeof receipt === 'string') {
     const receiptRef = capturedRefs.find(ref => resolveVerifiedRunArtifact(runDir, runId, ref, 'capacity original capture').filePath === path.resolve(receipt));
     if (!receiptRef) throw new NotebookRequestCapacityError('actual capture receipt is missing from frozen request evidence');
-    const budget = loadVerifiedRunJson<any>(runDir, runId, receiptRef, 'actual capture execution budget');
+    budget = loadVerifiedRunJson<any>(runDir, runId, receiptRef, 'actual capture execution budget');
     if (budget.status !== 'completed' || budget.runner_exit_code !== 0 || !Array.isArray(budget.input_sha256)
       || !equal([...budget.input_sha256].sort(), originalHashes)
       || !budget.attempts?.some((attempt: any) => attempt.status === 'exited' && attempt.exit_code === 0)) throw new NotebookRequestCapacityError('captured token usage is not bound to the exact successful original request');
     captureDir = path.dirname(path.resolve(receipt));
   }
   const completeOutput = observed.complete_output;
-  if (captureDir && (!obj(completeOutput) || typeof completeOutput.terminal !== 'string' || typeof completeOutput.events !== 'string'
-    || !capturedRefs.some(ref => resolveVerifiedRunArtifact(runDir, runId, ref, 'complete original terminal').filePath === path.join(captureDir!, completeOutput.terminal))
-    || !capturedRefs.some(ref => resolveVerifiedRunArtifact(runDir, runId, ref, 'complete original events').filePath === path.join(captureDir!, completeOutput.events)))) {
-    throw new NotebookRequestCapacityError('complete original output is not bound to frozen runtime capture evidence');
-  }
-  let measured: { input_tokens: number; output_tokens: number } | undefined;
-  for (const ref of capturedRefs) {
-    const captured = resolveVerifiedRunArtifact(runDir, runId, ref, 'batch token evidence');
-    if (!captureDir || path.dirname(captured.filePath) !== captureDir) continue;
-    if (captured.filePath.endsWith('.events.jsonl')) {
-      for (const line of captured.bytes.toString('utf8').trim().split('\n').filter(Boolean)) {
-        const event = JSON.parse(line);
-        if (event.type === 'system' && /compact/.test(event.subtype ?? '')) throw new NotebookRequestCapacityError('backend compacted original review context; original-text coverage is unavailable');
-      }
+  let measured: MeasuredTokenUsage | undefined;
+  if (captureDir) {
+    if (!obj(completeOutput)) {
+      throw new NotebookRequestCapacityError('complete original output is not bound to frozen runtime capture evidence');
     }
-    if (captured.filePath !== path.join(captureDir, completeOutput.terminal)) continue;
-    const event = JSON.parse(captured.bytes.toString('utf8')); const usage = event.usage;
-    if (event.type !== 'result' || event.is_error !== false) continue;
-    if (typeof event.result !== 'string' || digest(Buffer.from(event.result, 'utf8')) !== completeOutput.terminal_text_sha256) throw new NotebookRequestCapacityError('captured capacity terminal differs from the complete original output binding');
-    if (!obj(usage)) continue;
-    const counts = [usage.input_tokens, usage.cache_creation_input_tokens ?? 0, usage.cache_read_input_tokens ?? 0, usage.output_tokens];
-    if (counts.every(n => Number.isSafeInteger(n) && n >= 0) && counts[0] + counts[1] + counts[2] > 0 && counts[3] > 0) {
-      measured = { input_tokens: counts[0] + counts[1] + counts[2], output_tokens: counts[3] };
-      if (measured.input_tokens + measured.output_tokens > contextTokens) throw new NotebookRequestCapacityError('observed backend token usage exceeds the declared context window');
+    if (completeOutput.protocol === 'opencode_review_stream_json') {
+      measured = verifyOpenCodeCapture(runDir, runId, captureDir, capturedRefs, budget, completeOutput, raw.bytes, contextTokens);
+    } else if (completeOutput.protocol === 'complete_assistant_text_v1' || completeOutput.protocol === undefined) {
+      if (typeof completeOutput.terminal !== 'string' || typeof completeOutput.events !== 'string'
+        || !capturedRefs.some(ref => resolveVerifiedRunArtifact(runDir, runId, ref, 'complete original terminal').filePath === path.join(captureDir!, completeOutput.terminal))
+        || !capturedRefs.some(ref => resolveVerifiedRunArtifact(runDir, runId, ref, 'complete original events').filePath === path.join(captureDir!, completeOutput.events))) {
+        throw new NotebookRequestCapacityError('complete original output is not bound to frozen runtime capture evidence');
+      }
+      for (const ref of capturedRefs) {
+        const captured = resolveVerifiedRunArtifact(runDir, runId, ref, 'batch token evidence');
+        if (path.dirname(captured.filePath) !== captureDir) continue;
+        if (captured.filePath.endsWith('.events.jsonl')) {
+          for (const line of captured.bytes.toString('utf8').trim().split('\n').filter(Boolean)) {
+            const event = JSON.parse(line);
+            if (event.type === 'system' && /compact/.test(event.subtype ?? '')) throw new NotebookRequestCapacityError('backend compacted original review context; original-text coverage is unavailable');
+          }
+        }
+        if (captured.filePath !== path.join(captureDir, completeOutput.terminal)) continue;
+        const event = JSON.parse(captured.bytes.toString('utf8')); const usage = event.usage;
+        if (event.type !== 'result' || event.is_error !== false) continue;
+        if (typeof event.result !== 'string' || digest(Buffer.from(event.result, 'utf8')) !== completeOutput.terminal_text_sha256) throw new NotebookRequestCapacityError('captured capacity terminal differs from the complete original output binding');
+        if (!obj(usage)) continue;
+        const counts = [usage.input_tokens, usage.cache_creation_input_tokens ?? 0, usage.cache_read_input_tokens ?? 0, usage.output_tokens];
+        if (counts.every(n => Number.isSafeInteger(n) && n >= 0) && counts[0] + counts[1] + counts[2] > 0 && counts[3] > 0) {
+          measured = { input_tokens: counts[0] + counts[1] + counts[2], output_tokens: counts[3] };
+          if (measured.input_tokens + measured.output_tokens > contextTokens) throw new NotebookRequestCapacityError('observed backend token usage exceeds the declared context window');
+        }
+      }
+    } else {
+      throw new NotebookRequestCapacityError(`unsupported complete original output protocol: ${String(completeOutput.protocol)}`);
     }
   }
   for (const ref of inputs) resolveVerifiedRunArtifact(runDir, runId, ref, 'capacity source input');
   const inputBound = requestBytes + 8192;
-  if (measured && measured.input_tokens + measured.output_tokens > contextTokens) throw new NotebookRequestCapacityError('observed backend token usage exceeds the declared context window');
+  if (measured && Math.max(measured.window_tokens ?? 0, measured.input_tokens + measured.output_tokens) > contextTokens) throw new NotebookRequestCapacityError('observed backend token usage exceeds the declared context window');
   if (!measured && inputBound + 32768 > contextTokens) throw new NotebookRequestCapacityError('context token capacity cannot be verified: no observed token usage and conservative byte bound exceeds the window');
   return { observed: measured ?? null, runtime_observation: observed.observation_id,
     persisted_request_bytes: requestBytes, protocol_token_reserve: 8192, output_token_reserve: 32768,

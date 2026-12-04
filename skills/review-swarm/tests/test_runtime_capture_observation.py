@@ -14,6 +14,36 @@ import run_multi_task
 _NATIVE_AUTHORITY_DIR = runtime._authority_dir
 
 
+@pytest.mark.parametrize("last_message", ["intermediate", "fresh"])
+def test_opencode_continuation_terminal_uses_a_new_message(tmp_path, last_message):
+    attempts = []
+    for index, steps in enumerate([
+        [("intermediate", "tool-calls"), ("truncated", "length")],
+        [(last_message, "stop")],
+    ], 1):
+        stdout, stderr = f"attempt_{index}.stdout", f"attempt_{index}.stderr"
+        attempts.append({"index": index, "requested_model": "fixture", "status": "exited",
+                         "exit_code": 0, "stdout": stdout, "stderr": stderr})
+        events = []
+        for message, reason in steps:
+            part = {"messageID": message}
+            if reason == "stop":
+                events.append({"type": "text", "part": {**part, "text": "Final report"}})
+                # An entirely unreported count can be emitted as an all-zero object.
+                part["tokens"] = {"input": 0, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}}
+            events.append({"type": "step_finish", "sessionID": "session", "part": {**part, "reason": reason}})
+        (tmp_path / stdout).write_text("".join(json.dumps(event) + "\n" for event in events))
+        (tmp_path / stderr).write_text("")
+    (tmp_path / "continuation_prompt.log").write_text("Continue")
+    (tmp_path / "budget.json").write_text(json.dumps({"attempts": attempts}))
+    if last_message == "intermediate":
+        with pytest.raises(ValueError, match="replayed OpenCode terminal message"):
+            runtime.validate_opencode_capture(tmp_path, "Final report")
+    else:
+        _, observed = runtime.validate_opencode_capture(tmp_path, "Final report")
+        assert observed["responses"] == 2 and observed["step_usage"] == [None, None, None]
+
+
 @pytest.fixture(autouse=True)
 def authority(tmp_path, monkeypatch):
     monkeypatch.setattr(runtime, "_authority_dir", lambda: tmp_path / "native-host/authority")
