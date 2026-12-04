@@ -64,7 +64,7 @@ Per-family fields:
 | Field | Type | Meaning |
 |---|---|---|
 | `runner` | string, required | Execution route label. One of: `native`, `codex`, `opencode`, `kimi`, `gemini`, `claude-cli`. |
-| `models` | object, optional | Named model tiers for this family. Keys are tier names (`default`, `strong`, `fast`, ...); values are the model strings the runner's CLI accepts. `default` is what a bare `family:<name>` spec resolves to. |
+| `models` | object, optional | Named model tiers for this family. Keys are tier names (`default`, `strong`, `fast`, ...). Values are the model strings the runner's CLI accepts. A bare `family:<name>` spec resolves to the default tier. For host-injected votes in `idea-pairwise-match`, the native tiers describe expected models. The recorded label defaults to `FAMILY/host-subagent`. Declare `--model-label FAMILY=MODEL` only when every seat of that family used the named model. Omit it for mixed or unknown models. |
 | `available` | bool, optional | Explicit availability declaration. `false` means the family must be treated as absent on this machine. When omitted, the family is declared available, and the runtime still checks that the runner's executable actually exists before counting the family as usable. |
 | `notes` | string, optional | Free-text operational notes (quirks, invocation constraints). Surfaced in error messages where relevant. |
 

@@ -27,8 +27,8 @@ sandbox against a third-party adversary (see SKILL.md "Scope of the rebuild").
 
 Judge execution:
 
-The panel's family list, each family's runner, and each family's model string
-come from a third-party agent roster (an agents.json file, schema version 1;
+The panel's family list, runners and CLI model settings come from a
+third-party agent roster (an agents.json file, schema version 1;
 see "Third-party agent roster" below and in SKILL.md). Runner dispatch:
 
   native      host-subagent vote injected via --native-vote FILE; run_panel
@@ -102,6 +102,9 @@ import commit_criteria  # noqa: E402
 
 MIN_FAMILIES = 3
 MAX_ATTEMPTS = 2
+
+# A host-injected vote has no runner metadata identifying the model.
+NATIVE_MODEL_UNDECLARED = "host-subagent"
 
 # ---------------------------------------------------------------------------
 # Third-party agent roster (agents.json, schema version 1)
@@ -1460,8 +1463,7 @@ def check_runner_independence(signatures_by_family, allow_shared):
     return independent, shared
 
 
-def parse_kv_list(pairs, what, allowed_keys):
-    out = {}
+def family_assignments(pairs, what, allowed_keys):
     for pair in pairs or []:
         if "=" not in pair:
             raise PanelError("%s must look like family=value, got %r" % (what, pair))
@@ -1469,8 +1471,20 @@ def parse_kv_list(pairs, what, allowed_keys):
         key = key.strip()
         if key not in allowed_keys:
             raise PanelError("%s refers to unknown family %r" % (what, key))
-        out[key] = value
-    return out
+        yield key, value
+
+
+def parse_model_labels(pairs, roster_families, eligible_families):
+    labels = {}
+    for family, value in family_assignments(pairs, "--model-label", roster_families):
+        if family not in eligible_families:
+            raise PanelError("--model-label for %r has no voting seat on this panel" % family)
+        if not value.strip():
+            raise PanelError("--model-label for %r must be nonblank" % family)
+        if family in labels and labels[family] != value:
+            raise PanelError("conflicting --model-label declarations for %r" % family)
+        labels[family] = value
+    return labels
 
 
 def main(argv=None):
@@ -1526,7 +1540,9 @@ def main(argv=None):
         action="append",
         default=[],
         metavar="FAMILY=LABEL",
-        help="Model label recorded in the vote file (overrides launcher metadata).",
+        help="Model label recorded in the vote file (overrides launcher metadata); "
+        "for host-injected votes the default is FAMILY/host-subagent. "
+        "Declare a native family label only when every seat used the named model.",
     )
     parser.add_argument(
         "--runner",
@@ -1729,9 +1745,8 @@ def _run(args):
 
     roster, roster_source, roster_path = resolve_roster(args.roster, materials_dir)
     families = _parse_requested_families(args.families, roster)
-    specs_override = parse_kv_list(args.model_spec, "--model-spec", set(families))
-    labels = parse_kv_list(args.model_label, "--model-label", set(families))
-    overrides = parse_kv_list(args.runner, "--runner", set(families))
+    specs_override = dict(family_assignments(args.model_spec, "--model-spec", families))
+    overrides = dict(family_assignments(args.runner, "--runner", families))
 
     native_family = native_family_of(roster)
     native_votes = list(args.native_vote)
@@ -1778,6 +1793,13 @@ def _run(args):
     usable_requested = [f for f in families if f in roster_usable]
     floor = roster["cross_family_minimum"]
     degraded = len(roster_usable) < floor
+    if degraded:
+        label_families = {native_family} if native_family in roster_usable else set()
+    else:
+        label_families = set(usable_requested)
+        if not native_votes and not overrides.get(native_family):
+            label_families.discard(native_family)
+    labels = parse_model_labels(args.model_label, roster["families"], label_families)
 
     multi_task = Path(os.environ.get("IDEA_PAIRWISE_MULTI_TASK", DEFAULT_MULTI_TASK))
 
@@ -1877,6 +1899,9 @@ def _run(args):
                 )
         for item in report["absent"]:
             print("family absent: %s (%s)" % (item["family"], item["reason"]))
+        for family in sorted(labels.keys() - set(report["families_present"])):
+            print("warning: --model-label for %r was unused because no vote was collected"
+                  % family, file=sys.stderr)
         return report
 
     if degraded:
@@ -1935,9 +1960,10 @@ def _run(args):
             absent.append({"family": family, "reason": reason})
 
     # The native seat is injected inline (no subprocess) unless a --runner
-    # override replaces it for a test. Its recorded model is the roster's
-    # declared model string for the native family (the model the host is
-    # expected to run the subagent as); --model-label pins a different one.
+    # override replaces it for a test. Its recorded model never comes from
+    # the roster: a host that knows which model answered states it with
+    # --model-label (store_vote applies it), and otherwise the seat is
+    # recorded as an undeclared host subagent.
     runner_families = list(usable_requested)
     if native_family in usable_requested and not overrides.get(native_family):
         runner_families.remove(native_family)
@@ -1948,9 +1974,7 @@ def _run(args):
                 "vote_file": str(native_votes[0]),
                 "attempts": [{"attempt": 1, "ok": payload is not None}],
             }
-            native_label = "%s/%s" % (
-                native_family, roster["families"][native_family]["model"],
-            )
+            native_label = "%s/%s" % (native_family, NATIVE_MODEL_UNDECLARED)
             handle_result(native_family, payload, native_label, failure, detail)
         else:
             absent.append(
@@ -2091,7 +2115,6 @@ def _run_native_panel(roster, families, roster_usable, floor, native_family,
             )
         absent.append({"family": family, "reason": reason})
 
-    native_model = roster["families"][native_family]["model"]
     extra = {"native_family": native_family, "seats_provided": len(native_votes)}
     if len(native_votes) < floor:
         finish("single_family", False, False, dict(extra, seats_failed=seats_failed))
@@ -2099,14 +2122,16 @@ def _run_native_panel(roster, families, roster_usable, floor, native_family,
             "cross-family floor not met: the roster fields %d usable "
             "families of the %d required (usable = declared available with "
             "the runner executable present; policy when_below_minimum = "
-            "native_subagents). Run %d independent host subagent seats "
-            "(roster model for the native family: %s), each answering %s "
-            "(system prompt %s) blind to the other seats; save each seat's "
-            "raw reply to its own file and re-run this command with one "
-            "--native-vote FILE per seat (%d file(s) given so far)."
+            "native_subagents). Run %d independent host subagent seats, "
+            "each answering %s (system prompt %s) blind to the other seats; "
+            "save each seat's raw reply to its own file and re-run this "
+            "command with one --native-vote FILE per seat (%d file(s) given "
+            "so far). Votes default to %s/%s. Pass --model-label %s=MODEL "
+            "only if every seat used that model; omit it for mixed or unknown models."
             % (
-                len(roster_usable), floor, floor, native_model,
+                len(roster_usable), floor, floor,
                 judge_prompt_path, judge_system_path, len(native_votes),
+                native_family, NATIVE_MODEL_UNDECLARED, native_family,
             ),
             file=sys.stderr,
         )
@@ -2115,7 +2140,10 @@ def _run_native_panel(roster, families, roster_usable, floor, native_family,
     # Two stages, validate then write: every reply is read, hashed against
     # the others, and parsed BEFORE any vote file is written, so a refusal
     # (a duplicated reply) leaves no partially written seat set behind.
-    model_label = "%s/%s" % (native_family, native_model)
+    # The recorded model follows the cross-family native seat's rule: the
+    # host's --model-label (store_vote applies it), else an undeclared host
+    # subagent; never a roster model string.
+    model_label = "%s/%s" % (native_family, NATIVE_MODEL_UNDECLARED)
     seen_replies = {}
     validated = []
     for seat, vote_file in enumerate(native_votes, start=1):

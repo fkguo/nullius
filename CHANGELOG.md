@@ -11,6 +11,8 @@ the version to cite.
 ## [Unreleased]
 
 ### Changed
+- Pairwise idea reviews record the model declared by the host for the voting
+  family. Undeclared host seats carry the family name and `host-subagent`.
 - Notebook review accepts complete OpenCode responses and same-session continuations
   after checking the frozen report and each step's context usage. An unfinished
   intermediate step or token counts that contradict visible output prevent acceptance.

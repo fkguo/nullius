@@ -125,7 +125,7 @@
       "type": "skill-pack",
       "repo": "nullius/skills-market",
       "channel": "dev",
-      "version": "0.1.0",
+      "version": "0.1.1",
       "source_path": "skills/idea-pairwise-match/SKILL.md"
     },
     "idea-posterior": {

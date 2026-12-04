@@ -29,6 +29,7 @@ from test_run_panel_mock import (
     IDEA_B,
     ROSTER,
     STUB_SOURCE,
+    assemble_collected_panel,
     build_materials,
     fake_cli_path_env,
     run_panel_cli,
@@ -681,7 +682,8 @@ def test_native_panel_collects_three_seats_and_assembles(tmp_path):
     assert tier == 10
 
 
-def test_native_panel_with_declared_unavailable_family_records_it(tmp_path):
+@pytest.mark.parametrize("declared", [None, "actual-host-model"])
+def test_native_panel_with_declared_unavailable_family_records_it(tmp_path, declared):
     # A roster whose only families are the native host and an unavailable
     # gemini seat cannot field the floor; the degradation report must keep the
     # unavailable family on record with the roster's reason.
@@ -706,11 +708,79 @@ def test_native_panel_with_declared_unavailable_family_records_it(tmp_path):
     )
     out_dir = tmp_path / "panel"
     files = write_native_votes(tmp_path, ["b", "b", "b"], materials)
-    result = run_panel_cli(materials, out_dir, native_vote_args(files), roster=roster)
+    args = ["--families", "gemini"] + native_vote_args(files)
+    if declared:
+        args += ["--model-label", "claude=" + declared]
+    result = run_panel_cli(materials, out_dir, args, roster=roster)
     assert result.returncode == 0, result.stderr
     report = json.loads((out_dir / "panel_run_report.json").read_text(encoding="utf-8"))
     assert report["independence"] == "single_family"
+    assert report["families_requested"] == ["gemini"]
+    assert report["families_present"] == ["claude"]
     assert report["absent"] == [{"family": "gemini", "reason": GEMINI_ABSENT_REASON}]
+    expected = declared or "claude/host-subagent"
+    for seat in range(1, 4):
+        vote_path = out_dir / "votes" / ("claude_seat_%d.json" % seat)
+        vote = json.loads(vote_path.read_text(encoding="utf-8"))
+        assert (vote["reviewer_family"], vote["seat"], vote["model"]) == ("claude", seat, expected)
+    artifact = assemble_collected_panel(tmp_path / "campaign", materials, out_dir)
+    assert artifact["independent_runners"] is False
+    assert artifact["panel_independence"]["mode"] == "single_family"
+    assert [(v["reviewer_family"], v["seat"], v["model"]) for v in artifact["panel"]] == [
+        ("claude", seat, expected) for seat in range(1, 4)
+    ]
+
+
+@pytest.mark.parametrize(("flags", "error"), [
+    (["--model-label", "claude="], "must be nonblank"),
+    (["--model-label", "claude= \t "], "must be nonblank"),
+    (["--model-label", "claude=model-one", "--model-label", "claude=model-two"], "conflicting"),
+    (["--model-label", "gpt=other-model"], "no voting seat"),
+    (["--model-label", "foreign=model"], "unknown family"),
+    (["--model-spec", "claude=other-model"], "unknown family"),
+    (["--runner", "claude=/bin/true"], "unknown family"),
+])
+def test_degraded_subset_rejects_invalid_seat_options_before_writing_votes(tmp_path, flags, error):
+    materials, _ = build_materials(tmp_path)
+    roster = write_roster(tmp_path)
+    files = write_native_votes(tmp_path, ["a", "b", "b"], materials)
+    out_dir = tmp_path / "panel"
+    result = run_panel_cli(
+        materials, out_dir, ["--families", "gpt"] + flags + native_vote_args(files),
+        roster=roster, env_extra={"PATH": str(tmp_path)},
+    )
+    assert result.returncode == 1
+    assert error in result.stderr
+    assert not (out_dir / "votes").exists()
+    assert not (out_dir / "panel_run_report.json").exists()
+
+
+@pytest.mark.parametrize(("subset", "label"), [
+    ("gpt,glm,kimi", "claude=not-requested"),
+    ("claude,gpt,glm,kimi", "claude=no-injected-reply"),
+    ("gpt,glm,kimi,gemini", "gemini=unavailable"),
+])
+def test_cross_family_rejects_model_label_for_absent_seat(tmp_path, subset, label):
+    materials, _ = build_materials(tmp_path)
+    out_dir = tmp_path / "panel"
+    result = run_panel_cli(
+        materials, out_dir, ["--families", subset, "--model-label", label],
+        roster=write_roster(tmp_path), env_extra=fake_cli_path_env(tmp_path),
+    )
+    assert result.returncode == 1
+    assert "no voting seat" in result.stderr
+    assert not (out_dir / "votes").exists()
+
+
+def test_prompt_rendering_with_collection_flags_still_only_renders(tmp_path):
+    materials, _ = build_materials(tmp_path)
+    out_dir = tmp_path / "panel"
+    result = run_panel_cli(
+        materials, out_dir, ["--render-prompt-only", "--model-label", "host=model"],
+    )
+    assert result.returncode == 0, result.stderr
+    assert (out_dir / "judge_prompt.md").is_file()
+    assert not (out_dir / "votes").exists()
 
 
 def test_native_panel_bad_seat_reply_fails_the_floor(tmp_path):

@@ -234,6 +234,21 @@ def run_panel_cli(materials, out_dir, extra, allow_shared_runners=True, roster=N
     return subprocess.run(argv, capture_output=True, text=True, env=env)
 
 
+def assemble_collected_panel(campaign, materials, out_dir):
+    result = subprocess.run(
+        [
+            sys.executable, assemble_match.__file__,
+            "--commitment", str(materials / "commitment.json"),
+            "--materials-dir", str(materials), "--votes-dir", str(out_dir / "votes"),
+            "--campaign-dir", str(campaign), "--campaign-id", CAMPAIGN_ID,
+            "--idea-a", IDEA_A, "--idea-b", IDEA_B, "--match-id", "12345678",
+        ],
+        capture_output=True, text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    return json.loads((campaign / "artifacts/matches/match-12345678.json").read_text(encoding="utf-8"))
+
+
 def fake_cli_path_env(tmp_path):
     """env_extra that makes every roster CLI family count as usable
     regardless of what is installed on the host: a PATH whose first entry
@@ -317,8 +332,9 @@ def test_full_panel_collects_four_family_votes(tmp_path, stub):
     assert artifact["independent_runners"] is False
 
 
-def test_injected_native_vote(tmp_path, stub):
-    materials, commitment = build_materials(tmp_path)
+@pytest.mark.parametrize("declared", [None, "host-declared-model"])
+def test_injected_native_vote(tmp_path, stub, declared):
+    materials, _ = build_materials(tmp_path)
     roster = write_roster(tmp_path)
     injected = tmp_path / "native_reply.txt"
     injected.write_text(
@@ -336,14 +352,21 @@ def test_injected_native_vote(tmp_path, stub):
             "--runner", "gpt=" + runner_arg(stub, "a"),
             "--runner", "glm=" + runner_arg(stub, "b"),
             "--runner", "kimi=" + runner_arg(stub, "a"),
-        ],
+        ] + (["--model-label", "claude=" + declared] if declared else []),
         roster=roster,
     )
     assert result.returncode == 0, result.stderr
     claude_vote = json.loads((out_dir / "votes" / "claude.json").read_text(encoding="utf-8"))
-    # The native seat records the roster's declared model for its family.
-    assert claude_vote["model"] == "claude/fable"
+    expected = declared or "claude/host-subagent"
+    assert claude_vote["model"] == expected
     assert claude_vote["collection"]["source"] == "injected"
+    artifact = assemble_collected_panel(tmp_path / "campaign", materials, out_dir)
+    assert artifact["panel_independence"]["mode"] == "cross_family"
+    assert artifact["independent_runners"] is False
+    assert {vote["reviewer_family"]: vote["model"] for vote in artifact["panel"]} == {
+        "claude": expected, "gpt": "gpt/runner-override",
+        "glm": "glm/runner-override", "kimi": "kimi/runner-override",
+    }
 
 
 def test_native_vote_refused_when_materials_changed_since_render_prompt_only(tmp_path, stub):
@@ -1219,6 +1242,7 @@ def test_failed_override_seat_does_not_taint_independent_runners(tmp_path):
         [
             "--native-vote", str(injected),
             "--runner", "gpt=" + runner_arg(garbage_stub, "garbage"),
+            "--model-label", "gpt=failed-runner-model",
         ],
         allow_shared_runners=False,
         roster=roster,
@@ -1233,6 +1257,7 @@ def test_failed_override_seat_does_not_taint_independent_runners(tmp_path):
     assert report["families_present"] == ["claude", "glm", "kimi"]
     reasons = {item["family"]: item["reason"] for item in report["absent"]}
     assert "gpt" in reasons
+    assert "--model-label for 'gpt' was unused" in result.stderr
     assert report["panel_valid"] is True
     assert report["independent_runners"] is True
 

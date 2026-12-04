@@ -204,15 +204,23 @@ self-contained parser by design; there is no shared roster library.
 
 Each roster family declares its runner (one of native / codex / opencode /
 kimi / gemini / claude-cli), its model strings (a `models` object whose
-`default` entry the panel uses; a family declared `available: false` may
-omit it), and optional notes. Seat execution by runner:
+`default` entry the panel hands to that family's CLI runner; a family
+declared `available: false` may omit it), and optional notes. Seat execution
+by runner:
 
 - native: the host family. Its vote is a host subagent's raw reply injected
   with `--native-vote FILE`; `run_panel.py` never spawns a host subagent
   itself, and a native seat with no injected file is recorded absent. A
-  roster declares at most one native family. The vote records the roster's
-  declared model string for the native family (what the host is expected to
-  run the subagent as); `--model-label` pins a different record.
+  roster declares at most one native family. When switching hosts, select a
+  `--roster` whose native family matches the host supplying the replies,
+  or use CLI runners for every family. The roster's native model tiers
+  describe the operator's expectations. Each injected vote defaults to
+  `FAMILY/host-subagent`. At collection, the host may record the model
+  that answered with `--model-label FAMILY=MODEL`. A label applies to
+  every vote from that family. On a degraded panel, declare it only when
+  every seat used that model. For mixed or unknown models, omit the label
+  and retain `FAMILY/host-subagent` for every seat. Use the native family
+  even if the original `--families` subset named only other families.
 - codex / claude-cli: through the review-swarm launcher
   (`skills/review-swarm/scripts/bin/run_multi_task.py`), which routes each
   spec to the matching CLI.
@@ -231,6 +239,10 @@ project-level review-swarm configuration can never silently change panel
 composition, models, or fallback behavior. `--model-spec FAMILY=MODEL`
 overrides one family's roster model string for a run that must record a
 specific model; `--families` selects a subset of the roster's families.
+Each `--model-label` must be nonblank and target a voting seat. Conflicting
+labels for one family stop collection before any vote is written. If a
+labeled seat fails to return a valid vote, the collector reports the unused
+label.
 
 ```bash
 python3 scripts/run_panel.py --materials-dir WORK --out-dir WORK/panel \
@@ -630,7 +642,7 @@ security sandbox against deliberate injection, and does not need to be:
   applies to the panel. Noted openly rather than hidden.
 - A degraded single-family panel has none of the cross-family diversity this
   protocol is built around: its seats are independent instances (separate
-  contexts, blind to each other) of one host model, so shared blind spots
+  contexts, blind to each other) of one host family, so shared blind spots
   survive. It exists so a thin roster degrades honestly instead of blocking
   all comparison, it is stamped as `single_family` everywhere
   (`independent_runners = false` included), and the belief layer can weight
