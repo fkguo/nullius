@@ -81,7 +81,7 @@ def build(*, source_root: Path, output: Path, force: bool = False) -> dict:
                 "commit": manifest["source_commit"],
                 "source_dirty": manifest["source_dirty"], "file_count": len(files),
             })
-        common = {"name": "nullius", "version": "0.1.0", "description": "Research workflows using the configured Nullius runtime.",
+        common = {"name": "nullius", "version": "0.1.1", "description": "Research workflows using the configured Nullius runtime.",
                   "author": {"name": "Nullius"}, "skills": "./skills/", "mcpServers": "./.mcp.json"}
         write_json(stage / ".claude-plugin/plugin.json", common)
         write_json(stage / ".codex-plugin/plugin.json", {**common, "interface": {

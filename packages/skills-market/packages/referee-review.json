@@ -3,7 +3,7 @@
   "package_type": "skill-pack",
   "repo": "nullius/skills-market",
   "channel": "beta",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "summary": "Independent scientific manuscript assessment through host reviewers or review-swarm, grounded in the actual manuscript and original evidence; no automatic verdict generator.",
   "platforms": [
     "claude_code",

@@ -10,6 +10,12 @@ the version to cite.
 
 ## [Unreleased]
 
+### Changed
+- Draft reviews through `research-harness` assess assumptions within the chosen
+  framework, examine alternative methods, and explain how authors can use relevant
+  work found through references, citing papers, and independent searches.
+  Fit and measurement guidance loads when applicable.
+
 ### Added
 - `cursor-runner` sends a file-based prompt through the local Cursor Agent CLI
   with an explicit model ID, a deadline and final-text capture.
