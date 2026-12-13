@@ -52,7 +52,7 @@ function findWorkspaceImportOffenders(source: string, relativePath: string): str
     importPattern.lastIndex = 0;
     for (const match of line.matchAll(importPattern)) {
       if (match[1] === '@nullius/idea-engine/handoff' && [
-        'computation/idea-source.ts', 'computation/staged-idea-artifacts.ts',
+        'computation/idea-source.ts', 'computation/staged-idea-artifacts.ts', 'computation/idea-engine-feedback.ts',
       ].includes(relativePath)) continue;
       if (!ALLOWED_WORKSPACE_IMPORTS.has(workspacePackageName(match[1]!))) {
         offenders.push(`L${index + 1}:${match[1]}`);
@@ -150,9 +150,13 @@ describe('orchestrator package boundary', () => {
     const adapter = 'computation/idea-source.ts';
     const read = "import { committedHandoffRef } from '@nullius/idea-engine/handoff';";
     expect(findWorkspaceImportOffenders(read, adapter)).toEqual([]);
+    const feedback = 'computation/idea-engine-feedback.ts';
+    expect(findWorkspaceImportOffenders("import { payloadHash } from '@nullius/idea-engine/handoff';", feedback)).toEqual([]);
     expect(findWorkspaceImportOffenders(read, 'cli.ts')).toHaveLength(1);
     for (const name of ['@nullius/idea-engine', '@nullius/idea-engine/dist/index.js', '@nullius/idea-mcp']) {
-      expect(findWorkspaceImportOffenders(`import { IdeaEngineRpcService } from '${name}';`, adapter)).toHaveLength(1);
+      for (const file of [adapter, feedback, 'computation/staged-idea-artifacts.ts']) {
+        expect(findWorkspaceImportOffenders(`import { IdeaEngineRpcService } from '${name}';`, file)).toHaveLength(1);
+      }
     }
   });
 

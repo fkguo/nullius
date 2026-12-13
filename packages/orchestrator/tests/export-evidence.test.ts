@@ -115,11 +115,13 @@ describe('archive publication', () => {
     function compressor(script: string) {
       fs.chmodSync(write(bin, 'zip', '#!/bin/sh\n' + script + '\n'), 0o755);
     }
-    compressor('exit 42');
+    // Consume the list supplied to zip -@ before returning. Otherwise EPIPE
+    // can mask the exit status or prevent validation of the broken archive.
+    compressor('cat >/dev/null\nexit 42');
     await expect(bundle(root)).rejects.toThrow('zip failed with status 42');
     await expect(bundle(root, '--out', old)).rejects.toThrow('EXISTS');
     expect(fs.readFileSync(old, 'utf8')).toBe('original');
-    compressor('echo broken > "$5"');
+    compressor(`if [ "$1" = "-sf" ]; then exec "${realZip}" "$@"; fi\ncat >/dev/null\necho broken > "$5"`);
     await expect(bundle(root)).rejects.toThrow('EXPORT_ARCHIVE_INVALID');
     expect(fs.readdirSync(path.dirname(old))).toEqual(['keep.zip']);
     compressor(`if [ "$1" != "-sf" ]; then echo concurrent > exports/sample.zip; fi\nexec "${realZip}" "$@"`);
