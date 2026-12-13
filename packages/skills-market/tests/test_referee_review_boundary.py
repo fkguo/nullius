@@ -33,6 +33,7 @@ def installed(tmp_path):
     target = tmp_path / "installed-skills"
     previous = target / "referee-review/scripts/run_referee_review.py"
     previous.parent.mkdir(parents=True)
+    (target / "referee-review/SKILL.md").write_text("# Previous referee review\n", encoding="utf-8")
     previous.write_text("print('VERDICT: READY')\n", encoding="utf-8")
     schema = target / "referee-review/schemas/review.schema.json"
     schema.parent.mkdir()
