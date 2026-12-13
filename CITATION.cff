@@ -7,6 +7,14 @@ authors:
     given-names: Feng-Kun
 version: 0.7.0
 date-released: 2026-12-13
+doi: 10.5281/zenodo.25159421
+identifiers:
+  - type: doi
+    value: 10.5281/zenodo.25159421
+    description: "Nullius 0.7.0 (this version)"
+  - type: doi
+    value: 10.5281/zenodo.23436002
+    description: "Concept DOI: resolves to the latest archived version"
 url: "https://github.com/fkguo/nullius/releases/tag/v0.7.0"
 repository-code: "https://github.com/fkguo/nullius"
 license: MIT

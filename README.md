@@ -415,7 +415,7 @@ For front-door drift, start with:
 
 ## Citation
 
-Please cite the version of Nullius you used. [`CITATION.cff`](./CITATION.cff) identifies [Nullius 0.7.0](https://github.com/fkguo/nullius/releases/tag/v0.7.0). Each GitHub release receives a version DOI when Zenodo archives it. The [concept DOI](https://doi.org/10.5281/zenodo.23436002) points to the latest archived version.
+Please cite the version of Nullius you used. [`CITATION.cff`](./CITATION.cff) identifies [Nullius 0.7.0](https://github.com/fkguo/nullius/releases/tag/v0.7.0) ([DOI 10.5281/zenodo.25159421](https://doi.org/10.5281/zenodo.25159421)). Each GitHub release receives a version DOI when Zenodo archives it. The [concept DOI](https://doi.org/10.5281/zenodo.23436002) points to the latest archived version.
 
 ```bibtex
 @software{nullius,
@@ -423,6 +423,7 @@ Please cite the version of Nullius you used. [`CITATION.cff`](./CITATION.cff) id
   title   = {Nullius: an evidence-first harness for agent-assisted research},
   year    = {2026},
   version = {0.7.0},
+  doi     = {10.5281/zenodo.25159421},
   url     = {https://github.com/fkguo/nullius/releases/tag/v0.7.0}
 }
 ```
