@@ -216,7 +216,8 @@ class GeneNodePayload(BaseModel):
     validation: Annotated[
         list[str] | None,
         Field(
-            description="Validation commands to run after applying gene", min_length=1
+            description="Project checks or evidence locations for human review, never executable instructions",
+            min_length=1,
         ),
     ] = None
     epigenetic_marks: Annotated[

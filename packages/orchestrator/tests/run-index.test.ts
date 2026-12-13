@@ -11,6 +11,7 @@ import {
   RUN_INDEX_START,
 } from '../src/run-index.js';
 import { openRetryAttempt, stampRunDirectory } from '../src/run-stamp.js';
+import { backfillRunOrigins } from '../src/trace-backfill.js';
 import { appendValidityEvent, buildValidityEvent, readValidityLedger, resolveRunIdReference } from '../src/validity-ledger.js';
 import { parseResultRegistry, setCurrentResult, validateResultRegistry } from '../src/result-registry.js';
 import { refreshManagedBlock } from '../src/managed-block.js';
@@ -129,7 +130,7 @@ describe('projection and render', () => {
     expect(rendered).not.toContain('| Family |');
   });
 
-  it('latest is the lexicographically highest run id — a stamped August run never outranks a September directory', () => {
+  it('uses name order when a family mixes captured and unknown times', () => {
     const projectRoot = makeProject();
     mkRun(projectRoot, '20260801-m1-r001-legacy-chain');
     mkRun(projectRoot, '20260805-m1-r002-legacy-chain');
@@ -144,6 +145,57 @@ describe('projection and render', () => {
     const mixed = computeRunIndexProjection(projectRoot);
     expect(mixed.families[0]!.latest.run_id).toBe('20260901-m1-r003-legacy-chain');
     expect(mixed.families[0]!.latest.stamped).toBe(false);
+    expect(renderRunIndexBlock(mixed)).toContain('name order');
+  });
+
+  it('orders rounds numerically by name, including after backfill, without changing validity', () => {
+    const root = makeProject({ git: false });
+    for (const prefix of ['20260801-M1-r003-check', 'short']) {
+      mkRun(root, prefix + '-r9');
+      mkRun(root, prefix + '-r10');
+    }
+    const before = computeRunIndexProjection(root);
+    expect(before.families.map(f => f.family)).toEqual(['check', 'short']);
+    expect(before.families.map(f => f.latest.run_id)).toEqual(['20260801-M1-r003-check-r10', 'short-r10']);
+    expect(before.totals.unclassified).toBe(4);
+    backfillRunOrigins(root);
+    const after = computeRunIndexProjection(root);
+    expect(after.families.map(f => f.latest.run_id)).toEqual(before.families.map(f => f.latest.run_id));
+    expect(renderRunIndexBlock(after)).toContain('name order');
+    expect(after.totals.superseded).toBe(0);
+  });
+
+  it('prefers actual captures when complete and breaks equal times by numeric round', () => {
+    const root = makeProject({ git: false });
+    for (const [run_id, time] of [
+      ['20260801-sample-r9', '2026-08-01T05:03:00Z'], ['20260801-sample-r10', '2026-08-01T05:02:00Z'],
+      ['20260801-tie-r9', '2026-08-01T06:00:00Z'], ['20260801-tie-r10', '2026-08-01T06:00:00Z'],
+    ]) {
+      mkRun(root, run_id);
+      const event_id = mintUlid();
+      appendValidityEvent(root, buildValidityEvent({
+        event: 'stamp', run_id, event_id, actor: 'test', reason: null, ts_utc: time,
+        stamp: { schema_id: 'run_origin_v1', event_id, run_id, binding_quality: 'unbound',
+          captured_at_utc: time, baseline_commit: null, no_repo_reason: 'no repository',
+          dirty: { tracked_modified: 0, untracked_count: 0 } },
+      }));
+    }
+    const projection = computeRunIndexProjection(root);
+    expect(projection.families.map(f => f.latest.run_id)).toEqual(['20260801-sample-r9', '20260801-tie-r10']);
+    const rendered = renderRunIndexBlock(projection);
+    expect(rendered).toMatch(/\| sample \|.*capture time/);
+    expect(rendered).toMatch(/\| tie \|.*name order/);
+  });
+
+  it('groups consecutive automatic notebook reviews consistently with the status view', () => {
+    const root = makeProject({ git: false });
+    mkRun(root, '20260801T123456-notebook-review-ffffffff');
+    mkRun(root, '20260801T123457-notebook-review-00000000');
+    const projection = computeRunIndexProjection(root);
+    expect(projection.families).toMatchObject([{
+      family: 'notebook-review', runs: 2, latest: { run_id: '20260801T123457-notebook-review-00000000' },
+    }]);
+    expect(buildTraceabilityView(root).runs.slug_families).toMatchObject([{ family: 'notebook-review', runs: 2 }]);
   });
 
   it('defects render unconditionally: chain defects, ledger-only ids, and the +more cap', () => {
@@ -979,6 +1031,10 @@ describe('refresh, hooks, and staleness', () => {
     // fidelity defect (no artifact IO involved).
     const indexPath = path.join(projectRoot, 'project_index.md');
     const text = fs.readFileSync(indexPath, 'utf-8');
+    const hidden = text.replace('[headline](', '![headline](');
+    expect(hidden).not.toBe(text);
+    fs.writeFileSync(indexPath, hidden);
+    expect(computeRunIndexProjection(projectRoot).families[0]!.current_results[0]!.defective).toBe(true);
     const mangled = text.replace(/ @ [0-9a-f]{12}/, ' @ deadbeefdead');
     expect(mangled).not.toBe(text);
     fs.writeFileSync(indexPath, mangled);

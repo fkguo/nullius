@@ -7,6 +7,7 @@ vi.mock('../../src/api/client.js', () => ({
   getByDoi: vi.fn(),
   getByArxiv: vi.fn(),
   getPaper: vi.fn(),
+  getPaperExplained: vi.fn(),
 }));
 
 const api = await import('../../src/api/client.js');
@@ -65,7 +66,7 @@ describe('vNext: Zotero integration', () => {
     const item = readFixtureJson<any>('zotero_item.min.json');
     const children = readFixtureJson<any>('zotero_children.min.json');
 
-    vi.mocked(api.getByDoi).mockResolvedValueOnce({ recid: '999' } as any);
+    vi.mocked(api.getByDoi).mockResolvedValueOnce({ recid: '999', doi: '10.1000/xyz' } as any);
 
     const fetchStub = vi.fn(async (input: any) => {
       const url = typeof input === 'string' ? input : input?.url;
@@ -118,8 +119,9 @@ describe('vNext: Zotero integration', () => {
     expect(vi.mocked(api.getByArxiv)).toHaveBeenCalledTimes(0);
   });
 
-  function stubZoteroItem(): void {
+  function stubZoteroItem(extra: Record<string, unknown> = {}): void {
     const item = readFixtureJson<any>('zotero_item.min.json');
+    Object.assign(item.data, extra);
     const children = readFixtureJson<any>('zotero_children.min.json');
     vi.stubGlobal('fetch', vi.fn(async (input: any) => {
       const u = new URL(typeof input === 'string' ? input : input?.url);
@@ -133,6 +135,30 @@ describe('vNext: Zotero integration', () => {
     }) as any);
   }
 
+  it.each([
+    ['000', '208', 'doi'],
+    ['000209', '209', 'inspire_recid'],
+    ['0009007199254740993', '9007199254740993', 'inspire_recid'],
+  ])('imports INSPIRE %s into both lookup routes without rounding or trusting zero', async (archiveLocation, recid, method) => {
+    stubZoteroItem({ archive: 'INSPIRE', archiveLocation, extra: '', DOI: method === 'doi' ? '10.1000/xyz' : '' });
+    if (method === 'doi') vi.mocked(api.getByDoi).mockResolvedValueOnce({ recid, doi: '10.1000/xyz' } as any);
+    const project_root = makeProjectRoot(dataDir);
+    const result = await handleToolCall('hep_import_from_zotero', { project_root, output_dir: 'z', item_keys: ['ITEM1234'] });
+    expect(result.isError).not.toBe(true);
+    const { resolve } = JSON.parse(readProjectFile(project_root, 'z/zotero_map_v1.json')).items[0];
+    expect(resolve).toMatchObject({ recid, method, verification: method === 'doi' ? 'matched' : 'local_only' });
+    if (method === 'inspire_recid') expect(resolve).not.toHaveProperty('confidence');
+    expect(api.getByDoi).toHaveBeenCalledTimes(method === 'doi' ? 1 : 0);
+    for (const [mode, field] of [['get_paper', 'recid'], ['lookup_by_id', 'identifier']]) {
+      vi.mocked(api.getPaperExplained).mockResolvedValueOnce({ recid } as any);
+      const call = (id: string) => handleToolCall('inspire_literature', { mode, [field]: id });
+      expect((await call('000')).isError).toBe(true);
+      expect((await call('00' + resolve.recid)).isError).not.toBe(true);
+      expect(api.getPaperExplained).toHaveBeenLastCalledWith(recid);
+    }
+    expect(api.getPaperExplained).toHaveBeenCalledTimes(2);
+  });
+
   it('hep_import_from_zotero does not count an INSPIRE record without a recid as resolved', async () => {
     stubZoteroItem();
     vi.mocked(api.getByDoi).mockResolvedValueOnce({} as any);
@@ -143,6 +169,64 @@ describe('vNext: Zotero integration', () => {
     expect(payload.summary.resolved_recids).toBe(0);
     const map = JSON.parse(readProjectFile(projectRoot, 'z/zotero_map_v1.json')) as any;
     expect(map.items[0].resolve).toBeNull();
+  });
+
+  it.each(['other-arxiv', 'other-recid', 'other-key', 'other-parent', 'incomplete-children'])(
+    'checks the identity of each item even when both name the same DOI (%s)', async fault => {
+      const project_root = makeProjectRoot(dataDir);
+      vi.stubGlobal('fetch', vi.fn(async input => {
+        const url = new URL(String(input));
+        const second = url.pathname.includes('ITEM0002');
+        if (url.pathname.endsWith('/children') && second && fault === 'incomplete-children') {
+          return Response.json([], { headers: { 'Total-Results': '1' } });
+        }
+        if (url.pathname.endsWith('/children')) return json(second && fault === 'other-parent'
+          ? [{ key: 'ATTACH01', data: { parentItem: 'OTHER000', itemType: 'attachment' } }] : []);
+        const key = second && fault !== 'other-key' ? 'ITEM0002' : 'ITEM0001';
+        const data = {
+          DOI: '10.1000/sample',
+          extra: second && fault === 'other-arxiv' ? 'arXiv:2202.00003' : 'arXiv:2202.00002',
+          archive: 'INSPIRE', archiveLocation: second && fault === 'other-recid' ? '202' : '201',
+        };
+        return json({ key, data });
+      }));
+      vi.mocked(api.getByDoi).mockResolvedValueOnce({ recid: '201', doi: '10.1000/sample', arxiv_id: '2202.00002' } as any);
+      const result = await handleToolCall('hep_import_from_zotero', {
+        project_root, output_dir: 'z', item_keys: ['ITEM0001', 'ITEM0002'], concurrency: 1,
+      });
+      expect(result.isError).toBe(true);
+      expect(api.getByDoi).toHaveBeenCalledTimes(1);
+      expect(fs.existsSync(path.join(project_root, 'z/zotero_map_v1.json'))).toBe(false);
+    },
+  );
+
+  it('does not resolve conflicting local identifiers before disambiguation', async () => {
+    stubZoteroItem({ extra: 'DOI: 10.1000/elsewhere' });
+    const project_root = makeProjectRoot(dataDir);
+    const res = await handleToolCall('hep_import_from_zotero', { project_root, output_dir: 'z', item_keys: ['ITEM1234'] });
+    expect(res.isError).toBe(true);
+    expect(api.getByDoi).not.toHaveBeenCalled();
+    expect(fs.existsSync(path.join(project_root, 'z/zotero_map_v1.json'))).toBe(false);
+  });
+
+  it('keeps a DOI match distinct from a missing secondary arXiv check', async () => {
+    stubZoteroItem();
+    vi.mocked(api.getByDoi).mockResolvedValueOnce({ recid: '208', doi: '10.1000/xyz' } as any);
+    const project_root = makeProjectRoot(dataDir);
+    const res = await handleToolCall('hep_import_from_zotero', { project_root, output_dir: 'z', item_keys: ['ITEM1234'] });
+    expect(res.isError).not.toBe(true);
+    const { resolve } = JSON.parse(readProjectFile(project_root, 'z/zotero_map_v1.json')).items[0];
+    expect(resolve).toEqual({ recid: '208', method: 'doi', verification: 'partial', unverified_identifiers: ['arxiv_id'] });
+  });
+
+  it('never maps an unrelated INSPIRE record returned for a Zotero DOI', async () => {
+    stubZoteroItem();
+    vi.mocked(api.getByDoi).mockResolvedValueOnce({ recid: '999', doi: '10.1000/other' } as any);
+    const projectRoot = makeProjectRoot(dataDir);
+    const res = await handleToolCall('hep_import_from_zotero', { project_root: projectRoot, output_dir: 'z', item_keys: ['ITEM1234'] });
+    expect(res.isError).toBe(true);
+    expect(JSON.parse(res.content[0].text).error.code).toBe('UPSTREAM_ERROR');
+    expect(fs.existsSync(path.join(projectRoot, 'z', 'zotero_map_v1.json'))).toBe(false);
   });
 
   it('hep_import_from_zotero fails when INSPIRE returns something that is not a record', async () => {
@@ -182,11 +266,11 @@ describe('vNext: Zotero integration', () => {
     vi.stubGlobal('fetch', vi.fn(async (input: any) => {
       const u = new URL(typeof input === 'string' ? input : input?.url);
       if (u.pathname.startsWith('/api/users/0/items/FAIL0001')) return new Response('boom', { status: 500 });
-      if (u.pathname === '/api/users/0/items/SLOW0002') { await delay(80); return json(item); }
+      if (u.pathname === '/api/users/0/items/SLOW0002') { await delay(80); return json({ ...item, key: 'SLOW0002' }); }
       if (u.pathname === '/api/users/0/items/SLOW0002/children') { await delay(80); return json(children); }
       return new Response('not found', { status: 404 });
     }) as any);
-    vi.mocked(api.getByDoi).mockResolvedValue({ recid: '999' } as any);
+    vi.mocked(api.getByDoi).mockResolvedValue({ recid: '999', doi: '10.1000/xyz' } as any);
     const { projectRoot, alias } = aliasedProjectRoot();
 
     const res = await handleToolCall('hep_import_from_zotero', {
@@ -227,13 +311,13 @@ describe('vNext: Zotero integration', () => {
       const u = new URL(typeof input === 'string' ? input : input?.url);
       if (u.pathname === '/api/users/0/items/FAIL0001') return new Response('boom', { status: 500 });
       if (u.pathname === '/api/users/0/items/FAIL0001/children') { await delay(100); return json(children); }
-      if (u.pathname === '/api/users/0/items/FAST0002') return json(item);
+      if (u.pathname === '/api/users/0/items/FAST0002') return json({ ...item, key: 'FAST0002' });
       if (u.pathname === '/api/users/0/items/FAST0002/children') return json(children);
       if (u.pathname.startsWith('/api/users/0/items/LATE0003')) return json(item);
       return new Response('not found', { status: 404 });
     });
     vi.stubGlobal('fetch', fetchStub as any);
-    vi.mocked(api.getByDoi).mockResolvedValue({ recid: '999' } as any);
+    vi.mocked(api.getByDoi).mockResolvedValue({ recid: '999', doi: '10.1000/xyz' } as any);
     const { alias } = aliasedProjectRoot();
 
     const res = await handleToolCall('hep_import_from_zotero', {
@@ -249,13 +333,13 @@ describe('vNext: Zotero integration', () => {
     const children = readFixtureJson<any>('zotero_children.min.json');
     vi.stubGlobal('fetch', vi.fn(async (input: any) => {
       const u = new URL(typeof input === 'string' ? input : input?.url);
-      if (/^\/api\/users\/0\/items\/(ITEM0001|ITEM0002)$/.test(u.pathname)) return json(item);
+      if (/^\/api\/users\/0\/items\/(ITEM0001|ITEM0002)$/.test(u.pathname)) return json({ ...item, key: u.pathname.split('/').at(-1) });
       if (/^\/api\/users\/0\/items\/(ITEM0001|ITEM0002)\/children$/.test(u.pathname)) return json(children);
       return new Response('not found', { status: 404 });
     }) as any);
     vi.mocked(api.getByDoi).mockImplementation(async () => {
       await new Promise(resolve => setTimeout(resolve, 20));
-      return { recid: '999' } as any;
+      return { recid: '999', doi: '10.1000/xyz' } as any;
     });
     const { projectRoot, alias } = aliasedProjectRoot();
     const res = await handleToolCall('hep_import_from_zotero', {

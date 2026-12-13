@@ -100,3 +100,11 @@ def test_market_root_has_valid_catalog_skill_md():
     assert skill_md.is_file()
     text = skill_md.read_text(encoding="utf-8")
     assert text.startswith("---\n") and "name: nullius-market" in text.split("---", 2)[1]
+
+
+def test_preview_keeps_absent_target_absent(tmp_path):
+    skills, market = _fixture(tmp_path)
+    target = tmp_path / "target"
+    preview = _run(skills, market, target, "--allow-large-artifacts")
+    assert preview.returncode == 0, preview.stderr
+    assert not target.exists()

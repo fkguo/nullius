@@ -1,4 +1,6 @@
-import { runDirFor } from './run-paths.js';
+import { publishInitialMirror } from './run-stamp.js';
+import { writableRunName } from './run-paths.js';
+import { projectGitScope } from './run-origin.js';
 import { execFileSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
@@ -9,7 +11,7 @@ import {
   buildValidityEvent,
   readValidityLedger,
 } from './validity-ledger.js';
-import { listRunDirectories } from './traceability-view.js';
+import { listRunDirectories, parseRunDate, readRunDirectoryInventory, splitRunRound } from './run-directories.js';
 
 /** Retroactive origin binding for legacy runs (D8) and the round-chain
  *  supersession proposal/confirm flow (D3).
@@ -27,23 +29,9 @@ import { listRunDirectories } from './traceability-view.js';
  *  block the record.
  */
 
-// Both run-id shapes (D10): full `YYYYMMDDTHHMMSSZ-...` and short
-// `YYYYMMDD-...`. A short id has only day precision — its alignment is
-// flagged nominal (degraded confidence) just like a hand-rounded time.
-const RUN_ID_TIMESTAMP = /^(\d{4})(\d{2})(\d{2})(?:T(\d{2})(\d{2})(\d{2})Z)?[-_.]/;
-
 export function runIdEpochSeconds(runId: string): { epoch: number; nominal: boolean } | null {
-  const match = RUN_ID_TIMESTAMP.exec(runId);
-  if (!match) return null;
-  const [, year, month, day, hour, minute, second] = match;
-  const hasTime = hour !== undefined;
-  const iso = `${year}-${month}-${day}T${hasTime ? `${hour}:${minute}:${second}` : '00:00:00'}Z`;
-  const epochMs = Date.parse(iso);
-  if (!Number.isFinite(epochMs)) return null;
-  // Nominal = hand-rounded (midnight or zero minutes+seconds) or day-only:
-  // sub-day precision cannot be trusted for alignment confidence.
-  const nominal = !hasTime || (minute === '00' && second === '00');
-  return { epoch: Math.floor(epochMs / 1000), nominal };
+  const parsed = parseRunDate(runId);
+  return parsed && { epoch: parsed.epoch, nominal: parsed.nominal };
 }
 
 type CommitPoint = { epoch: number; sha: string };
@@ -72,7 +60,7 @@ function readCommitTimeline(projectRoot: string): CommitPoint[] | null {
 
 export type BackfillOutcome = {
   run_id: string;
-  action: 'stamped_aligned' | 'stamped_unbound' | 'already_stamped' | 'mirror_unwritable';
+  action: 'stamped_aligned' | 'stamped_unbound' | 'already_stamped' | 'mirror_unwritable' | 'preserved';
   detail: string;
 };
 
@@ -82,7 +70,7 @@ export function backfillRunOrigins(projectRoot: string): {
   unbound: number;
   skipped: number;
 } {
-  const timeline = readCommitTimeline(projectRoot);
+  const timeline = projectGitScope(projectRoot) === 'project' ? readCommitTimeline(projectRoot) : null;
   const ledger = readValidityLedger(projectRoot);
   const outcomes: BackfillOutcome[] = [];
   let aligned = 0;
@@ -95,6 +83,13 @@ export function backfillRunOrigins(projectRoot: string): {
       outcomes.push({ run_id: entry.run_id, action: 'already_stamped', detail: 'stamp exists in the ledger' });
       continue;
     }
+    const mirrorPath = path.join(projectRoot, entry.relative_path, 'run_origin.json');
+    if (!writableRunName(entry.run_id) || fs.lstatSync(mirrorPath, { throwIfNoEntry: false })) {
+      skipped += 1;
+      outcomes.push({ run_id: entry.run_id, action: 'preserved',
+        detail: 'existing origin file or read-only run name; preserved without inferring provenance' });
+      continue;
+    }
     const eventId = mintUlid();
     const parsed = runIdEpochSeconds(entry.run_id);
     let payload: Record<string, unknown>;
@@ -105,7 +100,6 @@ export function backfillRunOrigins(projectRoot: string): {
         baseline_commit: null, dirty: { tracked_modified: 0, untracked_count: 0 },
         no_repo_reason: 'no git history to align against (no repository or no commits)',
       };
-      unbound += 1;
     } else if (!parsed) {
       payload = {
         schema_id: 'run_origin_v1', event_id: eventId, run_id: entry.run_id,
@@ -113,7 +107,6 @@ export function backfillRunOrigins(projectRoot: string): {
         baseline_commit: null, dirty: { tracked_modified: 0, untracked_count: 0 },
         no_repo_reason: 'unparseable_run_id: no timestamp to align',
       };
-      unbound += 1;
     } else {
       // Latest commit at or before the run timestamp (bisect on the sorted
       // timeline). Everything about this binding is heuristic: rebased or
@@ -134,7 +127,6 @@ export function backfillRunOrigins(projectRoot: string): {
           baseline_commit: null, dirty: { tracked_modified: 0, untracked_count: 0 },
           no_repo_reason: 'run predates the first commit in history',
         };
-        unbound += 1;
       } else {
         const chosen = timeline[index]!;
         const next = timeline[index + 1] ?? null;
@@ -158,54 +150,35 @@ export function backfillRunOrigins(projectRoot: string): {
           },
           dirty: { tracked_modified: 0, untracked_count: 0 },
         };
-        aligned += 1;
       }
     }
-    // Mirror attempted first ONLY so its outcome lands inside the
-    // authoritative ledger event; the ledger stays the truth. If the append
-    // itself fails, the just-written mirror is REMOVED — an orphan mirror
-    // with no ledger event behind it would look like a valid stamp to a
-    // human browsing the run directory.
-    const mirrorPath = path.join(runDirFor(projectRoot, entry.run_id), 'run_origin.json');
-    // A pre-existing (legacy, hand-made) mirror is preserved across failure:
-    // rollback RESTORES it rather than deleting it — only a mirror this
-    // invocation created from nothing is removed.
-    const previousMirror = fs.existsSync(mirrorPath) ? fs.readFileSync(mirrorPath, 'utf-8') : null;
-    let mirrorWritten = true;
-    try {
-      writeBytesAtomicDurable(mirrorPath, `${JSON.stringify(payload, null, 2)}\n`);
-    } catch {
-      mirrorWritten = false;
-      payload.run_dir_unwritable = true;
-      // Commit-uncertain (see cli-trace stamp path): the rename may have
-      // landed before the durability step failed — best-effort restore so a
-      // legacy mirror is never left clobbered without a ledger event.
-      try {
-        if (previousMirror !== null) writeBytesAtomicDurable(mirrorPath, previousMirror);
-        else fs.rmSync(mirrorPath, { force: true });
-      } catch {
-        // Restore is best-effort; the divergence scan surfaces leftovers.
-      }
+    const mirror = publishInitialMirror(mirrorPath, payload);
+    if (mirror.state === 'existing') {
+      skipped += 1;
+      outcomes.push({ run_id: entry.run_id, action: 'preserved', detail: 'an origin appeared during backfill' });
+      continue;
     }
+    const mirrorWritten = mirror.state === 'written';
+    if (!mirrorWritten) payload.run_dir_unwritable = true;
     try {
-      appendValidityEvent(projectRoot, buildValidityEvent({
+      const outcome = appendValidityEvent(projectRoot, buildValidityEvent({
         event: 'stamp', run_id: entry.run_id, actor: 'backfill', reason: null,
         event_id: eventId,
         ts_utc: String(payload.captured_at_utc),
         stamp: payload as ValidityEventV1['stamp'],
-      }));
-    } catch (error) {
-      if (mirrorWritten) {
-        try {
-          if (previousMirror !== null) writeBytesAtomicDurable(mirrorPath, previousMirror);
-          else fs.rmSync(mirrorPath, { force: true });
-        } catch {
-          // A failing restore must not mask the append error; the
-          // divergence scan surfaces the leftover mirror on the next read.
-        }
+      }), { onlyIfRunUnstamped: true });
+      if (outcome !== 'appended') {
+        mirror.rollback();
+        skipped += 1;
+        outcomes.push({ run_id: entry.run_id, action: 'already_stamped', detail: 'concurrent stamp' });
+        continue;
       }
+    } catch (error) {
+      mirror.rollback();
       throw error;
     }
+    if (payload.binding_quality === 'aligned_heuristic') aligned += 1;
+    else unbound += 1;
     const quality = String(payload.binding_quality);
     outcomes.push({
       run_id: entry.run_id,
@@ -219,11 +192,6 @@ export function backfillRunOrigins(projectRoot: string): {
   }
   return { outcomes, aligned, unbound, skipped };
 }
-
-// Round-chain proposal: same-slug runs with increasing trailing round numbers
-// are the measured review-driven redo pattern. The proposal NEVER touches the
-// ledger — a human/agent reviews the file and confirms explicitly.
-const CHAIN_ID = /^(?:\d{8}(?:T\d{6}Z)?)[-_.](?:m\d+-)?(?:r\d+-)?(.+?)-r(\d+)$/;
 
 export type ChainProposal = {
   slug: string;
@@ -252,29 +220,41 @@ export const CHAIN_PROPOSAL_RELATIVE_PATH = path.join('artifacts', 'runs', 'roun
 
 export function proposeRoundChains(projectRoot: string): { proposals: ChainProposal[]; path: string } {
   const ledger = readValidityLedger(projectRoot);
-  const bySlug = new Map<string, Array<{ run_id: string; round: number }>>();
-  for (const entry of listRunDirectories(projectRoot).filter(entry => !entry.historical && !entry.ambiguous)) {
-    const match = CHAIN_ID.exec(entry.run_id);
-    if (!match) continue;
-    const bucket = bySlug.get(match[1]!) ?? [];
-    bucket.push({ run_id: entry.run_id, round: Number.parseInt(match[2]!, 10) });
-    bySlug.set(match[1]!, bucket);
+  // Strip ONLY the date and final round. A topic shared by two milestones
+  // or experiment ordinals is insufficient evidence of a common series.
+  type Candidate = { run_id: string; epoch: number; dayOnly: boolean };
+  const series = new Map<string, Map<bigint, Candidate | null>>();
+  const reserveRound = (runId: string, eligible: boolean) => {
+    const date = parseRunDate(runId);
+    if (!date) return;
+    const { base, round } = splitRunRound(date.label);
+    if (round === null || round < 1n || /^[mM]\d+[a-zA-Z]?$/.test(base)) return;
+    const rounds = series.get(base) ?? new Map<bigint, Candidate | null>();
+    rounds.set(round, eligible && !rounds.has(round) && !isAlreadyDecided(ledger, runId)
+      ? { run_id: runId, epoch: date.epoch, dayOnly: date.dayOnly } : null);
+    series.set(base, rounds);
+  };
+  // Historical, unreadable and duplicate candidates reserve the round.
+  // Never choose among them by directory order or bridge across one.
+  const inventory = readRunDirectoryInventory(projectRoot);
+  for (const entry of inventory.runs) reserveRound(entry.run_id, !entry.historical && !entry.ambiguous);
+  for (const issue of inventory.issues) {
+    if (issue.code.endsWith('RUN_DIRECTORY_UNREADABLE')) reserveRound(path.basename(issue.path), false);
   }
   const proposals: ChainProposal[] = [];
-  for (const [slug, runs] of bySlug) {
-    if (runs.length < 2) continue;
-    runs.sort((a, b) => a.round - b.round || a.run_id.localeCompare(b.run_id));
+  for (const [slug, rounds] of series) {
     const supersede: ChainProposal['supersede'] = [];
-    for (let index = 0; index < runs.length - 1; index += 1) {
-      const older = runs[index]!;
-      const newer = runs[index + 1]!;
-      if (older.round === newer.round) continue; // same round twice: not a chain step
-      if (isAlreadyDecided(ledger, older.run_id)) continue;
+    for (const round of [...rounds.keys()].sort((a, b) => a < b ? -1 : a > b ? 1 : 0)) {
+      const older = rounds.get(round);
+      const newer = rounds.get(round + 1n);
+      if (!older || !newer) continue;
+      const precision = older.dayOnly || newer.dayOnly ? 86_400 : 1;
+      if (Math.floor(newer.epoch / precision) < Math.floor(older.epoch / precision)) continue;
       supersede.push({ old_run_id: older.run_id, new_run_id: newer.run_id });
     }
     if (supersede.length > 0) proposals.push({ slug, supersede });
   }
-  proposals.sort((a, b) => a.slug.localeCompare(b.slug));
+  proposals.sort((a, b) => a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0);
   const proposalPath = path.join(projectRoot, CHAIN_PROPOSAL_RELATIVE_PATH);
   fs.mkdirSync(path.dirname(proposalPath), { recursive: true });
   writeBytesAtomicDurable(proposalPath, `${JSON.stringify({
@@ -335,7 +315,7 @@ export function confirmRoundChains(
         by_run_id: pair.new_run_id,
         actor,
         reason: `round-chain confirmation: ${pair.new_run_id} is the later round of the same candidate (${proposal.slug})`,
-      }));
+      }), { requireKnownRuns: true });
       appended += 1;
     }
   }

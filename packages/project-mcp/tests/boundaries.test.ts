@@ -4,6 +4,7 @@ import * as path from 'node:path';
 import { createHash } from 'node:crypto';
 import { afterEach, describe, expect, it } from 'vitest';
 import { runCli } from '@nullius/orchestrator';
+import { _setAtomicWriteAuditHook } from '@nullius/shared';
 import { ProjectAdapter } from '../src/adapter.js';
 import { attempt, journal, requestPath, readRequest, readDelivery, commitDelivery, type DeliveryRequest } from '../src/delivery.js';
 import { boundPath, projectIdentity } from '../src/paths.js';
@@ -91,6 +92,17 @@ describe('single-project transport boundaries', () => {
     expect(() => cliArguments(root, { action: 'notebook_review', model: 'fixture', resume_run_id: '../outside' })).toThrow('safe identifier');
     expect(() => cliArguments(root, { action: 'notebook_review', model: 'fixture', argv: ['approve'] })).toThrow();
   });
+  it('forwards an explicit cross-run source and rejects invalid declarations', () => {
+    const { root, adapter } = fixture();
+    const tool = adapter.listTools().find(item => item.name === 'project_cli')!;
+    expect(tool.inputSchema.properties).toHaveProperty('source');
+    const input = { action: 'result_set_current', result_id: 'area', run_id: 'second',
+      artifact: 'artifacts/runs/first/output.txt', source: 'first@' + 'a'.repeat(64) };
+    expect(cliArguments(root, input).slice(-2)).toEqual(['--source', input.source]);
+    for (const source of ['first', '../bad@' + 'a'.repeat(64), 'first@1234']) {
+      expect(() => cliArguments(root, { ...input, source })).toThrow();
+    }
+  });
   it('preserves the inner review timeout and bounded options while reserving delivery time for completion', () => {
     const { root } = fixture();
     const defaults = cliSchema.parse({ action: 'notebook_review', model: 'fixture' });
@@ -120,6 +132,52 @@ describe('single-project transport boundaries', () => {
     }
     expect(fs.readFileSync(path.join(old, 'report.md'), 'utf8')).toBe('prior evidence');
     expect(fs.existsSync(path.join(root, 'artifacts/runs/past'))).toBe(false);
+  });
+  it.each(['computation', 'computation/scripts/nested', 'computation/inputs', 'inputs'])(
+    'protects the runtime status and logs of a failed workspace at %s', async workspace => {
+      const { root, adapter } = fixture();
+      const prefix = `artifacts/runs/repair/${workspace}`;
+      const originals = {
+        'logs/first/meta.json': JSON.stringify({ exit_code: 1 }),
+        'execution_status.json': JSON.stringify({ run_id: 'repair', status: 'failed' }),
+      };
+      fs.mkdirSync(path.join(root, prefix, 'logs/first'), { recursive: true });
+      for (const [name, content] of Object.entries(originals)) fs.writeFileSync(path.join(root, prefix, name), content);
+      for (const [name, original] of Object.entries(originals)) {
+        const file = `${prefix}/${name}`;
+        const result = await adapter.call('project_file_write', {
+          path: file, content: 'changed', expected_sha256: createHash('sha256').update(original).digest('hex'),
+        });
+        expect.soft(result.isError, file).toBe(true);
+        expect.soft(fs.readFileSync(path.join(root, file), 'utf8')).toBe(original);
+      }
+    },
+  );
+  it('checks for abandonment again at upload commit and preserves the selected workflow inputs', async () => {
+    const { root, adapter } = fixture();
+    const target = 'artifacts/runs/source/computation/manifest.json';
+    const write = (file: string, content: string, expected_sha256: string | null = null) =>
+      adapter.call('project_file_write', { path: file, content, expected_sha256 });
+    const first = body(await write(target, 'original'));
+    expect(first.sha256).toBe(createHash('sha256').update('original').digest('hex'));
+    const ledger = path.join(root, '.nullius/ledger.jsonl');
+    let injected = false;
+    const restore = _setAtomicWriteAuditHook(event => {
+      if (event.kind !== 'open' || path.dirname(event.path) !== path.dirname(path.join(root, target))) return;
+      fs.appendFileSync(ledger, JSON.stringify({ run_id: 'source', event_type: 'native_execution_abandoned' }) + '\n');
+      injected = true;
+    });
+    try {
+      const refused = await write(target, 'changed', first.sha256);
+      expect(injected).toBe(true);
+      expect(body(refused).error.message).toMatch(/abandoned/);
+    } finally { restore(); }
+    expect(fs.readFileSync(path.join(root, target), 'utf8')).toBe('original');
+    expect((await write('artifacts/runs/source/inputs/data', 'forbidden')).isError).toBe(true);
+    expect((await write('artifacts/runs/source/verification/check.py', 'pass')).isError).not.toBe(true);
+    fs.appendFileSync(ledger, JSON.stringify({ run_id: 'paper', workflow_id: 'writing', event_type: 'initialized' }) + '\n');
+    expect((await write('artifacts/runs/paper/inputs/data', 'allowed')).isError).not.toBe(true);
+    expect((await write('artifacts/runs/paper/computation/manifest.json', 'forbidden')).isError).toBe(true);
   });
   it('denies traversal, symlinks, case aliases and forged runtime receipts', async () => {
     const { root, adapter } = fixture();

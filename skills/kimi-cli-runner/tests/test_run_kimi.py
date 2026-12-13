@@ -92,6 +92,10 @@ while [[ $# -gt 0 ]]; do
       output_format="${2:-}"
       shift 2
       ;;
+    --agent-file)
+      grep -Fxq 'tools: []' "$2" || exit 9
+      shift 2
+      ;;
     --add-dir)
       add_dirs+=("${2:-}")
       shift 2
@@ -192,6 +196,19 @@ PY
   deterministic_stdout_diagnostic)
     echo "Error: this account is not eligible for the requested endpoint"
     exit 1
+    ;;
+  tool_then_error)
+    echo '{"role":"tool","tool_call_id":"t1","content":"done"}'
+    echo '{"role":"error","content":"unknown model"}'
+    ;;
+  quote_then_disconnect)
+    if [[ ! -f "${state_file}" ]]; then
+      touch "${state_file}"
+      echo '{"role":"user","content":"Explain quota exceeded or unknown model."}'
+      echo '{"role":"error","content":"connection reset by peer"}'
+      exit 1
+    fi
+    echo '{"role":"assistant","content":"RECOVERED"}'
     ;;
   connection_reset_once_then_success)
     if [[ -n "${state_file}" && ! -f "${state_file}" ]]; then
@@ -380,7 +397,7 @@ def test_rejects_workspace_dir_without_workspace_mode(tmp_path: Path) -> None:
     assert "requires --tool-mode workspace" in proc.stderr
 
 
-def test_accepts_none_as_isolated_legacy_alias(tmp_path: Path) -> None:
+def test_none_requires_a_fresh_agent_without_tools(tmp_path: Path) -> None:
     proc, out_path, log_path = _run_runner(
         tmp_path,
         args=["--tool-mode", "none"],
@@ -388,6 +405,16 @@ def test_accepts_none_as_isolated_legacy_alias(tmp_path: Path) -> None:
     assert proc.returncode == 0, proc.stderr
     assert _out_text(out_path) == "OK_DEFAULT\n"
     assert f"cwd={tmp_path}" not in _log_text(log_path)
+
+
+    assert "--agent-file" in _log_text(log_path)
+
+
+def test_none_refuses_observed_tool_activity(tmp_path: Path) -> None:
+    proc, out, _ = _run_runner(tmp_path, args=["--tool-mode", "none"], fake_mode="multi_json")
+    assert proc.returncode != 0
+    assert "Unexpected tool activity" in proc.stderr
+    assert not _out_text(out)
 
 
 def test_system_prompt_is_prepended_to_merged_prompt(tmp_path: Path) -> None:
@@ -516,18 +543,20 @@ def test_timeout_kills_hung_kimi_attempt(tmp_path: Path) -> None:
 def test_timeout_can_preserve_raw_stdout_and_stderr(tmp_path: Path) -> None:
     raw_out = tmp_path / "raw.jsonl"
     stderr_out = tmp_path / "raw.stderr"
+    # This checks preservation after output, unlike the one-second cold
+    # start deadline above. Give the fake client time to write its first line.
     proc, out_path, _ = _run_runner(
         tmp_path,
         args=[
             "--timeout-secs",
-            "1",
+            "4",
             "--raw-out",
             str(raw_out),
             "--stderr-out",
             str(stderr_out),
         ],
         fake_mode="partial_then_sleep",
-        extra_env={"FAKE_SLEEP_SECS": "5"},
+        extra_env={"FAKE_SLEEP_SECS": "30"},
     )
     assert proc.returncode == 124
     assert _out_text(out_path) == ""
@@ -581,8 +610,8 @@ def test_rejects_merged_prompt_over_configured_limit(tmp_path: Path) -> None:
 
 def test_deterministic_failure_is_not_retried_even_with_attempts_left(tmp_path: Path) -> None:
     # run_mode classifies AFTER the deterministic-parse-error short-circuit,
-    # grepping stderr + parse-error text + the tail-40 of raw stdout. Here the
-    # diagnostic lands on raw STDOUT (kimi-specific surface): the runner must
+    # using stderr and extracted error text. Here a plain Error: line
+    # lands on raw STDOUT (kimi-specific surface): the runner must
     # stop after ONE attempt even though --max-attempts allows a second.
     proc, out_path, log_path = _run_runner(
         tmp_path,
@@ -641,4 +670,31 @@ def test_authentication_failure_does_not_request_a_client_upgrade(tmp_path):
     proc, _, log = _run_runner(tmp_path, args=["--max-attempts", "2"], fake_mode="auth_denied")
     assert proc.returncode == 2 and "Unauthorized" in proc.stderr
     assert "2.5.4" not in proc.stderr
+    assert _log_text(log).count("args=") == 1
+
+
+def test_relative_command_survives_workdir_isolation(tmp_path: Path) -> None:
+    proc, out, log = _run_runner(tmp_path, args=[], extra_env={"KIMI_BIN": "./bin/kimi"})
+    assert proc.returncode == 0, proc.stderr
+    assert _out_text(out) and _log_text(log)
+
+
+def test_quoted_errors_in_transcript_cannot_stop_retry_or_change_model(tmp_path):
+    proc, out, log = _run_runner(
+        tmp_path, args=["--model", "selected", "--max-attempts", "2", "--sleep-secs", "1"],
+        fake_mode="quote_then_disconnect",
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert _out_text(out) == "RECOVERED\n"
+    calls = [line for line in _log_text(log).splitlines() if line.startswith("args=")]
+    assert len(calls) == 2 and all("selected" in call for call in calls)
+
+
+def test_error_after_recorded_tool_activity_never_redispatches(tmp_path):
+    proc, out, log = _run_runner(
+        tmp_path, args=["--model", "selected", "--max-attempts", "2"], fake_mode="tool_then_error",
+    )
+    assert proc.returncode == 14
+    assert "tool activity" in proc.stderr
+    assert not out.exists()
     assert _log_text(log).count("args=") == 1

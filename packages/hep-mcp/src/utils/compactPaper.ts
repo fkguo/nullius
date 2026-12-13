@@ -56,7 +56,7 @@ export function compactPaperSummary(p: PaperSummary): CompactPaperSummary {
  * Handles both raw PaperSummary[] arrays and objects with a `papers` key.
  */
 export function compactPapersInResult(result: unknown): unknown {
-  // M-21 R2 fix: handle raw PaperSummary[] arrays (e.g. inspire_literature get_references)
+  // Some callers pass raw PaperSummary[] arrays.
   if (Array.isArray(result)) {
     let anyCompacted = false;
     const compacted = result.map((p: unknown) => {
@@ -72,6 +72,9 @@ export function compactPapersInResult(result: unknown): unknown {
   if (!result || typeof result !== 'object') return result;
 
   const record = result as Record<string, unknown>;
+  // A reference can be identifiable by DOI alone. Preserve that key when
+  // projecting a reference page, even if there is no resolved catalog record.
+  const referencePage = 'unresolved_count' in record && 'truncated_by_limit' in record;
   let changed = false;
   const copy: Record<string, unknown> = {};
 
@@ -79,7 +82,9 @@ export function compactPapersInResult(result: unknown): unknown {
     if (key === 'papers' && Array.isArray(value)) {
       copy[key] = value.map((p: unknown) => {
         if (p && typeof p === 'object' && 'title' in p) {
-          return compactPaperSummary(p as PaperSummary);
+          const paper = p as PaperSummary;
+          const compact = compactPaperSummary(paper);
+          return referencePage && paper.doi ? { ...compact, doi: paper.doi } : compact;
         }
         return p;
       });

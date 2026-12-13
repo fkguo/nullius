@@ -8,8 +8,8 @@ has at least some concrete deliverables and acceptance tests recorded.
 
 Scope / philosophy:
 - Deterministic and fast; no heuristics that require LLM judgement.
-- Works when the tag carries a milestone segment (e.g. M2-r1 -> M2, or
-  20260502T023000Z-m2-topic-r1 -> M2).
+- Uses the explicit milestone when given. Otherwise, infer a milestone from
+  a bounded segment of the tag (e.g. M2-r1 or 20260502-m2-r007-topic-r1).
 - Intended as a *guardrail*; deep quality is enforced by the team cross-check prompts.
 
 Controlled by `features.milestone_dod_gate` in research_team_config.json.
@@ -303,22 +303,15 @@ def _iter_md_link_targets(s: str) -> list[str]:
 
 
 def _milestone_from_tag(tag: str) -> str | None:
-    tag_s = tag.strip()
-    m = re.match(r"^(M\d+[A-Za-z]?)\b", tag_s)
-    if m:
-        return m.group(1)
-    # Canonical project-local run_id tags carry the milestone as a safe
-    # delimiter-bounded segment, e.g. 20260502T023000Z-m2-branch-scan-r1.
-    m = re.search(r"(?:^|[-_.])(m\d+[A-Za-z]?)(?:[-_.]|$)", tag_s)
-    if not m:
-        return None
-    return m.group(1).upper()
+    m = re.search(r"(?:^|[-_.])([Mm]\d+[A-Za-z]?)(?:[-_.]|$)", tag.strip())
+    return m.group(1).upper() if m else None
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--notes", type=Path, required=True, help="Path to research_contract.md (used to locate plan/config).")
     ap.add_argument("--tag", type=str, required=True, help="Round tag/run_id (e.g. 20260502T023000Z-m2-topic-r1).")
+    ap.add_argument("--milestone", help="Milestone heading id, e.g. M2 or M2a. Overrides tag inference.")
     ap.add_argument("--max-issues", type=int, default=30, help="Max issues to print.")
     args = ap.parse_args()
 
@@ -335,7 +328,9 @@ def main() -> int:
         print("[skip] milestone DoD gate disabled by research_team_config")
         return 0
 
-    milestone = _milestone_from_tag(args.tag)
+    if args.milestone is not None and not re.fullmatch(r"[Mm]\d+[A-Za-z]?", args.milestone):
+        ap.error("--milestone must be a milestone id such as M2 or M2a")
+    milestone = args.milestone.upper() if args.milestone else _milestone_from_tag(args.tag)
     if not milestone:
         print("[skip] milestone DoD gate not applicable (tag does not carry a milestone segment like m2)")
         return 0
@@ -351,7 +346,7 @@ def main() -> int:
     # Match headings like: "### M2 — ..." or "## M2 ..." (any level >=2).
     block = _extract_heading_block(
         text,
-        heading_re=rf"^(?P<hashes>##+)\s+.*\b{re.escape(milestone)}\b.*$",
+        heading_re=rf"^(?P<hashes>##+)[ \t]+.*\b(?i:{re.escape(milestone)})\b.*$",
     )
     if not block:
         print("[fail] milestone DoD gate failed")

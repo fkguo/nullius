@@ -27,12 +27,12 @@ def observed_project_reads(reader: Callable[[Path], bytes]) -> Iterator[None]:
         _project_reader.reset(token)
 
 
-def resolve_pinned_project_json(
+def resolve_pinned_project_bytes(
     ref: object,
     project_root: Path,
     label: str,
     errors: list[str],
-) -> tuple[dict[str, Any] | None, Path | None]:
+) -> tuple[bytes | None, Path | None]:
     if not isinstance(ref, str) or not PINNED_PROJECT_REF_RE.fullmatch(ref):
         errors.append(f"{label} must be project://<project-relative path>#sha256:<64 lowercase hex>")
         return None, None
@@ -70,6 +70,18 @@ def resolve_pinned_project_json(
             f"{label} pin does not match exact artifact bytes: expected sha256:{match.group('digest')}, "
             f"got sha256:{actual}"
         )
+        return None, resolved
+    return payload, resolved
+
+
+def resolve_pinned_project_json(
+    ref: object,
+    project_root: Path,
+    label: str,
+    errors: list[str],
+) -> tuple[dict[str, Any] | None, Path | None]:
+    payload, resolved = resolve_pinned_project_bytes(ref, project_root, label, errors)
+    if payload is None:
         return None, resolved
     try:
         document = json.loads(payload)

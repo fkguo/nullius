@@ -198,3 +198,11 @@ describe('workflow acceptance receipts', () => {
     expect(f.markerCount()).toBe(0);
   });
 });
+
+it('reports stale when a previously unaliased evidence file gains a hard link', () => {
+  const f = acceptanceFixture();
+  f.seedCommittedOutput();
+  expect(evaluateWorkflowAcceptance(f.manager, f.deps).status).toBe('passed');
+  fs.linkSync(f.evidencePath, f.evidencePath + '.alias');
+  expect(readWorkflowAcceptance(f.root, f.manager.readState(), f.deps).status).toBe('stale');
+});

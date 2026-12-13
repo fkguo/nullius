@@ -1,3 +1,4 @@
+import { assertSingleRun } from './run-input.js';
 import type { StrategyPreset } from '../model/research-strategy.js';
 import {
   PRIORITY_WEIGHTS,
@@ -9,13 +10,19 @@ import {
 const PRESET_ORDER: readonly StrategyPreset[] = ['explore', 'deepen', 'verify', 'consolidate'];
 
 export function selectStrategy(input: SelectStrategyInput): StrategySelectionResult {
+  assertSingleRun('signal', input.signals);
+  const now = Date.now();
+  const active = input.signals.filter((signal) =>
+    !signal.suppressed && signal.confidence > 0 && Date.parse(signal.detected_at) <= now
+    && (signal.expires_at === undefined || Date.parse(signal.expires_at) > now),
+  );
   const decisiveSignals = new Map<StrategyPreset, string[]>(PRESET_ORDER.map((preset) => [preset, []]));
   const all_scores = Object.fromEntries(
     PRESET_ORDER.map((preset) => [preset, { signal_match_score: 0, final_score: 0 }]),
   ) as StrategySelectionResult['all_scores'];
-  const maxPossible = input.signals.length * PRIORITY_WEIGHTS.critical;
+  const maxPossible = active.length * PRIORITY_WEIGHTS.critical;
 
-  for (const signal of input.signals) {
+  for (const signal of active) {
     const preset = SELECTOR_SIGNAL_STRATEGY_MAP[signal.signal_type];
     if (!preset) {
       continue;
@@ -34,12 +41,12 @@ export function selectStrategy(input: SelectStrategyInput): StrategySelectionRes
   );
   const selectedSignals = decisiveSignals.get(selectedStrategy) ?? [];
   const matchedTypes = [...new Set(
-    input.signals
+    active
       .filter((signal) => SELECTOR_SIGNAL_STRATEGY_MAP[signal.signal_type] === selectedStrategy)
       .map((signal) => signal.signal_type),
   )];
   const reasoning =
-    input.signals.length === 0
+    active.length === 0
       ? 'Selected strategy: "explore" (score: 0.000). No active signals were provided, so the selector fell back to the default preset ordering.'
       : `Selected strategy: "${selectedStrategy}" (score: ${all_scores[selectedStrategy].final_score.toFixed(3)}). Driven by ${selectedSignals.length} signal(s): ${matchedTypes.join(', ') || 'none'}.`;
 
@@ -47,7 +54,9 @@ export function selectStrategy(input: SelectStrategyInput): StrategySelectionRes
     selected_strategy: selectedStrategy,
     score: all_scores[selectedStrategy].final_score,
     all_scores,
-    reasoning,
+    reasoning: matchedTypes.includes('stagnation')
+      ? reasoning + ' Missing cycle evidence does not establish lack of scientific progress. Review the records.'
+      : reasoning,
     decisive_signals: selectedSignals,
   };
 }

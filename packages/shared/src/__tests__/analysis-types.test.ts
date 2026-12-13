@@ -125,8 +125,37 @@ describe('ConnectionsResultSchema', () => {
       internal_edges: [{ source: '1', target: '2' }],
       bridge_papers: [],
       isolated_papers: ['3'],
+      complete: true,
+      unknown_papers: [],
+      reference_lookups: ['1', '2', '3'].map(recid => ({
+        recid, status: 'returned', returned_count: recid === '1' ? 1 : 0,
+        unresolved_count: 0, truncated_by_limit: false,
+      })),
     });
     expect(result.internal_edges).toHaveLength(1);
+    expect(result.reference_lookups).toHaveLength(3);
+  });
+
+  it('preserves partial reference observations and recovery targets in the runtime and published contract', () => {
+    const partial = {
+      internal_edges: [], bridge_papers: [], isolated_papers: [],
+      complete: false, unknown_papers: ['1', '2'],
+      reference_lookups: [
+        { recid: '1', status: 'unavailable', returned_count: 0, unresolved_count: 0, truncated_by_limit: false, error: 'offline' },
+        { recid: '2', status: 'returned', returned_count: 1, unresolved_count: 0, truncated_by_limit: false, targets: [{ recid: '9', title: 'External' }] },
+      ],
+    };
+    const contract = analysisContract.$defs.ConnectionsResult;
+    expect(ConnectionsResultSchema.parse(partial)).toEqual(partial);
+    expect(ConnectionsResultSchema.safeParse({ ...partial, complete: undefined }).success).toBe(false);
+    expect([...contract.required].sort()).toEqual(Object.keys(partial).sort());
+    expect(Object.keys(contract.properties).sort()).toEqual(Object.keys(ConnectionsResultSchema.shape).sort());
+    const published = contract.properties.reference_lookups.items;
+    const runtime = ConnectionsResultSchema.shape.reference_lookups.element;
+    expect(Object.keys(published.properties).sort()).toEqual(Object.keys(runtime.shape).sort());
+    expect(published.properties.status.enum).toEqual(runtime.shape.status.options);
+    expect([...published.required].sort()).toEqual(Object.keys(runtime.shape).filter(k =>
+      !runtime.shape[k as keyof typeof runtime.shape].isOptional()).sort());
   });
 });
 

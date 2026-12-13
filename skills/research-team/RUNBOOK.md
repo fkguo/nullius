@@ -18,11 +18,15 @@ export SKILL_DIR="${SKILL_DIR:-$(for r in "${CLAUDE_CONFIG_DIR:-$HOME/.claude}" 
 
 ## Quick rerun commands
 
+Replace the example ID with the candidate's actual tag. Keep it fixed for
+preflight and review. The full shell commands assume both members already
+have supported CLI runners configured.
+
 - Preflight-only (no LLM calls):
 
 ```bash
 bash "${SKILL_DIR}/scripts/bin/run_team_cycle.sh" \
-  --tag 20260502T023000Z-m0-topic \
+  --tag 20260502-m0-r001-topic-r1 \
   --notes research_contract.md \
   --out-dir artifacts \
   --member-a-system prompts/_system_member_a.txt \
@@ -34,25 +38,23 @@ bash "${SKILL_DIR}/scripts/bin/run_team_cycle.sh" \
 
 ```bash
 bash "${SKILL_DIR}/scripts/bin/run_team_cycle.sh" \
-  --tag 20260502T023000Z-m0-topic \
+  --tag 20260502-m0-r001-topic-r1 \
   --notes research_contract.md \
   --out-dir artifacts \
   --member-a-system prompts/_system_member_a.txt \
-  --member-b-system prompts/_system_member_b.txt \
-  --auto-tag
+  --member-b-system prompts/_system_member_b.txt
 ```
 
 - Full cycle (provider override: force Member B to use Claude runner; Gemini remains optional):
 
 ```bash
 bash "${SKILL_DIR}/scripts/bin/run_team_cycle.sh" \
-  --tag 20260502T023000Z-m0-topic \
+  --tag 20260502-m0-r001-topic-r1 \
   --notes research_contract.md \
   --out-dir artifacts \
   --member-a-system prompts/_system_member_a.txt \
   --member-b-system prompts/_system_member_b.txt \
-  --member-b-runner-kind claude \
-  --auto-tag
+  --member-b-runner-kind claude
 ```
 
 Notes:
@@ -117,7 +119,7 @@ In projects scaffolded by `research-team`, use the navigation front door instead
   - `<tag>_draft_convergence_log.md`
   - `<tag>_draft_converged_summary.md`
 - Run ledger: `team/trajectory_index.json` (machine-readable run history; linked from `team/LATEST.md` and any live cycle pointers).
-- Optional research file bundle (project-local wrapper): `bash scripts/export_paper_bundle.sh --tag <run_id> --out export`. It retains project-relative paths and source bytes, includes the human notebook and selected run, and follows local Markdown links and literal TeX inputs, figures and bibliography. Referenced directories and other runs are included in full; `MANIFEST.md` lists the actual scope. Missing or outside-project dependencies fail the export instead of producing a successful but broken bundle.
+- Optional research file bundle (project-local wrapper): `bash scripts/export_paper_bundle.sh --tag <run_id> --out export`. It retains project-relative paths and source bytes, includes the human notebook and selected run, and follows local Markdown links and literal TeX inputs, figures and bibliography. Referenced directories and other runs are included in full; `MANIFEST.md` lists the actual scope. Use explicit graphic paths and extensions when several files could match. Missing or outside-project dependencies fail the export. Choose a fresh output directory. Only a previous bundle with the same tag can be replaced with `--force`. Keep exports outside run trees and avoid symlink destinations.
 - For a focused stage handoff, select its actual report/PDF and dependencies: `bash scripts/export_paper_bundle.sh --tag <run_id> --without-project-docs --include reports/stage.md --include paper/main.pdf`. Add `--writer-export paper/export_manifest.json` to consume an existing research-writer output record. A requested but unsuccessful writer compilation is not accepted. Files are checked again in the isolated bundle; a file bundle does not establish scientific acceptance, reproduce arbitrary code imports, or create a host download link. Use the host's existing file delivery capability to hand over the selected reading file and archive.
 
 ## Common failures (what failed → how to fix → how to rerun)
@@ -242,7 +244,7 @@ In projects scaffolded by `research-team`, use the navigation front door instead
 - Symptom: `Problem Framing Snapshot check failed`
 - Fix:
   - Fill `research_preflight.md` `## Problem Framing Snapshot` (Problem interpretation + P/D separation + sequential review).
-  - Optional deterministic autofill: `python3 "${SKILL_DIR}/scripts/bin/auto_fill_prework.py" --root . --deterministic`.
+  - Optional draft seed only. Supply the actual premises, sources, reasoning and falsification criteria before retrying: `python3 "${SKILL_DIR}/scripts/bin/auto_fill_prework.py" --root . --deterministic`.
 - Rerun:
   - Preflight-only command.
 

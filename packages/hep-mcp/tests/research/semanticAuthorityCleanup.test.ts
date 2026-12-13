@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('../../src/api/client.js', () => ({
   getPaper: vi.fn(),
-  getReferences: vi.fn(),
+  getReferencePage: vi.fn(),
   search: vi.fn(),
 }));
 
@@ -33,7 +33,7 @@ function makePaper(overrides: Record<string, unknown> = {}) {
 describe('semantic provenance cleanup regressions', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    vi.mocked(api.getReferences).mockResolvedValue([]);
+    vi.mocked(api.getReferencePage).mockResolvedValue({ papers: [], truncated_by_limit: false });
     vi.mocked(api.search).mockResolvedValue({ total: 0, papers: [], has_more: false } as never);
   });
 
@@ -108,7 +108,7 @@ describe('semantic provenance cleanup regressions', () => {
     expect(result.trace_chain[0]).not.toHaveProperty('confidence_score');
     expect(result.trace_chain[0]).not.toHaveProperty('confidence');
     expect(result).not.toHaveProperty('original_sources');
-    expect(api.getReferences).not.toHaveBeenCalled();
+    expect(api.getReferencePage).not.toHaveBeenCalled();
   });
 
 

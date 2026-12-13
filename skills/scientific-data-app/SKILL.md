@@ -131,8 +131,11 @@ python3 "$SKILL_DIR/scripts/check_kit.py" --kit-root /path/to/design-docs-repo -
 ```
 
 `new_kit.py` copies the templates (never overwrites without `--force`). `check_kit.py` is
-fail-closed: it exits non-zero while a required document, heading, section body or
-placeholder is missing, and prints a JSON verdict. Templates live in
+a structural check. Missing required documents, unlocated or empty sections and
+unresolved placeholders block it. Use `--json` for the machine-readable result.
+Confirm the actual coverage, counts, examples and fixtures against the source
+before accepting a gate. Do not pad a concise explanation to meet a word count.
+Templates live in
 [assets/templates/](assets/templates/); they contain `TODO:` markers on purpose.
 
 ## Boundaries

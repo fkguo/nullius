@@ -526,6 +526,54 @@ def test_reimplementation_floor_is_two(tmp_path: Path):
     _assert_label(payload, "INSUFFICIENT_INDEPENDENT_IMPLEMENTATIONS")
 
 
+def test_reimplementation_requires_boolean_independence(tmp_path: Path):
+    root = _make_reimpl_pkg(tmp_path)
+    manifest = _independence()
+    impls = manifest["methods"][0]["implementations"]
+    for value in ("false", "true", 1, None, False):
+        impls[1]["independent"] = value
+        rc, payload, _ = _run("reimplementation", _wjson(tmp_path / "i.json", manifest), root)
+        assert rc == 1
+        _assert_label(payload, "INSUFFICIENT_INDEPENDENT_IMPLEMENTATIONS")
+        assert ("INVALID_INDEPENDENCE_FLAG" in payload["labels"]) == (value is not False)
+    impls[1]["independent"] = True
+    impls.append({"path": "reference_assets/original_solver.py", "origin": "ported_from_reference", "independent": False})
+    rc, payload, _ = _run("reimplementation", _wjson(tmp_path / "i.json", manifest), root)
+    assert rc == 0, payload["reasons"]
+
+
+def test_reimplementation_counts_distinct_files(tmp_path: Path):
+    root = _make_reimpl_pkg(tmp_path)
+    manifest = _independence()
+    impls = manifest["methods"][0]["implementations"]
+    first = root / impls[0]["path"]
+    (root / "linked.py").symlink_to(impls[0]["path"])
+    (root / "alias.py").hardlink_to(first)
+    (root / "ref.py").hardlink_to(root / "reference_assets/original_solver.py")
+    for path in ("./src/impl_main.py", "linked.py", "alias.py", "ref.py"):
+        impls[1]["path"] = path
+        rc, payload, _ = _run("reimplementation", _wjson(tmp_path / "i.json", manifest), root)
+        assert rc == 1
+        _assert_label(payload, "INSUFFICIENT_INDEPENDENT_IMPLEMENTATIONS")
+        if path == "ref.py":
+            _assert_label(payload, "REFERENCE_CODE_COUPLING")
+    # A link to a genuinely different implementation is fine.
+    (root / "second.jl").symlink_to("checks/impl_alt.jl")
+    impls[1]["path"] = "second.jl"
+    rc, payload, _ = _run("reimplementation", _wjson(tmp_path / "i.json", manifest), root)
+    assert rc == 0, payload["reasons"]
+
+
+def test_reimplementation_checks_every_review_path(tmp_path: Path):
+    root = _make_reimpl_pkg(tmp_path)
+    manifest = _independence()
+    for paths in ([None], ["reviews/verdict.md", {"verdict": "FAIL"}]):
+        manifest["methods"][0]["review_verdicts"] = paths
+        rc, payload, _ = _run("reimplementation", _wjson(tmp_path / "i.json", manifest), root)
+        assert rc == 1
+        _assert_label(payload, "REVIEW_VERDICT_UNRECOGNIZED")
+
+
 def test_reimplementation_coupling_between_implementations(tmp_path: Path):
     root = _make_reimpl_pkg(tmp_path)
     _write(root / "checks" / "impl_alt.jl", 'include("../src/impl_main.py")\n')
@@ -616,6 +664,39 @@ def test_reimplementation_fenced_json_verdict_accepted(tmp_path: Path):
     _write(root / "reviews" / "verdict.md", fenced)
     rc, payload, _ = _run("reimplementation", _wjson(tmp_path / "i.json", _independence()), root)
     assert rc == 0, payload["reasons"]
+
+
+def test_reimplementation_uses_shared_review_contract(tmp_path: Path):
+    root = _make_reimpl_pkg(tmp_path)
+    manifest = _wjson(tmp_path / "i.json", _independence())
+    for report, label in [
+        (_md_verdict().replace("VERDICT: READY", "verdict : Ready").replace("## Blockers", "##   blockers ##"), None),
+        (_md_verdict(blockers="The main check still fails."), "REVIEW_NOT_APPROVED"),
+        (_md_verdict(blockers="None — the two results agree."), "REVIEW_CONTEXT_REQUIRED"),
+        (_md_verdict(blockers="None — the two results disagree."), "REVIEW_CONTEXT_REQUIRED"),
+        (_md_verdict("READY|NOT_READY"), "REVIEW_VERDICT_UNRECOGNIZED"),
+        (_md_verdict() + "verdict: NOT_READY", "REVIEW_VERDICT_UNRECOGNIZED"),
+        ('{"summary":" ", "verdict":"PASS", "blocking_issues":[]}', "REVIEW_VERDICT_UNRECOGNIZED"),
+        ('{"summary":"ok","verdict":"FAIL","verdict":"PASS","blocking_issues":[]}', "REVIEW_VERDICT_UNRECOGNIZED"),
+    ]:
+        _write(root / "reviews" / "verdict.md", report)
+        rc, payload, _ = _run("reimplementation", manifest, root)
+        assert rc == int(label is not None), (report, payload)
+        if label:
+            _assert_label(payload, label)
+
+
+def test_reimplementation_missing_review_contract_cannot_approve(tmp_path: Path, monkeypatch):
+    isolated = _write(tmp_path / "skills/literature-to-package/scripts/gates/check_phase.py", GATE.read_text())
+    monkeypatch.setitem(globals(), "GATE", isolated)
+    root = _make_reimpl_pkg(tmp_path)
+    manifest = _wjson(tmp_path / "i.json", _independence())
+    for outdated in (False, True):
+        if outdated:
+            _write(tmp_path / "skills/review-swarm/scripts/bin/review_contract.py", "# no approval API")
+        rc, payload, _ = _run("reimplementation", manifest, root)
+        assert rc == 1
+        _assert_label(payload, "REVIEW_VERDICT_UNRECOGNIZED")
 
 
 def test_reimplementation_unrecognized_verdict_is_diagnosed(tmp_path: Path):
@@ -884,8 +965,31 @@ def test_reference_check_missing_locator_and_values(tmp_path: Path):
 def _make_gate_files(root: Path, *, derivation_ok=True, reliability_ok=True, perf_ok=True) -> None:
     _wjson(
         root / "gates" / "derivation_verify_output.json",
-        {"total_claims": 3, "converged": 3 if derivation_ok else 2, "unconverged": [] if derivation_ok else ["A3"]},
+        {"total_claims": 3, "converged": 3 if derivation_ok else 2, "unconverged": [] if derivation_ok else ["A3"],
+         "matrix": [{"claim": f"A{i}", "converged": i != 3 or derivation_ok,
+                     "independent_confirmations": 2, "independence_evidence": {"accepted_evidence_indices": [0, 1]},
+                     "total_derivations": 2,
+                     "derivation_records": [
+                         {"execution_id": ident, "canonical_answer": "2", "derivation": "Addition",
+                          "transport": {"execution_id": ident, "exit_code": 0, "request": {"prompt": "Sum two units"},
+                                        "raw_output": '{"canonical_answer":"2","derivation":"Addition"}'}}
+                         for ident in ("a", "b")],
+                     "agreed_answer": "2", "adjudicated_correct": "2", "adjudication_reason": "One plus one gives two."}
+                    for i in range(1, 4)]},
     )
+    quantity = {
+        "verdict": "reliable", "recorded_value": 3, "recorded_setting": "production",
+        "methods_agree": True, "tolerance": "abs < 0.05",
+        "cross_method": [dict(method=method, value=3, raw_input_provenance="closed interval definition",
+                              execution_independence=method, input_independence="derived separately from endpoints",
+                              applicability="unit spacing", known_defects="none on the fixture",
+                              diagnostic_limits="integer counts only") for method in ("enumerate", "endpoint difference plus one")],
+        "boundary_checks": [], "reference_match": None,
+        "required_accuracy": {"kind": "absolute", "value": 0.05,
+                              "uses": [{"source": "display", "value": 0.05, "basis": "one decimal"}]},
+        "error_budget": [{"source": "integration", "estimate": 0.01, "dominant": True}],
+        "total_error": {"rule": "linear_sum", "value": 0.01},
+    }
     _wjson(
         root / "gates" / "reliability_matrix.json",
         {
@@ -893,7 +997,8 @@ def _make_gate_files(root: Path, *, derivation_ok=True, reliability_ok=True, per
             "total": 2,
             "reliable": 2 if reliability_ok else 1,
             "not_reliable": [] if reliability_ok else ["y"],
-            "matrix": [{"id": "x", "verdict": "reliable"}, {"id": "y", "verdict": "reliable" if reliability_ok else "unconverged"}],
+            "matrix": [dict(quantity, id="x"), dict(quantity, id="y") if reliability_ok else
+                       dict(quantity, id="y", verdict="unconverged", recorded_value=None, recorded_setting=None)],
         },
     )
     _wjson(root / "gates" / "performance_verdict.json", {"verdict": "pass" if perf_ok else "inconclusive"})
@@ -1197,3 +1302,79 @@ def test_templates_are_valid_json():
     assert len(templates) >= 8
     for t in templates:
         json.loads(t.read_text(encoding="utf-8"))
+
+
+def test_composite_checks_the_evidence_behind_passing_totals(tmp_path: Path):
+    root = tmp_path / "pkg"
+    gate = _wjson(tmp_path / "c.json", _composite())
+    for which, update in [
+        ("reliability_matrix", {"methods_agree": False}),
+        ("reliability_matrix", {"converged": False}),
+        ("derivation_verify_output", {"converged": False}),
+        ("derivation_verify_output", {"independent_confirmations": 0}),
+        ("derivation_verify_output", {"independence_evidence": {"accepted_evidence_indices": [0, 0]}}),
+        ("derivation_verify_output", {"adjudicated_matches_majority": False}),
+        ("derivation_verify_output", {"method_risk_satisfied": False}),
+        ("derivation_verify_output", {"status": "unavailable"}),
+        ("derivation_verify_output", {"derivation_records": []}),
+        ("derivation_verify_output", {"total_derivations": 1}),
+        ("derivation_verify_output", {"adjudicated_correct": "3/2"}),
+        ("derivation_verify_output", {"claim": "A2"}),
+    ]:
+        _make_gate_files(root)
+        path = root / "gates" / f"{which}.json"
+        obj = json.loads(path.read_text())
+        obj["matrix"][0].update(update)
+        _wjson(path, obj)
+        rc, payload, _ = _run("composite-gates", gate, root)
+        assert rc == 1
+        _assert_label(payload, "GATE_NOT_PASSED")
+    for override in [{"dropped_claims": 1}, {"total_claims": 1, "converged": True, "matrix": [{"converged": True}]}]:
+        _make_gate_files(root)
+        path = root / "gates" / "derivation_verify_output.json"
+        _wjson(path, dict(json.loads(path.read_text()), **override))
+        assert _run("composite-gates", gate, root)[0] == 1
+
+
+def test_repeated_paths_or_verdicts_do_not_override_failures(tmp_path: Path):
+    root = tmp_path / "pkg"
+    _make_gate_files(root)
+    path = _wjson(tmp_path / "c.json", _composite())
+    good = path.read_text()
+    path.write_text(good.replace('"numerical_reliability":', '"numerical_reliability":"missing", "numerical_reliability":'))
+    assert _run("composite-gates", path, root)[0] == 2
+    path.write_text(good)
+    _write(root / "gates" / "performance_verdict.json", '{"verdict":"fail","verdict":"pass"}')
+    assert _run("composite-gates", path, root)[0] == 1
+
+
+def test_composite_derivation_confirmations_are_distinct_successful_invocations(tmp_path: Path):
+    root = tmp_path / "pkg"
+    gate = _wjson(tmp_path / "c.json", _composite())
+    for mode in ("failed", "repeated", "different_answer", "empty"):
+        _make_gate_files(root)
+        path = root / "gates" / "derivation_verify_output.json"
+        data = json.loads(path.read_text())
+        records = data["matrix"][0]["derivation_records"]
+        if mode == "failed":
+            records[0]["transport"]["exit_code"] = 1
+        elif mode == "repeated":
+            records[1] = records[0]
+        elif mode == "different_answer":
+            records[1]["canonical_answer"] = "-2"
+        else:
+            records[0] = {}
+        _wjson(path, data)
+        assert _run("composite-gates", gate, root)[0] == 1
+
+
+def test_package_needs_independent_numerical_confirmation_for_every_claim(tmp_path: Path):
+    root = tmp_path / "pkg"
+    _make_gate_files(root)
+    path = root / "gates" / "reliability_matrix.json"
+    data = json.loads(path.read_text())
+    for field in ("methods_agree", "cross_method", "tolerance"):
+        del data["matrix"][1][field]
+    _wjson(path, data)
+    rc, payload, _ = _run("composite-gates", _wjson(tmp_path / "c.json", _composite()), root)
+    assert rc == 1 and "NO_METHOD_COMPARISON" in str(payload["reasons"])

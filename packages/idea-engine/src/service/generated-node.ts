@@ -37,10 +37,7 @@ export function buildGeneratedNode(options: {
   // Thesis derivation: identical to seed import (buildIdeaCardFromRationaleDraft).
   const title = sanitizeText(draft.title, 'Untitled rationale');
   const rationale = sanitizeText(draft.rationale, 'No rationale provided.');
-  let thesisStatement = `${title}: ${rationale}`;
-  if (thesisStatement.length < 20) {
-    thesisStatement = `${thesisStatement} This rationale requires formal validation before promotion.`;
-  }
+  const thesisStatement = `${title}: ${rationale}`;
 
   // The novelty delta enters the card as an auditable claim (design §5.3):
   // deterministic Formalize-stage injection, so claim-grounding and the

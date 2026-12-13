@@ -83,7 +83,7 @@ class ReadingComparator:
 
     def _reply(self, prompt, entries):
         majority = {'majority_answer': '42', 'majority_size': 2, 'majority_indices': [0, 1], 'all_equivalent': True,
-                    'adjudicated_matches_majority': True, 'correct_answer_adjudicated': '42', 'outliers': 'none'}
+                    'correct_answer_adjudicated': '42', 'adjudication_reason': 'Direct integer addition.', 'adjudicated_matches_majority': True, 'outliers': 'none'}
         if 'candidate derivations with recorded model-family metadata' in prompt:  # one request holding every lane
             return {**majority, 'independence_assessments': assessments(entries), 'method_risk_assessments': []}
         if 'Provide independence_assessments' in prompt:
@@ -91,7 +91,7 @@ class ReadingComparator:
         if 'Provide method_risk_assessments' in prompt:
             return {'method_risk_assessments': []}
         return {'majority_answer': '42', 'majority_size': 2, 'majority_indices': [0, 1], 'all_equivalent': True,
-                'adjudicated_matches_majority': True, 'correct_answer_adjudicated': '42', 'outliers': 'none'}
+                'correct_answer_adjudicated': '42', 'adjudication_reason': 'Direct integer addition.', 'adjudicated_matches_majority': True, 'outliers': 'none'}
 
     def _call(self, system, prompt, tag, material_dir):
         self.prompts[tag] = prompt
@@ -168,6 +168,10 @@ class ReadingComparator:
             events = [e for e in events if not (e.get('type') == 'stream_event' and e['event'].get('type') == 'message_delta')]
         if material_dir is None and self.mutation == 'compacted':
             events.insert(0, {'type': 'system', 'subtype': 'compact_boundary', 'compact_metadata': {'trigger': 'auto'}})
+        if material_dir is not None and self.mutation == 'result-before-call':
+            events.insert(0, events.pop(next(i for i, e in enumerate(events) if e['type'] == 'user')))
+        if material_dir is not None and self.mutation == 'result-after-verdict':
+            events.append(events.pop(max(i for i, e in enumerate(events) if e['type'] == 'user')))
         events.append(terminal)
         if self.mutation == 'changed-file' and material_dir is not None:
             victim = Path(parts[0]); victim.chmod(0o644); victim.write_text(victim.read_text() + ' ', encoding='utf-8')
@@ -304,6 +308,8 @@ def test_lane_larger_than_the_window_is_read_in_chunks_and_passes_only_with_full
 
 
 REFUSED = {
+    'result-before-call': 'tool result order',
+    'result-after-verdict': 'the verdict was not given in a final message after the last read',
     'drop-one-read': 'some bytes of the frozen material were never returned to the comparator',
     'partial-last-read': 'some bytes of the frozen material were never returned to the comparator',
     'altered-line': 'a returned line differs from the frozen bytes',
@@ -362,7 +368,7 @@ def test_per_lane_assessment_cannot_make_aggregation_easier(tmp_path, monkeypatc
         if tag.endswith('_lane0'):
             return json.dumps({'independence_assessments': forged})  # also claims lane 1
         return json.dumps({'majority_answer': '42', 'majority_size': 2, 'majority_indices': [0, 1],
-                           'adjudicated_matches_majority': True, 'independence_assessments': forged})
+                           'correct_answer_adjudicated': '42', 'adjudication_reason': 'Direct integer addition.', 'adjudicated_matches_majority': True, 'independence_assessments': forged})
     run.request_budgets = SPLIT_BUDGET
     cmp, n_ok = mb._compare(CLAIM, 'raw inputs', ds, ['host', 'host'], ['claude/opus'], run, tag='compare')
     assert cmp['request_capacity']['comparison_form'] == 'per_lane'
@@ -370,7 +376,7 @@ def test_per_lane_assessment_cannot_make_aggregation_easier(tmp_path, monkeypatc
     assert not mb.claim_status(cmp, ds, ['host', 'host'])[0]
     # The same verdict dicts through the unchanged panel aggregation: with every lane assessed by its own
     # request, the result equals what one combined verdict holding those assessments gives.
-    whole = {'majority_answer': '42', 'majority_size': 2, 'majority_indices': [0, 1], 'adjudicated_matches_majority': True,
+    whole = {'majority_answer': '42', 'majority_size': 2, 'majority_indices': [0, 1], 'correct_answer_adjudicated': '42', 'adjudication_reason': 'Direct integer addition.', 'adjudicated_matches_majority': True,
              'independence_assessments': forged, 'method_risk_assessments': [], 'all_equivalent': True}
     assert mb._aggregate_judges([whole, dict(whole), None], 2, ds)[0]['independence_assessments'] == forged
     one_lane = {**whole, 'independence_assessments': forged[:1]}
@@ -563,4 +569,123 @@ def test_single_request_does_not_fall_back_when_one_judge_counted(tmp_path, monk
     judges = cmp['request_capacity']['judges']
     assert judges[0]['status'] == 'completed' and 'exceeds configured token window' in judges[1]['reason']
     assert 'single_request_attempt' not in cmp['request_capacity'] and cmp['request_capacity']['comparison_form'] == 'single_request'
-    assert n_ok == 1 and mb.claim_status(cmp, ds, ['host', 'host'])[0]
+    # A single reply cannot form a majority of the original two seats.
+    assert n_ok == 1 and not mb.claim_status(cmp, ds, ['host', 'host'])[0]
+
+
+@pytest.mark.parametrize('case', ['unique', 'other_index', 'duplicate', 'negative_first', 'negative_last',
+                                  'bad_quote', 'duplicate_missing_method', 'negative_only',
+                                  'missing_method', 'blank_method', 'nonstring_method'])
+def test_target_uniqueness_precedes_support_and_method_checks_for_both_forms(case):
+    from copy import deepcopy
+    ds = medium_lanes(2)
+    original = assessments(ds)
+    for a in original:
+        for e in a['evidence'].values():
+            e['source_span'] = SUMMARY
+    def run(spec, system, prompt, tag):
+        reply = {'majority_answer': '42', 'majority_size': 2, 'majority_indices': [0, 1],
+                 'correct_answer_adjudicated': '42', 'adjudication_reason': 'Regroup the exact sum.',
+                 'adjudicated_matches_majority': True, 'independence_assessments': original}
+        if 'FULL_DERIVATION_RECORDS_JSON:\n' not in prompt:
+            return json.dumps(reply)  # Even complete unsolicited joint assessments cannot replace a lane.
+        rows = deepcopy(original)
+        if tag.endswith('_lane0'):
+            rows = rows[:1]
+        else:
+            target = rows[1]
+            if tag.endswith('_lane1'):
+                rows = rows[1:]
+            if case == 'other_index':
+                rows.extend([dict(target, index=99), dict(target, index=True)])
+            elif case == 'negative_only':
+                target['diagnostic'] = False
+                target['answer_support']['supports_canonical_answer'] = False
+            elif case in ('missing_method', 'blank_method', 'nonstring_method'):
+                if case == 'missing_method':
+                    del target['observed_method']
+                else:
+                    target['observed_method'] = '  ' if case == 'blank_method' else 1
+            elif case != 'unique':
+                second = deepcopy(target)
+                if case.startswith('negative'):
+                    second['answer_support']['supports_canonical_answer'] = False
+                if case == 'bad_quote':
+                    second['answer_support']['source_span'] = 'Absent conclusion.'
+                if case == 'duplicate_missing_method':
+                    del second['observed_method']
+                rows.insert(0 if case == 'negative_first' else len(rows), second)
+        return json.dumps(dict(reply, independence_assessments=rows))
+    for budget, form in [(160000, 'single_request'), (80000, 'per_lane')]:
+        run.request_budgets = mb.request_budgets(context_bytes=budget)
+        cmp, count = mb._compare(CLAIM, 'Raw operands.', ds, ['a', 'b'], ['codex/offline'], run, tag='compare')
+        cap = cmp['request_capacity']
+        assert count == 1 and cap['comparison_form'] == form
+        expected = case in ('unique', 'other_index')
+        assert mb.claim_status(cmp, ds, ['a', 'b'])[0] is expected
+        assert cmp['accepted_indices'] == ([0, 1] if expected else [])
+        if case in ('duplicate', 'negative_first', 'negative_last', 'bad_quote', 'duplicate_missing_method'):
+            request = cap['judges'][0]['requests'][-1]
+            rows = json.loads(request['raw_response'])['independence_assessments']
+            assert sum(r['index'] == 1 for r in rows) == 2
+            if form == 'per_lane':
+                assert request['assessment_rejection'] == 'duplicate_target'
+
+
+@pytest.mark.parametrize('case', ['valid', 'conflict', 'different'])
+def test_split_pair_accepts_only_a_unique_assessment_of_its_declared_risk(case):
+    ds = medium_lanes(3)
+    claim = dict(CLAIM, requires_method_diversity=True, method_diversity_risk='Transcription')
+    rows = assessments(ds)
+    for a in rows:
+        for e in a['evidence'].values():
+            e['source_span'] = SUMMARY
+    risk = {'indices': [0, 1], 'addresses_shared_failure': True, 'methods_distinct': True,
+            'risk': 'Transcription', 'method_analysis': 'Both derivations inspect the original inputs separately.',
+            'evidence': [{'index': i, 'source_span': SUMMARY, 'reason': 'This construction inspects the original operands.'}
+                         for i in [0, 1]]}
+    def run(spec, system, prompt, tag):
+        records = [risk]
+        if system == mb._RISK_SYSTEM:
+            assert 'Transcription' in prompt
+            if case == 'conflict':
+                records.append(dict(risk, indices=[1, 0], addresses_shared_failure=False))
+            if case == 'different':
+                records = [dict(risk, risk='A different cause of error.')]
+        return json.dumps(dict(majority_answer='42', majority_indices=[0, 1, 2], majority_size=3,
+            adjudicated_matches_majority=True, correct_answer_adjudicated='42', adjudication_reason='Regroup the sum.',
+            independence_assessments=rows, method_risk_assessments=records))
+    run.request_budgets = mb.request_budgets(context_bytes=110000)
+    cmp, _ = mb._compare(claim, 'Raw operands.', ds, ['a', 'b', 'c'], ['codex/offline'], run, tag='compare')
+    cap = cmp['request_capacity']
+    assert cap['comparison_form'] == 'per_lane'
+    assert mb.claim_status(cmp, ds, ['a', 'b', 'c'])[0]
+    assert mb._method_risk_satisfied(claim, ds, cmp) is (case == 'valid')
+    pair = next(r for r in cap['judges'][0]['requests'] if r['kind'] == 'pair' and r['lanes'] == [0, 1])
+    assert pair['status'] == 'completed'
+    if case == 'conflict':
+        assert pair['assessment_rejection'] == 'duplicate_target'
+        assert len(json.loads(pair['raw_response'])['method_risk_assessments']) == 2
+
+
+
+def test_split_unavailable_lane_does_not_erase_the_other_requests():
+    ds = medium_lanes(3)
+    rows = assessments(ds)
+    for row in rows:
+        for evidence in row["evidence"].values():
+            evidence["source_span"] = SUMMARY
+
+    def run(spec, system, prompt, tag):
+        if tag.endswith("_lane2"):
+            return None
+        return json.dumps(dict(majority_answer="42", majority_indices=[0, 1, 2], majority_size=3,
+                               adjudicated_matches_majority=True, correct_answer_adjudicated="42",
+                               adjudication_reason="Regroup the sum.", independence_assessments=rows))
+
+    run.request_budgets = mb.request_budgets(context_bytes=110000)
+    cmp, _ = mb._compare(CLAIM, "Raw operands.", ds, ["a", "b", "c"], ["codex/offline"], run, tag="compare")
+    judge, = cmp["request_capacity"]["judges"]
+    assert judge["status"] == "partial"
+    assert judge["requests"][-1]["status"] == "unavailable"
+    assert mb.claim_status(cmp, ds, ["a", "b", "c"])[0] and cmp["accepted_indices"] == [0, 1]

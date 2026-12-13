@@ -75,7 +75,7 @@ part of the machine receipt):
 
 The skill is prompt-level discipline. Its receipt is **machine-enforced
 at the approval gate**: writing a receipt with
-`nullius integrity-record --approval-id <id> --modes <Mx,...>` is
+`nullius integrity-record --approval-id <id> --modes <Mx,...> --notes "<findings>"` is
 a precondition for `nullius approve`. Missing the receipt fails
 closed with `INTEGRITY_RECEIPT_REQUIRED`. Implementation:
 [`packages/shared/src/integrity-receipt.ts`](../packages/shared/src/integrity-receipt.ts),

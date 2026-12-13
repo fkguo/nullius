@@ -2,9 +2,11 @@
 import { existsSync, readFileSync } from 'fs';
 import { payloadHash as artifactPayloadHash } from '../hash/payload-hash.js';
 import { IdeaEngineStore, NodeLogCorruptionError } from '../store/engine-store.js';
-import { budgetSnapshot } from './budget-snapshot.js';
+import { checkRanking } from './ranking-artifact.js';
+import { verifyCampaignEffect, type CampaignEffect } from './campaign-effects.js';
+import { exhaustedDimensions } from './budget-snapshot.js';
 import { setCampaignRunningIfBudgetAvailable, type CampaignRecord } from './campaign-state.js';
-import { RpcError } from './errors.js';
+import { RpcError, schemaValidationError } from './errors.js';
 import { IMPORT_GENERATED_METHOD, recoverImportGenerated } from './import-generated-recovery.js';
 import { recoverIdeaCardRevision } from './node-revise-card-recovery.js';
 import { nodeLifecycleState } from './node-shared.js';
@@ -14,7 +16,11 @@ interface IdempotencyResponse {
   payload: Record<string, unknown>;
 }
 
+type NodeChange = { before: string; after: string; extra: Record<string, unknown> };
+
 export interface IdempotencyRecord {
+  node_change?: NodeChange;
+  effect?: CampaignEffect;
   created_at: string;
   payload_hash: string;
   response: IdempotencyResponse;
@@ -89,31 +95,6 @@ function preparedSideEffectsCommitted(store: IdeaEngineStore, method: string, re
     const campaignId = record.response.payload.campaign_id;
     return typeof campaignId === 'string' && existsSync(store.campaignManifestPath(campaignId));
   }
-  if (
-    method === 'campaign.topup'
-    || method === 'campaign.pause'
-    || method === 'campaign.resume'
-    || method === 'campaign.complete'
-  ) {
-    const campaignStatus = record.response.payload.campaign_status;
-    if (!campaignStatus || typeof campaignStatus !== 'object') {
-      return false;
-    }
-    const expected = campaignStatus as Record<string, unknown>;
-    const campaignId = expected.campaign_id;
-    if (typeof campaignId !== 'string') {
-      return false;
-    }
-    const campaign = store.loadCampaign<Record<string, unknown>>(campaignId);
-    if (!campaign || campaign.campaign_id !== campaignId) {
-      return false;
-    }
-    if (campaign.status !== expected.status) {
-      return false;
-    }
-    return JSON.stringify(budgetSnapshot(campaign as { budget: Record<string, number | null>; usage: Record<string, number> }))
-      === JSON.stringify(expected.budget_snapshot);
-  }
   if (method === 'rank.compute') {
     const payload = record.response.payload;
     if (!artifactExists(store, payload.ranking_artifact_ref)) {
@@ -177,6 +158,9 @@ function preparedSideEffectsCommitted(store: IdeaEngineStore, method: string, re
     if (!recordIsNewest) {
       return true;
     }
+    if (exhaustedDimensions(campaign as CampaignRecord).includes('steps')) {
+      throw schemaValidationError('no remaining step for interrupted ranking');
+    }
     const usage = campaign.usage as Record<string, unknown>;
     usage.steps_used = Number(usage.steps_used ?? 0) + 1;
     campaign.last_ranking = {
@@ -193,9 +177,6 @@ function preparedSideEffectsCommitted(store: IdeaEngineStore, method: string, re
     }
     store.saveCampaign(campaign as Record<string, unknown> & { campaign_id: string });
     return true;
-  }
-  if (method === 'node.promote') {
-    return artifactExists(store, record.response.payload.handoff_artifact_ref);
   }
   if (method === IMPORT_GENERATED_METHOD) {
     // Import-specific: the generic delete-prepared-and-re-execute fallback
@@ -468,55 +449,49 @@ function preparedSideEffectsCommitted(store: IdeaEngineStore, method: string, re
     return true;
   }
   if (method === 'node.set_posterior' || method === 'node.set_lifecycle' || method === 'node.set_grounding_audit') {
-    const campaignId = record.response.payload.campaign_id;
-    const nodeSummary = record.response.payload.node;
-    if (typeof campaignId !== 'string' || !nodeSummary || typeof nodeSummary !== 'object' || Array.isArray(nodeSummary)) {
-      return false;
+    const summary = record.response.payload.node as Record<string, unknown>;
+    const id = String(record.response.payload.campaign_id);
+    const change = record.node_change;
+    if (!change || !summary || typeof summary.node_id !== 'string' || !Number.isSafeInteger(summary.revision)) {
+      throw schemaValidationError('cannot establish the original node mutation');
     }
-    const summary = nodeSummary as Record<string, unknown>;
-    const nodeId = summary.node_id;
-    if (typeof nodeId !== 'string' || typeof summary.updated_at !== 'string') {
-      return false;
+    const node = store.loadNodes<Record<string, unknown>>(id)[summary.node_id];
+    if (!node) throw schemaValidationError('node missing during recovery');
+    const expectedEntry = (value: unknown) => ({
+      mutation: method.slice('node.'.length), node_id: summary.node_id, revision: summary.revision, ...change.extra, node: value,
+    });
+    const landed = artifactPayloadHash(node) === change.after;
+    let entries: Record<string, unknown>[];
+    try {
+      entries = store.loadNodeLogEntriesStrict(id);
+    } catch (error) {
+      if (!landed || !(error instanceof NodeLogCorruptionError) || error.kind !== 'torn_final'
+        || !store.repairTornFinalNodeLogEntry(id, expectedEntry(node))) throw error;
+      entries = store.loadNodeLogEntriesStrict(id);
     }
-    const nodes = store.loadNodes<Record<string, unknown>>(campaignId);
-    const node = nodes[nodeId];
-    if (!node) {
-      return false;
+    // A newer assessment must never be overwritten by retrying an old one.
+    const matches = entries.filter(entry => entry.operation_id === change.extra.operation_id
+      || (entry.node_id === summary.node_id && entry.revision === summary.revision));
+    const entry = matches[0];
+    if (entry) {
+      if (matches.length !== 1 || !entry.node || artifactPayloadHash(entry.node) !== change.after
+        || artifactPayloadHash(entry) !== artifactPayloadHash(expectedEntry(entry.node))
+        || (!landed && !(Number(node.revision) > Number(summary.revision)))) {
+        throw schemaValidationError('conflicting node revision during recovery');
+      }
+      return true;
     }
-    // The node revision is a shared monotonic counter that every mutation
-    // advances, so `revision >= recorded` gives false positives: a crash
-    // before saveNodes, followed by an unrelated mutation reaching the same
-    // revision, would replay a posterior/lifecycle side effect that never
-    // landed. Confirm instead that the stored node still carries the exact
-    // state this operation produced — its unique updated_at stamp plus the
-    // recorded side-effect payload — the same value-equality probe the
-    // campaign.* branches above use (recorded status/budget vs a counter).
-    if (String(node.updated_at ?? '') !== summary.updated_at) {
-      return false;
+    if (artifactPayloadHash(node) === change.before) return false;
+    if (!landed || entries.some(item => item.node_id === summary.node_id && Number(item.revision) >= Number(summary.revision))) {
+      throw schemaValidationError('cannot reconstruct the missing node mutation');
     }
-    if (method === 'node.set_posterior') {
-      return JSON.stringify(node.posterior ?? null) === JSON.stringify(summary.posterior ?? null)
-        && JSON.stringify(node.literature_coverage ?? null) === JSON.stringify(summary.literature_coverage ?? null);
-    }
-    if (method === 'node.set_grounding_audit') {
-      // Same updated_at-gated value-equality probe as its siblings, and the same
-      // accepted tradeoff: an intervening mutation moves updated_at, so recovery
-      // re-executes rather than replays. For an absolute overwrite that is
-      // harmless. The one residual: if a rewrite_provenance nulls this audit
-      // between the crash and the retry, re-execution re-applies the pre-rewrite
-      // audit. That is report-CONTENT freshness (does the grounding report still
-      // cover the current card?), which the engine never gates — the contract
-      // assigns report-content verification to project-side audit — so it is not
-      // closed here. rewrite_provenance resets the audit whenever it changes the
-      // active card claim, which covers the common (no-crash) case; a
-      // provenance-only rewrite leaves the audit in place because the card did
-      // not change. This narrow crash-window residual is the same class as
-      // set_posterior/set_lifecycle resurrecting an overwritten value on retry.
-      return JSON.stringify(node.grounding_audit ?? null) === JSON.stringify(summary.grounding_audit ?? null);
-    }
-    return nodeLifecycleState(node) === summary.lifecycle_state
-      && (node.lifecycle_reason ?? null) === (summary.lifecycle_reason ?? null)
-      && JSON.stringify(node.activation_condition ?? null) === JSON.stringify(summary.activation_condition ?? null);
+    const siblings = store.loadIdempotency<Record<string, unknown>>(id);
+    if (Object.values(siblings).some(other => {
+      const candidate = other.node_change as NodeChange | undefined;
+      return candidate?.after === change.after && candidate.extra.operation_id !== change.extra.operation_id;
+    })) throw schemaValidationError('ambiguous node mutation during recovery');
+    store.appendNodeLogEntry(id, expectedEntry(node));
+    return true;
   }
   if (method === 'node.rewrite_provenance') {
     const campaignId = record.response.payload.campaign_id;
@@ -585,8 +560,17 @@ export function recordOrReplay(options: {
     throw new RpcError(-32002, 'schema_validation_failed', data);
   }
 
+  const migrated = migrateLegacyResultArtifactRef(options.store, options.method, existing);
+  if (existing.response.kind === 'result' && options.method === 'rank.compute') {
+    checkRanking(options.store, existing.response.payload, existing.state === 'committed');
+  }
+  const applied = existing.response.kind === 'result' && scopedCampaignId
+    && ['campaign.topup', 'campaign.pause', 'campaign.resume', 'campaign.complete', 'node.promote'].includes(options.method)
+    ? verifyCampaignEffect(options.store, scopedCampaignId, options.idempotencyKeyValue, existing,
+        options.method.split('.')[1] as CampaignEffect['kind'])
+    : undefined;
   if (existing.state === 'prepared') {
-    if (!preparedSideEffectsCommitted(options.store, options.method, existing)) {
+    if (!(applied ?? preparedSideEffectsCommitted(options.store, options.method, existing))) {
       delete idempotencyStore[key];
       options.store.saveIdempotency(scopedCampaignId, idempotencyStore);
       return null;
@@ -594,10 +578,7 @@ export function recordOrReplay(options: {
     existing.state = 'committed';
     idempotencyStore[key] = existing;
     options.store.saveIdempotency(scopedCampaignId, idempotencyStore);
-  }
-
-  if (migrateLegacyResultArtifactRef(options.store, options.method, existing)) {
-    idempotencyStore[key] = existing;
+  } else if (migrated) {
     options.store.saveIdempotency(scopedCampaignId, idempotencyStore);
   }
 
@@ -609,6 +590,8 @@ export function recordOrReplay(options: {
 }
 
 export function storeIdempotency(options: {
+  nodeChange?: NodeChange;
+  effect?: CampaignEffect;
   campaignId: string | null;
   createdAt: string;
   idempotencyKeyValue: string;
@@ -637,6 +620,8 @@ export function storeIdempotency(options: {
     return;
   }
   idempotencyStore[key] = {
+    ...(options.nodeChange ? { node_change: options.nodeChange } : {}),
+    ...(options.effect ? { effect: options.effect } : {}),
     payload_hash: options.payloadHash,
     created_at: options.createdAt,
     state,

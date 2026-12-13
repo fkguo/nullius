@@ -8,10 +8,14 @@
 Nullius 是一个面向 agent 辅助科研的 evidence-first harness。它为 AI 编码 agent（Codex、Claude Code、OpenCode 等）提供外部研究项目的生命周期与 control plane，并以 checked-in skills 指导按结果类型完成适用的核验，包括独立推导、数值收敛与重算、原文引文核对和独立对抗评审；整体设计 domain-neutral。仓库本身是一个 pnpm workspace，包含 `nullius` CLI 与 control-plane 包、`skills/` 下的研究 skills、本地 MCP provider 包，以及可通过 `nullius workflow-plan` 或 agent client 消费的 workflow recipes。root 就是这个 domain-neutral 基座与 control plane；HEP 是在其上构建的、目前最成熟的 provider family 与最强的端到端 workflow 示例。
 
 
-原生计算将启用的 A3 审批绑定到当前 manifest、脚本、声明的输入与依赖文件、解析后的可执行文件字节、生产环境和审批策略。packet 缺失、历史审批没有内容绑定或输入发生变化时，必须在派发前申请新的根审批；仅有步骤级 A3 而绑定失效时直接拒绝，不创建根审批请求。暂停请求允许当前直接子进程返回，保留该步骤证据，并将整体运行保持为 paused；最后一步也适用。原生计算不支持原地续行：同一运行重入和 `resume --force` 均在修改暂停产物前拒绝；另行审批的新运行是独立执行。`execution_status.json` 持久化一个覆盖 preflight、后续直接子进程与本地结果发布的绝对截止时间，重试不重置，每个子进程使用剩余总预算与步骤上限的较小值。硬 CPU、内存和磁盘约束在 preparation 阶段拒绝；这些限制不负责任意后代进程或远程作业。规范状态写入在短独占锁内比较调用者的读取快照，比较通过后才追加组合事件；过期快照拒绝，过期锁须在写入者停止后人工修复。CLI 与项目传输共用外部根目录准入，并解析未创建路径的已存在软链接祖先。
+已有项目再次初始化时，省略模式会保留原声明。新项目用 `project_cli` 完整初始化时默认 `file`，命令行 `nullius init` 省略模式时保留未声明状态。需要引擎执行时显式选择 `--mode=engine`。
+
+原生计算将启用的 A3 审批绑定到当前 manifest、预检程序和识别出的文件参数、脚本、声明的输入与依赖文件、解析后的可执行文件字节、生产环境和审批策略。packet 缺失、历史审批没有内容绑定或输入发生变化时，必须在派发前申请新的根审批；仅有步骤级 A3 而绑定失效时直接拒绝，不创建根审批请求。暂停请求允许当前直接子进程返回，保留该步骤证据，并将整体运行保持为 paused；最后一步也适用。原生计算不支持原地续行：同一运行重入和 `resume --force` 均在修改暂停产物前拒绝；待子进程返回，在本地执行 `nullius abandon --run-id <run_id>`，保留暂停证据后另用新号。若暂停前在等审批，用 `nullius resume` 回到原请求，仍按原期限和策略处理。`execution_status.json` 持久化一个覆盖 preflight、后续直接子进程与本地结果发布的绝对截止时间，重试不重置，每个子进程使用剩余总预算与步骤上限的较小值。硬 CPU、内存和磁盘约束在 preparation 阶段拒绝；这些限制不负责任意后代进程或远程作业。规范状态写入在短独占锁内比较调用者的读取快照，比较通过后才追加组合事件；过期快照拒绝，过期锁须在写入者停止后人工修复。CLI 与项目传输共用外部根目录准入，并解析未创建路径的已存在软链接祖先。
 
 
 计算完成只记录执行状态。请求后续工作须由成功完成的执行产出恰好一个已声明的 `research_feedback.json` 文件，其顶层 `feedback_signal` 为 `success`、`weak_signal` 或 `failure`；其他 JSON 输出不授予后续执行权限。没有该声明时，`feedback_lowering` 为 `null`，不会据此生成发现、证据支持关系、优先级变更或写作任务。当前结果将 `feedback_lowering.basis` 记为 `producer_declaration`，并用 `declaration_ref` 绑定实际产物；后续执行须核对绑定及当前文件字节。产出方的明确声明只是工作请求，不是独立核验的证据。历史结果仍可读取，但历史推断出的反馈不能授权新的后续执行。计算记忆不把进程完成写成科学质量分数或验证通过；根据重复完成运行提出的技能复用建议仍待审查，不赋予推算出的泛化置信度。
+
+引擎计算后，用 `nullius status --json` 查看 `learning_summary`。它列出建议依据的执行、未纳入的记录和原因。多条引用可能来自同一次执行。依赖声明、验证结果和实际采用分别记录。详见[执行历史与本地建议](../packages/orchestrator/README.md#execution-history-and-local-suggestions)。
 
 ## 持续推进研究
 
@@ -54,7 +58,9 @@ Provider 工具提供原文、数据和有界引用元数据，不评定科学�
 - `nullius` 继续作为已初始化外部 project root 的 stateful CLI front door。lifecycle state、bounded execution、`workflow-plan`、verification、更高结论 gate、主报告结构校验、proposal decisions 与 conversational decision ledger 都从这里进入。
 - `orch_*` 继续作为同一 control plane 的 MCP/operator counterpart。它是 control plane 的 host-facing bridge，不是另一个产品身份，也不是对 CLI 的替代。
 - `openalex_*`、`arxiv_*`、`hepdata_*`、`pdg_*`、`zotero_*` 继续作为 bounded atomic MCP operators。它们保持 MCP-first，因为这些 surface 是 schema-driven provider atoms，而不是需要整套 CLI 镜像的 stateful workflow shell。`@nullius/hep-mcp` 同时把这些 provider 工具作为入口纳入自身工具面（复用各 provider 包的 `tooling`），因此在一个 HEP 会话里即可使用文献、数据、参考与 Zotero 能力，无需分别接入各 provider MCP。
-- `idea-mcp` 继续是实验性的 runtime bridge。它不是 root front door，而且当前 MCP surface 也故意比完整 `idea-engine` runtime contract 更窄。idea-engine 的 search/eval runtime 已归档；contracts + store 保留，打分消费外部 belief-graph posterior（pinned tool，当前 pin gaia-lang==0.5.0a4），idea-engine 仍不是默认 capability expansion lane。围绕它的 belief、decision 与 generation 层放在四个 skill 中，而不在 runtime 里：`idea-posterior`（把 idea 分解为有来源依据的子判据，计算 Gaia posterior 并写回）、`idea-pairwise-match`（按事先承诺的判据做跨模型家族的成对比较，每次只给出一条有上限、不淘汰的观测）、`idea-allocation`（Thompson 采样式的研究投入分配，加上对暂缓 idea 的激活监测）、`idea-generation`（从研究进展的证据增量生成派生 idea 节点——综述中的张力、重新锚定的空白、失败路径条目，以及对已有节点带父节点的后续变异——经引擎的 `node.import_generated` 作为可审计的生成包导入；先有检索回执才有证据 URI，机械去重，新颖性表述为可证伪的最近先例差异主张，生成端不打分）。
+- `idea-mcp` 继续是实验性的 runtime bridge。它不是 root front door，而且当前 MCP surface 也故意比完整 `idea-engine` runtime contract 更窄。idea-engine 的 search/eval runtime 已归档；contracts + store 保留，打分消费外部 belief-graph posterior（pinned tool，当前 pin gaia-lang==0.5.0a4），idea-engine 仍不是默认 capability expansion lane。围绕它的 belief、decision 与 generation 层放在四个 skill 中，而不在 runtime 里：`idea-posterior`（把 idea 分解为有来源依据的子判据，计算 Gaia posterior 并写回）、`idea-pairwise-match`（按事先选定的科学标准查证、分别评分并比较，结果与后验分开记录）、`idea-allocation`（Thompson 采样式的研究投入分配，加上对暂缓 idea 的激活监测）、`idea-generation`（从研究进展的证据增量生成派生 idea 节点——综述中的张力、重新锚定的空白、失败路径条目，以及对已有节点带父节点的后续变异——经引擎的 `node.import_generated` 作为可审计的生成包导入；先有检索回执才有证据 URI，机械去重，新颖性表述为可证伪的最近先例差异主张，生成端不打分）。
+- 每位评委先核查双方的原始资料，再分别说明新理解、新颖性、普适性、新应用、问题重要性和可检验性的依据。缺少证据记为未知。若有分歧，只有新证据或可复查的纠错才值得再独立评一次。不同研究方向之间，验证工作所需设备、机时和费用只供研究者参考。若两种方法追求相同目标，用 `--same-goal` 指定共同任务、规模和所需精度，可根据算法粗估性能并计分。评分时不跑基准测试。票数不能代替科研验收或改变后验。
+- 新写入的 `node.set_posterior` 需声明 `posterior.assessment_scope` 为 `scientific_merit`。提取记录提供受审版本，直接提供的外部评分须写 `posterior.reviewed_revision`。无范围声明的历史值仍可查阅，重新评估后才能参与新排名。
 - `@nullius/hep-mcp` 是在 domain-neutral root 之上构建的、当前最成熟的 domain pack 与最强的端到端示例。
 - `research-harness` 指导宿主主 agent 在外部项目中开展研究、核验、回答和接续：恢复 `nullius` 状态，选择既有能力，将项目已采用的正式 team cycle 路由给 `research-team`。生命周期仍由 `nullius` 管理，项目正式采纳结果仍走既有证据门禁。
 - `.nullius/HARNESS` 是 `nullius init` 写入的机器可读 runtime handshake；存在时 agent 必须先取得 `nullius status --json` receipt，再开始新工作、milestone 执行、closeout 或 handoff。
@@ -88,7 +94,7 @@ HEP 工具清单由代码拥有，并由 `HEP_TOOL_MODE` 做模式过滤；精�
 | Provider atoms | `openalex_*`、`arxiv_*`、`hepdata_*`、`pdg_*`、`zotero_*` | bounded、schema-driven MCP operators 比 provider-local CLI mirrors 更易组合 |
 | Project-local truth | `.nullius/` 加 durable memory 文件 | reconnect truth 继续位于外部 project root，而不是开发仓本身 |
 
-在 project-local truth 里，`research_plan.md#Current Status` 是给人看的状态入口并应保持简洁，`research_notebook.md` 是持续更新的问题逻辑主线；两者都不是不可变的主研究报告。被提升的主报告应是 `reports/` 下完整、面向研究者的叙事，`project_index.md#Main research report` 是唯一当前入口和 supersession registry。在结果粒度上，`project_index.md#Current results` 承担同样的登记角色：每个 headline 结果的当前行写明产生它的 run 与该 run 的精确代码版本，run 通过 origin stamp 绑定到 commit，有效性记录在 append-only validity ledger；`nullius current` 把完整答案——当前结果、产生它的代码修订、稿件指针、notebook 各节新旧、哪些 run 仍有效哪些已被取代或作废——渲染成人可以直接读的散文。机器 JSON、hash 与 receipt 只绑定 provenance，不能替代解释性叙事和可点击的人类可读证据。提升前运行 `nullius report-validate`；它检查结构、不可变 hash、链接、validation 分类与 supersession 一致性，但通过不代表科学充分性已经成立。重要文献 note 必须全文/source-first 阅读，记录可审查的 section/page/equation/figure 覆盖，并用 LaTeX math 写科学记号。带日期的执行记录、原始 workflow 摘要和工具调用过程应放在 `research_plan.md` progress log 或 `artifacts/runs/<run_id>/`，再把长期有效的理解折回 notebook。
+在 project-local truth 里，`research_plan.md#Current Status` 是给人看的状态入口并应保持简洁，`research_notebook.md` 是持续更新的问题逻辑主线；两者都不是不可变的主研究报告。被提升的主报告应是 `reports/` 下完整、面向研究者的叙事，`project_index.md#Main research report` 是唯一当前入口和 supersession registry。在结果粒度上，`project_index.md#Current results` 承担同样的登记角色：每项结果都记录所属运行、文件摘要和可用的 Git 版本。没有 Git 版本时，登记行引用运行时记录的来源事件。有效性及替代关系由追加写入的账本保存。`nullius current` 把完整答案——当前结果、产生它的代码修订、稿件指针、notebook 各节新旧、哪些 run 仍有效哪些已被取代或作废——渲染成人可以直接读的散文。机器 JSON、hash 与 receipt 只绑定 provenance，不能替代解释性叙事和可点击的人类可读证据。提升前运行 `nullius report-validate`；它检查结构、不可变 hash、链接、validation 分类与 supersession 一致性，但通过不代表科学充分性已经成立。重要文献 note 必须全文/source-first 阅读，记录可审查的 section/page/equation/figure 覆盖，并用 LaTeX math 写科学记号。带日期的执行记录、原始 workflow 摘要和工具调用过程应放在 `research_plan.md` progress log 或 `artifacts/runs/<run_id>/`，再把长期有效的理解折回 notebook。
 
 Skill 源码面与分发面是分离的：
 
@@ -115,9 +121,11 @@ Skill 源码面与分发面是分离的：
 
 - `hep-mcp` 没有自己的 run：run、审批与生命周期属于 orchestrator，位于 `<project_root>/artifacts/runs/<run_id>/`。HEP 研究输出工具（检索导出、标识符映射、Zotero 映射、LaTeX 解析）把文件写入调用方指定的项目内 `output_dir`（通常是当前 run 目录下的子目录），并返回项目相对路径。`output_dir` 需要 `project_root`，不能是 project root 本身，不得经过 project root 以下的符号链接，也不得位于 `.nullius/`、`team/runs/` 或 `artifacts/hep-mcp/` 之下（比较时不区分大小写）；调用从不覆盖已有文件。`inspire_paper_source` 的下载、缓存与 PDG 数据仍位于 hep-mcp 的数据根（`<project_root>/artifacts/hep-mcp` 或 `HEP_DATA_DIR`）。
 - 旧版本留下的 HEP run 目录（HEP 数据根下的 `runs/<run_id>/`）与论文/evidence 项目目录（`projects/<project_id>/`，含 evidence catalog）是历史证据：原位读取，不再被任何工具创建或改写。历史 `hep://runs/...` 与 `hep://projects/...` 引用的解析规则见 [`docs/URI_REGISTRY.md`](./URI_REGISTRY.md)。
+- 向 HEP 工具传入 `project_root` 时，HEPData 下载和 OpenAlex 批量检索分别写入项目的 `artifacts/hep-mcp/hepdata/` 和 `artifacts/hep-mcp/openalex/results/`。记录分析采用的文件路径和摘要。OpenAlex 单页检索不生成结果文件。
 - `PDG_DATA_DIR` 是 PDG 的本地 companion root；未单独设置时跟随 resolved HEP data root，即 `<resolved HEP data root>/pdg`。
 - 文本与二进制 artifacts 都保留在 package-owned artifact root 下；tool result 保持紧凑，只指回 project artifacts，避免把大 payload 内联进上下文。
 - 论文原文、抽取文本、arXiv source tarball 和源码树都是普通本机文件。若只服务于本轮检查，放在本机临时目录；若后续验证或接续还需要，则放在外部 project root 中合适的 project/run artifact 子目录下。
+- 与论文比较时，记下所求修订号和返回的 `content.manifest_sha256`。后续解析和书目核验沿用同一项目、编号和清单。[原文选择与核验范围](RESEARCH_TOOLS.md#reading-the-same-paper)。
 
 ### 通用 lifecycle state
 
@@ -275,14 +283,22 @@ via: nullius decision list) until resolved.
 
 新 decision 条目先使用 6 字符的 branch-local handle，其原始抽样为 30 个无偏随机 bit（$32^6 = 2^{30}$）。与 durable `D<n>` 同形的候选、本地已有 id 与既有映射都会重抽，因此精确的逐对碰撞概率依上下文而变；无本地占位时为 $1/(2^{30}-90{,}000)\approx 9.314\times 10^{-10}$，略高于 $2^{-30}$。这是概率保证而非结构保证，碰撞时 fail closed。`--resolves` 是关闭关系，只接受仍然 open 的 `pending` 目标；`--relates` 是非关闭关系，可以指向更早且可读的 `decided` 或 `pending` 条目。回放时若持久化关系格式错误或语义不成立，工具会在 `unrecognized_relations` 中报告并忽略该链接，但不会让整条记录失效。旧版或未知的、含非空白字符的字符串 `kind` 会继续按当前 `decided` 语义读取，并通过 `source_kind` 与 `normalized_kinds` 保留原始拼写；只有精确的持久化 `pending` 才会创建 open item，而归一化条目上其余合法的 `resolves` 仍会关闭对应 pending。分支内容进入权威主干后，`decision land` 原子分配后续 durable `D<n>`、改写指向 handle 的关系，并以 `provisional_id` 保留映射。既有 `D<n>` ledger 无需迁移，仍可读取和 resolve。若同一 provisional id 映射到多条记录或又被用作当前 id，list/status 会具名冲突行，land 在零改写下拒绝。初始化完成后，接续是 local-first 的：`.nullius/HARNESS`、`.nullius/bin/nullius`、`AGENTS.md`、`project_index.md`、`research_plan.md`、`research_contract.md`、已登记报告和 `artifacts/runs/<run_id>/` 足以让 agent 在关闭会话或断网后恢复项目状态；只有真实需要外部文献/数据时才需要网络。
 
-- 对 stateful 文献工作流，先用 `nullius init` 初始化目标外部 project root，再在该 root 内或通过 `--project-root` 调用 `nullius workflow-plan`。它会直接通过 `@nullius/literature-workflows` 解析 recipe，并写入 `.nullius/state.json#/plan` / `.nullius/plan.md`。有意义的外部研究运行应显式传 `--run-id`；如果省略，派生的 `<recipe>-<phase>` 只作为 planning placeholder。`research_brainstorm` 是 planning-only 的轻量 durable harness：`nullius workflow-plan --recipe research_brainstorm --run-id 20260502T023000Z-m0-topic-r1 --topic "<topic>"` 会记录这些工作的步骤和产物提示；brainstorm context、candidate angles、screening、单一 recommendation 与 `next_contract` 正文由宿主撰写。`.nullius/plan.md` 是给人读的派生 read model，不是机器编排 SSOT。这个 contract 可以建议后续进入 `literature_landscape` 或 `literature_gap_analysis` 等更重 recipe，但不会自动启动它们，也不依赖 host-native thinking process。持久化的 `research_brainstorm.*` step tools 是 handoff authority，不是内置 runtime tools，除非未来有外部 tool caller 明确实现它们。
+- 对 stateful 文献工作流，先用 `nullius init` 初始化目标外部 project root，再在该 root 内或通过 `--project-root` 调用 `nullius workflow-plan`。它会直接通过 `@nullius/literature-workflows` 解析 recipe，并写入 `.nullius/state.json#/plan` / `.nullius/plan.md`。有意义的外部研究运行应显式传 `--run-id`；如果省略，派生的 `<recipe>-<phase>` 只作为 planning placeholder。`research_brainstorm` 是 planning-only 的轻量 durable harness：`nullius workflow-plan --recipe research_brainstorm --run-id 20260502-m0-r001-topic-r1 --topic "<topic>"` 会记录这些工作的步骤和产物提示；brainstorm context、candidate angles、screening、单一 recommendation 与 `next_contract` 正文由宿主撰写。`.nullius/plan.md` 是给人读的派生 read model，不是机器编排 SSOT。这个 contract 可以建议后续进入 `literature_landscape` 或 `literature_gap_analysis` 等更重 recipe，但不会自动启动它们，也不依赖 host-native thinking process。持久化的 `research_brainstorm.*` step tools 是 handoff authority，不是内置 runtime tools，除非未来有外部 tool caller 明确实现它们。
 - delegated agent 执行现在在 tool 边界持久化：attempt 明确区分 `not_started`、`outcome_unknown` 与 `committed`；副作用结果未知时停机交 operator 核对，已提交的 MCP result 原样 replay 而不再次派发。direct 与 team journal 分别位于 `artifacts/delegated-runs/direct/<run_id>/` 和 `artifacts/delegated-runs/team/<runtime_run_id>/`，caller 自选的 root/direct run id 无法冒充 team checkpoint；approval resolver 只允许 host/operator 调用。`nullius run` 启动配置的 stdio MCP server 时，非敏感配置写入 `NULLIUS_RUN_MCP_ENV_JSON`，凭据写入 `NULLIUS_RUN_MCP_CREDENTIALS_JSON`，必需凭据名可用 `NULLIUS_RUN_MCP_REQUIRED_CREDENTIALS_JSON` 声明；缺值会在 spawn 前失败。
 
 持久化 workflow-plan 的每次派发也使用 `artifacts/runs/<run_id>/manifest.json`：未知副作用停止等待核对，已提交响应原样回放而不重调工具；每个派发边界检查暂停，审批请求在真实批准前不会完成步骤。溢出恢复逐字保留原始用户约束，且不拆开工具调用与其结果（较早的交换整段丢弃，过长的结果截为带标记的不完整摘录）；指令自身超出窗口时停止，不能静默截断。
 
+`literature_gap_analysis` 报 `incomplete_connections` 时，未查到的引用关系保留为未知。在同一项目中用 `nullius run --retry-incomplete` 补查一次，沿用原请求中已核实的引用列表。原始失败记录仍可追查。
+
 流程执行与证据验收分别记录。文献流程完成后，`nullius run` 执行 `@nullius/literature-workflows` 选择的检查，在执行 `status` 之外返回 `workflow_acceptance`。必需证据缺失、不完整、失败、不可用或过期时，不能返回 `ok: true`；`not_required` 不授予研究认可。不可变验收记录绑定运行、计划语义、已提交工具响应、检查器代码与实际读取的项目文件。`status` 只读核对有效性；对已完成计划再次执行 `run`，只重新验收，不重复调用 provider。这些检查确认机械证据覆盖，内容独立复核与科学验收仍需另行完成。详见[文献证据契约](../packages/literature-workflows/README.md#workflow-evidence-acceptance)。
 
 当前只有三个固定 recipe：`literature_landscape` 四步、`literature_gap_analysis` 四步、`research_brainstorm` 五步。解析只替换调用方参数并映射 capability/tool，不生成科学计划，也不把检索输出自动接入后续 `seed_recid` / `recids`；原文阅读、笔记与 saturation 材料仍须实际完成。brainstorm 的步骤和 artifact hints 只规定交接内容，没有内置执行工具。CLI 执行另须配置 `NULLIUS_RUN_MCP_COMMAND`，详见 [literature-workflows 的能力与限制](../packages/literature-workflows/README.md)。
+
+Git 可选。用 `nullius init --no-git` 可以跳过建仓，无需给科研代码编版本号。手工运行前用 `nullius trace stamp <run_dir>` 记录来源。保留影响结论的脚本、输入和配置，尤其留意 Git 未跟踪的文件。推导和文献判断按各自依据核对。详见[运行存储及离线核查](RUN_STORAGE.md)。
+
+已完成的计算需要新运行号才能重算。登记其他运行目录中的产物时，给 `nullius result set-current` 增加 `--source <来源运行号>@<文件的完整 SHA-256>`，两次运行都须保持有效。复验时同时看本次 `status` 和综合 `subject_status`。若有依据更正先前的检查，须在同一检验问题上明确指出被替代的记录和原因，详见[接续与复验](QUICKSTART.md#接续与复验)。
+
+`--artifact` 接收相对项目根目录的原始文件名，含空格时用引号括起。登记时自动编码链接。主报告须给出可直接打开的证据，并链回根索引中的登记章节。
 
 结果登记与科学收束是分开的操作。`nullius result set-current` 核对 run、artifact 与来源绑定，不执行 notebook 全文审查。宿主随后把结果融入 notebook，完成适用的独立复核，并运行 `nullius notebook check --json` 后收束；登记行本身不是科学验收回执。
 
@@ -306,18 +322,32 @@ pnpm -r build
 pnpm --filter @nullius/hep-mcp docs:tool-counts:check
 ```
 
+全新安装依赖后先构建。此后在 `hep-mcp` 和 `project-mcp` 内都可以运行 `node_modules/.bin/nullius --help`。独立命令仍可指向 `packages/orchestrator/dist/cli.js`。
+
 如果你想先走 generic lifecycle/control-plane 烟测路径：
 
 1. `nullius init --project-root /absolute/path/to/external-project`
 1. `nullius status --project-root /absolute/path/to/external-project`
-1. 当某个 run 已有声明证据与 decisive checker 后，执行完整命令（有多个证据、reference、争议维度或负控制时重复相应 flag）：
+1. 计算完成后，按实际运行编号、输出、检查程序和参考原件填写参数。示例只有一个结构化输出，检查闭区间的两个端点和整数和。每个结构化输出须列出一次。若有多份参考原件、多个争议维度或负对照，可重复相应参数。
 
    ```bash
-   nullius verify --project-root /absolute/path/to/external-project --run-id <run_id> --status passed --summary "operator expectation note" --evidence-path computation/outputs/result.json --checker-path verification/decisive_checker.py --checker-runtime python3 --quantity-id quantity:declared-result --layer-id layer:production-output --reference-provenance-json '{"reference_id":"reference:oracle-v1","uri":"rep://runs/<run_id>/artifact/references%2Foracle.json","sha256":"0000000000000000000000000000000000000000000000000000000000000000"}' --disputed-dimension normalization --required-negative-control-id negative-control:zero-input
+   cd /absolute/path/to/external-project
+   run_id=sample
+   reference=$(node -p 'JSON.stringify({
+     reference_id: "definition",
+     uri: "rep://runs/" + encodeURIComponent(process.argv[1]) + "/artifact/verification%2Fdefinition.json",
+     sha256: require("node:crypto").createHash("sha256").update(
+       require("node:fs").readFileSync("artifacts/runs/" + process.argv[1] + "/verification/definition.json")
+     ).digest("hex")
+   })' "$run_id")
+   nullius verify --run-id "$run_id" --status passed --summary "Check both endpoints and the sum" \
+     --evidence-path computation/result.json --checker-path verification/check.py --checker-runtime python3 \
+     --quantity-id total --layer-id output --reference-provenance-json "$reference" \
+     --disputed-dimension value --disputed-dimension endpoints --required-negative-control-id omit-last
    ```
 
-   请把示例中的 64 个零替换为所声明 reference 的实际小写 SHA-256；完整 flag contract 可查 `nullius verify --help`。CLI status 只是必须与 checker verdict 相等的 expectation；CLI summary 是非权威 operator note；最终记录与之匹配的 checker-emitted status、summary 和 check kind。Nullius 保存产生计算的相邻 snapshots，并检查 checker 自报的 observations 是否与内部持有的输出哈希一致。recorded pass 不证明 checker 实际打开了输出或实际执行了具名负控制。依赖/import closure 明确仍是不完整的：没有 syscall tracing，也没有 installed-byte 或 isolated-image binding。
-1. 执行 `nullius final-conclusions --project-root /absolute/path/to/external-project --run-id <run_id>` 检查 fail-closed 边界。当前只支持恰好一个 canonical subject；由于所有现有 validation binding 都声明 incomplete dependency closure，该命令返回 `unavailable`，不会创建或解锁 A5 approval。
+   示例从本次运行目录内的参考原件计算 SHA-256。请保留原件。`--status` 表示预期，`--summary` 是操作者的备注。Nullius 记录检查程序给出的判定，并把程序自报的观测与输出哈希核对。仅凭通过记录，无法确定程序是否读取了实际输出、执行了所列负对照。运行依赖与导入记录仍不完整。参数详见 `nullius verify --help`。
+1. 运行 `nullius final-conclusions --run-id "$run_id"` 查看尚缺的证据或已有决定。要申请本地人工审批，按 [A5 示例](RUN_STORAGE.md#requesting-a5-review) 登记结果、在笔记中直接引用，并用 `--claim claim.json` 指定相对项目根目录的候选文件。`requires_approval` 表示笔记中的这句结论仍待审批。
 
 如果你接着想走当前最强的 domain-pack 烟测路径，再把 MCP client 接到 `packages/hep-mcp/dist/index.js` 并执行：
 
@@ -344,16 +374,15 @@ run、通用生命周期与审批仍归 orchestrator。`hep-mcp` 不提供项目
 
 ## 引用
 
-如果 Nullius 对你的工作有所帮助，请引用你实际使用的版本。每个 GitHub Release 都会自动归档到 Zenodo 并获得独立 DOI；[`CITATION.cff`](../CITATION.cff) 中的版本号和 DOI 对应同一个已归档版本（GitHub 会在仓库页 "Cite this repository" 处渲染）。0.6.1 版的 DOI 是 [`10.5281/zenodo.24443165`](https://doi.org/10.5281/zenodo.24443165)，0.6.0 版的 DOI 是 [`10.5281/zenodo.23436003`](https://doi.org/10.5281/zenodo.23436003)。概念 DOI [10.5281/zenodo.23436002](https://doi.org/10.5281/zenodo.23436002) 始终指向最新版本。
+请引用实际使用的 Nullius 版本。[`CITATION.cff`](../CITATION.cff) 对应 [Nullius 0.7.0](https://github.com/fkguo/nullius/releases/tag/v0.7.0)。Zenodo 在归档每个 GitHub Release 时分配独立的版本 DOI。[概念 DOI](https://doi.org/10.5281/zenodo.23436002) 指向最新归档版本。
 
 ```bibtex
 @software{nullius,
   author  = {Guo, Feng-Kun},
   title   = {Nullius: an evidence-first harness for agent-assisted research},
   year    = {2026},
-  version = {0.6.1},
-  doi     = {10.5281/zenodo.24443165},
-  url     = {https://github.com/fkguo/nullius}
+  version = {0.7.0},
+  url     = {https://github.com/fkguo/nullius/releases/tag/v0.7.0}
 }
 ```
 

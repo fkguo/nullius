@@ -1,4 +1,4 @@
-import { existsSync } from 'fs';
+import { checkRanking, rankingName } from './ranking-artifact.js';
 import type { IdeaEngineContractCatalog } from '../contracts/catalog.js';
 import { payloadHash as artifactPayloadHash } from '../hash/payload-hash.js';
 import type { IdeaEngineStore } from '../store/engine-store.js';
@@ -6,8 +6,13 @@ import { budgetSnapshot } from './budget-snapshot.js';
 import { filterNodes, type NodeListFilter, type NodeRecord } from './filter-nodes.js';
 import { recordOrReplay, responseIdempotency, storeIdempotency } from './idempotency.js';
 import { RpcError } from './errors.js';
-import { isPortfolioScoringEligible, nodeLifecycleState, nodeLiteratureCoverage, nodePosterior, sanitizeText, type LiteratureCoverageStatus } from './node-shared.js';
-import { ensureCampaignRunning, loadCampaignOrError, setCampaignRunningIfBudgetAvailable } from './campaign-state.js';
+import { ensureNodeInCampaign, isPortfolioScoringEligible, nodeLifecycleState, nodeLiteratureCoverage, nodePosterior, sanitizeText, type LiteratureCoverageStatus } from './node-shared.js';
+import { ensureCampaignRunning, loadCampaignWithNodes, setCampaignRunningIfBudgetAvailable } from './campaign-state.js';
+
+function failedAudit(node: NodeRecord): boolean {
+  const audit = node.grounding_audit as { status?: string; failures?: unknown[] } | null;
+  return !!audit && (audit.status === 'fail' || !!audit.failures?.length);
+}
 
 interface RankedRow {
   node_id: string;
@@ -78,7 +83,7 @@ function nodeTitle(node: NodeRecord): string {
 interface SkippedRow {
   node_id: string;
   reason: 'candidate' | 'admission_review' | 'admission_blocked' | 'needs_refresh' | 'waiting_activation' | 'archived'
-    | 'no_posterior' | 'metadata_only' | 'coverage_incomplete' | 'posterior_not_current';
+    | 'no_posterior' | 'metadata_only' | 'coverage_incomplete' | 'posterior_not_current' | 'assessment_scope_unknown' | 'grounding_audit_failed';
   literature_coverage_status?: LiteratureCoverageStatus;
   allocation_eligible?: boolean;
   posterior_status?: 'current' | 'provisional' | 'stale';
@@ -126,10 +131,14 @@ export function executeRankCompute(options: {
       return replay.payload;
     }
 
-    const campaign = loadCampaignOrError(options.store, campaignId);
+    const { campaign, nodes } = loadCampaignWithNodes<NodeRecord>(options.store, campaignId);
     ensureCampaignRunning(campaign);
 
-    const nodes = options.store.loadNodes<NodeRecord>(campaignId);
+    // A complete node from a different campaign can be internally consistent.
+    // Check the enclosing store and its map keys before filtering or reusing a ranking.
+    for (const nodeId of Object.keys(nodes)) {
+      ensureNodeInCampaign({ campaignId, contracts: options.contracts, nodeId, nodes });
+    }
     const resolvedNodes = filterNodes(nodes, options.params.filter as NodeListFilter | undefined);
 
     // Ranking-relevant projection of the filtered store, in stable input
@@ -143,16 +152,20 @@ export function executeRankCompute(options: {
         node_id: String(node.node_id),
         idea_id: String(node.idea_id),
         lifecycle_state: String(node.lifecycle_state),
+        ...(failedAudit(node) ? { grounding_audit_failed: true } : {}),
         posterior: posterior === null
           ? null
           : {
             value: posterior.value,
             evidence_count: posterior.evidence_count,
             status: posterior.status ?? null,
+            assessment_scope: posterior.assessment_scope ?? null,
+            ...(posterior.extraction ? { extraction_digest: posterior.extraction.digest } : {}),
           },
         literature_coverage: {
           status: coverage.status,
           survey_ref: coverage.survey_ref ?? null,
+          ...(coverage.report_ref ? { report_ref: coverage.report_ref } : {}),
           close_prior_matrix_ref: coverage.close_prior_matrix_ref ?? null,
           exploratory_allocation: coverage.exploratory_allocation ?? null,
         },
@@ -184,6 +197,10 @@ export function executeRankCompute(options: {
         continue;
       }
       const posterior = nodePosterior(node);
+      if (failedAudit(node)) {
+        skippedNodes.push({ node_id: nodeId, reason: 'grounding_audit_failed', allocation_eligible: false });
+        continue;
+      }
       if (!posterior) {
         skippedNodes.push({ node_id: nodeId, reason: 'no_posterior' });
         continue;
@@ -208,6 +225,10 @@ export function executeRankCompute(options: {
           ...(posterior.status ? { posterior_status: posterior.status } : {}),
           allocation_eligible: false,
         });
+        continue;
+      }
+      if (posterior.assessment_scope !== 'scientific_merit') {
+        skippedNodes.push({ node_id: nodeId, reason: 'assessment_scope_unknown', allocation_eligible: false });
         continue;
       }
       candidates.push({
@@ -257,26 +278,20 @@ export function executeRankCompute(options: {
       && typeof lastRanking.ranking_artifact_ref === 'string'
       && typeof lastRanking.generated_at === 'string'
     ) {
-      let artifactStillExists = false;
-      try {
-        artifactStillExists = existsSync(options.store.artifactPathFromRef(lastRanking.ranking_artifact_ref));
-      } catch {
-        artifactStillExists = false;
-      }
-      if (artifactStillExists) {
-        const reuseResult = {
-          budget_snapshot: budgetSnapshot(campaign),
-          campaign_id: campaignId,
-          generated_at: now,
-          idempotency: responseIdempotency(idempotencyKeyValue, options.payloadHash),
-          method: 'posterior',
-          ranked_nodes: rankedNodes,
-          ranking_artifact_ref: lastRanking.ranking_artifact_ref,
-          skipped_nodes: skippedNodes,
-          store_digest: storeDigest,
-          ...(tieGroups.length > 0 ? { tie_groups: tieGroups } : {}),
-          unchanged_since: lastRanking.generated_at,
-        };
+      const reuseResult = {
+        budget_snapshot: budgetSnapshot(campaign),
+        campaign_id: campaignId,
+        generated_at: now,
+        idempotency: responseIdempotency(idempotencyKeyValue, options.payloadHash),
+        method: 'posterior',
+        ranked_nodes: rankedNodes,
+        ranking_artifact_ref: lastRanking.ranking_artifact_ref,
+        skipped_nodes: skippedNodes,
+        store_digest: storeDigest,
+        ...(tieGroups.length > 0 ? { tie_groups: tieGroups } : {}),
+        unchanged_since: lastRanking.generated_at,
+      };
+      if (checkRanking(options.store, reuseResult, false)) {
         options.contracts.validateResult('rank.compute', reuseResult);
         storeIdempotency({
           campaignId,
@@ -310,7 +325,7 @@ export function executeRankCompute(options: {
     // deterministic collisions are eliminated, the residual truncated-hash
     // collision odds are accepted — and two mints of the SAME state cannot
     // both reach here (the reuse branch serves the second one).
-    const artifactName = `ranking-${now.replace(/[^0-9]/g, '')}-${storeDigest.slice('sha256:'.length, 'sha256:'.length + 12)}.json`;
+    const artifactName = rankingName(now, storeDigest);
     const rankingArtifact = {
       campaign_id: campaignId,
       generated_at: now,
@@ -361,7 +376,10 @@ export function executeRankCompute(options: {
       store: options.store,
     });
 
-    options.store.writeArtifact(campaignId, 'rankings', artifactName, rankingArtifact);
+    // A changed state can return to an earlier digest within one clock tick.
+    if (!checkRanking(options.store, result, false)) {
+      options.store.writeArtifact(campaignId, 'rankings', artifactName, rankingArtifact);
+    }
     options.store.saveCampaign(plannedCampaign as Record<string, unknown> & { campaign_id: string });
 
     storeIdempotency({

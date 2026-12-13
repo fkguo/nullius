@@ -1,9 +1,5 @@
-import { createHash } from 'node:crypto';
-import * as fs from 'node:fs';
-import * as path from 'node:path';
 import {
   INTEGRITY_MODES,
-  writeIntegrityReceipt,
   type IntegrityMode,
 } from '@nullius/shared';
 import { shellQuote } from './decisions-ledger.js';
@@ -358,6 +354,17 @@ function writeStatusText(io: CliIo, payload: Record<string, unknown>, statusProj
   if (traceability?.notebook) {
     io.stdout(`notebook_structure: ${traceability.notebook.result_links.status}\nnotebook_content_review: ${traceability.notebook.content_review.status} — ${traceability.notebook.content_review.reason}\n`);
   }
+  const learning = payload.learning_summary as Record<string, unknown> | null;
+  const history = learning?.execution_history as { included: Array<{ verification_index_error?: string }> } | null;
+  const errors = history?.included?.filter(row => row.verification_index_error).length ?? 0;
+  if (errors) io.stdout(`verification_index_errors: ${errors} (see status --json for affected runs)\n`);
+  if (Array.isArray(learning?.suppressed_proposals)) {
+    for (const item of learning.suppressed_proposals) {
+      if (item.status === 'manual_review_required') {
+        io.stdout(`manual_review_required: ${renderInline(item.kind)} proposal ${renderInline(item.prior_proposal_id)} — ${renderInline(item.reason)}\n`);
+      }
+    }
+  }
   const digestError = payload.project_recent_digest_error;
   if (digestError && typeof digestError === 'object') {
     io.stdout(`project_recent_digest_error: ${JSON.stringify(digestError)}\n`);
@@ -371,7 +378,7 @@ function writeStatusText(io: CliIo, payload: Record<string, unknown>, statusProj
   if (latestFinalConclusions && typeof latestFinalConclusions === 'object') {
     const entry = latestFinalConclusions as Record<string, unknown>;
     io.stdout(
-      `  latest_final_conclusions: ${String(entry.run_id ?? '')} @ ${String(entry.created_at ?? '')} :: ${String(entry.summary ?? '')}\n`,
+      `  latest_final_conclusions: ${String(entry.run_id ?? '')} @ ${String(entry.created_at ?? '')} [${String(entry.current_acceptance ?? 'historical')}] :: ${String(entry.summary ?? '')}\n    ${String(entry.current_reason ?? '')}\n`,
     );
   }
   const latestProposals = (digest as Record<string, unknown>).latest_proposals;
@@ -402,15 +409,10 @@ function pendingApprovalPacketSha(projectRoot: string, approvalId: string): stri
   if (!pending || pending.approval_id !== approvalId) {
     throw new Error(`pending approval mismatch for ${approvalId}`);
   }
-  const packetPath = typeof pending.packet_path === 'string' ? pending.packet_path : '';
-  if (!packetPath) {
-    throw new Error(`pending approval ${approvalId} is missing packet_path`);
+  if (!pending.packet_sha256 || typeof pending.packet_sha256 !== 'string') {
+    throw new Error(`pending approval ${approvalId} is missing packet_sha256`);
   }
-  const packetJsonPath = path.join(projectRoot, path.dirname(packetPath), 'approval_packet_v1.json');
-  if (!fs.existsSync(packetJsonPath)) {
-    throw new Error(`missing approval packet: ${packetJsonPath}`);
-  }
-  return createHash('sha256').update(fs.readFileSync(packetJsonPath)).digest('hex');
+  return pending.packet_sha256;
 }
 
 export async function runStatusCommand(projectRoot: string, json: boolean, io: CliIo): Promise<void> {
@@ -434,6 +436,9 @@ export async function runResumeCommand(projectRoot: string, note: string | null,
     ...(note ? { note } : {}),
   }) as Record<string, unknown>;
   io.stdout(`resumed: ${String(payload.run_id ?? '')}\n`);
+  if (payload.run_status === 'awaiting_approval') {
+    io.stdout(`awaiting_approval: ${JSON.stringify(payload.pending_approval)}\n`);
+  }
 }
 
 export async function runApproveCommand(
@@ -450,6 +455,7 @@ export async function runApproveCommand(
     ...(note ? { note } : {}),
   }) as Record<string, unknown>;
   io.stdout(`approved: ${String(payload.approval_id ?? approvalId)}\n`);
+  if (payload.warning) io.stderr(`${String(payload.warning)}\n`);
   if (payload.final_conclusions_path) {
     io.stdout(`final_conclusions_path: ${String(payload.final_conclusions_path)}\n`);
   }
@@ -481,8 +487,10 @@ export async function runIntegrityRecordCommand(
     }
     skipped.push({ mode: s.mode as IntegrityMode, reason: s.reason });
   }
-  const receipt = writeIntegrityReceipt(
-    projectRoot,
+  const { manager } = createStateManager(projectRoot);
+  const state = requireState(projectRoot, manager);
+  const receipt = manager.recordIntegrityReceipt(
+    state,
     parsed.approvalId,
     modesChecked,
     parsed.notes,
@@ -491,6 +499,10 @@ export async function runIntegrityRecordCommand(
   writeJson(io, {
     recorded: true,
     approval_id: receipt.approval_id,
+    project_identity_sha256: receipt.project_identity_sha256,
+    run_id: receipt.run_id,
+    gate_id: receipt.gate_id,
+    packet_sha256: receipt.packet_sha256,
     modes_checked: receipt.modes_checked,
     ...(receipt.modes_skipped ? { modes_skipped: receipt.modes_skipped } : {}),
     timestamp_utc: receipt.timestamp_utc,
@@ -502,8 +514,10 @@ export async function runFinalConclusionsCommand(
   runId: string,
   note: string | null,
   io: CliIo,
+  claim?: string,
 ): Promise<void> {
   const payload = await handleOrchRunRequestFinalConclusions({
+    ...(claim ? { claim } : {}),
     project_root: projectRoot,
     run_id: runId,
     ...(note ? { note } : {}),
@@ -753,6 +767,8 @@ export async function runVerifyCommand(
     reference_provenance: parsed.referenceProvenance,
     disputed_dimensions: parsed.disputedDimensions,
     required_negative_control_ids: parsed.requiredNegativeControlIds,
+    supersedes_check_run_uri: parsed.supersedesCheckRunUri,
+    supersession_reason: parsed.supersessionReason,
     check_kind: parsed.checkKind,
     confidence_level: parsed.confidenceLevel,
     ...(parsed.confidenceScore !== null ? { confidence_score: parsed.confidenceScore } : {}),

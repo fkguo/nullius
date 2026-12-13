@@ -3,7 +3,7 @@ import { searchArxiv, fetchArxivMetadata } from '../src/api/searchClient.js';
 
 const EMPTY_FEED = [
   '<?xml version="1.0" encoding="UTF-8"?>',
-  '<feed xmlns:opensearch="http://a9.com/-/spec/opensearch/1.1/">',
+  '<feed xmlns="http://www.w3.org/2005/Atom" xmlns:opensearch="http://a9.com/-/spec/opensearch/1.1/">',
   '<opensearch:totalResults>0</opensearch:totalResults>',
   '<opensearch:startIndex>0</opensearch:startIndex>',
   '</feed>',
@@ -165,7 +165,7 @@ describe('searchArxiv and fetchArxivMetadata under throttling', () => {
     });
 
     fetchSpy.mockResolvedValueOnce(new Response('bad id', { status: 400, statusText: 'Bad Request' }));
-    await expect(fetchArxivMetadata('bad-id')).rejects.toMatchObject({
+    await expect(fetchArxivMetadata('2301.00001')).rejects.toMatchObject({
       code: 'INVALID_PARAMS',
       retryable: false,
       message: 'arXiv API error: 400 Bad Request',
@@ -180,7 +180,7 @@ describe('searchArxiv and fetchArxivMetadata under throttling', () => {
 
     const { handleToolCall } = await import('../src/tools/dispatcher.js');
     fetchSpy.mockResolvedValueOnce(
-      new Response('<feed><opensearch:totalResults>0</opensearch:totalResults></feed>', { status: 200 }),
+      new Response(EMPTY_FEED, { status: 200 }),
     );
     const missing = await handleToolCall('arxiv_get_metadata', { arxiv_id: '2301.99999' });
     expect(missing.isError).toBe(true);
@@ -228,15 +228,14 @@ describe('searchArxiv budget covers the answer body', () => {
     });
   });
 
-  it('passes on a successful answer that has no body', async () => {
+  it('requires a valid Atom feed even when a 204 has no body', async () => {
     process.env.ARXIV_SEARCH_TIMEOUT_MS = '1000';
     vi.resetModules();
     const { searchArxiv: freshSearchArxiv } = await import('../src/api/searchClient.js');
 
     fetchSpy.mockImplementationOnce(async () => new Response(null, { status: 204 }));
 
-    const result = await freshSearchArxiv({ query: 'all:agent' });
-    expect(result.total_results).toBe(0);
+    await expect(freshSearchArxiv({ query: 'all:agent' })).rejects.toMatchObject({ code: 'UPSTREAM_ERROR' });
     expect(fetchSpy).toHaveBeenCalledTimes(1);
   });
 

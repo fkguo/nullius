@@ -1,3 +1,4 @@
+import { readableLabel } from './registry-links.js';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { fromMarkdown } from 'mdast-util-from-markdown';
@@ -46,6 +47,10 @@ function runIdFromTarget(target: string, ledger: ValidityLedgerView, existingRun
  * Shortcut references and indented link lines remain outside the bounded
  * dialect. Navigation never establishes scientific completeness. */
 export function notebookSectionLinkTargets(text: string): Array<{ heading: string; targets: string[] }> {
+  return notebookBodySections(text).map(({ heading, targets }) => ({ heading, targets }));
+}
+
+export function notebookBodySections(text: string) {
   const source = stripCurrentStateBlock(text);
   const lines = source.split('\n');
   const tree = fromMarkdown(source, { extensions: [math()], mdastExtensions: [mathFromMarkdown()] });
@@ -59,20 +64,24 @@ export function notebookSectionLinkTargets(text: string): Array<{ heading: strin
       definitions.set(node.identifier, node.url);
     }
   });
-  const sections: Array<{ heading: string; targets: Set<string> }> = [];
+  const sections: Array<{ heading: string; targets: Set<string>; prose: string[] }> = [];
   let current: Set<string> | null = null;
   const html = createMarkdownHtmlContext();
   function collect(node: Nodes): void {
     // Image alt content, raw HTML and code have no visible Markdown links.
     if (node.type === 'html') { html.scan(node.value); return; }
-    if (node.type === 'image' || node.type === 'imageReference'
-      || node.type === 'code' || node.type === 'inlineCode') return;
+    if (node.type === 'image' || node.type === 'imageReference' || node.type === 'code') return;
+    if (current && !html.hidden && node.type === 'break') sections.at(-1)!.prose.push(' ');
+    if (current && !html.hidden && node.type === 'paragraph') sections.at(-1)!.prose.push('\n\n');
+    if (current && !html.hidden && (node.type === 'text' || node.type === 'inlineCode' || node.type === 'inlineMath' || node.type === 'math')) {
+      sections.at(-1)!.prose.push(node.value);
+    }
     if (node.type === 'link' || node.type === 'linkReference') {
       const line = node.position?.start.line;
       if (line === undefined || INDENTED_CODE_LINE.test(lines[line - 1] ?? '')) return;
       const target = node.type === 'link' ? node.url
         : node.referenceType === 'shortcut' ? undefined : definitions.get(node.identifier);
-      if (target !== undefined && !html.hidden) current?.add(target);
+      if (target !== undefined && !html.hidden && readableLabel(node)) current?.add(target);
       if ('children' in node) for (const child of node.children) collect(child);
       return;
     }
@@ -83,13 +92,16 @@ export function notebookSectionLinkTargets(text: string): Array<{ heading: strin
     const rawHeading = line === undefined ? '' : lines[line - 1] ?? '';
     if (node.type === 'heading' && node.depth === 2 && /^##[ \t]+/.test(rawHeading) && !html.hidden) {
       current = new Set<string>();
-      sections.push({ heading: rawHeading.replace(/^##[ \t]+/, '').trim(), targets: current });
+      sections.push({ heading: rawHeading.replace(/^##[ \t]+/, '').trim(), targets: current, prose: [] });
       // Heading links are not body evidence, but their HTML can change the
       // rendering context of the body that follows.
       walk(node, child => { if (child.type === 'html') html.scan(child.value); });
+    } else if (node.type === 'heading' && !html.hidden) {
+      if (node.depth <= 2) current = null;
+      walk(node, child => { if (child.type === 'html') html.scan(child.value); });
     } else collect(node);
   }
-  return sections.map(section => ({ heading: section.heading, targets: [...section.targets] }));
+  return sections.map(section => ({ heading: section.heading, targets: [...section.targets], prose: section.prose.join('') }));
 }
 
 export function analyzeNotebookRunLinks(

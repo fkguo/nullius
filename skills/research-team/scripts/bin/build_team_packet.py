@@ -27,6 +27,10 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
 
+from md_utils import step_spans
+from capsule_fields import (commands as _parse_capsule_commands, outputs as _parse_capsule_outputs,
+                            headlines as _parse_capsule_headlines, headline, reading,
+                            section as _extract_capsule_section, field as capsule_field, extract_capsule)
 from team_config import load_team_config  # type: ignore
 from review_paths import is_forbidden_review_path
 
@@ -78,29 +82,11 @@ def _redact_critical_steps(packet_text: str, critical_steps: list[str]) -> str:
     if not step_set:
         return packet_text
 
-    def _replacer(m: re.Match) -> str:
-        step_num = m.group("num").strip().lower()
-        step_title = m.group("title").strip().lower()
-        body = m.group("body")
-        for crit in step_set:
-            # Numeric selectors match step number only; text selectors match title substring
-            if crit.isdigit():
-                if crit == step_num:
-                    return m.group("heading") + "\n" + REDACTED_TAG + "\n"
-            else:
-                if crit in step_title:
-                    return m.group("heading") + "\n" + REDACTED_TAG + "\n"
-        return m.group(0)  # no match → keep original
-
-    # Pattern: ## Step N: title\n<body until next ## or end>
-    # Use .* (not .+) so blank lines within a step body are captured.
-    # Tolerates 0-3 leading spaces per CommonMark ATX heading spec.
-    pattern = re.compile(
-        r"(?P<heading>^\s{0,3}##\s+Step\s+(?P<num>\d+)\s*:\s*(?P<title>[^\n]*))\n"
-        r"(?P<body>(?:(?!^\s{0,3}##\s).*\n?)*)",
-        flags=re.MULTILINE,
-    )
-    return pattern.sub(_replacer, packet_text)
+    lines = packet_text.splitlines(keepends=True)
+    for number, title, start, end in reversed(list(step_spans(packet_text))):
+        if any(number == key if key.isdigit() else key in title.lower() for key in step_set):
+            lines[start:end] = [REDACTED_TAG + "\n"]
+    return "".join(lines)
 
 
 def _redact_headline_numbers(packet_text: str) -> str:
@@ -124,7 +110,10 @@ def _redact_headline_numbers(packet_text: str) -> str:
             in_capsule_headlines = False
 
         # Redact H-lines and capsule headline section lines
-        if re.match(r"^\s*-\s*H\d+\s*:", ln) or in_capsule_headlines:
+        declared = headline(ln)
+        if declared:
+            out.append(f"- {declared[0]}: {HIDDEN_TAG}\n")
+        elif in_capsule_headlines:
             out.append(_HEADLINE_NUMBER_RE.sub(HIDDEN_TAG, ln))
         else:
             out.append(ln)
@@ -139,6 +128,7 @@ def _load_idea_seeds(path: Path) -> list[dict]:
     """Load idea seeds from a JSON file.
 
     Accepted formats:
+      - {"seeds": [{"seed_type": ..., "content": ...}]} (seed pack)
       - {"ideas": [idea_card_v1, ...]}  (idea pack)
       - [idea_card_v1, ...]             (bare array)
       - idea_card_v1                    (single card)
@@ -150,8 +140,14 @@ def _load_idea_seeds(path: Path) -> list[dict]:
         return []
 
     if isinstance(data, dict):
-        if "ideas" in data and isinstance(data["ideas"], list):
-            return [x for x in data["ideas"] if isinstance(x, dict)]
+        if "ideas" in data and "seeds" in data:
+            raise ValueError("Ambiguous idea source with both ideas and seeds")
+        for field in ("ideas", "seeds"):
+            if field in data:
+                data = data[field]
+                if not isinstance(data, list) or not all(isinstance(x, dict) for x in data):
+                    raise ValueError(f"Expected a list of objects in {field}")
+                return data
         # Single idea card
         return [data]
     if isinstance(data, list):
@@ -167,20 +163,24 @@ def _format_idea_seed_section(seeds: list[dict]) -> list[str]:
     lines.append("The following structured research ideas are provided as seeds for this cycle.")
     lines.append("Evaluate their relevance to the current milestone and incorporate if appropriate.")
     lines.append("")
-    for i, seed in enumerate(seeds[:10], 1):
-        thesis = seed.get("thesis_statement", "(no thesis)")
+    for i, seed in enumerate(seeds, 1):
+        thesis = seed.get("thesis_statement", seed.get("content"))
+        if not isinstance(thesis, str) or not thesis.strip():
+            raise ValueError(f"Missing thesis or seed content in entry {i}")
         hypotheses = seed.get("testable_hypotheses", [])
         observables = seed.get("required_observables", [])
         lines.append(f"### Seed {i}")
         lines.append(f"- Thesis: {thesis}")
+        if seed.get("source_uris"):
+            lines.append(f"- Sources: {', '.join(seed['source_uris'])}")
         if hypotheses:
-            lines.append(f"- Hypotheses: {'; '.join(str(h) for h in hypotheses[:5])}")
+            lines.append(f"- Hypotheses: {'; '.join(str(h) for h in hypotheses)}")
         if observables:
-            lines.append(f"- Observables: {'; '.join(str(o) for o in observables[:5])}")
+            lines.append(f"- Observables: {'; '.join(str(o) for o in observables)}")
         claims = seed.get("claims", [])
         if claims:
             lines.append(f"- Claims ({len(claims)}):")
-            for c in claims[:3]:
+            for c in claims:
                 ct = c.get("claim_text", "?")
                 st = c.get("support_type", "?")
                 lines.append(f"  - [{st}] {ct}")
@@ -230,17 +230,12 @@ def _parse_innovation_leads(log_path: Path) -> list[dict]:
 
 
 def _leads_to_idea_cards(leads: list[dict]) -> list[dict]:
-    """Map idea_log breakthrough leads to idea_card_v1 schema (best-effort).
-
-    Ensures thesis_statement meets the schema minLength (20 chars).
-    """
-    _THESIS_MIN_LEN = 20
+    """Keep the original lead text when preparing a draft idea card."""
     cards: list[dict] = []
     for lead in leads:
-        title = lead.get("title") or "Untitled lead"
-        # Pad short titles to meet idea_card_v1 minLength requirement
-        if len(title) < _THESIS_MIN_LEN:
-            title = title + " — innovation lead from research-team"
+        title = lead.get("title")
+        if not isinstance(title, str) or not title.strip():
+            raise ValueError("A lead needs a title before export")
         card = {
             "thesis_statement": title,
             "testable_hypotheses": [
@@ -259,7 +254,7 @@ def _leads_to_idea_cards(leads: list[dict]) -> list[dict]:
             ],
             "claims": [
                 {
-                    "claim_text": lead.get("title", "Lead claim"),
+                    "claim_text": title,
                     "support_type": "llm_inference",
                     "evidence_uris": [],
                     "verification_plan": lead.get("kill_criterion") or "Apply kill criterion",
@@ -383,37 +378,8 @@ def _extract_excerpt(path: Path, max_chars: int = 6000) -> str | None:
     return excerpt
 
 
-def _extract_capsule(path: Path, max_chars: int = 60000) -> str | None:
-    """
-    Extract the reproducibility capsule between explicit marker lines.
-
-    Like _extract_excerpt, match markers only as standalone lines to avoid
-    accidental capture from prose mentions.
-    """
-    try:
-        text = path.read_text(encoding="utf-8")
-    except Exception:
-        return None
-
-    m_start = re.search(rf"^\s*{re.escape(CAPSULE_START)}\s*$", text, flags=re.MULTILINE)
-    if not m_start:
-        return None
-    m_end = re.search(
-        rf"^\s*{re.escape(CAPSULE_END)}\s*$",
-        text[m_start.end() :],
-        flags=re.MULTILINE,
-    )
-    if not m_end:
-        return None
-    a = m_start.end()
-    b = m_start.end() + m_end.start()
-    capsule = text[a:b].strip()
-    if len(capsule) > max_chars:
-        cut = capsule.rfind("\n", 0, max_chars)
-        if cut <= 0:
-            cut = max_chars
-        capsule = capsule[:cut].rstrip() + "\n[... truncated ...]\n"
-    return capsule
+def _extract_capsule(path: Path) -> str | None:
+    return extract_capsule(path.read_text(encoding="utf-8"))
 
 
 def _extract_audit_slices(path: Path, max_chars: int = 10000) -> str | None:
@@ -444,20 +410,6 @@ def _extract_audit_slices(path: Path, max_chars: int = 10000) -> str | None:
             cut = max_chars
         audit = audit[:cut].rstrip() + "\n[... truncated ...]\n"
     return audit
-
-
-def _extract_capsule_section(capsule: str, heading_regex: str) -> str:
-    """
-    Extract a "### ..." section body from the capsule, given a regex that matches the heading text.
-    Returns the section body (no heading line), or "" if missing.
-    """
-    m = re.search(rf"^###\s+{heading_regex}.*?$", capsule, flags=re.MULTILINE)
-    if not m:
-        return ""
-    start = m.end()
-    m2 = re.search(r"^###\s+", capsule[start:], flags=re.MULTILINE)
-    end = start + (m2.start() if m2 else len(capsule[start:]))
-    return capsule[start:end].strip()
 
 
 def _extract_mapping_table(text: str) -> list[dict[str, str]]:
@@ -494,27 +446,6 @@ def _extract_mapping_table(text: str) -> list[dict[str, str]]:
             }
         )
     return rows
-
-
-def _parse_capsule_outputs(capsule: str) -> list[str]:
-    # Heuristic: bullet lines in the "Expected outputs" section that look path-like.
-    outputs: list[str] = []
-    in_outputs = False
-    for ln in capsule.splitlines():
-        if ln.strip().startswith("###") and "Expected outputs" in ln:
-            in_outputs = True
-            continue
-        if ln.strip().startswith("###") and in_outputs:
-            break
-        if not in_outputs:
-            continue
-        m = re.match(r"^\s*-\s+(\S+)\s*$", ln)
-        if not m:
-            continue
-        val = m.group(1)
-        if "/" in val or "." in val:
-            outputs.append(val)
-    return outputs
 
 
 def _unique(seq: list[str]) -> list[str]:
@@ -571,15 +502,6 @@ def _annotate_path(path_str: str, base_dir: Path) -> str:
     return f"{path_str} (missing)"
 
 
-def _parse_capsule_headlines(capsule: str) -> list[str]:
-    # Preferred: "- H1: ..." lines.
-    lines: list[str] = []
-    for ln in capsule.splitlines():
-        if re.match(r"^\s*-\s*H\d+\s*:", ln):
-            lines.append(ln.strip())
-    return lines
-
-
 def _json_pointer_get(obj: object, pointer: str) -> object:
     # JSON Pointer: https://datatracker.ietf.org/doc/html/rfc6901
     if pointer == "" or pointer == "/":
@@ -620,18 +542,12 @@ def _parse_headline_from_pointer(line: str) -> tuple[str, float | None, str | No
     Returns: (label, reported_value, source_spec)
     where source_spec is either "path:dot.path" or "path#/json/pointer".
     """
-    m_label = re.match(r"^\s*-\s*(H\d+)\s*:\s*(.*)$", line)
-    if not m_label:
+    parsed = headline(line)
+    if not parsed:
         return ("", None, None)
-    label = m_label.group(1)
-    rest = m_label.group(2)
+    label, rest = parsed
 
-    m_val = re.search(r"(?:=|≈|\\simeq)\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)", rest)
-    reported = float(m_val.group(1)) if m_val else None
-
-    m_from = re.search(r"\(from\s+([^)]+)\)", rest, flags=re.IGNORECASE)
-    source = m_from.group(1).strip() if m_from else None
-    return (label, reported, source)
+    return (label, *reading(rest))
 
 
 def _extract_from_artifact(source_spec: str, cwd: Path) -> float | None:
@@ -664,7 +580,7 @@ def _extract_from_artifact(source_spec: str, cwd: Path) -> float | None:
             return None
         obj = json.loads(path.read_text(encoding="utf-8"))
         val = _dot_path_get(obj, dot)
-    if isinstance(val, (int, float)):
+    if type(val) in (int, float):
         return float(val)
     return None
 
@@ -735,7 +651,7 @@ def _build_headline_check_table(capsule_headlines: list[str], cwd: Path) -> tupl
     """
     warnings: list[str] = []
     rows: list[tuple[str, str, str, str]] = []
-    for ln in capsule_headlines[:10]:
+    for ln in capsule_headlines:
         label, reported, src = _parse_headline_from_pointer(ln)
         if not label or reported is None or not src:
             warnings.append(f"Could not parse headline line: {ln}")
@@ -749,7 +665,7 @@ def _build_headline_check_table(capsule_headlines: list[str], cwd: Path) -> tupl
             warnings.append(f"{label}: could not extract numeric value from '{src}'")
             continue
         diff = extracted - reported
-        rows.append((label, f"{reported:.6g}", f"{extracted:.6g}", f"{diff:.3g}"))
+        rows.append((label, str(reported), str(extracted), f"{diff:.3g}"))
 
     if not rows:
         return ([], warnings)
@@ -760,20 +676,6 @@ def _build_headline_check_table(capsule_headlines: list[str], cwd: Path) -> tupl
     for r in rows:
         table.append(f"| {r[0]} | {r[1]} | {r[2]} | {r[3]} |")
     return (table, warnings)
-
-
-def _parse_capsule_commands(capsule: str) -> list[str]:
-    # Extract first fenced bash block (full command line reproduction).
-    m = re.search(r"```bash\s+([\s\S]*?)```", capsule, flags=re.IGNORECASE)
-    if not m:
-        return []
-    cmds: list[str] = []
-    for ln in m.group(1).splitlines():
-        s = ln.strip()
-        if not s or s.startswith("#"):
-            continue
-        cmds.append(s)
-    return cmds
 
 
 def _git_changed_files(cwd: Path) -> list[str]:
@@ -957,7 +859,7 @@ def main() -> int:
     wf_mode = args.workflow_mode or "leader"
     lines.append(f"Workflow mode: {wf_mode}")
     if wf_mode == "asymmetric" and args.blind_numerics:
-        lines.append("Blind numerics: active (all headline numbers redacted)")
+        lines.append("Blind numerics: declared headline values withheld. Check excerpts and other inputs for independent verification.")
     if innovation_log is not None:
         lines.append(f"Innovation log (optional): {innovation_log}")
     lines.append("")
@@ -1047,7 +949,7 @@ def main() -> int:
     lines.append("")
     lines.append("You are acting as an internal research-team auditor. Please:")
     lines.append("1) Independently re-derive the key steps (from stated starting equations to final claim).")
-    lines.append("   - Show at least 3 critical intermediate steps/equations (not just 'verified').")
+    lines.append("   - Show the intermediate steps needed to check the claim.")
     lines.append("2) Independently reproduce (or at least re-check) the key computations from the provided artifacts.")
     lines.append("3) List missing steps, unclear assumptions, sign/normalization ambiguities, circular definitions, or hidden fit parameters.")
     lines.append("4) Provide a minimal fix list (what to add/change, and where).")
@@ -1187,7 +1089,8 @@ def main() -> int:
             auto_figs, auto_tables, auto_others = _classify_outputs(capsule_outputs)
             capsule_headlines = _parse_capsule_headlines(capsule_text)
             capsule_cmds = _parse_capsule_commands(capsule_text)
-            headline_table, headline_warnings = _build_headline_check_table(capsule_headlines, base_dir)
+            if not (wf_mode == "asymmetric" and args.blind_numerics):
+                headline_table, headline_warnings = _build_headline_check_table(capsule_headlines, base_dir)
         if notes_text:
             mapping_rows = _extract_mapping_table(notes_text)
 
@@ -1258,8 +1161,7 @@ def main() -> int:
         )
         if branch:
             # Only surface when applicable (Multi-root quantities not 'none').
-            m_mr = re.search(r"^\s*(?:-\s*)?Multi-root quantities:\s*(.+?)\s*$", branch, flags=re.IGNORECASE | re.MULTILINE)
-            mr_val = (m_mr.group(1).strip().lower() if m_mr else "")
+            mr_val = (capsule_field(branch, "Multi-root quantities") or "").lower()
             if mr_val and mr_val not in ("none", "n/a", "na", "no"):
                 lines.append("## 2.85) Branch semantics / multi-root contract (from Reproducibility Capsule)")
                 lines.append("")
@@ -1302,7 +1204,7 @@ def main() -> int:
             lines.append(f"  - {_annotate_path(p, base_dir)}")
     lines.append("- Provenance checks:")
     if capsule_cmds:
-        for c in capsule_cmds[:5]:
+        for c in capsule_cmds:
             lines.append(f"  - {c}")
     else:
         lines.append("  - (capsule missing or no command listed)")
@@ -1325,18 +1227,20 @@ def main() -> int:
 
     lines.append("## 3.1 Self-consistency checks (fill with numbers)")
     lines.append("")
-    if capsule_headlines:
+    if wf_mode == "asymmetric" and args.blind_numerics:
+        lines.append(HIDDEN_TAG)
+    elif capsule_headlines:
         if headline_table:
             lines.append("- Auto-extracted headline checks (best-effort; extracted from referenced artifacts):")
             lines.extend(headline_table)
             if headline_warnings:
                 lines.append("")
                 lines.append("- Auto-extraction warnings (fix your '(from ...)' pointers if needed):")
-                for w in headline_warnings[:10]:
+                for w in headline_warnings:
                     lines.append(f"  - {w}")
         else:
             lines.append("- Headline numbers (from capsule; manual copy/paste):")
-            for h in capsule_headlines[:10]:
+            for h in capsule_headlines:
                 lines.append(f"  {h}")
         lines.append("")
         lines.append("- Check A (mandatory): recompute at least one headline number from its stated formula and compare.")

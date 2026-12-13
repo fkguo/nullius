@@ -1,8 +1,14 @@
 # @nullius/orchestrator
 
+Reloading an identical completed workflow plan returns the plan without changing its outputs. Use a new ID for different inputs or to replace a past run after switching. Rechecking the current completed workflow with `nullius run` can renew its acceptance without redispatching completed steps.
+
+If authorization or inputs change after a computation step has run, preserve the attempt, reconcile effects and start a fresh run. `resume --force` cannot reopen a terminal computation. An eligible failed computation can retry through the execution entrance while selected. Returning to an earlier gated run after switching requires a new ID. New results record the A3 decision separately in `executor_provenance.approval`. A missing decision on a historical result remains unknown.
+
+The workspace bin launcher is present before build. Run `pnpm -r build` to emit `dist/cli.js` before first use. A direct launcher pointing to the compiled entry remains valid. Idea handoff reads go through `@nullius/idea-engine/handoff`, which exposes identity, schema and committed-promotion checks without campaign write methods.
+
 Generic lifecycle control plane and bounded workflow CLI for the nullius ecosystem. Exposes both:
 
-- the **`nullius` CLI** — stateful front door for external project roots (init — including the `--mode=<engine|file>` execution-mode declaration —, status, workflow-plan, verify, final-conclusions, report-validate, approve, decision, graph, trace, current, notebook, result, release);
+- the **`nullius` CLI** — stateful front door for external project roots (init — including the `--mode=<engine|file>` execution-mode declaration —, status, workflow-plan, verify, final-conclusions, report-validate, integrity-record, approve, reject, pause, resume, abandon, decision, graph, trace, current, notebook, result, release);
 - the **`orch_*` MCP/operator surface** — the canonical operator/tool counterpart of the same control plane, documented in [meta/docs/orchestrator-mcp-tools-spec.md](../../meta/docs/orchestrator-mcp-tools-spec.md).
 
 The [`@nullius/project-mcp`](../project-mcp/README.md) leaf package provides a local
@@ -17,21 +23,61 @@ requires client support and a live foreground connection. See the
 [personal-plugin guide](../skills-market/docs/PERSONAL_PLUGIN.md) for local composition.
 
 
-Native computation binds an enabled A3 approval to the current manifest, scripts, declared input and dependency files, resolved executable bytes, production environment and approval policy. Missing packets, unbound historical approvals and changed inputs require fresh root approval before dispatch; a step-only A3 mismatch fails closed without creating a root request. A requested pause lets the current direct child return, preserves its step evidence and stops the run as paused, including after the last step. Native continuation in place is unsupported: same-run execution and `resume --force` refuse without changing the paused attempt; a new separately approved run is a distinct execution. `execution_status.json` persists one absolute deadline covering preflight, later direct children and local outcome publication; retries keep that deadline, and each child receives the smaller remaining or step limit. Hard CPU, memory and disk constraints are rejected during preparation. These limits do not supervise arbitrary descendants or remote jobs. Canonical state writes compare the caller's read snapshot under a short exclusive lock before appending combined events; stale snapshots refuse, and stale locks require quiescent manual repair. CLI and project transport share canonical external-root admission, including uncreated paths beneath existing symlink ancestors.
+When a manifest declares packages or external libraries, list the workspace-relative
+lock files in `dependencies.lock_files`. Both a dry run and a live launch check
+for whole declared names in those files before running any preflight command.
+Keep declared inputs outside `logs/` and separate from `execution_status.json`.
+Use distinct paths for inputs and outputs. In a single-step computation,
+`outputs` and that step's `expected_outputs` both specify required files.
+In a multi-step computation, name the producer of each top-level output
+by listing the file in exactly one step's `expected_outputs`. Step names and
+output paths must remain distinct on case-insensitive filesystems.
+The runner checks the locks again against the workspace snapshot before dispatch.
+A name in a lock file cannot establish which version was installed or loaded.
 
-Executable idea-to-computation planning requires a supplied `method_spec` with `files` and `run_card`. Missing methods are refused before executable artifacts are written; planning never substitutes a result-writing runner for the requested operation.
+Native computation binds an enabled A3 approval to the current manifest, preflight executable and recognized file arguments, scripts, declared input and dependency files, resolved executable bytes, production environment and approval policy. Missing packets, unbound historical approvals and changed inputs require fresh root approval before dispatch; a step-only A3 mismatch fails closed without creating a root request. A requested pause lets the current direct child return, preserves its step evidence and stops the run as paused, including after the last step. Native continuation in place is unsupported: same-run execution and `resume --force` refuse without changing the paused attempt; once the child has returned, use the local command `nullius abandon --run-id <run_id>` to retain the paused evidence and free the project for a new ID. If the pause interrupted a pending approval, `nullius resume` returns to that request only. The original deadline still applies. `execution_status.json` persists one absolute deadline covering preflight, later direct children and local outcome publication; retries keep that deadline, and each child receives the smaller remaining or step limit. Hard CPU, memory and disk constraints are rejected during preparation. These limits do not supervise arbitrary descendants or remote jobs. Canonical state writes compare the caller's read snapshot under a short exclusive lock before appending combined events; stale snapshots refuse, and stale locks require quiescent manual repair. CLI and project transport share canonical external-root admission, including uncreated paths beneath existing symlink ancestors.
+
+For idea-based computation, pass the absolute `handoff_path` to `orch_run_stage_idea`. Supply the matching `project://` reference as `handoff_uri` when available. The server verifies the committed promotion and returns `handoff_sha256`. For a separately reviewed external card without a revision, supply `external_handoff_sha256`, the 64 lower-case hex digits of the reviewed file's SHA-256. Such a card cannot trigger campaign feedback. A digest establishes identity only. Review the evidence and the proposed method before execution.
+
+Supply a separate UTF-8 JSON file outside the run and inside the project. Copy `handoff_sha256` from staging. For example, to compute a second moment from three supplied values, replace the digest below with the staging result.
+
+```json
+{
+  "handoff_sha256": "sha256:<canonical handoff digest>",
+  "files": [{"path":"scripts/moment.py","content":"from pathlib import Path\nx = [1, 2, 3]\nPath('moment.txt').write_text(str(sum(v*v for v in x)/len(x)))\n"}],
+  "run_card": {
+    "schema_version": 2, "workflow_id": "computation", "title": "Second moment",
+    "phases": [{"phase_id":"moment","backend":{"kind":"shell","argv":["python3","scripts/moment.py"],"cwd":".","timeout_seconds":10},"outputs":["moment.txt"]}]
+  }
+}
+```
+
+Give `orch_run_plan_computation` the absolute `method_path` and `method_sha256` (SHA-256 of the exact reviewed file bytes, 64 lower-case hex digits). Keep `idea_card` free of executable extensions. A dry run validates the plan and can write planning files without executing the method. Use `orch_run_execute_manifest` only after any required A3 approval. Changes to the staged inputs, plan, method or scripts invalidate the binding.
 
 Computation completion records execution, not scientific acceptance. Follow-up requests require exactly one declared, produced output named `research_feedback.json`, with a top-level `feedback_signal` of `success`, `weak_signal` or `failure`, from a completed execution. Other JSON outputs do not authorize follow-ups. Without that declaration, `feedback_lowering` is `null`: no finding, evidence-support edge, priority change or writing follow-up is inferred. Current results record `feedback_lowering.basis` as `producer_declaration` and a `declaration_ref` bound to that produced artifact; follow-up execution verifies the binding and current bytes. Explicit producer declarations request work; they are not independently verified evidence. Historical results remain readable, but inferred historical feedback cannot authorize new follow-up execution. Compute memory records execution status without `validation_passed` or a scientific `quality_score`; skill reuse proposals based on repeated completed runs remain pending review and carry no inferred generalization confidence.
 
 ## Layer
 
-Stateful control plane. One shared authority for lifecycle state, approvals, bounded execution, verification, proposal decisions, conversational-decision recording (`nullius decision record|pending` append to `.nullius/decisions.jsonl`; `decision list` reads it back; trunk-side `decision land` assigns durable ids), and read models. A new decision first carries a six-character random Crockford-base32 handle drawn from 30 unbiased random bits ($32^6 = 2^{30}$). Candidates that also spell durable `D<n>` ids or collide with local identities are redrawn, so the exact pair-collision probability is context-dependent; with no local reservations it is $1/(2^{30}-90{,}000)\approx 9.314\times 10^{-10}$, slightly above $2^{-30}$. The guarantee is probabilistic, not structural, so merged collisions fail closed. The handle is machine-facing branch identity for local relations, with chronological presentation taken from millisecond-precision `ts`. `--resolves` closes only an earlier open `pending` entry; `--relates` records non-closing context to an earlier readable `decided` or `pending` entry. On replay, an unrecognized persisted relation is ignored and reported under `decision_ledger.unrecognized_relations` while its containing record remains admitted; a legacy or unknown non-blank string `kind` is retained under current `decided` semantics, exposing the original `source_kind` and a `normalized_kinds` diagnostic. Only exact `pending` creates an open item, while an otherwise valid `resolves` on a normalized entry still closes its pending target. After branch tails reach the authoritative trunk, `decision land` atomically assigns the next permanent `D<n>` values in trunk file order, rewrites handle-valued relations, and retains the mapping in each landed entry as `provisional_id`. Existing `D<n>` ledgers remain valid, counted, and resolvable without migration. Duplicate detection stays form-agnostic and fail-closed: `decision list` exits non-zero with offending lines for a repeated current id or a retained provisional id that is not one-to-one, the status receipt carries `decision_ledger.duplicate_ids` and `decision_ledger.ambiguous_provisional_ids`, new relation writes refuse an ambiguous target, and landing changes no bytes until the collision is repaired; normal provisional entries remain visible under `decision_ledger.unlanded_count`. A non-no-op landing refuses a ledger with no write permission bit; its last-moment source check detects edits made while the replacement is prepared, while POSIX provides no portable compare-and-swap rename against a non-cooperating writer. If rename succeeds but parent-directory durability cannot be confirmed, the CLI reports commit status uncertain; inspect with `decision list` using the same project root and rerun `decision land` there. A canonical no-op retry fsyncs the parent directory to confirm the visible entry durably. `nullius report-validate` delegates to `packages/project-contracts` for immutable main-report registration, supersession, human-evidence, and structural validation; it does not decide scientific sufficiency. Verification records adjacent production snapshots, absolute declared external refs, runtime/checker identity, process evidence, and checker self-reported matching output observations. A recorded pass does not prove that the checker actually read an output, executed a named negative control, or used an independent implementation. Dependency closure is literally incomplete: it is not syscall traced and does not bind installed bytes, dynamic imports, shared libraries, or an isolated image. The exactly-one-subject A5 consumer therefore currently returns `unavailable`; the generic approve consumer is not reachable from current validation receipts. Not a competing product identity with the MCP surface — both are facets of the same control plane.
+Stateful control plane. One shared authority for lifecycle state, approvals, bounded execution, verification, proposal decisions, conversational-decision recording (`nullius decision record|pending` append to `.nullius/decisions.jsonl`; `decision list` reads it back; trunk-side `decision land` assigns durable ids), and read models. A new decision first carries a six-character random Crockford-base32 handle drawn from 30 unbiased random bits ($32^6 = 2^{30}$). Candidates that also spell durable `D<n>` ids or collide with local identities are redrawn, so the exact pair-collision probability is context-dependent; with no local reservations it is $1/(2^{30}-90{,}000)\approx 9.314\times 10^{-10}$, slightly above $2^{-30}$. The guarantee is probabilistic, not structural, so merged collisions fail closed. The handle is machine-facing branch identity for local relations, with chronological presentation taken from millisecond-precision `ts`. `--resolves` closes only an earlier open `pending` entry; `--relates` records non-closing context to an earlier readable `decided` or `pending` entry. On replay, an unrecognized persisted relation is ignored and reported under `decision_ledger.unrecognized_relations` while its containing record remains admitted; a legacy or unknown non-blank string `kind` is retained under current `decided` semantics, exposing the original `source_kind` and a `normalized_kinds` diagnostic. Only exact `pending` creates an open item, while an otherwise valid `resolves` on a normalized entry still closes its pending target. After branch tails reach the authoritative trunk, `decision land` atomically assigns the next permanent `D<n>` values in trunk file order, rewrites handle-valued relations, and retains the mapping in each landed entry as `provisional_id`. Existing `D<n>` ledgers remain valid, counted, and resolvable without migration. Duplicate detection stays form-agnostic and fail-closed: `decision list` exits non-zero with offending lines for a repeated current id or a retained provisional id that is not one-to-one, the status receipt carries `decision_ledger.duplicate_ids` and `decision_ledger.ambiguous_provisional_ids`, new relation writes refuse an ambiguous target, and landing changes no bytes until the collision is repaired; normal provisional entries remain visible under `decision_ledger.unlanded_count`. A non-no-op landing refuses a ledger with no write permission bit; its last-moment source check detects edits made while the replacement is prepared, while POSIX provides no portable compare-and-swap rename against a non-cooperating writer. If rename succeeds but parent-directory durability cannot be confirmed, the CLI reports commit status uncertain; inspect with `decision list` using the same project root and rerun `decision land` there. A canonical no-op retry fsyncs the parent directory to confirm the visible entry durably. `nullius report-validate` delegates to `packages/project-contracts` for immutable main-report registration, supersession, human-evidence, and structural validation; it does not decide scientific sufficiency.
+
+Verification records adjacent production snapshots, absolute declared external refs, runtime/checker identity, process evidence, and checker self-reported matching output observations. A recorded pass does not prove that the checker actually read an output, executed a named negative control, or used an independent implementation. Dependency closure is literally incomplete: it is not syscall traced and does not bind installed bytes, dynamic imports, shared libraries, or an isolated image.
+
+`nullius final-conclusions --run-id <id> --claim <path>` requests local A5 review
+of one sentence in the current reviewed notebook. The project-relative JSON
+file links its requirements to registered results, passing checks, original
+references and the matching control logs. Omit `--claim` to inspect readiness.
+The project MCP transport can request review. A local operator checks the
+packet and records an integrity receipt before approval. `nullius reject <id>`
+ends the review while keeping the computation completed. See [A5 review and
+evidence retention](../../docs/RUN_STORAGE.md#requesting-a5-review).
 
 The delegated runtime persists each tool attempt before dispatch and classifies it as `not_started`, `outcome_unknown`, or `committed`. Unknown side effects stop for operator reconciliation; committed MCP results replay exactly; permission checks cover the full assistant turn before any transport call; and run-gate approvals remain host/operator authority. Direct and team journals use separate `artifacts/delegated-runs/direct/` and `artifacts/delegated-runs/team/` roots, themselves structurally separate from caller-named root runs. Orchestrator-owned stdio servers use explicit cwd/config/credential inputs, an isolated `HOME`, required-credential preflight, and process-group cleanup on POSIX.
 
 Persisted workflow-plan tool attempts use the same journal under `artifacts/runs/<run_id>/manifest.json`. A transport interruption stops uncertain replay; committed responses can recover state without another dispatch. Pause gates the next step, and canonical run-gate approval must precede retry of an approval-blocked step. Overflow compaction retains original user instructions verbatim and never separates a tool call from its results; older exchanges are dropped whole, and long results in the kept exchanges are cut to marked incomplete excerpts.
 
 Completed workflow execution returns a separate `workflow_acceptance` view. Workflow packages select checks; the control plane executes them with bounded time and captures structured verdicts, exact input hashes and checker identities in immutable per-attempt receipts. Required nonpasses return a nonzero exit code and `ok: false`, while `run_status` continues to describe execution. Read-only status revalidates freshness, and rerunning a completed plan rechecks acceptance without tool redispatch. No declared checks means `not_required`, not scientific approval. See [the literature contract](../literature-workflows/README.md#workflow-evidence-acceptance).
+
+Use `nullius run --retry-incomplete` only after a paper-connection step reports missing lookups with a recovery digest. The command makes one recovery attempt. Plain `run` never starts a new dispatch for that failure. Rechecking a completed workflow writes a new acceptance receipt. `status` shows the latest check, so after supplying a missing file run the check again.
 
 ## Binary
 
@@ -84,6 +130,75 @@ Writes to **external project roots only**:
 ```
 
 Development repo paths are not real project roots — see [AGENTS.md](../../AGENTS.md) §Stable Public Invariants.
+
+A completed computation keeps its ID even if the code is unchanged. Start a
+new run for a new calculation. An eligible failed retry archives the earlier
+attempt. Interrupted or unstarted steps do not own pre-existing files.
+`derivation_warnings` describes incomplete work after a result was committed.
+Inspect the named files before rebuilding a proposal. A damaged decision
+store must be restored from evidence before recording or applying decisions.
+
+### Execution history and local suggestions
+
+For a managed computation, inspect `learning_summary.execution_history` in
+`nullius status --json` or `current_run_learning_summary` in an artifact export.
+Each included row identifies the run, attempt, manifest and receipt. A valid
+terminal event and matching evidence are required. Two executions with the
+same output count twice. Copies, ambiguous origins, withdrawn runs, unresolved
+scoped rulings and changed outputs are listed separately. Failed observations
+require a recorded process exit and matching step evidence. A timeout before
+dispatch, a preflight refusal and a missing receipt are not failed method
+trials. Read original files in place for older runs without these bindings.
+
+A tool or package declaration does not establish actual use. A method
+signature groups related executions for review. It does not establish
+scientific equivalence, adoption or benefit. Suggestions about package
+workflows require package declarations, which a generated method manifest
+may lack. Two completed executions and a manifest provide three references
+and two observations. A negative research signal can accompany successful
+execution. A repair with zero uses has no observed success rate.
+
+A decision applies to the exact suggestion reviewed. A different method can
+produce a new suggestion. More repetitions alone do not reopen a dismissed
+one. If its sources later become invalid, inspect `suppressed_proposals` for
+`manual_review_required` and the old proposal ID before reconsidering the
+method. An unbound note is retained for manual review only. No proposal
+automatically modifies code, applies a repair or changes ranking.
+
+For a native idea campaign, `idea_engine_feedback` reports `queued_local`,
+`undeliverable`, `historical_read_only` or `manually_disposed`. No automatic
+consumer is active. To record manual handling, leave the original event
+intact and write a separate JSON object at its project-relative
+`disposition_path`. Copy `event_id`, choose `acknowledged` or `dismissed`
+for `disposition`, and include `reviewer`, `note` and the actual `decided_at`
+timestamp with a time zone. This receipt records a local action only.
+
+### Verification history
+
+Use `computation_result_v1.verification_refs` to read the current checks.
+Compare the index with the latest publication in the project ledger.
+`verification_index_error` indicates that the current checks cannot be
+established. Preserve both records for inspection. Replacing an index with
+an older, internally consistent pass cannot clear a more recent failure.
+Each attempt preserves separate evidence. A new `status` applies to one
+checker. `subject_status` accounts for all active checks, with failed checks
+taking precedence over blocked and passing checks. Correct a check with
+`--supersedes-check-run-uri` and `--supersession-reason` on the same surface.
+Give revised checkers distinct paths to preserve old references.
+
+`result set-current` verifies current bytes against native execution evidence.
+A direct origin event can identify the producing attempt without Git. A manual
+result records its file hash without claiming that the calculation was checked.
+For native results the producing script and declared workspace inputs are
+checked against the pre-spawn record. CLI `--run-dir` must identify the run's
+own directory. A custom manifest may reside within that directory.
+See [run storage and offline archive checks](../../docs/RUN_STORAGE.md).
+For a file owned by another active run, supply `--source <run-id>@<sha256>`.
+Both the source and the selected run must have unambiguous, active origins.
+Use literal project-relative filenames with `--artifact`. The writer encodes
+each filename segment in the Markdown link. A supplied description may
+contain one visible link to that same file. Check historical links by opening
+the decoded destination and comparing its SHA-256 before repairing a row.
 
 ## Build & test
 

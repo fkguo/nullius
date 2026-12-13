@@ -30,18 +30,18 @@
 | Tool | Risk | Live responsibility |
 |---|---|---|
 | `orch_run_create` | `write` | Initialize or replay an orchestrator run in a project root |
-| `orch_run_stage_idea` | `write` | Stage IdeaHandoffC2 artifacts into the run's own directory, `<project_root>/artifacts/runs/<run_id>` |
+| `orch_run_stage_idea` | `write` | Stage a committed IdeaHandoffC2 promotion into `<project_root>/artifacts/runs/<run_id>`. A separately reviewed external handoff requires `external_handoff_sha256` (file bytes). Returns `source_kind` and `handoff_sha256` |
 | `orch_run_stage_content` | `write` | Stage generic writing/review content into the run's own directory and return a `rep://runs/.../artifact/...` staging URI; loop-owned draft/review tasks may attach task-scoped provenance so completion and downstream review refresh can fail closed on missing outputs |
-| `orch_run_plan_computation` | `write` | Compile staged idea artifacts into `execution_plan_v1.json` and a run-local `computation/manifest.json`, requiring a supplied `method_spec` with files and `run_card`; missing methods are refused before executable artifacts are written |
+| `orch_run_plan_computation` | `write` | Compile staged idea artifacts into `execution_plan_v1.json` and a run-local `computation/manifest.json`, requiring `method_path` and `method_sha256` for a reviewed JSON with `handoff_sha256`, files and `run_card`; missing methods are refused before executable artifacts are written |
 | `orch_run_execute_manifest` | `destructive` | Execute a run-local `computation_manifest_v1` from the run's own directory; when the A3 `compute_runs` gate is enabled by policy (default off) or an A3 approval is already pending or was granted, it first returns an approval request and runs only once that approval is granted |
 | `orch_run_progress_followups` | `destructive` | Progress exactly one computation-generated follow-up through the generic delegated runtime surface; delegated idea/literature feedback and writer/reviewer continuation are live |
 | `orch_run_record_proposal_decision` | `write` | Record one local operator decision for the current run's current repair/skill/optimize/innovate proposal and write proposal decision memory into `.nullius/proposal_decisions_v1.json` |
 | `orch_run_record_verification` | `write` | Execute one checker under a runtime environment allowlist and record adjacent production snapshots plus the checker's request-bound self-reported matching observations; `passed` does not prove actual reads or complete dependencies |
-| `orch_run_request_final_conclusions` | `write` | Evaluate exactly one canonical subject; current literal incomplete dependency closure makes A5 `unavailable` and creates no approval request |
+| `orch_run_request_final_conclusions` | `write` | Inspect one verification subject or submit a project-relative `claim` file for local A5 review |
 | `orch_run_status` | `read` | Return the current run status from `.nullius/state.json`, including current-run `final_conclusions_v1`, `current_run_workflow_outputs`, the legacy-stable `resume_context`, the richer `recovery_context`, a thin project-level `project_recent_digest`, diagnostic-only `project_surface_drift` for stale scaffold/guidance and durable-project-truth warnings, the declared `execution_mode` plus the `decision_ledger` read model of `.nullius/decisions.jsonl` (conversational decisions with still-open questions; closing `resolves` and non-closing `relates`; `unrecognized_relations` for ignored malformed links whose records remain admitted; `normalized_kinds` for legacy/unknown string kinds retained under current `decided` semantics; `duplicate_ids` for ids the ledger carries on more than one line; `ambiguous_provisional_ids` for retained branch identities that are not one-to-one; and `unlanded_count` / bounded `unlanded_ids` for valid provisional identities awaiting trunk-side `nullius decision land`; existing durable `D<n>` entries remain valid without migration), and a plan view rebuilt from `state.json#/plan` when derived `plan.md` is missing or stale |
 | `orch_run_list` | `read` | List recorded runs from the project ledger |
-| `orch_run_approve` | `destructive` | Approve a pending gate with packet SHA verification; a generic A5 consumer exists for a future complete-closure path, but current validation bindings cannot create that pending A5 state |
-| `orch_run_reject` | `destructive` | Reject a pending gate and pause the run |
+| `orch_run_approve` | `destructive` | Approve a pending gate with packet SHA verification. A5 rechecks the bound integrity receipt, statement and evidence before recording the local decision. |
+| `orch_run_reject` | `destructive` | Reject a pending gate. A5 ends the review and preserves the completed computation. A native retry ends on rejection. Other requests pause the run. |
 | `orch_run_pause` | `write` | Pause the current run |
 | `orch_run_resume` | `write` | Resume a paused run |
 | `orch_run_approvals_list` | `read` | Inspect pending and historical approvals for a run |
@@ -123,7 +123,7 @@ Agent / operator
   ├──► orch_run_progress_followups(...)                 → advance one feedback/literature or writing/review continuation
   ├──► orch_run_record_proposal_decision(...)           → record local decision memory for the current proposal
   ├──► orch_run_record_verification(...)                → record adjacent snapshots plus checker self-reported matching observations
-  ├──► orch_run_request_final_conclusions(...)          → return A5 unavailable while dependency closure is incomplete
+  ├──► orch_run_request_final_conclusions(...)          → inspect readiness or request A5 review of a supported statement
   ├──► orch_run_status(project_root)                    → lifecycle snapshot
   ├──► hep_inspire_* / inspire_* / arxiv_* ...         → strategy/domain work (file outputs into a caller-chosen output_dir inside the project root)
   ├──► orch_run_approvals_list(project_root, run_id)    → inspect pending gates
@@ -168,6 +168,7 @@ verification, canonical approvals and unknown-outcome recovery remain unchanged.
 **Threat**: an agent resolves its own pending gate without meaningful human review.
 
 **Mitigations**:
+- A paused approval resumes at the same request and deadline. A paused native execution requires a local `nullius abandon --run-id <run_id>` after the child returns before starting another run. The project transport exposes neither approval resolution nor abandonment.
 - `orch_run_approve` requires `_confirm: true`, `approval_id`, and `approval_packet_sha256`.
 - `orch_run_status` and `orch_run_approvals_list` keep the pending gate visible before resolution.
 - Approval budgets/timeouts remain policy-controlled and auditable in project-root state.
@@ -213,19 +214,25 @@ Current live approval flow is intentionally split into creation, inspection, and
 2. Operators inspect state via `orch_run_status` and `orch_run_approvals_list`.
 3. Resolution happens via `orch_run_approve` or `orch_run_reject`.
 
-For the higher-conclusion boundary:
-- `orch_run_request_final_conclusions` currently supports exactly one canonical subject, verdict, and coverage artifact.
-- Every current validation binding declares incomplete dependency/import closure, so the request returns `unavailable` and creates no pending A5 state.
-- `orch_run_approve` retains a generic future complete-closure consumer, but it is not reachable from current validation bindings.
-- `orch_run_status` / `orch_run_export` are the read surfaces for the current run's local outcome-facing `final_conclusions_v1` seam; no separate public read tool is introduced in this slice.
+The project MCP transport can request A5 review and inspect the result. It
+exposes neither `orch_run_approve` nor `orch_run_reject`. The local operator
+reviews the packet and records the applicable checks with `nullius integrity-record`
+before approving. The receipt binds the project, run, approval and packet SHA-256.
+The operator can end a pending review with `nullius reject <approval_id>`.
 
-Current live approval producers are:
+A3 and A5 requests use different inputs.
 - `orch_run_plan_computation` and `orch_run_execute_manifest` for A3 compute execution (only when the `compute_runs` gate is enabled by policy (default off) or an A3 approval already exists for the run)
+- `orch_run_request_final_conclusions` for A5 on a completed run with exactly one canonical subject, verdict and coverage artifact. Pass `claim` as a project-relative JSON path, equivalent to `nullius final-conclusions --run-id <id> --claim <path>`. Omit it to inspect readiness or an existing decision.
 
-Tools that record local results and create no approval (the A5 request is listed last because it can create one in principle, but currently returns `unavailable`):
+An A5 request binds one sentence in the reviewed notebook to registered
+results, current passing checks, same-run references and control logs.
+Dependency/import closure remains incomplete. `requires_approval` identifies
+a pending request. Use `orch_run_status` or `orch_run_export` to inspect the
+decision's `current_acceptance` and `current_reason`. See [A5 review](../../docs/RUN_STORAGE.md#requesting-a5-review).
+
+These tools record local results without requesting approval.
 - `orch_run_record_proposal_decision` for local proposal lifecycle closure without a second approval family
 - `orch_run_record_verification` for adjacent production snapshots, absolute declared external refs, runtime/checker identity, logs, and checker self-reported matching observations. A recorded pass does not prove actual output reads, negative-control execution, semantic independence, or complete dependencies.
-- `orch_run_request_final_conclusions` for the exactly-one-subject A5 consumer, currently fail-closed as `unavailable` because dependency closure is literal incomplete
 
 This keeps approval state on the control plane even when the underlying need for approval originated in computation, writing, or delegated runtime execution.
 

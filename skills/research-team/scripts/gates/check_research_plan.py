@@ -17,6 +17,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
 
+from md_utils import report_sections, without_examples
+
 try:
     from team_config import load_team_config  # type: ignore
 except Exception as exc:  # pragma: no cover - import-time failure
@@ -37,7 +39,6 @@ EMPTY_LINE_PATTERNS = (
     r"^\s*[-*+]\s*Claim C1:\s*$",
     r"^\s*[-*+]\s*Claim C2:\s*$",
 )
-MIN_PLAN_CHARS = 200
 
 
 def _find_plan(notes_path: Path) -> Path | None:
@@ -60,48 +61,17 @@ def _find_plan(notes_path: Path) -> Path | None:
     return None
 
 
-def _strip_fenced_code(text: str) -> str:
-    lines = text.splitlines()
-    out: list[str] = []
-    in_fence = False
-    fence_marker = ""
-    for ln in lines:
-        stripped = ln.strip()
-        if stripped.startswith("```") or stripped.startswith("~~~"):
-            marker = "```" if stripped.startswith("```") else "~~~"
-            if not in_fence:
-                in_fence = True
-                fence_marker = marker
-                continue
-            if marker == fence_marker:
-                in_fence = False
-                fence_marker = ""
-                continue
-        if not in_fence:
-            out.append(ln)
-    return "\n".join(out)
-
-
 def _extract_section(text: str, heading: str) -> str:
-    text = _strip_fenced_code(text)
-    heading_pat = re.escape(heading).replace(r"\ ", r"\s+")
-    pat = re.compile(
-        rf"^(?P<hashes>#+)\s*{heading_pat}(?:\s*\{{[^}}]*\}})?\s*$",
-        re.MULTILINE | re.IGNORECASE,
-    )
-    m = pat.search(text)
-    if not m:
-        return ""
-    start = m.end()
-    level = len(m.group("hashes"))
-    m2 = re.compile(rf"^#{{1,{level}}}\s+", re.MULTILINE).search(text, start)
-    end = m2.start() if m2 else len(text)
-    return text[start:end]
+    clean = re.sub(r"(?m)[ \t]+\{[^}\n]*\}[ \t]*$", "", without_examples(text))
+    return "\n".join(report_sections(clean, heading)).strip()
 
 
-def _looks_like_template(text: str, raw_len: int | None = None) -> bool:
+def _looks_like_template(text: str) -> bool:
+    text = without_examples(text)
     text_lower = text.lower()
     if any(p.lower() in text_lower for p in PLACEHOLDERS):
+        return True
+    if re.search(r"(?im)^\s*(?:[-*+]\s*)?(?:one-sentence objective|why it matters|primary deliverables[^:\n]*|claim C\d+)\s*:\s*\(fill\b", text):
         return True
     lines = text.splitlines()
 
@@ -136,12 +106,9 @@ def _looks_like_template(text: str, raw_len: int | None = None) -> bool:
             if not (nxt.startswith(" ") or nxt.startswith("\t")):
                 return True
             break
-    # If the file is extremely short, treat as unfilled.
-    check_len = raw_len if raw_len is not None else len(text.strip())
-    if check_len < MIN_PLAN_CHARS:
-        if not re.search(r"^##+\s+(Task\s+Board|Progress\s+Log)\s*$", text, flags=re.MULTILINE | re.IGNORECASE):
-            return True
-    return False
+    # Length is not evidence of authorship. A short plan can be complete,
+    # while headings, comments and a long code example do not supply one.
+    return not any(any(c.isalnum() for c in line) for line in lines if not line.lstrip().startswith("#"))
 
 
 def _as_bool(value: object) -> bool:
@@ -206,8 +173,7 @@ def main() -> int:
         print(f"[error] Failed to read research_plan.md: {exc}")
         return 2
     text = text.replace("\r\n", "\n").replace("\r", "\n")
-    clean_text = _strip_fenced_code(text)
-    is_template = _looks_like_template(clean_text, raw_len=len(text.strip()))
+    is_template = _looks_like_template(text)
 
     if args.detect_only:
         return 0 if is_template else 1
@@ -215,7 +181,7 @@ def main() -> int:
     if is_template:
         print("[fail] research plan gate failed")
         print(f"[error] research_plan.md appears to be a template: {plan_path}")
-        print("[error] Fill it or run auto-fill before team cycles.")
+        print("[error] Supply the actual goal and required project information before the cycle.")
         return 1
 
     if isinstance(cfg, dict):
@@ -234,7 +200,7 @@ def main() -> int:
             print("[fail] research plan gate failed")
             print("[error] Missing '## Task Board' section in research_plan.md")
             return 1
-        if not re.search(r"^\s*(?:[-*+]|[0-9]+\.)\s*\[\s*(?:[xX])?\s*\]", task_board, flags=re.MULTILINE):
+        if not re.search(r"^\s*(?:[-*+]|[0-9]+[.)])[ \t]*\[[ \t]*(?:[xX])?[ \t]*\][ \t]+\S", task_board, flags=re.MULTILINE):
             print("[fail] research plan gate failed")
             print("[error] Task Board has no checkbox items")
             return 1

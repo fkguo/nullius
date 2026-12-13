@@ -7,8 +7,8 @@
     },
     {
       "belief": 0.9992687218591589,
-      "knowledge_id": "github:trial_idea::ev_cost",
-      "label": "ev_cost"
+      "knowledge_id": "github:trial_idea::ev_scope",
+      "label": "ev_scope"
     },
     {
       "belief": 0.9992687218591589,
@@ -22,8 +22,8 @@
     },
     {
       "belief": 0.9374212719738726,
-      "knowledge_id": "github:trial_idea::verification_cost",
-      "label": "verification_cost"
+      "knowledge_id": "github:trial_idea::testability",
+      "label": "testability"
     },
     {
       "belief": 0.8499370175790979,

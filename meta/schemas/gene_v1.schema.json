@@ -41,7 +41,7 @@
       "items": { "type": "string" },
       "minItems": 1,
       "uniqueItems": true,
-      "description": "Validation commands to run after applying gene. Only node/npm/npx allowed. At least one command required."
+      "description": "Project checks or evidence locations for human review. Historical commands are records, never permission to execute."
     },
     "origin": {
       "type": "string",
@@ -68,8 +68,7 @@
       "type": "number",
       "minimum": 0,
       "maximum": 1,
-      "default": 0.5,
-      "description": "Current confidence score (Laplace-smoothed success rate)"
+      "description": "Optional model estimate. With no recorded trials this can only be a prior. Never report it as observed success."
     },
     "total_uses": {
       "type": "integer",

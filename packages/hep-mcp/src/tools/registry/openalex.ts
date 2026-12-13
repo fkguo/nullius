@@ -1,3 +1,4 @@
+import { getDataRootInfo, projectHepDataSubdir } from '../../data/dataDir.js';
 import {
   OPENALEX_DISCOVERY_DESCRIPTOR,
   TOOL_SPECS as OPENALEX_MCP_TOOL_SPECS,
@@ -13,7 +14,10 @@ const RAW_OPENALEX_TOOL_SPECS: Omit<ToolSpec, 'riskLevel'>[] = OPENALEX_MCP_TOOL
   exposure: spec.exposure,
   description: spec.description,
   zodSchema: spec.zodSchema,
-  handler: spec.handler,
+  handler: params => {
+    const root = getDataRootInfo().project_root;
+    return spec.handler(params, root ? { dataDir: () => projectHepDataSubdir(root, 'openalex') } : undefined);
+  },
 }));
 
 export const OPENALEX_TOOL_SPECS: ToolSpec[] = RAW_OPENALEX_TOOL_SPECS.map(spec => ({

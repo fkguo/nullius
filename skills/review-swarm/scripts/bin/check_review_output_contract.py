@@ -7,8 +7,8 @@ Validate the strict reviewer output contract used by dual-review convergence loo
 Contract auto-detects output format:
 
 Markdown format:
-- First line exactly: "VERDICT: READY" or "VERDICT: NOT_READY"
-- Required Markdown headers (exact):
+- One explicit verdict: "VERDICT: READY" or "VERDICT: NOT_READY"
+- Required topics (headings or labeled values):
   - "## Blockers"
   - "## High-severity"
   - "## Non-blocking"
@@ -18,9 +18,15 @@ Markdown format:
 
 JSON format:
 - Valid JSON object with required fields: "blocking_issues", "verdict", "summary"
-- "verdict" must be "PASS" or "FAIL"
+- "verdict" must be "PASS" or "FAIL", "summary" a nonblank string
+- Duplicate keys and PASS with blocking issues are invalid
 - "blocking_issues" must be an array
 - JSON wrapped in markdown code fences (```json ... ```) is automatically unwrapped
+
+Both formats permit case and spacing variants of explicit verdict tokens
+and one complete outer fence. Code examples cannot supply report sections.
+READY requires an explicit empty Blockers section (e.g. "none").
+This check does not evaluate the merits of the review.
 
 Two-phase mode (--two-phase PHASE1_FILE PHASE2_FILE):
 - PHASE1_FILE must contain a valid declared-review-criteria block
@@ -71,9 +77,12 @@ def _run_two_phase(paths: list[str]) -> int:
         if not p.exists() or not p.is_file():
             errs.append(f"{label}: missing file: {p}")
     if not errs:
-        phase1_text = phase1.read_text(encoding="utf-8", errors="replace")
-        phase2_text = phase2.read_text(encoding="utf-8", errors="replace")
-        errs = check_two_phase_conformance(phase1_text, phase2_text)
+        try:
+            errs = check_two_phase_conformance(
+                phase1.read_text(encoding="utf-8"), phase2.read_text(encoding="utf-8")
+            )
+        except UnicodeDecodeError:
+            errs = ["review is not valid UTF-8"]
     if errs:
         print(f"[FAIL] two-phase conformance: {phase1} -> {phase2}")
         for e in errs:

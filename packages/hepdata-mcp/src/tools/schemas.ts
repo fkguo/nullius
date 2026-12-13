@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { hasCompatibleSearchKeys, SEARCH_KEY_CONSTRAINT } from '../api/client.js';
 import { optionalBudgetInt } from '@nullius/shared';
 
 export const HepDataSearchSchema = z.object({
@@ -30,7 +31,7 @@ export const HepDataSearchSchema = z.object({
     p.reactions != null || p.collaboration != null || p.observables != null ||
     p.phrases != null || p.cmenergies != null || p.subject_areas != null,
   { message: 'At least one search condition must be provided' },
-);
+).refine(hasCompatibleSearchKeys, { message: SEARCH_KEY_CONSTRAINT });
 
 export const HepDataGetRecordSchema = z.object({
   hepdata_id: z.number().int().positive(),

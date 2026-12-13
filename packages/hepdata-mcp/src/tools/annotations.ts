@@ -18,8 +18,7 @@ export const HEPDATA_TOOL_RISK_LEVELS: ToolRiskTable = {
   [HEPDATA_SEARCH]: 'read',
   [HEPDATA_GET_RECORD]: 'read',
   [HEPDATA_GET_TABLE]: 'read',
-  // Replaces an existing submission file of the same record and format;
-  // requires _confirm.
+  // Retain explicit confirmation before downloading a submission.
   [HEPDATA_DOWNLOAD]: 'destructive',
 };
 
@@ -28,8 +27,8 @@ export const HEPDATA_TOOL_HINTS: ToolBehaviourHintTable = {
   [HEPDATA_GET_RECORD]: { openWorld: true, reason: 'Queries hepdata.net; writes nothing.' },
   [HEPDATA_GET_TABLE]: { openWorld: true, reason: 'Queries hepdata.net and returns the table inline; writes nothing.' },
   [HEPDATA_DOWNLOAD]: {
-    idempotent: true,
+    idempotent: false,
     openWorld: true,
-    reason: 'Downloads from hepdata.net to a path fixed by record id and format, replacing a previous download there; a repeat rewrites the same file.',
+    reason: 'Downloads from hepdata.net by record, format and digest. A later revision adds a separate file.',
   },
 };

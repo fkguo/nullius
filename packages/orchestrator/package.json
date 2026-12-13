@@ -1,20 +1,20 @@
 {
   "name": "@nullius/orchestrator",
-  "version": "0.6.1",
+  "version": "0.7.0",
   "private": true,
   "description": "Generic lifecycle control plane and bounded workflow CLI",
   "type": "module",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "bin": {
-    "nullius": "dist/cli.js"
+    "nullius": "bin/nullius.js"
   },
   "scripts": {
-    "prebuild": "node ../../scripts/ensure-workspace-package-artifacts.mjs @nullius/shared @nullius/literature-workflows",
+    "prebuild": "node ../../scripts/ensure-workspace-package-artifacts.mjs @nullius/shared @nullius/literature-workflows @nullius/idea-engine",
     "build": "tsc --build",
-    "pretest": "node ../../scripts/ensure-workspace-package-artifacts.mjs @nullius/shared @nullius/literature-workflows",
+    "pretest": "node ../../scripts/ensure-workspace-package-artifacts.mjs @nullius/shared @nullius/literature-workflows @nullius/idea-engine",
     "test": "vitest run",
-    "lint": "echo \"no lint yet\"",
+    "lint": "tsc --noEmit",
     "clean": "rm -rf dist tsconfig.tsbuildinfo"
   },
   "devDependencies": {
@@ -25,6 +25,7 @@
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.78.0",
+    "@nullius/idea-engine": "workspace:^",
     "@nullius/literature-workflows": "workspace:^",
     "@nullius/shared": "workspace:^",
     "ajv": "^8.18.0",

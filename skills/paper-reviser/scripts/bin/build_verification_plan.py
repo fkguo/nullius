@@ -71,19 +71,23 @@ def _default_literature_fetch(skills_dir: Path) -> Path:
     return skills_dir / "research-team" / "scripts" / "bin" / "literature_fetch.py"
 
 
-_RE_ARXIV_NEW = re.compile(r"\b(?P<id>\d{4}\.\d{4,5})(?:v\d+)?\b")
-_RE_ARXIV_OLD = re.compile(r"\b(?P<id>[a-z-]+/\d{7})(?:v\d+)?\b", flags=re.IGNORECASE)
+_RE_ARXIV = re.compile(
+    r"\b(?:\d{4}\.\d{4,5}|[a-z][a-z-]*(?:\.[a-z-]+)?/\d{7})(?:v[1-9]\d*)?\b",
+    flags=re.IGNORECASE | re.ASCII,
+)
 _RE_DOI = re.compile(r"\b(10\.\d{4,9}/[^\s\"<>]+)\b", flags=re.IGNORECASE)
-_RE_INSPIRE_RECID = re.compile(r"\b(?:recid\s*[:=]\s*)?(?P<id>\d{5,10})\b", flags=re.IGNORECASE)
+_RE_INSPIRE_RECID = re.compile(
+    r"\b(?:inspirehep\.net/(?:api/)?literature/|(?:inspire(?:[-\s]+hep)?(?:\s+recid)?|recid)\s*[:=]?\s*)"
+    r"(?P<id>\d{5,10})\b",
+    flags=re.IGNORECASE | re.ASCII,
+)
 
 
 def _extract_arxiv_ids(ref: str) -> list[str]:
-    out: list[str] = []
-    for m in _RE_ARXIV_NEW.finditer(ref):
-        out.append(m.group("id"))
-    for m in _RE_ARXIV_OLD.finditer(ref):
-        out.append(m.group("id"))
-    return out
+    # Verification tasks must distinguish different revisions of one work.
+    # An INSPIRE literature URL can resemble an old-style arXiv ID.
+    ref = _RE_INSPIRE_RECID.sub(" ", ref)
+    return [re.sub(r"V(?=\d+$)", "v", m.group()) for m in _RE_ARXIV.finditer(ref)]
 
 
 def _extract_dois(ref: str) -> list[str]:
@@ -91,13 +95,7 @@ def _extract_dois(ref: str) -> list[str]:
 
 
 def _extract_inspire_recids(ref: str) -> list[str]:
-    # Heuristic: accept "INSPIRE recid: 1234567" or "recid=1234567".
-    if "inspire" not in ref.lower() and "recid" not in ref.lower():
-        return []
-    out: list[str] = []
-    for m in _RE_INSPIRE_RECID.finditer(ref):
-        out.append(m.group("id"))
-    return out
+    return [m.group("id") for m in _RE_INSPIRE_RECID.finditer(ref)]
 
 
 def _normalize_query(q: str) -> str:

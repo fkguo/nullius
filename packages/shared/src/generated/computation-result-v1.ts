@@ -78,6 +78,15 @@ export interface ComputationResultV1 {
     orchestrator_component: string;
     execution_surface: string;
     approval_gate: "A3";
+    /**
+     * A3 policy and matching decision at dispatch. Absent on historical results, where approval is unknown. The gate name alone is not evidence of approval.
+     */
+    approval?: {
+      required: boolean;
+      decision: "not_required" | "not_granted" | "approved";
+      approval_id?: string;
+      packet_sha256?: string;
+    };
     step_tools: ("mathematica" | "julia" | "python" | "bash")[];
     step_ids: string[];
   };

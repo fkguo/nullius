@@ -1,9 +1,10 @@
-import { mkdtempSync, readFileSync, rmSync } from 'fs';
+import { writeFileSync, unlinkSync, mkdtempSync, readFileSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { pathToFileURL } from 'url';
 import { afterEach, describe, expect, it } from 'vitest';
 import { IdeaEngineRpcService } from '../src/service/rpc-service.js';
+import { payloadHash } from '../src/hash/payload-hash.js';
 import { RpcError } from '../src/service/errors.js';
 import { recordOrReplay } from '../src/service/idempotency.js';
 
@@ -90,9 +91,10 @@ function setPosterior(
   overrides: Record<string, unknown> = {},
 ): Record<string, unknown> {
   const node = service.read.store.loadNodes<Record<string, unknown>>(campaignId)[nodeId]!;
-  if (node.lifecycle_state === 'candidate') {
-    enterAdmissionReview(service, campaignId, nodeId, `${key}-review`);
-  }
+  const reviewed = node.lifecycle_state === 'candidate'
+    ? enterAdmissionReview(service, campaignId, nodeId, `${key}-review`).node as Record<string, unknown>
+    : node;
+  const fields = (overrides.posterior as Record<string, unknown> | undefined) ?? {};
   return service.handle('node.set_posterior', {
     campaign_id: campaignId,
     idempotency_key: key,
@@ -103,7 +105,13 @@ function setPosterior(
       ...((overrides.literature_coverage as Record<string, unknown> | undefined) ?? {}),
     },
     node_id: nodeId,
-    posterior: { evidence_count: evidenceCount, value, ...((overrides.posterior as Record<string, unknown> | undefined) ?? {}) },
+    posterior: {
+      assessment_scope: 'scientific_merit',
+      evidence_count: evidenceCount,
+      value,
+      ...('extraction' in fields ? {} : { reviewed_revision: reviewed.revision }),
+      ...fields,
+    },
   });
 }
 
@@ -134,6 +142,149 @@ describe('node-side RPC surface (posterior portfolio)', () => {
     return new IdeaEngineRpcService({ rootDir });
   }
 
+  it('binds deferred activation to one observed waiting revision', () => {
+    const service = freshService('deferred-');
+    const campaign_id = initCampaign(service);
+    const node_id = allNodeIds(service, campaign_id)[0]!;
+    const move = (idempotency_key: string, expected_revision?: number) =>
+      service.handle('node.set_lifecycle', {
+        campaign_id, node_id, idempotency_key,
+        ...(expected_revision ? { lifecycle_state: 'candidate', expected_revision }
+          : { lifecycle_state: 'waiting_activation',
+            activation_condition: { kind: 'data_release', description: 'waiting for independent data', satisfied: false } }),
+      });
+    const first = (move('wait') as any).node.revision;
+    move('start', first);
+    const second = (move('wait-again') as any).node.revision;
+    expect(move('start', first)).toMatchObject({ idempotency: { is_replay: true } });
+    expect(() => move('late', first)).toThrow(/revision_conflict/);
+    expect(service.handle('node.get', { campaign_id, node_id })).toMatchObject({ lifecycle_state: 'waiting_activation' });
+    expect(move('fresh', second)).toMatchObject({ node: { lifecycle_state: 'candidate' } });
+  });
+
+  it('repairs the audit ledger and never resurrects a superseded passing audit', () => {
+    const service = freshService('audit-');
+    const campaign_id = initCampaign(service);
+    const node_id = allNodeIds(service, campaign_id)[0]!;
+    setPosterior(service, campaign_id, node_id, 'posterior', .65, 2);
+    const revision = Number(service.handle('node.get', { campaign_id, node_id }).revision);
+    const audit = (idempotency_key: string, status = 'pass', failures: string[] = [], expected_revision = revision) =>
+      service.handle('node.set_grounding_audit', { campaign_id, node_id, expected_revision, idempotency_key, grounding_audit: {
+        status, failures, folklore_risk_score: .1, report_ref: `project://audit.json#sha256:${'a'.repeat(64)}`,
+      } });
+    expect(() => audit('invalid', 'pass', ['unsupported'])).toThrow();
+    const store = service.node.store;
+    const append = store.appendNodeLog;
+    store.appendNodeLog = () => { throw new Error('interruption'); };
+    expect(() => audit('original')).toThrow();
+    store.appendNodeLog = append;
+    expect(audit('original')).toMatchObject({ idempotency: { is_replay: true } });
+    const idem = store.loadIdempotency<any>(campaign_id);
+    idem['node.set_grounding_audit:original'].state = 'prepared';
+    store.saveIdempotency(campaign_id, idem);
+    expect(() => audit('late')).toThrow(/revision_conflict/);
+    const rank = (idempotency_key: string) => service.handle('rank.compute', { campaign_id, idempotency_key, method: 'posterior' });
+    expect(rank('before-failure').ranked_nodes).toHaveLength(1);
+    audit('superseding', 'fail', ['unsupported'], revision + 1);
+    expect(audit('original')).toMatchObject({ idempotency: { is_replay: true } });
+    expect(service.handle('node.get', { campaign_id, node_id })).toMatchObject({ grounding_audit: { status: 'fail' } });
+    expect(rank('after-failure')).toMatchObject({
+      ranked_nodes: [], skipped_nodes: expect.arrayContaining([expect.objectContaining({ node_id, reason: 'grounding_audit_failed', allocation_eligible: false })]),
+    });
+    expect(store.loadNodeLogEntriesStrict(campaign_id).filter(row => row.mutation === 'set_grounding_audit')).toHaveLength(2);
+    expect(() => service.handle('node.promote', { campaign_id, node_id, idempotency_key: 'blocked' })).toThrow(/grounding_audit_failed/);
+  });
+
+  it('validates the exact ordered ranking on cache hits, same-key replay and direct reads', () => {
+    const service = freshService('idea-rank-');
+    const campaign_id = initCampaign(service, ['one', 'two'].map(content => ({
+      content, seed_type: 'text', source_uris: ['https://example.org/input'],
+    })));
+    allNodeIds(service, campaign_id).forEach((id, i) => setPosterior(service, campaign_id, id, id, .8 - i * .1, 3));
+    const rank = (key: string) => service.handle('rank.compute', { campaign_id, method: 'posterior', idempotency_key: key });
+    const first = rank('mint');
+    const ref = String(first.ranking_artifact_ref);
+    const store = service.read.store;
+    const file = store.artifactPathFromRef(ref);
+    const original = JSON.parse(readFileSync(file, 'utf8'));
+    expect(original.ranked_nodes).toHaveLength(2);
+    writeFileSync(file, JSON.stringify(original));
+    expect(rank('reuse')).toMatchObject({ unchanged_since: first.generated_at, budget_snapshot: { steps_used: 1 } });
+    const changed = structuredClone(original);
+    changed.ranked_nodes[0].posterior_value -= .05;
+    for (const body of ['{}', '{', JSON.stringify(changed),
+      JSON.stringify({ ...original, ranked_nodes: [...original.ranked_nodes].reverse() })]) {
+      writeFileSync(file, body);
+      for (const key of ['mint', 'reuse', 'fresh']) expect(() => rank(key)).toThrow();
+      expect(() => store.loadArtifactFromRef(ref)).toThrow();
+      expect(readFileSync(file, 'utf8')).toEqual(body);
+    }
+    unlinkSync(file);
+    expect(rank('reuse')).toMatchObject({ ranking_artifact_ref: ref, budget_snapshot: { steps_used: 1 } });
+    expect(store.loadArtifactFromRef(ref)).toEqual(original);
+    unlinkSync(file);
+    expect(rank('fresh')).toMatchObject({ ranked_nodes: first.ranked_nodes, budget_snapshot: { steps_used: 2 } });
+    expect(rank('again')).toMatchObject({ budget_snapshot: { steps_used: 2 } });
+    const records = store.loadIdempotency<any>(campaign_id);
+    records['rank.compute:again'].response.payload.ranked_nodes.reverse();
+    store.saveIdempotency(campaign_id, records);
+    expect(() => rank('again')).toThrow();
+  });
+
+  for (const kind of ['promote', 'topup'] as const) {
+    const boundaries = ['prepare', ...(kind === 'promote' ? ['artifact', 'node', 'event'] : []), 'budget', 'commit'];
+    for (const boundary of boundaries) {
+      it(`recovers ${kind} before and after ${boundary} without losing intervening usage`, () => {
+        for (const other of [false, true]) for (const after of [false, true]) {
+          const service = freshService('idea-recovery-');
+          const campaign_id = initCampaign(service);
+          const node_id = allNodeIds(service, campaign_id)[0]!;
+          setPosterior(service, campaign_id, node_id, 'posterior', .45, 2);
+          setGroundingPass(service, campaign_id, node_id);
+          const store = kind === 'promote' ? service.node.store : service.write.store;
+          const before = Number(store.loadNodes<any>(campaign_id)[node_id].revision);
+          const attempt = () => kind === 'promote'
+            ? service.handle('node.promote', { campaign_id, node_id, idempotency_key: 'operation' })
+            : service.handle('campaign.topup', { campaign_id, topup: { add_steps: 2 }, idempotency_key: 'operation' });
+          const target = ({ prepare: 'saveIdempotency', commit: 'saveIdempotency', artifact: 'writeArtifact',
+            node: 'saveNodes', event: 'appendNodeLog', budget: 'saveCampaign' } as Record<string, string>)[boundary]!;
+          const original = (store as any)[target];
+          let count = 0;
+          (store as any)[target] = function (...args: unknown[]) {
+            const interrupt = ++count === (boundary === 'commit' ? 2 : 1);
+            if (interrupt && !after) throw new Error('interruption');
+            const value = original.apply(this, args);
+            if (interrupt) throw new Error('interruption');
+            return value;
+          };
+          expect(attempt).toThrow();
+          (store as any)[target] = original;
+          expect(count).toBe(boundary === 'commit' ? 2 : 1);
+          if (other) service.handle('rank.compute', { campaign_id, method: 'posterior', idempotency_key: 'other' });
+          attempt();
+          const replay = attempt();
+          expect(replay).toMatchObject({ idempotency: { is_replay: true } });
+          const usage = Number(other) + Number(kind === 'promote');
+          const remaining = (kind === 'promote' ? 100 : 102) - usage;
+          expect(service.handle('campaign.status', { campaign_id })).toMatchObject({
+            budget_snapshot: { steps_used: usage, steps_remaining: remaining },
+          });
+          if (kind === 'promote') {
+            const events = store.loadNodeLogEntriesStrict(campaign_id).filter(e => e.mutation === 'promote');
+            expect(events).toHaveLength(1);
+            expect(events[0]!.node).toEqual(store.loadNodes(campaign_id)[node_id]);
+            expect(store.loadArtifactFromRef(String(replay.handoff_artifact_ref))).toMatchObject({ revision: before + 1, node_id });
+          } else {
+            expect(replay.campaign_status).toMatchObject({ budget_snapshot: { steps_remaining: remaining } });
+            const more = (key: string) => service.handle('campaign.topup', { campaign_id, idempotency_key: key, topup: { add_steps: 3 } });
+            expect(() => more('operation')).toThrow();
+            expect(more('another').campaign_status).toMatchObject({ budget_snapshot: { steps_remaining: remaining + 3 } });
+          }
+        }
+      });
+    }
+  }
+
   it('runs admission_review, set_posterior, rank.compute, and node.promote end to end', () => {
     const service = freshService('idea-engine-node-rpc-');
     const campaignId = initCampaign(service, [
@@ -150,6 +301,7 @@ describe('node-side RPC surface (posterior portfolio)', () => {
     // revision 1 = create, 2 = admission_review declaration, 3 = posterior write
     expect((updated.node as Record<string, unknown>).revision).toBe(3);
     const posterior = (updated.node as Record<string, unknown>).posterior as Record<string, unknown>;
+    expect(posterior.assessment_scope).toBe('scientific_merit');
     expect(posterior.value).toBe(0.42);
     expect(posterior.evidence_count).toBe(3);
     expect(posterior.status).toBe('current');
@@ -366,6 +518,15 @@ describe('node-side RPC surface (posterior portfolio)', () => {
     expect(reasonByNode.get(nb!)).toBe('metadata_only');
   });
 
+  function externalScore(service: IdeaEngineRpcService, campaign_id: string, node_id: string) {
+    return {
+      assessment_scope: 'scientific_merit',
+      reviewed_revision: service.handle('node.get', { campaign_id, node_id }).revision,
+      evidence_count: 1,
+      value: 0.5,
+    };
+  }
+
   it('rejects direct set_posterior attempts without close-prior refs', () => {
     const service = freshService('idea-engine-node-posterior-coverage-gate-');
     const campaignId = initCampaign(service);
@@ -376,7 +537,7 @@ describe('node-side RPC surface (posterior portfolio)', () => {
       idempotency_key: 'sp-no-refs',
       literature_coverage: { status: 'saturated' },
       node_id: nodeId,
-      posterior: { evidence_count: 1, value: 0.5 },
+      posterior: externalScore(service, campaignId, nodeId!),
     }), -32002, 'schema_invalid');
 
     expectRpcError(() => service.handle('node.set_posterior', {
@@ -388,7 +549,7 @@ describe('node-side RPC surface (posterior portfolio)', () => {
         close_prior_matrix_ref: `project://artifacts/literature/${nodeId}-close-prior-matrix.json#sha256:${'d'.repeat(64)}`,
       },
       node_id: nodeId,
-      posterior: { evidence_count: 1, value: 0.5 },
+      posterior: externalScore(service, campaignId, nodeId!),
     }), -32002, 'schema_invalid');
   });
 
@@ -622,14 +783,16 @@ describe('node-side RPC surface (posterior portfolio)', () => {
     const campaignId = initCampaign(service);
     const [nodeId] = allNodeIds(service, campaignId);
 
-    const first = setPosterior(service, campaignId, nodeId!, 'sp-idem', 0.3, 2);
+    const review = enterAdmissionReview(service, campaignId, nodeId!, 'sp-idem-review');
+    const original = { posterior: { reviewed_revision: (review.node as Record<string, unknown>).revision } };
+    const first = setPosterior(service, campaignId, nodeId!, 'sp-idem', 0.3, 2, original);
     expect((first.idempotency as Record<string, unknown>).is_replay).toBe(false);
-    const replay = setPosterior(service, campaignId, nodeId!, 'sp-idem', 0.3, 2);
+    const replay = setPosterior(service, campaignId, nodeId!, 'sp-idem', 0.3, 2, original);
     expect((replay.idempotency as Record<string, unknown>).is_replay).toBe(true);
     expect((replay.node as Record<string, unknown>).revision).toBe((first.node as Record<string, unknown>).revision);
 
     // Same key, different payload: rejected without executing.
-    expectRpcError(() => setPosterior(service, campaignId, nodeId!, 'sp-idem', 0.9, 2), -32002, 'idempotency_key_conflict');
+    expectRpcError(() => setPosterior(service, campaignId, nodeId!, 'sp-idem', 0.9, 2, original), -32002, 'idempotency_key_conflict');
 
     // A fresh key with new values performs a second mutation.
     const second = setPosterior(service, campaignId, nodeId!, 'sp-idem-2', 0.9, 5);
@@ -839,7 +1002,7 @@ describe('node-side RPC surface (posterior portfolio)', () => {
         close_prior_matrix_ref: `project://artifacts/literature/${na}-close-prior-matrix.json#sha256:${'d'.repeat(64)}`,
       },
       node_id: na,
-      posterior: { evidence_count: 1, value: 0.5 },
+      posterior: externalScore(service, campaignId, na!),
     }), -32018, 'posterior_write_lifecycle_invalid');
     const details = candidateError.data.details as Record<string, unknown>;
     expect(details.current_state).toBe('candidate');
@@ -866,7 +1029,7 @@ describe('node-side RPC surface (posterior portfolio)', () => {
         close_prior_matrix_ref: `project://artifacts/literature/${nb}-close-prior-matrix.json#sha256:${'d'.repeat(64)}`,
       },
       node_id: nb,
-      posterior: { evidence_count: 1, value: 0.5 },
+      posterior: externalScore(service, campaignId, nb!),
     }), -32018, 'posterior_write_lifecycle_invalid');
   });
 
@@ -884,23 +1047,73 @@ describe('node-side RPC surface (posterior portfolio)', () => {
         close_prior_matrix_ref: `project://artifacts/literature/${nodeId}-close-prior-matrix.json#sha256:${'d'.repeat(64)}`,
       },
       node_id: nodeId,
-      posterior: { evidence_count: 1, value: 0.5, status: 'current' },
+      posterior: { ...externalScore(service, campaignId, nodeId!), status: 'current' },
     }), -32002, 'posterior_status_not_supported_by_coverage');
 
-    // The explicit exploratory waiver makes the same write legal.
-    const waived = service.handle('node.set_posterior', {
-      campaign_id: campaignId,
-      idempotency_key: 'sp-current-waived',
-      literature_coverage: {
-        status: 'coverage_incomplete',
-        exploratory_allocation: true,
-        survey_ref: `project://artifacts/literature/${nodeId}-literature_survey_v1.json#sha256:${'c'.repeat(64)}`,
-        close_prior_matrix_ref: `project://artifacts/literature/${nodeId}-close-prior-matrix.json#sha256:${'d'.repeat(64)}`,
-      },
-      node_id: nodeId,
-      posterior: { evidence_count: 1, value: 0.5, status: 'current' },
+    const coverage = { status: 'coverage_incomplete', exploratory_allocation: true };
+    for (const [status, overrides] of [
+      ['current', coverage],
+      ['stale', coverage],
+      ['current', { ...coverage, status: 'saturated' }],
+    ] as const) {
+      expectRpcError(() => setPosterior(service, campaignId, nodeId!, status + overrides.status, 0.5, 1, {
+        posterior: { status }, literature_coverage: overrides,
+      }), -32002, 'posterior_status_not_supported_by_coverage');
+    }
+    const exploratory = setPosterior(service, campaignId, nodeId!, 'explore', 0.5, 1, {
+      literature_coverage: coverage,
     });
-    expect((waived.node as Record<string, unknown>).lifecycle_state).toBe('admitted');
+    expect(exploratory.node).toMatchObject({
+      lifecycle_state: 'needs_refresh', literature_coverage: coverage,
+      posterior: { status: 'provisional' },
+    });
+    expect(service.handle('rank.compute', {
+      campaign_id: campaignId, idempotency_key: 'rank', method: 'posterior',
+    }).ranked_nodes).toEqual([]);
+  });
+
+  it('checks the extraction digest, target and revision while retaining external scoring and exact replay', () => {
+    const service = freshService('idea-extraction-');
+    const campaignId = initCampaign(service);
+    const id = allNodeIds(service, campaignId)[0]!;
+    const first = enterAdmissionReview(service, campaignId, id, 'review');
+    const revision = (first.node as Record<string, unknown>).revision;
+    const pin = '#sha256:' + 'a'.repeat(64);
+    const graph = 'project://pkg' + pin;
+    const inputs = {
+      campaign_id: campaignId, node_id: id, revision, root_label: 'worth', version: 1,
+      beliefs_ref: 'project://beliefs.json' + pin, ir_ref: 'project://ir.json' + pin,
+    };
+    const extraction = {
+      ...inputs, digest: payloadHash({
+        ...inputs, assessment_scope: 'scientific_merit',
+        gaia_package_ref: graph, value_hex: '3fe0000000000000', evidence_count: 2,
+      }),
+    };
+    const report = { report_ref: 'project://posterior.md' + pin };
+    const write = (key: string, edit = {}, coverage = report) =>
+      setPosterior(service, campaignId, id, key, 0.5, 2, {
+        posterior: { extraction, gaia_package_ref: graph, ...edit }, literature_coverage: coverage,
+      });
+    const before = service.node.store.loadNodes(campaignId);
+    for (const [i, edit] of [
+      { reviewed_revision: revision },
+      { value: 0.51 }, { evidence_count: 3 }, { extraction: { ...extraction, revision: 8 } },
+      { extraction: { ...extraction, node_id: '01234567' } }, { gaia_package_ref: 'project://pkg#sha256:' + 'b'.repeat(64) },
+    ].entries()) {
+      expectRpcError(() => write('bad-' + i, edit), -32002, 'schema_invalid');
+    }
+    expect(service.node.store.loadNodes(campaignId)).toEqual(before);
+    const written = write('commit');
+    expect(written.node).toMatchObject({
+      posterior: { assessment_scope: 'scientific_merit', extraction }, literature_coverage: report, lifecycle_state: 'admitted',
+    });
+    expect(write('commit').idempotency).toMatchObject({ is_replay: true });
+    expectRpcError(() => write('fresh'), -32019, 'stale_revision');
+    expectRpcError(() => write('commit', {}, { report_ref: 'project://other.md' + pin }), -32002, 'idempotency_key_conflict');
+    const external = setPosterior(service, campaignId, id, 'external', 0.8, 3);
+    expect(external.node).toMatchObject({ lifecycle_state: 'admitted', posterior: { value: 0.8 } });
+    expect((external.node as Record<string, unknown>).posterior).not.toHaveProperty('extraction');
   });
 
   it('derives admitted and needs_refresh from posterior writes, both ways', () => {
@@ -1116,7 +1329,7 @@ describe('node-side RPC surface (posterior portfolio)', () => {
         close_prior_matrix_ref: `project://artifacts/literature/${nodeId}-close-prior-matrix.json#sha256:${'d'.repeat(64)}`,
       },
       node_id: nodeId,
-      posterior: { evidence_count: 1, value: 0.5 },
+      posterior: externalScore(service, campaignId, nodeId!),
     }), -32015, 'campaign_not_active');
     expectRpcError(() => service.handle('node.set_lifecycle', {
       campaign_id: campaignId,
@@ -1150,7 +1363,7 @@ describe('node-side RPC surface (posterior portfolio)', () => {
     }), -32015, 'campaign_not_active');
   });
 
-  it('re-executes a prepared set_posterior whose write never landed, even when an unrelated mutation reached the recorded revision', () => {
+  it('refuses an unproven historical prepared set_posterior, even when an unrelated mutation reached the recorded revision', () => {
     const service = freshService('idea-engine-idem-crash-');
     const campaignId = initCampaign(service);
     const [nodeId] = allNodeIds(service, campaignId);
@@ -1206,17 +1419,16 @@ describe('node-side RPC surface (posterior portfolio)', () => {
     expect(Number(bumped.revision)).toBe(baseRevision + 1);
     expect(bumped.posterior ?? null).toBeNull();
 
-    // The prepared op must not be treated as committed: its side effect never
-    // landed, so recovery returns null and the caller re-executes rather than
-    // replaying a cached response for a write that did not happen.
-    const replay = recordOrReplay({
+    // No operation proof survives. Preserve the newer state and the ambiguous record.
+    expect(() => recordOrReplay({
       campaignId,
       idempotencyKeyValue: 'crashed-key',
       method: 'node.set_posterior',
       payloadHash,
       store,
-    });
-    expect(replay).toBeNull();
+    })).toThrow();
+    expect(store.loadNodes(campaignId)[nodeId!]).toEqual(bumped);
+    expect(store.loadIdempotency(campaignId)['node.set_posterior:crashed-key']).toBeTruthy();
   });
 
   it('replays a prepared set_posterior whose write did land (matching updated_at and posterior)', () => {

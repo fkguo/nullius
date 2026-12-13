@@ -14,8 +14,9 @@ export type NotebookResultLinks = {
 
 // Normalize project-relative Markdown destinations, without reading linked
 // files or following symlinks. Registry validation owns artifact validity.
-function localTarget(raw: string): string | null {
+export function localTarget(raw: string): string | null {
   const unwrapped = raw.startsWith('<') && raw.endsWith('>') ? raw.slice(1, -1) : raw;
+  if (/%2f/i.test(unwrapped.split(/[?#]/, 1)[0]!)) return null;
   let target: string;
   try { target = decodeURIComponent(unwrapped.split(/[?#]/, 1)[0]!); }
   catch { return null; }
@@ -53,7 +54,7 @@ export function checkNotebookResultLinks(
     // Registry artifacts are literal filesystem paths, not URI destinations.
     // Match the registry resolver's fragment rule without decoding '%' or
     // treating a literal '?' in the filename as a URL query delimiter.
-    const target = row.artifact_target === null ? null : localPath(row.artifact_target.split('#', 1)[0]!);
+    const target = row.artifact_target === null ? null : localPath(row.artifact_target);
     return {
       result_id: row.result_id, artifact: row.artifact_target,
       sections: target === null ? [] : sections.filter(section => section.targets.has(target)).map(section => section.heading),

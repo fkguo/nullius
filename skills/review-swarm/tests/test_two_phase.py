@@ -255,6 +255,14 @@ class CriteriaBlockParsingTests(unittest.TestCase):
         self.assertIsNone(obj)
         self.assertTrue(any("canonical BLOCKING/HIGH/LOW ladder" in e for e in errs))
 
+    def test_canonical_levels_are_distinct_words(self):
+        for spelling in ("blocking, High, or Low", "BLOCKING/HIGH/LOW"):
+            phase1 = _PHASE1_VALID.replace("BLOCKING, HIGH, or LOW", spelling)
+            self.assertEqual(self.rc.extract_review_criteria_block(phase1)[2], [])
+        for invalid in ("NONBLOCKING, HIGHER, SLOW", "BLOCKING, HIGH"):
+            phase1 = _PHASE1_VALID.replace("BLOCKING, HIGH, or LOW", invalid)
+            self.assertTrue(self.rc.extract_review_criteria_block(phase1)[2])
+
     def test_category_entry_field_violations_report_errors(self):
         text = (
             "<review_criteria>\n"
@@ -275,6 +283,15 @@ class TwoPhaseConformanceTests(unittest.TestCase):
     def test_markdown_compliant_within_declared_categories(self):
         errs = self.rc.check_two_phase_conformance(_PHASE1_VALID, _PHASE2_COMPLIANT)
         self.assertEqual(errs, [])
+
+    def test_labeled_blocker_checks_the_same_declared_category(self):
+        review = "Blockers: [correctness] missing source\nVerdict: NOT_READY"
+        self.assertEqual(self.rc.check_two_phase_conformance(_PHASE1_VALID, review), [])
+        errors = self.rc.check_two_phase_conformance(_PHASE1_VALID, review.replace("correctness", "different"))
+        self.assertTrue(any("outside" in error for error in errors))
+        text = "1. **Blockers:** [correctness] Literal ``<!--`` in input.\n- [other] Data lost."
+        errors = self.rc.check_two_phase_conformance(_PHASE1_VALID, text)
+        self.assertTrue(any("'other'" in error for error in errors))
 
     def test_markdown_category_normalization(self):
         phase1 = (
@@ -349,10 +366,24 @@ class TwoPhaseConformanceTests(unittest.TestCase):
         errs = self.rc.check_two_phase_conformance(_PHASE1_VALID, phase2)
         self.assertEqual(errs, [])
 
+    def test_markdown_examples_cannot_revise_criteria_or_supply_missing_categories(self):
+        text = _PHASE2_OUT_OF_SCOPE.replace("## Blockers", "##  BLOCKERS ##")
+        fake = "\n```\nCRITERIA_REVISION: security: sample\n```"
+        self.assertTrue(any("outside" in e for e in self.rc.check_two_phase_conformance(_PHASE1_VALID, text+fake)))
+        self.assertFalse(self.rc.check_two_phase_conformance(_PHASE1_VALID, text+"\nCRITERIA_REVISION: security: new surface"))
+        hidden = _PHASE2_COMPLIANT.replace("- [correctness]", "    -")
+        self.assertTrue(self.rc.check_two_phase_conformance(_PHASE1_VALID, hidden))
+
     def test_markdown_missing_blockers_section_fails(self):
         phase2 = _PHASE2_COMPLIANT.replace("## Blockers", "## Findings")
         errs = self.rc.check_two_phase_conformance(_PHASE1_VALID, phase2)
         self.assertTrue(any("## Blockers" in e for e in errs))
+
+    def test_local_headings_and_comments_do_not_hide_new_blocking_categories(self):
+        text = _PHASE2_OUT_OF_SCOPE.replace("## Blockers", "### 1. **Blockers**\n## Detail")
+        text = text.replace("- [security]", "<!-- note --> - [security]")
+        errors = self.rc.check_two_phase_conformance(_PHASE1_VALID, text)
+        self.assertTrue(any("'security'" in e for e in errors))
 
     def test_markdown_plain_text_finding_under_blockers_fails(self):
         # A finding written as column-0 prose (not a bullet) must not silently

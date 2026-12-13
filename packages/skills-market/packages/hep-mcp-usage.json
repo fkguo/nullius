@@ -19,7 +19,7 @@
     "opencode": "Link into ~/.config/opencode/skills for OpenCode discovery."
   },
   "depends_on": {
-    "hep-mcp": ">=0.6.0 <0.7.0"
+    "hep-mcp": ">=0.7.0 <0.8.0"
   },
   "source": {
     "repo": "nullius/skills",

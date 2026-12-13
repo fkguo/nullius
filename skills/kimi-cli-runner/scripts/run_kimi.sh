@@ -42,8 +42,8 @@ Usage:
 
 Options:
   --model MODEL           Optional Kimi model alias. If invalid, can fall back to CLI default.
-  --tool-mode MODE        Default: isolated. Choices: isolated, workspace.
-                          "none" is accepted as a legacy alias for isolated.
+  --tool-mode MODE        Default: isolated. Choices: none, isolated, workspace.
+                          "none" starts a fresh agent with tools disabled.
   --workspace-dir DIR     Repeatable. Expose a workspace via Kimi --add-dir in workspace mode.
                            If omitted in workspace mode, defaults to the current cwd.
   --work-dir DIR          Advanced. Run Kimi from this directory instead of an isolated temp dir.
@@ -200,7 +200,7 @@ parse_kimi_stream_json() {
   local text_file="$2"
   local err_file="$3"
 
-  python3 - "$raw_file" "$text_file" "$err_file" <<'PY'
+  python3 - "$raw_file" "$text_file" "$err_file" "$TOOL_MODE" <<'PY'
 import json
 import sys
 from pathlib import Path
@@ -212,7 +212,7 @@ err_path = Path(sys.argv[3])
 chunks = []
 errors = []
 non_json = []
-unknown_assistant_shapes = []
+unknown_assistant_shape = False
 
 
 def text_from_content(content):
@@ -234,9 +234,6 @@ def text_from_content(content):
 
 
 def error_from_obj(obj):
-    content = obj.get("content")
-    if isinstance(content, str):
-        return content
     err = obj.get("error")
     if isinstance(err, str):
         return err
@@ -250,8 +247,13 @@ def error_from_obj(obj):
     message = obj.get("message")
     if isinstance(message, str):
         return message
-    return json.dumps(obj, ensure_ascii=False)
+    if obj.get("role") == "error" or obj.get("type") == "error":
+        content = obj.get("content")
+        if isinstance(content, str):
+            return content
+    return "Kimi reported an error."
 
+tool_activity = False
 for line in raw_path.read_bytes().decode("utf-8", errors="replace").split("\n"):
     stripped = line.strip()
     if not stripped:
@@ -266,6 +268,10 @@ for line in raw_path.read_bytes().decode("utf-8", errors="replace").split("\n"):
     role = obj.get("role")
     typ = obj.get("type")
     content = obj.get("content")
+    if (role == "tool" or typ in ("tool_use", "tool_result") or obj.get("tool_calls")
+            or isinstance(content, list) and any(isinstance(item, dict) and item.get("type")
+                in ("tool_use", "tool_result") for item in content)):
+        tool_activity = True
     if role == "error" or typ == "error" or obj.get("error"):
         errors.append(error_from_obj(obj))
     elif role == "assistant":
@@ -273,25 +279,31 @@ for line in raw_path.read_bytes().decode("utf-8", errors="replace").split("\n"):
         if text is not None:
             chunks.append(text)
         elif content is not None:
-            unknown_assistant_shapes.append(json.dumps(obj, ensure_ascii=False)[:500])
+            unknown_assistant_shape = True
+
+if tool_activity and sys.argv[4] == "none":
+    err_path.write_text("Unexpected tool activity in a text-only review.\n", encoding="utf-8")
+    raise SystemExit(14)
+
+if tool_activity and (errors or not any(chunk.strip() for chunk in chunks) or unknown_assistant_shape):
+    err_path.write_text("Kimi failed after recorded tool activity. Inspect the trace before resuming.\n", encoding="utf-8")
+    raise SystemExit(14)
 
 if errors:
     err_path.write_text(" | ".join(errors) + "\n", encoding="utf-8")
     raise SystemExit(11)
 
-if unknown_assistant_shapes:
+if unknown_assistant_shape:
     err_path.write_text(
-        "Unsupported assistant content shape in Kimi stream-json output. First raw object: "
-        + unknown_assistant_shapes[0]
-        + "\n",
+        "Unsupported assistant content shape in Kimi stream-json output.\n",
         encoding="utf-8",
     )
     raise SystemExit(13)
 
 if not chunks or not any(chunk.strip() for chunk in chunks):
     msg = "No assistant content found in Kimi stream-json output."
-    if non_json:
-        msg += " First raw line: " + non_json[0][:240]
+    if non_json and non_json[0].lstrip().lower().startswith("error:"):
+        msg += " " + non_json[0][:240]
     err_path.write_text(msg + "\n", encoding="utf-8")
     raise SystemExit(12)
 
@@ -310,10 +322,10 @@ PY
 }
 
 is_model_not_found_error() {
-  local stdout_file="$1"
+  local diagnostic_file="$1"
   local stderr_file="$2"
   grep -Eiq '(model not found|model.*not found|unknown model|invalid model|unrecognized model|model .*does not exist)' \
-    "${stdout_file}" "${stderr_file}" 2>/dev/null
+    "${diagnostic_file}" "${stderr_file}" 2>/dev/null
 }
 
 is_deterministic_parse_error() {
@@ -541,10 +553,15 @@ if [[ "${CONTINUE_WORK_DIR}" -eq 1 && -z "${WORK_DIR}" ]]; then
   exit 2
 fi
 case "${TOOL_MODE}" in
-  none) TOOL_MODE="isolated" ;;
+  none)
+    if [[ -n "${RESUME_SESSION}" || "${CONTINUE_WORK_DIR}" -eq 1 || "${WORK_DIR_EXPLICIT}" -eq 1 || "${AUTO_SKILLS}" -eq 1 || "${#SKILLS_DIRS[@]}" -gt 0 ]]; then
+      echo "Tool mode none requires a fresh isolated session with no supplied skills." >&2
+      exit 2
+    fi
+    ;;
   isolated|workspace) ;;
   *)
-    echo "Invalid --tool-mode: '${TOOL_MODE}'. Expected isolated or workspace." >&2
+    echo "Invalid --tool-mode: '${TOOL_MODE}'. Expected none, isolated or workspace." >&2
     exit 2
     ;;
 esac
@@ -582,6 +599,7 @@ MERGED_PROMPT="$(build_merged_prompt)"
 trap 'rm -f "${MERGED_PROMPT}"' EXIT
 validate_prompt_size "${MERGED_PROMPT}" "${PROMPT_LIMIT}"
 
+REVIEW_AGENT="<temporary_text_only_agent.md>"
 if [[ "${DRY_RUN}" -eq 1 ]]; then
   prompt_size="$(file_size_bytes "${PROMPT_FILE}")"
   prompt_sha="$(file_sha256 "${PROMPT_FILE}")"
@@ -644,6 +662,7 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
     cmd+=(-m "${MODEL}")
   fi
   cmd+=(--output-format stream-json)
+  if [[ "${TOOL_MODE}" == "none" ]]; then cmd+=(--agent-file "$REVIEW_AGENT"); fi
   if [[ -n "${RESUME_SESSION}" ]]; then
     cmd+=(-S "${RESUME_SESSION}")
   elif [[ "${CONTINUE_WORK_DIR}" -eq 1 ]]; then
@@ -668,6 +687,11 @@ if ! command -v "${KIMI_BIN}" >/dev/null 2>&1; then
   echo "kimi CLI not found in PATH: ${KIMI_BIN}" >&2
   exit 2
 fi
+# Resolve before moving into the isolated working directory.
+KIMI_BIN="$(command -v "${KIMI_BIN}")"
+if [[ "${KIMI_BIN}" != /* ]]; then
+  KIMI_BIN="$PWD/$KIMI_BIN"
+fi
 if ! command -v python3 >/dev/null 2>&1; then
   echo "python3 not found in PATH" >&2
   exit 2
@@ -686,11 +710,21 @@ if [[ "${#SKILLS_DIRS[@]}" -eq 0 && "${AUTO_SKILLS}" -ne 1 ]]; then
   SKILLS_DIRS+=("${TEMP_SKILLS_DIR}")
 fi
 
+if [[ "${TOOL_MODE}" == "none" ]]; then
+  REVIEW_AGENT="${TEMP_WORK_DIR}/text-review.md"
+  cat >"${REVIEW_AGENT}" <<'AGENT'
+---
+name: text-review
+description: Review only the supplied material.
+tools: []
+---
+Assess the supplied material using the task instructions. Do not invoke tools.
+AGENT
+fi
 tmp_stdout="$(mktemp)"
 tmp_stderr="$(mktemp)"
 tmp_text="$(mktemp)"
 tmp_parse_err="$(mktemp)"
-tmp_stdout_tail="$(mktemp)"
 mkdir -p "${TRACE_DIR:-${OUT}.attempts}"
 TRACE_RUN_DIR="$(mktemp -d "${TRACE_DIR:-${OUT}.attempts}/run.XXXXXX")"
 BUDGET_STATE="${TRACE_RUN_DIR}/budget.json"
@@ -716,7 +750,7 @@ cleanup() {
     ACTIVE_PID=""
   fi
   python3 "${PROCESS_BUDGET}" finish --state "${BUDGET_STATE}" --exit-code "${result}" || true
-  rm -f "${MERGED_PROMPT}" "${tmp_stdout}" "${tmp_stderr}" "${tmp_text}" "${tmp_parse_err}" "${tmp_stdout_tail}"
+  rm -f "${MERGED_PROMPT}" "${tmp_stdout}" "${tmp_stderr}" "${tmp_text}" "${tmp_parse_err}"
   if [[ -n "${TEMP_WORK_DIR}" ]]; then
     rm -rf "${TEMP_WORK_DIR}"
   fi
@@ -746,6 +780,7 @@ run_once() {
     cmd+=(-m "${MODEL}")
   fi
   cmd+=(--output-format stream-json)
+  if [[ "${TOOL_MODE}" == "none" ]]; then cmd+=(--agent-file "$REVIEW_AGENT"); fi
   if [[ -n "${RESUME_SESSION}" ]]; then
     cmd+=(-S "${RESUME_SESSION}")
   elif [[ "${CONTINUE_WORK_DIR}" -eq 1 ]]; then
@@ -793,8 +828,10 @@ run_mode() {
       echo "Kimi total deadline or call budget exhausted (exit ${code})." >&2
       cat "${tmp_stderr}" >&2 || true
     fi
-    # Preserve any body on interrupted execution, without presenting it as completed.
-    if [[ "${code}" -ne 0 ]] && parse_kimi_stream_json "${tmp_stdout}" "${tmp_text}" "${tmp_parse_err}"; then
+    # Parse once. Only typed errors and CLI diagnostics can affect retry/routing.
+    parse_code=0
+    parse_kimi_stream_json "${tmp_stdout}" "${tmp_text}" "${tmp_parse_err}" || parse_code=$?
+    if [[ "${code}" -ne 0 && "${parse_code}" -eq 0 ]]; then
       mkdir -p "$(dirname "${OUT}")"
       cp "${tmp_text}" "${OUT}.partial"
       return "${code}"
@@ -806,17 +843,11 @@ run_mode() {
       cat "${tmp_stderr}" >&2
       return "${code}"
     fi
-    if [[ "${code}" -ne 0 ]] && is_model_not_found_error "${tmp_stdout}" "${tmp_stderr}"; then
-      LAST_MODEL_NOT_FOUND=1
+    if [[ "${parse_code}" -eq 14 ]]; then
+      cat "${tmp_parse_err}" >&2
+      return 14
     fi
-
-    parse_code=0
     if [[ "${code}" -eq 0 ]]; then
-      if parse_kimi_stream_json "${tmp_stdout}" "${tmp_text}" "${tmp_parse_err}"; then
-        parse_code=0
-      else
-        parse_code=$?
-      fi
       if [[ "${parse_code}" -eq 0 ]]; then
         mkdir -p "$(dirname "${OUT}")"
         mv "${tmp_text}" "${OUT}"
@@ -832,20 +863,14 @@ run_mode() {
         return "${parse_code}"
       fi
     fi
-    if is_model_not_found_error "${tmp_stdout}" "${tmp_stderr}"; then
+    if is_model_not_found_error "${tmp_parse_err}" "${tmp_stderr}"; then
       LAST_MODEL_NOT_FOUND=1
       return "${code}"
     fi
 
-    # Deterministic failures reproduce identically on every retry: fail
-    # immediately with the diagnostic instead of burning the backoff budget.
-    # stderr and the parser's extracted error text are grepped in full; raw
-    # stdout only by its TAIL, because the stream-json transcript can carry
-    # prompt/assistant text that merely QUOTES an error string, while a fatal
-    # diagnostic lands at the end. Model-not-found strings are not in the
-    # classifier's pattern list, so the default-model fallback keeps working.
-    tail -n 40 "${tmp_stdout}" >"${tmp_stdout_tail}" 2>/dev/null || true
-    if det_reason="$(classify_deterministic_failure "${code}" "${tmp_stderr}" "${tmp_parse_err}" "${tmp_stdout_tail}")"; then
+    # Diagnostics only. Prompt and assistant text can quote failures even
+    # at the very end of a truncated response.
+    if det_reason="$(classify_deterministic_failure "${code}" "${tmp_stderr}" "${tmp_parse_err}")"; then
       echo "Kimi failed with a deterministic error (${det_reason}) in ${label} mode; not retrying." >&2
       if [[ -s "${tmp_stderr}" ]]; then
         echo "stderr tail:" >&2

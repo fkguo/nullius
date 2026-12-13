@@ -37,7 +37,7 @@ def text(value: object) -> str:
 
 
 def fold(value: object) -> str:
-    return normalize_title(value)
+    return normalize_title(value) or ""
 
 
 def year(value: object) -> str:
@@ -109,8 +109,11 @@ def survey_core_records(
                 doi = canonical_locator(record.get("doi"))
                 if doi:
                     keys.add(doi)
-                if fold(record.get("title")):
-                    titles.add(fold(record.get("title")))
+                title = fold(record.get("title"))
+                if not title:
+                    problems.append(f"{label} has an unresolved provider title")
+                else:
+                    titles.add(title)
                 if year(record.get("year")):
                     years.add(year(record.get("year")))
         links = paper.get("source_links")

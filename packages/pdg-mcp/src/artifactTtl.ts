@@ -44,12 +44,17 @@ export function cleanupOldPdgArtifacts(): {
   let deleted = 0;
 
   for (const entry of fs.readdirSync(artifactsDir, { withFileTypes: true })) {
-    if (!entry.isFile()) continue;
+    // Only automatically named exports belong to the expiring cache.
+    if (!entry.isFile() || !/^pdg_.+_[a-f0-9]{64}\.jsonl?$/.test(entry.name)) continue;
     scanned += 1;
 
     const filePath = path.join(artifactsDir, entry.name);
     try {
-      const stat = fs.statSync(filePath);
+      const stat = fs.lstatSync(filePath);
+      if (!stat.isFile()) continue;
+      const source = process.env.PDG_DB_PATH?.trim();
+      const database = source ? fs.statSync(source) : undefined;
+      if (database && database.dev === stat.dev && database.ino === stat.ino) continue;
       const ageMs = now - stat.mtimeMs;
       if (ageMs <= ttlMs) continue;
       fs.rmSync(filePath, { force: true });

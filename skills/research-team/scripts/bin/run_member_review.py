@@ -25,6 +25,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
 from review_paths import is_forbidden_review_path
 from source_inputs import local_source_closure
 from audit_interceptor import AuditInterceptor  # type: ignore
+from agent_reply import read_answer
 from member_evidence import (  # type: ignore
     artifact_ref,
     record_original_stage,
@@ -97,25 +98,6 @@ def _safe_relpath(path: Path, root: Path) -> str:
         return str(path.resolve().relative_to(root.resolve()))
     except Exception:
         return str(path.resolve())
-
-
-def _extract_json_anywhere(text: str) -> Any:
-    raw = text.strip()
-    # Strip fenced blocks if present.
-    m = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", raw, flags=re.DOTALL | re.IGNORECASE)
-    if m:
-        raw = m.group(1).strip()
-    try:
-        return json.loads(raw)
-    except Exception:
-        pass
-    # Fallback: attempt to locate the first JSON object in the text.
-    start = raw.find("{")
-    end = raw.rfind("}")
-    if start >= 0 and end > start:
-        cand = raw[start : end + 1]
-        return json.loads(cand)
-    raise ValueError("no JSON object found")
 
 
 def _resolve_under(root: Path, path_s: str) -> Path:
@@ -640,7 +622,7 @@ def main() -> int:
 
     # Parse requests.
     try:
-        req_obj = _extract_json_anywhere(_read_text(req_out_path))
+        req_obj = read_answer(_read_text(req_out_path))
         files_req, writes_req, cmds_req, net_req = _parse_requests(req_obj)
     except Exception as e:
         print("ERROR: failed to parse member requests JSON", file=sys.stderr)

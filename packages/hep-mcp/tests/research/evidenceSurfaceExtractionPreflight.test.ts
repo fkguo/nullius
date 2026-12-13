@@ -32,7 +32,7 @@ describe('evidence surface extraction preflight', () => {
     expect(parseKeyEquationSamplingResponse({
       overall_status: 'unavailable',
       evaluations: [],
-    })).toBeNull();
+    }, new Set())).toBeNull();
   });
 
   it('keeps the generic scaffold contract on gap statuses instead of provider-local result terms', () => {

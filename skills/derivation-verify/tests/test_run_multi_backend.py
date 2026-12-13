@@ -134,7 +134,7 @@ def _cmp_json(**kw):
     base = {
         "majority_answer": "42", "majority_size": 2, "majority_indices": [0, 1],
         "all_equivalent": True, "outliers": "none",
-        "correct_answer_adjudicated": "42 because 17+25=42", "adjudicated_matches_majority": True,
+        "adjudication_reason": "Recomputing the integer sum gives the stated result.", "correct_answer_adjudicated": "42", "adjudicated_matches_majority": True,
     }
     base.update(kw)
     return json.dumps(base)
@@ -164,7 +164,7 @@ def test_parse_comparison_missing_veto_defaults_false():
 
 # ---------------------------------------------------------------- cross_family / decide_converged
 def test_cross_family_confirmations():
-    cmp = {"majority_indices": [0, 1, 2]}
+    cmp = {"accepted_indices": [0, 1, 2]}
     assert mb.cross_family_confirmations(cmp, ["claude", "codex", "claude"]) == 2  # claude,codex
     assert mb.cross_family_confirmations(cmp, ["claude", "claude", "claude"]) == 1
 
@@ -173,7 +173,7 @@ def test_decide_converged_needs_two_assessed_executions_and_veto():
     fams = ["claude", "codex"]
     ds = [_drv("42", "42"), _drv("42", "42")]
     ds[0]["execution_id"], ds[1]["execution_id"] = "fresh-0", "fresh-1"
-    ok = {"majority_answer": "42", "majority_size": 2, "majority_indices": [0, 1], "adjudicated_matches_majority": True, "independence_assessments": assessments(ds)}
+    ok = {"correct_answer_adjudicated": "42", "adjudication_reason": "Exact sum of the two inputs.", "majority_answer": "42", "majority_size": 2, "majority_indices": [0, 1], "adjudicated_matches_majority": True, "independence_assessments": assessments(ds)}
     ok["assessment_input_sha256"] = mb.hashlib.sha256(json.dumps(ds, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
     assert mb.decide_converged(ok, fams, derivations=ds) is True
     # R2: veto false blocks even with 2 families
@@ -211,7 +211,7 @@ def test_pick_next_spec_empty_pool_none():
 def _v(indices, veto, ans="42", alleq=True):
     return {"majority_answer": ans, "majority_size": len(indices), "majority_indices": indices,
             "all_equivalent": alleq, "adjudicated_matches_majority": veto,
-            "outliers": "none", "correct_answer_adjudicated": ans}
+            "outliers": "none", "adjudication_reason": "Recomputing the integer sum gives the stated result.", "correct_answer_adjudicated": ans}
 
 
 def test_aggregate_judges_single_is_identity():
@@ -264,8 +264,8 @@ def test_aggregate_judges_single_identity_exact():
     assert n == 1 and cmp == only  # byte-for-byte identity, not reconstructed
 
 
-def test_aggregate_judges_drops_failed_judge():
-    # None judges are dropped; remaining two agree on the same cluster+veto -> converge
+def test_aggregate_judges_two_votes_win_three_seats():
+    # Two complete approvals still meet the original three-seat majority.
     cmp, n = mb._aggregate_judges([_v([0, 1], True), None, _v([0, 1], True)], 2)
     assert n == 2 and cmp["majority_indices"] == [0, 1] and cmp["adjudicated_matches_majority"] is True
 
@@ -294,7 +294,7 @@ def _mk_run(compare_scripts, derive_answer="42"):
 def test_verify_claim_clean_first_pass():
     run = _mk_run([{
         "majority_answer": "42", "majority_size": 2, "majority_indices": [0, 1], "all_equivalent": True,
-        "outliers": "none", "correct_answer_adjudicated": "42", "adjudicated_matches_majority": True,
+        "outliers": "none", "adjudication_reason": "Recomputing the integer sum gives the stated result.", "correct_answer_adjudicated": "42", "adjudicated_matches_majority": True,
     }])
     row = mb.verify_claim(CLAIM, ctx="ctx", pool=POOL, comparators=["codex/default"], max_iter=3, run=run)
     assert row["converged"] is True
@@ -308,7 +308,7 @@ def test_verify_claim_judge_panel_end_to_end():
     # a 2-judge cross-family panel runs end-to-end through _compare and reports judges=2.
     run = _mk_run([{
         "majority_answer": "42", "majority_size": 2, "majority_indices": [0, 1], "all_equivalent": True,
-        "outliers": "none", "correct_answer_adjudicated": "42", "adjudicated_matches_majority": True,
+        "outliers": "none", "adjudication_reason": "Recomputing the integer sum gives the stated result.", "correct_answer_adjudicated": "42", "adjudicated_matches_majority": True,
     }])
     row = mb.verify_claim(CLAIM, ctx="ctx", pool=POOL,
                           comparators=["codex/default", "gemini/default"], max_iter=1, run=run)
@@ -319,7 +319,7 @@ def test_verify_claim_veto_blocks_convergence():
     # derivers agree, but the adjudicator's recompute does NOT match -> never converges (R2)
     veto_cmp = {
         "majority_answer": "42", "majority_size": 2, "majority_indices": [0, 1], "all_equivalent": True,
-        "outliers": "none", "correct_answer_adjudicated": "41 (adjudicator disagrees)",
+        "outliers": "none", "adjudication_reason": "Recomputing the integer sum gives the stated result.", "correct_answer_adjudicated": "41",
         "adjudicated_matches_majority": False,
     }
     run = _mk_run([veto_cmp])
@@ -331,11 +331,11 @@ def test_verify_claim_veto_blocks_convergence():
 def test_verify_claim_disagree_then_converge():
     disagree = {
         "majority_answer": "42", "majority_size": 1, "majority_indices": [0], "all_equivalent": False,
-        "outliers": "#1 wrong", "correct_answer_adjudicated": "42", "adjudicated_matches_majority": False,
+        "outliers": "#1 wrong", "adjudication_reason": "Recomputing the integer sum gives the stated result.", "correct_answer_adjudicated": "42", "adjudicated_matches_majority": False,
     }
     converge = {
         "majority_answer": "42", "majority_size": 2, "majority_indices": [1, 2], "all_equivalent": False,
-        "outliers": "#0 wrong", "correct_answer_adjudicated": "42", "adjudicated_matches_majority": True,
+        "outliers": "#0 wrong", "adjudication_reason": "Recomputing the integer sum gives the stated result.", "correct_answer_adjudicated": "42", "adjudicated_matches_majority": True,
     }
     run = _mk_run([disagree, converge])
     row = mb.verify_claim(CLAIM, ctx="ctx", pool=POOL, comparators=["codex/default"], max_iter=3, run=run)
@@ -349,7 +349,7 @@ def test_verify_claim_independent_confirmations_from_indices_not_inflated():
     # the audited number is the size of the enumerated agreeing cluster (majority_indices).
     inflated = {
         "majority_answer": "42", "majority_size": 99, "majority_indices": [0, 1], "all_equivalent": True,
-        "outliers": "none", "correct_answer_adjudicated": "42", "adjudicated_matches_majority": True,
+        "outliers": "none", "adjudication_reason": "Recomputing the integer sum gives the stated result.", "correct_answer_adjudicated": "42", "adjudicated_matches_majority": True,
     }
     run = _mk_run([inflated])
     row = mb.verify_claim(CLAIM, ctx="ctx", pool=POOL, comparators=["codex/default"], max_iter=1, run=run)
@@ -512,7 +512,7 @@ def test_claim_status_cas_overrides_wrong_llm_consensus():
     # Derivers disagree by CAS (42 vs 43) but a hallucinating comparator clusters them as agreeing.
     # The consensus-trap guard: CAS is authoritative -> NOT converged.
     derivations = [_drv("42", "42"), _drv("43", "43")]
-    lying_cmp = {**mb.SAFE_CMP, "majority_answer": "42", "majority_size": 2,
+    lying_cmp = {**mb.SAFE_CMP, "correct_answer_adjudicated": "42", "adjudication_reason": "Recomputed the sum.", "majority_answer": "42", "majority_size": 2,
                  "majority_indices": [0, 1], "adjudicated_matches_majority": True}
     lying_cmp["independence_assessments"] = assessments(derivations)
     for i,d in enumerate(derivations): d["execution_id"] = f"fresh-{i}"
@@ -523,7 +523,7 @@ def test_claim_status_cas_overrides_wrong_llm_consensus():
 
 def test_claim_status_falls_back_to_llm_when_not_checkable():
     derivations = [_drv("Θ(n log n)", ""), _drv("Θ(n log n)", "")]
-    good_cmp = {**mb.SAFE_CMP, "majority_answer": "Θ(n log n)", "majority_size": 2, "majority_indices": [0, 1],
+    good_cmp = {**mb.SAFE_CMP, "correct_answer_adjudicated": "Θ(n log n)", "adjudication_reason": "Summed the cost of all levels.", "majority_answer": "Θ(n log n)", "majority_size": 2, "majority_indices": [0, 1],
                 "adjudicated_matches_majority": True}
     good_cmp["independence_assessments"] = assessments(derivations)
     for i,d in enumerate(derivations): d["execution_id"] = f"fresh-{i}"
@@ -536,7 +536,7 @@ def test_verify_claim_cas_path_end_to_end():
     # Assessed forms agree by CAS and the fresh adjudicator also agrees.
     def run(spec, system, prompt, tag):
         if "compare" in tag:
-            return json.dumps(assessed_comparison({**mb.SAFE_CMP, 'majority_answer':'42', 'majority_indices':[0,1], 'majority_size':2, 'adjudicated_matches_majority': True}, prompt))  # provenance, applicability and explicit adjudication
+            return json.dumps(assessed_comparison({**mb.SAFE_CMP, 'correct_answer_adjudicated':'42', 'adjudication_reason':'Exact integer addition.', 'majority_answer':'42', 'majority_indices':[0,1], 'majority_size':2, 'adjudicated_matches_majority': True}, prompt))  # provenance, applicability and explicit adjudication
         return json.dumps({"canonical_answer": "42", "derivation_summary": "17+25", "derivation": "17+25",
                            "confidence": "high", "checkable_form": "42"})
     row = mb.verify_claim(CLAIM, ctx="ctx", pool=POOL, comparators=["codex/default"], max_iter=1, run=run)
@@ -562,7 +562,7 @@ def test_external_native_claim_cannot_suppress_actual_cli_hops():
     def run(spec, system, prompt, tag):
         calls.append((spec, tag))
         if "compare" in tag:
-            return json.dumps(assessed_comparison({**mb.SAFE_CMP, 'majority_answer':'42', 'majority_indices':[0,1], 'majority_size':2, 'adjudicated_matches_majority': True}, prompt))
+            return json.dumps(assessed_comparison({**mb.SAFE_CMP, 'correct_answer_adjudicated':'42', 'adjudication_reason':'Exact integer addition.', 'majority_answer':'42', 'majority_indices':[0,1], 'majority_size':2, 'adjudicated_matches_majority': True}, prompt))
         return json.dumps({"canonical_answer": "42", "derivation_summary": SUMMARY, "derivation": SUMMARY, "confidence": "high",
                            "checkable_form": "42"})
 
@@ -580,7 +580,7 @@ def test_external_native_does_not_count_but_two_fresh_single_backend_lanes_do():
     # The unavailable external lane does not count; the one available backend executes twice.
     def run(spec, system, prompt, tag):
         if "compare" in tag:
-            return json.dumps(assessed_comparison({**mb.SAFE_CMP, 'majority_answer':'42', 'majority_indices':[0,1], 'majority_size':2, 'adjudicated_matches_majority': True}, prompt))
+            return json.dumps(assessed_comparison({**mb.SAFE_CMP, 'correct_answer_adjudicated':'42', 'adjudication_reason':'Exact integer addition.', 'majority_answer':'42', 'majority_indices':[0,1], 'majority_size':2, 'adjudicated_matches_majority': True}, prompt))
         return json.dumps({"canonical_answer": "42", "checkable_form": "42", "confidence": "high",
                            "derivation_summary": SUMMARY, "derivation": SUMMARY})
 
@@ -595,7 +595,7 @@ def test_verify_claim_invalid_natives_dropped():
     # malformed native derivations are ignored (not seeded); the gate still runs on CLI families
     run = _mk_run([{
         "majority_answer": "42", "majority_size": 2, "majority_indices": [0, 1], "all_equivalent": True,
-        "outliers": "none", "correct_answer_adjudicated": "42", "adjudicated_matches_majority": True,
+        "outliers": "none", "adjudication_reason": "Recomputing the integer sum gives the stated result.", "correct_answer_adjudicated": "42", "adjudicated_matches_majority": True,
     }])
     claim = {**CLAIM, "native_derivations": [{"canonical_answer": "42"}, "garbage", {"family": "x"}]}
     row = mb.verify_claim(claim, ctx="ctx", pool=POOL, comparators=["codex/default"], max_iter=1, run=run)
@@ -620,7 +620,7 @@ def _native_run(answer="42"):
     def run(spec, system, prompt, tag):
         calls.append((spec, tag))
         if "compare" in tag:
-            return json.dumps(assessed_comparison({**mb.SAFE_CMP, 'majority_answer':'42', 'majority_indices':[0,1], 'majority_size':2, 'adjudicated_matches_majority': True}, prompt))
+            return json.dumps(assessed_comparison({**mb.SAFE_CMP, 'correct_answer_adjudicated':'42', 'adjudication_reason':'Exact integer addition.', 'majority_answer':'42', 'majority_indices':[0,1], 'majority_size':2, 'adjudicated_matches_majority': True}, prompt))
         return json.dumps({"canonical_answer": answer, "checkable_form": answer, "confidence": "high",
                            "derivation_summary": SUMMARY, "derivation": SUMMARY})
     return run, calls
@@ -660,7 +660,7 @@ def test_external_native_answers_do_not_contaminate_actual_cli_consensus():
     # Two unobserved external answers cannot count or constrain the actual blind CLI executions.
     def run(spec, system, prompt, tag):
         if "compare" in tag:
-            return json.dumps(assessed_comparison({**mb.SAFE_CMP, 'majority_answer':'42', 'majority_indices':[0,1], 'majority_size':2, 'adjudicated_matches_majority': True}, prompt))
+            return json.dumps(assessed_comparison({**mb.SAFE_CMP, 'correct_answer_adjudicated':'42', 'adjudication_reason':'Exact integer addition.', 'majority_answer':'42', 'majority_indices':[0,1], 'majority_size':2, 'adjudicated_matches_majority': True}, prompt))
         return json.dumps({"canonical_answer": "42", "checkable_form": "42", "confidence": "high",
                            "derivation_summary": SUMMARY, "derivation": SUMMARY})
     claim = {**CLAIM, "native_derivations": [
@@ -686,7 +686,7 @@ def test_natives_alone_llm_path_does_not_converge():
     def run(spec, system, prompt, tag):
         if "compare" in tag:
             return json.dumps({"majority_answer": "42", "majority_size": 2, "majority_indices": [0, 1],
-                               "all_equivalent": True, "outliers": "none", "correct_answer_adjudicated": "42",
+                               "all_equivalent": True, "outliers": "none", "adjudication_reason": "Recomputing the integer sum gives the stated result.", "correct_answer_adjudicated": "42",
                                "adjudicated_matches_majority": True})
         return None  # both families native -> cli_pool empty -> no deriver
     claim = {**CLAIM, "native_derivations": [{"canonical_answer": "42", "family": "claude"},
@@ -701,7 +701,7 @@ def test_actual_cli_llm_path_converges_without_external_native_credit():
     def run(spec, system, prompt, tag):
         if "compare" in tag:
             return json.dumps(assessed_comparison({"majority_answer": "42", "majority_size": 2, "majority_indices": [0, 1],
-                               "all_equivalent": True, "outliers": "none", "correct_answer_adjudicated": "42",
+                               "all_equivalent": True, "outliers": "none", "adjudication_reason": "Recomputing the integer sum gives the stated result.", "correct_answer_adjudicated": "42",
                                "adjudicated_matches_majority": True}, prompt))
         return json.dumps({"canonical_answer": "42", "confidence": "high", "derivation_summary": SUMMARY, "derivation": SUMMARY})  # no form
     claim = {**CLAIM, "native_derivations": [{"canonical_answer": "42", "family": "claude", "derivation_summary": SUMMARY, "derivation": SUMMARY, "execution_id": "native-fixture", "transport": transport_for("42", SUMMARY, "native-fixture"), "method": "fresh arithmetic"}]}
@@ -736,19 +736,19 @@ def test_resolve_runner_order(tmp_path, monkeypatch):
 
 
 # ---------------------------------------------------------------- run_gate (full input -> summary)
-def test_run_gate_summary_schema_and_skips():
+def test_run_gate_summary_schema_and_invalid_rows():
     spec = {
         "context": "trivial",
         "max_iter": 2,
         "claims": [
             CLAIM,
-            {"id": "", "statement": "missing id"},          # skipped (no id)
-            {"id": "T3"},                                    # skipped (no statement)
+            {"id": "", "statement": "missing id"},
+            {"id": "T3"},
         ],
     }
     run = _mk_run([{
         "majority_answer": "42", "majority_size": 2, "majority_indices": [0, 1], "all_equivalent": True,
-        "outliers": "none", "correct_answer_adjudicated": "42", "adjudicated_matches_majority": True,
+        "outliers": "none", "adjudication_reason": "Recomputing the integer sum gives the stated result.", "correct_answer_adjudicated": "42", "adjudicated_matches_majority": True,
     }])
     out = mb.run_gate(spec, pool=POOL, comparators=["codex/default"], run=run)
     assert set(out) == {"total_claims", "converged", "unconverged", "clean_first_pass",
@@ -758,8 +758,9 @@ def test_run_gate_summary_schema_and_skips():
     assert out["unavailable_backends"] == []  # healthy run: nothing was dropped
     assert out["provider_refusals"] == []
     assert out["response_token_limits"] == []
-    assert out["total_claims"] == 1   # 2 malformed claims skipped
-    assert out["dropped_claims"] == 2
+    assert out["total_claims"] == 3
+    assert out["dropped_claims"] == 0
+    assert all(r["status"] == "unavailable" and r["failure_reason"] for r in out["matrix"][1:])
     assert out["converged"] == 1
     assert out["clean_first_pass"] == 1
     assert out["family_pool"] == ["claude", "codex", "gemini"]  # N4: pool families surfaced
@@ -777,7 +778,7 @@ def test_run_gate_max_iter_override_zero_disables_iteration():
     # max_iter 0 => no tie-break even if first compare disagrees
     disagree = {
         "majority_answer": "42", "majority_size": 1, "majority_indices": [0], "all_equivalent": False,
-        "outliers": "x", "correct_answer_adjudicated": "42", "adjudicated_matches_majority": False,
+        "outliers": "x", "adjudication_reason": "Recomputing the integer sum gives the stated result.", "correct_answer_adjudicated": "42", "adjudicated_matches_majority": False,
     }
     run = _mk_run([disagree])
     out = mb.run_gate({"context": "", "claims": [CLAIM]}, pool=POOL, comparators=["codex/default"],
@@ -792,7 +793,7 @@ def test_run_gate_drops_backend_after_consecutive_failures():
     being re-tried on every later claim and tie-break round. Recorded in unavailable_backends."""
     good_cmp = {
         "majority_answer": "42", "majority_size": 2, "majority_indices": [0, 1], "all_equivalent": True,
-        "outliers": "none", "correct_answer_adjudicated": "42", "adjudicated_matches_majority": True,
+        "outliers": "none", "adjudication_reason": "Recomputing the integer sum gives the stated result.", "correct_answer_adjudicated": "42", "adjudicated_matches_majority": True,
     }
     calls = {"gemini": 0}
 
@@ -824,7 +825,7 @@ def test_run_gate_degraded_pool_reports_unconverged_not_success():
     matrix says WHY (unavailable_backends), rather than reporting a passed-looking result."""
     good_cmp = {
         "majority_answer": "42", "majority_size": 1, "majority_indices": [0], "all_equivalent": True,
-        "outliers": "", "correct_answer_adjudicated": "42", "adjudicated_matches_majority": True,
+        "outliers": "", "adjudication_reason": "Recomputing the integer sum gives the stated result.", "correct_answer_adjudicated": "42", "adjudicated_matches_majority": True,
     }
 
     def run(spec, system, prompt, tag):
@@ -841,3 +842,205 @@ def test_run_gate_degraded_pool_reports_unconverged_not_success():
     assert out["converged"] == 0  # single surviving family can never satisfy R1
     assert [d["spec"] for d in out["unavailable_backends"]] == ["gemini/default"]
     assert all(not r["converged"] for r in out["matrix"])
+
+
+def test_decimal_semantics_preserve_exact_operands_before_evaluation():
+    from decimal import Decimal, localcontext
+    from fractions import Fraction
+    with localcontext() as context:
+        context.prec = 60
+        result = ((Decimal(1) + Decimal('1e-20')) - 1) * Decimal('1e20')
+        assert result == 1 and Fraction('0.7') - Fraction('0.6') == Fraction('0.1')
+    for expression in ('((1 + 1e-20) - 1)*1E20', '((1 + 1/10**20) - 1)*10**20'):
+        assert mb._strict_expr(expression, 'exact') == int(result)
+        assert mb.equivalent_forms(expression, '0', 'exact') is False
+        assert mb.equivalent_forms(expression, '1', 'exact') is True
+    for expression in ('x+((3.0+1e-18)-3.0)', 'x+((3+1/10**18)-3)'):
+        assert mb.equivalent_forms(expression, 'x', 'exact') is False
+        assert mb.equivalent_forms(expression, 'x+1/10**18', 'exact') is True
+    for expression in ('0.7-0.6', '7/10-6/10', '.1', '1.0E-1'):
+        assert mb.equivalent_forms(expression, '1/10', 'exact') is True
+    for expression in ('1e-999999999', 'Float(0.7)', 'N(1/10)', 'Integral(0.2,x)', '0.3*x' * 900):
+        assert mb._strict_expr(expression, 'exact') is None
+    for semantics in (None, 'approximate'):
+        assert mb.equivalent_forms('0.7-0.6', '0.1', semantics) is None
+        assert mb.equivalent_forms('1e-20', '1/10**20', semantics) is None
+        assert mb.equivalent_forms('7/10-6/10', '1/10', semantics) is True
+
+
+def test_decimal_and_fraction_agreement_and_veto_reach_published_answer():
+    def evaluate(left, right, semantics, agree=True):
+        claim = dict(CLAIM, statement='Evaluate the supplied expression.', report_format='expression')
+        if semantics:
+            claim['decimal_semantics'] = semantics
+        def run(spec, system, prompt, tag):
+            if semantics:
+                assert f'Decimal literals in this claim are {semantics}.' in prompt
+            if 'compare' not in tag:
+                answer = left if 'derive0_' in tag else right
+                return json.dumps(_drv(answer, answer, 'Evaluate the supplied expression and check the result: ' + answer))
+            return json.dumps(assessed_comparison(_v([0, 1], agree, right), prompt))
+        return mb.verify_claim(claim, ctx='', pool=POOL, comparators=['codex/default'], max_iter=0, run=run)
+
+    for left, right, expected in [('(1+1e-20-1)*1e20', '0', False), ('(1+1/10**20-1)*10**20', '0', False),
+                                  ('x+((3.0+1e-18)-3.0)', 'x', False), ('x+1/10**18', 'x', False),
+                                  ('0.7-0.6', '0.1', True), ('7/10-6/10', '1/10', True)]:
+        row = evaluate(left, right, 'exact')
+        assert row['verification'] == 'cas' and row['converged'] is expected
+        assert row['independent_confirmations'] == (2 if expected else 0)
+        assert row['agreed_answer'] == row['adjudicated_correct'] == (right if expected else None)
+    for semantics in ('approximate', None):
+        assert evaluate('0.7-0.6', '0.1', semantics)['verification'] == 'llm'
+    veto = evaluate('0.7-0.6', '0.1', 'exact', False)
+    assert not veto['converged'] and veto['agreed_answer'] is None and not veto['cross_family_confirmations']
+
+
+def test_rejected_family_is_never_counted_as_confirming():
+    for pool in (POOL[:2], POOL[:2][::-1]):
+        for form in ('', '42'):
+            def run(spec, system, prompt, tag):
+                if 'compare' not in tag:
+                    return json.dumps(_drv('42', form))
+                indices = [0, 1, 2] if 'compare1' in tag else [0, 1]
+                reply = assessed_comparison(_v(indices, True), prompt)
+                reply['independence_assessments'][1]['diagnostic'] = False
+                return json.dumps(reply)
+            for risk in (True, False):
+                row = mb.verify_claim(dict(CLAIM, requires_method_diversity=risk, method_diversity_risk='Transcription'), ctx='', pool=pool,
+                                      comparators=['codex/default'], max_iter=1, run=run)
+                assert row['verification'] == ('cas' if form else 'llm')
+                assert len(row['families']) == 2 and row['source_eligible_indices'] == [0, 2]
+                assert row['independence_evidence']['accepted_evidence_indices'] == ([] if risk else [0, 2])
+                assert row['independent_confirmations'] == (0 if risk else 2)
+                assert row['cross_family_confirmations'] == (0 if risk else 1)
+
+
+def test_canonical_conflict_survives_missing_and_agreeing_form_rewrites():
+    for forms in [('', ''), ('1', '1'), ('1', '2')]:
+        for second in ('2', '1', '2/2'):
+            ds = [_drv('1', forms[0]), _drv(second, forms[1])]
+            cmp = dict(_v([0, 1], True, '1'), independence_assessments=assessments(ds))
+            cmp['assessment_input_sha256'] = mb.hashlib.sha256(json.dumps(ds, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+            expected = second != '2' and forms[1] != '2'
+            assert mb.claim_status(cmp, ds, ['a', 'b'])[0] is expected
+            assert cmp['accepted_indices'] == ([0, 1] if expected else [])
+
+
+def test_agreeing_forms_cannot_bypass_missing_or_conflicting_adjudication():
+    judges = ['codex/default', 'gemini/default', 'claude/default']
+    for cases in [('valid', 'conflict', 'missing'), ('valid', 'missing', 'unavailable'),
+                  ('valid', 'conflict', 'veto'), ('valid', 'equivalent', 'unavailable')]:
+        for order in (cases, cases[::-1]):
+            def run(spec, system, prompt, tag):
+                if 'compare' not in tag:
+                    return json.dumps(_drv('42', '42'))
+                case = order[judges.index(spec)]
+                if case == 'unavailable':
+                    return None
+                vote = _v([0, 1], case != 'veto')
+                if case == 'missing':
+                    del vote['adjudication_reason']
+                if case == 'conflict':
+                    vote['correct_answer_adjudicated'] = '43'
+                if case == 'equivalent':
+                    vote.update(correct_answer_adjudicated='6*7', adjudication_reason='Use a product decomposition.')
+                return json.dumps(assessed_comparison(vote, prompt))
+            row = mb.verify_claim(CLAIM, ctx='', pool=POOL, comparators=judges, max_iter=0, run=run)
+            expected = 'equivalent' in cases
+            assert row['requested_judges'] == 3
+            assert row['converged'] is expected
+            assert row['agreed_answer'] == ('42' if expected else None)
+            assert row['independent_confirmations'] == (2 if expected else 0)
+            assert row['cross_family_confirmations'] == (2 if expected else 0)
+            assert row['adjudicated_correct'] in (('42', '6*7') if expected else (None,))
+
+
+@pytest.mark.parametrize('answers, forms, indices, expected, verification', [
+    (['1/2'] * 3, ['1/2', '1/2', ''], [0, 1, 2], True, 'llm'),
+    (['1/2', '1/2', '2'], ['1/2', '', '2'], [0, 1], True, 'llm'),
+    (['1/2'] * 3, ['', '1/2', '1/3'], [0, 1, 2], False, 'cas'),
+    (['1/2', '1/4 + 1/2'], ['1/2', '1/2'], [0, 1], False, 'cas'),
+    (['1/2', '1/4 + 1/4'], ['1/2', '1/2'], [0, 1], True, 'cas'),
+    (['1/2\n', '1/2'], ['', ''], [0, 1], True, 'llm'),
+])
+def test_selected_cas_coverage(answers, forms, indices, expected, verification):
+    ds = [_drv(a, f) for a, f in zip(answers, forms)]
+    cmp = dict(_v(indices, True, '1/2'), independence_assessments=assessments(ds))
+    cmp['assessment_input_sha256'] = mb.hashlib.sha256(json.dumps(ds, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+    assert mb.claim_status(cmp, ds, ['a', 'b', 'c'], decimal_semantics='exact') == (
+        expected, verification, len(indices) if expected else 0)
+    assert cmp['accepted_indices'] == (indices if expected else [])
+    assert ds[0]['canonical_answer'] == answers[0]
+
+
+@pytest.mark.parametrize('left,right,passed', [
+    ('3/8', '−3/8', False), ('3/8', '−0.375', False), ('−0.375', '−3/8', True),
+    ('3/8', '3/-8', False), ('3/8', '-3 / 8', False), ('3/8', '-3 / -8', True),
+    ('3/8', '1/0', False), ('1/0', '1/0', False), ('3/8', 'NaN', False), ('+inf', '+inf', False),
+    ('3/8', '1 / -00', False), ('f(x)', 'f(x)', True),
+])
+def test_plain_scalar_controls_without_cas(monkeypatch, left, right, passed):
+    monkeypatch.setattr(mb, '_SYMPY_OK', False)
+    ds = [_drv(left, ''), _drv(right, '')]
+    cmp = dict(_v([0, 1], True, left), independence_assessments=assessments(ds))
+    cmp['assessment_input_sha256'] = mb.hashlib.sha256(json.dumps(ds, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+    assert mb.claim_status(cmp, ds, ['a', 'b'], decimal_semantics='exact')[0] is passed
+
+
+def test_comparison_object_requires_an_unambiguous_ballot():
+    yes, no = [json.dumps(_v([0, 1], value)) for value in (True, False)]
+    assert mb.comparison_object('usage {"tokens":12}\n```json\n' + yes + '\n```') == json.loads(yes)
+    for raw in (yes + no, no + yes, yes.replace('{', '{"adjudicated_matches_majority":false,'),
+                '{"independence_assessments":[{"index":1,"index":0}]}',
+                '{"method_risk_assessments":[]}' * 2):
+        assert mb.comparison_object(raw) is None
+
+
+def test_invalid_scope_retained_without_dispatch():
+    claims = [None, dict(CLAIM, id='duplicate'), dict(CLAIM, id=' duplicate '),
+              dict(CLAIM, id='blank', statement='  '), dict(CLAIM, id='invalid', native_derivations=42)]
+    def fail(*args):
+        pytest.fail('invalid claim dispatched')
+    out = mb.run_gate({'claims': claims}, pool=POOL, comparators=['codex/default'], run=fail)
+    assert out['total_claims'] == len(claims) and out['converged'] == out['dropped_claims'] == 0
+    for row, field in zip(out['matrix'], ['id', 'duplicate id', 'duplicate id', 'statement', 'native_derivations']):
+        assert row['status'] == 'unavailable' and field in row['failure_reason']
+
+
+def test_cli_repeated_input_and_single_family_label(tmp_path, monkeypatch, capsys):
+    from types import SimpleNamespace
+    path, out = tmp_path / 'claims.json', tmp_path / 'results.json'
+    args = ['--claims', str(path), '--backends', 'codex/default', '--out', str(out)]
+    monkeypatch.setattr(mb, 'load_agents_file', lambda _: (None, 'none', None))
+    monkeypatch.setattr(mb, '_resolve_runner', lambda _: Path(__file__))
+    monkeypatch.setattr(mb, 'MultiTaskRunner', lambda **_: SimpleNamespace(run=_mk_run([_v([0, 1], True)])))
+    raw = json.dumps({'claims': [dict(CLAIM, requires_method_diversity=False)], 'max_iter': 0})
+    path.write_text(raw.replace('"requires_method_diversity":', '"requires_method_diversity":true,"requires_method_diversity":'))
+    assert mb.main(args) == 2 and not out.exists()
+    assert 'repeated JSON key' in capsys.readouterr().err
+    path.write_text(raw)
+    assert mb.main(args) == 0
+    assert '(cross-family)' not in capsys.readouterr().err
+    assert json.loads(out.read_text())['matrix'][0]['cross_family_confirmations'] == 1
+
+
+def test_out_of_range_method_is_not_executed():
+    run = _mk_run([_v([0, 1], True)])
+    def extra(spec, system, prompt, tag):
+        if 'compare' not in tag:
+            return run(spec, system, prompt, tag)
+        payload = assessed_comparison(_v([0, 1], True), prompt)
+        payload['independence_assessments'].append({'index': 999, 'observed_method': 'unexecuted'})
+        return json.dumps(payload)
+    row = mb.verify_claim(CLAIM, ctx='', pool=POOL, comparators=['codex/default'], max_iter=0, run=extra)
+    assert row['converged'] and row['independence_evidence']['method_diversity'] == ['exact arithmetic']
+
+
+@pytest.mark.parametrize('key', ['canonical_answer', 'derivation'])
+def test_ambiguous_lane_must_not_fall_back_to_draft(key):
+    raw = json.dumps(_drv('3/8', '3/8'))
+    conflict = '{' + json.dumps(key) + ':"-3/8",' + raw[1:]
+    draft = '```json\n' + raw + '\n```\n'
+    assert mb.parse_derivation(conflict) is None
+    assert mb.parse_derivation(draft + conflict) is None
+    assert mb.parse_derivation(draft + 'Extra context {text}.')['canonical_answer'] == '3/8'

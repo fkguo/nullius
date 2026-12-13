@@ -148,7 +148,7 @@ describe('compute-loop approved execution', () => {
     expect(outcome.objective_title).toContain('Deterministic minimal approved execution');
     expect(outcome.feedback_lowering).toBeNull();
     expect(outcome.execution_status).toBe('completed');
-    expect(outcome.summary).toContain('Approved execution completed');
+    expect(outcome.summary).toContain('Execution completed');
     expect(outcome.produced_artifact_refs.some(ref => ref.uri.includes('execution_status.json'))).toBe(true);
     expect(outcome.workspace_feedback.workspace.nodes.map(node => node.kind).sort()).toEqual(['compute_attempt', 'question']);
     expect(outcome.workspace_feedback.workspace.edges.map(edge => edge.kind)).toEqual(['depends_on']);
@@ -186,7 +186,7 @@ describe('compute-loop approved execution', () => {
       produced_artifact_refs: Array<{ uri: string }>;
     };
     expect(outcome.objective_title).toContain('Provider-backed approved execution');
-    expect(outcome.summary).toContain('Approved execution completed');
+    expect(outcome.summary).toContain('Execution completed');
     expect(outcome.execution_status).toBe('completed');
     expect(outcome.feedback_lowering).toBeNull();
     expect(result.next_actions).toEqual([]);

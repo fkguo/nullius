@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
@@ -57,6 +58,17 @@ function baseState(overrides?: Partial<RunState>): RunState {
     notes: '',
     ...overrides,
   };
+}
+
+function pinPendingPacket(root: string, state: RunState): void {
+  const pending = state.pending_approval!;
+  const dir = path.join('artifacts', 'runs', state.run_id!, 'approvals', pending.approval_id);
+  fs.mkdirSync(path.join(root, dir), { recursive: true });
+  const bytes = JSON.stringify({ approval_id: pending.approval_id, run_id: state.run_id, gate_id: pending.category });
+  fs.writeFileSync(path.join(root, dir, 'approval_packet_v1.json'), bytes);
+  pending.packet_path = path.join(dir, 'packet.md');
+  pending.packet_sha256 = createHash('sha256').update(bytes).digest('hex');
+  if (state.run_status === 'awaiting_approval') new StateManager(root).saveState(state);
 }
 
 function writeProjectSurfaceFiles(
@@ -1367,6 +1379,7 @@ describe('StateManager write operations (Stage 2)', () => {
       },
     });
 
+    pinPendingPacket(tmpDir, state);
     sm.approveRun(state, 'A1-0001', 'looks good');
 
     expect(state.run_status).toBe('running');
@@ -1377,7 +1390,7 @@ describe('StateManager write operations (Stage 2)', () => {
     expect(state.gate_satisfied['A1']).toBe('A1-0001');
   });
 
-  it('approveRun can close out A5 without resuming execution', () => {
+  it('approveRun cannot close out A5 by supplying the desired status and artifact links', () => {
     const sm = new StateManager(tmpDir);
     const state = baseState({
       run_id: 'r1',
@@ -1394,7 +1407,8 @@ describe('StateManager write operations (Stage 2)', () => {
       },
     });
 
-    sm.approveRun(state, 'A5-0001', 'looks final', {
+    pinPendingPacket(tmpDir, state);
+    expect(() => sm.approveRun(state, 'A5-0001', 'looks final', {
       final_status: 'completed',
       artifact_updates: {
         final_conclusions_v1: 'artifacts/runs/r1/final_conclusions_v1.json',
@@ -1403,12 +1417,13 @@ describe('StateManager write operations (Stage 2)', () => {
         final_conclusions_path: 'artifacts/runs/r1/final_conclusions_v1.json',
         final_conclusions_uri: 'orch://runs/r1/artifact/final_conclusions_v1.json',
       },
-    });
+    })).toThrow(/A5 requires approveFinalConclusions/);
 
-    expect(state.run_status).toBe('completed');
-    expect(state.pending_approval).toBeNull();
-    expect(state.gate_satisfied.A5).toBe('A5-0001');
-    expect(state.artifacts.final_conclusions_v1).toBe('artifacts/runs/r1/final_conclusions_v1.json');
+    expect(state.run_status).toBe('awaiting_approval');
+    expect(state.pending_approval?.approval_id).toBe('A5-0001');
+    expect(state.gate_satisfied.A5).toBeUndefined();
+    expect(state.artifacts.final_conclusions_v1).toBeUndefined();
+    expect(sm.readState()).toEqual(state);
   });
 
   it('approveRun rejects wrong approval_id', () => {
@@ -1490,6 +1505,8 @@ describe('StateManager write operations (Stage 2)', () => {
     sm.resumeRun(state);
     expect(state.run_status).toBe('blocked');
     expect(state.paused_from_status).toBeUndefined();
+    const resumed = JSON.parse(fs.readFileSync(sm.ledgerPath, 'utf8').trim().split('\n').at(-1)!);
+    expect(resumed).toMatchObject({ event_type: 'resumed', details: { to: 'blocked' } });
   });
 
   it('pauseRun from awaiting_approval saves paused_from_status (Python parity)', () => {
@@ -1507,6 +1524,7 @@ describe('StateManager write operations (Stage 2)', () => {
         packet_path: 'approvals/A1-0001/packet.md',
       },
     });
+    pinPendingPacket(tmpDir, state);
     sm.pauseRun(state);
     expect(state.run_status).toBe('paused');
     expect(state.paused_from_status).toBe('awaiting_approval');
@@ -1568,6 +1586,7 @@ describe('StateManager write operations (Stage 2)', () => {
       on_timeout: 'block',
       packet_path: `approvals/${approvalId}/packet.md`,
     };
+    pinPendingPacket(tmpDir, state);
     sm.transitionStatus(state, 'awaiting_approval');
     expect(state.run_status).toBe('awaiting_approval');
 
@@ -1664,6 +1683,7 @@ describe('Checkpoint management (Stage 3a)', () => {
       },
     });
 
+    pinPendingPacket(tmpDir, state);
     sm.approveRun(state, 'A1-0001');
 
     expect(state.checkpoints.last_checkpoint_at).toBeTruthy();
@@ -1782,8 +1802,13 @@ describe('requestApproval (Stage 3a)', () => {
       run_status: 'completed',
     });
 
+    const directory = 'artifacts/runs/r1/approvals/A5-0001';
+    const packet = JSON.stringify({ run_id: 'r1', gate_id: 'A5', approval_id: 'A5-0001' });
+    fs.mkdirSync(path.join(tmpDir, directory), { recursive: true });
+    fs.writeFileSync(path.join(tmpDir, directory, 'approval_packet_v1.json'), packet);
     const approvalId = sm.requestApproval(state, 'A5', {
-      packet_path: 'approvals/A5-0001/packet.md',
+      packet_path: path.join(directory, 'packet.md'),
+      packet_sha256: createHash('sha256').update(packet).digest('hex'),
       allow_completed: true,
     });
 
@@ -1858,6 +1883,7 @@ describe('Ledger detail parity (Stage 3a)', () => {
       },
     });
 
+    pinPendingPacket(tmpDir, state);
     sm.approveRun(state, 'A1-0001', 'looks good');
 
     const lines = fs.readFileSync(sm.ledgerPath, 'utf-8').trim().split('\n');
@@ -2456,7 +2482,7 @@ describe('Ledger detail parity (Stage 3b regression)', () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  it('explicit eventType ledger events omit injected from/to (Python SSOT parity)', () => {
+  it('records the actual resume target without injecting generic transition details', () => {
     const sm = new StateManager(tmpDir);
     const state = baseState({ run_id: 'r1' });
 
@@ -2484,7 +2510,7 @@ describe('Ledger detail parity (Stage 3b regression)', () => {
     const resumed = JSON.parse(lines3[lines3.length - 1]!);
     expect(resumed.event_type).toBe('resumed');
     expect(resumed.details.from).toBeUndefined();
-    expect(resumed.details.to).toBeUndefined();
+    expect(resumed.details.to).toBe('running');
     expect(resumed.details.note).toBe('go');
   });
 

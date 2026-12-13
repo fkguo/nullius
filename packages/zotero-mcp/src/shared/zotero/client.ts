@@ -391,7 +391,7 @@ async function zoteroRequestJson<T>(params: {
     });
   }
 
-  const data = (await res.json()) as T;
+  const data = (params.method === 'PUT' && res.status === 204 ? undefined : await res.json()) as T;
   return {
     data,
     meta: {
@@ -416,7 +416,7 @@ export function zoteroPutJson<T>(
   body: unknown,
   query?: Record<string, string | number | boolean | undefined>,
   headers?: Record<string, string | undefined>
-): Promise<ZoteroApiResponse<T>> {
+): Promise<ZoteroApiResponse<T | undefined>> {
   return zoteroRequestJson({ pathname, method: 'PUT', query, body, headers });
 }
 

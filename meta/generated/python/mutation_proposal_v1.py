@@ -142,6 +142,6 @@ class MutationproposalV1(BaseModel):
     ] = None
     status: Annotated[Status, Field(description="Current proposal status")]
     result: MutationResult | None = None
-    run_id: Annotated[str | None, Field(pattern="^run_[0-9a-z-]+$")] = None
+    run_id: Annotated[str | None, Field(min_length=1)] = None
     created_at: AwareDatetime
     completed_at: AwareDatetime | None = None

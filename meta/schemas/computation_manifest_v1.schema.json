@@ -25,6 +25,29 @@
       "type": "string",
       "description": "Brief description of what this computation does."
     },
+    "reviewed_method": {
+      "type": "object",
+      "description": "For a plan compiled from an idea, bind the exact reviewed method file, the canonical handoff and the materialized code and inputs.",
+      "required": ["handoff_sha256", "method_sha256", "files"],
+      "properties": {
+        "handoff_sha256": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+        "method_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "files": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "required": ["path", "sha256"],
+            "properties": {
+              "path": { "type": "string", "minLength": 1 },
+              "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+            },
+            "additionalProperties": false
+          }
+        }
+      },
+      "additionalProperties": false
+    },
     "entry_point": {
       "type": "object",
       "required": [
@@ -133,8 +156,8 @@
             "description": "Step IDs that must complete before this step runs."
           },
           "timeout_minutes": {
-            "type": "integer",
-            "minimum": 1,
+            "type": "number",
+            "exclusiveMinimum": 0,
             "description": "Per-step timeout in minutes."
           },
           "gates": {
@@ -315,7 +338,7 @@
         "minLength": 1
       },
       "minItems": 1,
-      "description": "Optional argv template executed BEFORE the launch stamp captures anything; the literal token {entry} is substituted with the resolved entry-point path. A non-zero exit aborts before any ledger event exists, so source that cannot even parse never enters the record. Generic by construction: the project supplies the interpreter/loader command."
+      "description": "Optional argv template executed BEFORE the launch stamp captures anything; the literal token {entry} is substituted with the resolved entry-point path. A non-zero exit records a failed preflight without starting production or publishing a result. Stage file arguments in the workspace and declare additional inputs via dependencies.data_files or external_dependency_refs. The binding covers recognized file arguments and declared inputs, with no guarantee of complete dynamic dependency discovery."
     },
     "max_attempts": {
       "type": "integer",

@@ -25,7 +25,11 @@ hepdata_search → hepdata_get_record → hepdata_get_table
 
 ## hepdata_search — 搜索参数详解
 
-### 精确 ID 查找（推荐，无歧义）
+每次最多提供 `inspire_recid`、`arxiv_id`、`doi`、`query` 中的一项。结构化过滤器可单独使用，也可与其中一项组合。
+按标识符检索时，`results` 只列出对应标识符相符的记录。`identity_issues` 列出标识符冲突（`conflict`）或无法核实（`unverified`）的候选。
+`total` 是 HEPData 返回的候选总数，`max_results` 限制核对前的候选数量。
+
+### 按标识符检索
 
 ```json
 { "inspire_recid": 728302 }        // 用 INSPIRE record ID
@@ -134,7 +138,7 @@ hepdata_search → hepdata_get_record → hepdata_get_table
 ```
 
 `max_results` 启用**有界自动翻页**：搜索会逐页请求（每页一次独立、受限速的请求），
-累积结果直到达到该数量，或 HEPData 没有更多匹配为止——以先到者为准。省略时为单页行为
+累积候选记录直到达到该数量，或 HEPData 没有更多匹配为止——以先到者为准。省略时为单页行为
 （有效默认值 = `size`）。存在 **硬上限 200**：超过 200 的值会被收敛到 200，因此单次搜索
 绝不会触发对 HEPData 的无界爬取。
 
@@ -203,6 +207,12 @@ hepdata_search → hepdata_get_record → hepdata_get_table
 
 ### JSON 格式（默认，推荐）
 
+`qualifiers` 保留原表各项限定条件的取值、单位和跨列宽度 `colspan`。
+当 `qualifier_mapping.status` 为 `mapped` 时，用测量值的 `group` 匹配 `qualifier_mapping.columns` 中的同号列。
+例如，两项条件的宽度依次为 2 和 1，则第 0、1 组适用前一项，第 2 组适用后一项，即使返回的测量值顺序不同。
+`unresolved` 表示无法确定列归属，可将 `qualifier_mapping.source` 作为 `hepdata_get_table` 的参数核对原始 YAML。
+`absent` 表示 JSON 未提供限定条件。
+
 `values` 是逐行数据，每行包含 `x`（自变量）和 `y`（测量量）：
 
 - `x[i].value`：点数据（单点能量、角度等）
@@ -215,6 +225,7 @@ hepdata_search → hepdata_get_record → hepdata_get_table
 ```json
 {
   "name": "Table 1",
+  "qualifier_mapping": { "status": "absent" },
   "description": "Bare cross section for e+e- → π+π-",
   "headers": [
     { "name": "M_ππ² [GeV²]", "colspan": 1 },
@@ -266,26 +277,29 @@ hepdata_search → hepdata_get_record → hepdata_get_table
 | `yoda1` | 每张表 YODA1 的 `.tar.gz` 归档 | `hepdata_submission_yoda1.tar.gz` |
 | `yoda.h5` | 每张表 YODA HDF5 的 `.tar.gz` 归档 | `hepdata_submission_yoda_h5.tar.gz` |
 
-每种格式写入提交 artifacts 目录下**各自独立**的文件，因此对同一份提交下载多种格式不会互相覆盖。
-返回的 `uri` 与落盘文件名保持一致。
+同一记录下，文件格式或下载字节变化时，单独保存新文件。重复下载相同格式、相同内容时复用原件。
+`uri` 以本次调用的数据目录为基准，`file_path` 给出绝对路径。下例中 `{sha256}` 代表实际的 64 位十六进制摘要。
 
 **返回字段：**
 
 ```json
 {
-  "uri": "hepdata://artifacts/submissions/96268/hepdata_submission.zip",
-  "file_path": "/path/to/data/artifacts/submissions/96268/hepdata_submission.zip",
+  "uri": "hepdata://artifacts/submissions/96268/{sha256}/hepdata_submission.zip",
+  "file_path": "/path/to/data/artifacts/submissions/96268/{sha256}/hepdata_submission.zip",
+  "sha256": "{sha256}",
   "size_bytes": 48320,
   "tables_count": 15
 }
 ```
 
-- `uri` — artifact 引用，可用于下游 pipeline
+- `uri` — 数据目录内的文件引用
+- `sha256` — 下载文件的 SHA-256 摘要
 - `file_path` — 本地磁盘绝对路径
-- `size_bytes` — 压缩包大小（字节）
-- `tables_count` — 该提交包含的数据表数量
+- `size_bytes` — 文件大小（字节）
+- `tables_count` — 下载前查询记录元数据得到的表数
 
-存储根目录由环境变量 `HEPDATA_DATA_DIR` 控制（默认为平台标准数据目录）。
+通过 `@nullius/hep-mcp` 指定 `project_root` 时，数据目录为 `<project_root>/artifacts/hep-mcp/hepdata/`。
+未指定项目或使用独立服务时，依次采用 `HEPDATA_DATA_DIR`、`HEP_DATA_DIR/hepdata`、`~/.hep-mcp/hepdata`。
 
 ---
 

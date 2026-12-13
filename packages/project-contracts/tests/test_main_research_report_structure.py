@@ -22,6 +22,83 @@ def test_markdown_titles_do_not_change_report_link_targets(title: str) -> None:
     assert "missing_relation_registry_link" in error_codes(validate_single_report(broken))
 
 
+@pytest.mark.parametrize("link", [
+    r"\[note](../evidence.md)",
+    r"[note\](../evidence.md)",
+    r"[note]\(../evidence.md)",
+    r"\\\[note](../evidence.md)",
+    r"\``[note](../evidence.md)`",
+    "`[note](../evidence.md)\n  more code`",
+    "[note]<!-- gap -->(../evidence.md)",
+    "[note](<!-- gap -->../evidence.md)",
+    "<!-- [note](../evidence.md) -->",
+    "![alt](../evidence.md)",
+    "![alt [note](../evidence.md)](../image.png)",
+    "[ ](../evidence.md)",
+    "[\u200b](../evidence.md)",
+    "[![ ](../image.png)](../evidence.md)",
+    "[` `](../evidence.md)",
+    "note <!-- [note](../evidence.md) -->",
+    "[note](../missing.md)",
+    "[note](../%2fevidence.md)",
+    "[note](../evidence.md%00.txt)",
+    "[note](http://)",
+    "[note](https://example.org/data%2Ejson)",
+])
+def test_only_clickable_human_links_satisfy_both_evidence_fields(link: str) -> None:
+    report = re.sub(r"\[[^\]]+\]\(\.\./evidence\.md\)", lambda _: link, complete_report("report-a"))
+    result = validate_single_report(report)
+    assert {"validation_evidence_not_human_readable", "machine_provenance_substitutes_for_human_evidence"} <= error_codes(result)
+    assert "registered_report_mutated" not in error_codes(result)
+
+
+@pytest.mark.parametrize("link", [
+    r"\\[note](../evidence.md)",
+    r"\![note](../evidence.md)",
+    r"[note \[final\]](../evidence.md)",
+    "[`note`](../evidence.md 'human evidence')",
+    "[note](../evidence.md 'notes with a ` character')",
+    '[note](../evidence(2).md "details (final)")',
+    r"[note](../evidence\(2\).md)",
+    "[note](../evidence%20note.md)",
+    "[note](<../evidence note.md>)",
+    "[note](https://example.org/notes?id=1#details)",
+])
+def test_visible_evidence_link_syntax(link: str) -> None:
+    report = re.sub(r"\[[^\]]+\]\(\.\./evidence\.md\)", lambda _: link, complete_report("report-a"))
+    assert validate_single_report(report, extra_files={"evidence(2).md": "note", "evidence note.md": "note"})["status"] == "pass"
+
+
+@pytest.mark.parametrize("target", [
+    "../archive_project_index.md#main-research-report",
+    "../archive/project_index.md#main-research-report",
+    "../project_index.md#unrelated",
+    "../missing/project_index.md#main-research-report",
+    "https://example.org/project_index.md#main-research-report",
+])
+def test_relation_registry_requires_the_exact_root_index_and_section(target: str) -> None:
+    report = complete_report("report-a").replace("../project_index.md#main-research-report", target)
+    result = validate_single_report(report, extra_files={
+        "archive_project_index.md": "## Main research report\n",
+        "archive/project_index.md": "## Main research report\n",
+    })
+    issue = next(item for item in result["errors"] if item["code"] == "missing_relation_registry_link")
+    assert target in issue["message"]
+    assert issue["path"] == "reports/report-a.md"
+
+
+@pytest.mark.parametrize("replacement", [
+    r"\[registry](../project_index.md#main-research-report)",
+    "`[registry](../project_index.md#main-research-report)`",
+    '<span title="[registry](../project_index.md#main-research-report)">title</span>',
+    "[one](../project_index.md#main-research-report) [two](../evidence.md)",
+    "[one](../project_index.md#main-research-report) [two][other]\n\n[other]: ../evidence.md",
+])
+def test_relation_registry_requires_exactly_one_visible_link(replacement: str) -> None:
+    report = re.sub(r"(?m)^- Relation registry: .*", lambda _: "- Relation registry: " + replacement, complete_report("report-a"))
+    assert "missing_relation_registry_link" in error_codes(validate_single_report(report))
+
+
 @pytest.mark.parametrize("delimiter", ["`", "``"])
 def test_code_examples_cannot_supply_clickable_report_evidence(delimiter: str) -> None:
     report = complete_report("report-a")

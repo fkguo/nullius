@@ -1,9 +1,11 @@
+import { payloadHash as digest } from '../hash/payload-hash.js';
+import { markCampaignEffect, type CampaignEffect } from './campaign-effects.js';
 import type { IdeaEngineContractCatalog } from '../contracts/catalog.js';
 import type { IdeaEngineStore } from '../store/engine-store.js';
 import { budgetSnapshot, exhaustedDimensions } from './budget-snapshot.js';
 import { RpcError, schemaValidationError } from './errors.js';
 import { recordOrReplay, responseIdempotency, storeIdempotency } from './idempotency.js';
-import { loadCampaignOrError, type CampaignRecord } from './campaign-state.js';
+import { loadCampaignWithNodes, type CampaignRecord } from './campaign-state.js';
 
 type CampaignMutationMethod =
   | 'campaign.topup'
@@ -171,11 +173,16 @@ export function executeCampaignMutation(options: {
       if (replay.kind === 'error') {
         throw new RpcError(-32603, 'internal_error', replay.payload);
       }
+      if (options.method === 'campaign.topup') {
+        // Keep the original transition; display the current balance after
+        // any intervening debits, without changing the stored response.
+        const { campaign, nodes } = loadCampaignWithNodes(options.store, campaignId);
+        replay.payload.campaign_status = buildCampaignStatus(campaign, nodes);
+      }
       return replay.payload;
     }
 
-    const campaign = loadCampaignOrError(options.store, campaignId);
-    const nodes = options.store.loadNodes<Record<string, unknown>>(campaignId);
+    const { campaign, nodes } = loadCampaignWithNodes(options.store, campaignId);
     const plannedCampaign = structuredClone(campaign);
 
     const mutation = mutateCampaign(plannedCampaign, options.method, options.params);
@@ -193,6 +200,10 @@ export function executeCampaignMutation(options: {
     };
 
     options.contracts.validateResult(options.method, result);
+    const effect: CampaignEffect = mutation.mutation === 'topup'
+      ? { kind: 'topup', delta: options.params.topup as Record<string, unknown>, before: digest(campaign.budget) }
+      : { kind: mutation.mutation, before: digest([campaign.status, campaign.operation_receipts ?? {}]) };
+    markCampaignEffect(plannedCampaign, idempotencyKeyValue, payloadHash, effect);
     storeIdempotency({
       campaignId,
       createdAt: options.now(),
@@ -202,6 +213,7 @@ export function executeCampaignMutation(options: {
       payload: result,
       payloadHash,
       state: 'prepared',
+      effect,
       store: options.store,
     });
     options.store.saveCampaign(plannedCampaign as Record<string, unknown> & { campaign_id: string });

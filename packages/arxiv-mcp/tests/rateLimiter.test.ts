@@ -668,9 +668,7 @@ describe('H-10 regression — downloadFile size cap', () => {
 //
 // Bug: ARXIV_REQUEST_TIMEOUT_MS=30s was too tight when retry-after × retries
 // exceeded that budget; cross-process backoff was missing so multiple
-// agent runs amplified arXiv 429s. See
-// ~/.nullius-dev/plans/2026-05-18-comprehensive-remediation-plan.md
-// (hotfix lane appended after P0 cluster).
+// agent runs amplified arXiv 429s.
 //
 // Defense:
 //   - Env-configurable timeouts via parseEnvPositiveInt with sanitization

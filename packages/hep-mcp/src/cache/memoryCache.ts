@@ -1,12 +1,15 @@
 import { LRUCache } from '@nullius/shared';
 import type { PaperSummary, Paper } from '@nullius/shared';
 import { CACHE_TTL, CACHE_SIZE } from '../config.js';
+import { getDataDir } from '../data/dataDir.js';
+import type { Acquisition } from '../api/client.js';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Cache Entry Types (with timestamp for TTL)
 // ─────────────────────────────────────────────────────────────────────────────
 
 interface SearchCacheEntry {
+  acquisition: Acquisition;
   total: number;
   papers: PaperSummary[];
   has_more: boolean;
@@ -32,7 +35,8 @@ interface PaperSummaryCacheEntry {
 
 /** BAI of an INSPIRE author record; absent when the record has none. */
 interface AuthorRecordCacheEntry {
-  bai?: string;
+  bai: string;
+  acquisition: Acquisition;
   timestamp: number;
 }
 
@@ -55,19 +59,15 @@ export function isExpired(timestamp: number, ttl: number = CACHE_TTL.SEARCH): bo
   return Date.now() - timestamp > ttl;
 }
 
-export function buildSearchCacheKey(
-  query: string,
-  sort?: string,
-  size?: number,
-  page?: number,
-  arxiv_categories?: string
-): string {
-  return `${query}|${sort || ''}|${size || 10}|${page || 1}|${arxiv_categories || ''}`;
+// The same process can serve multiple projects. Scope every memory layer
+// to the canonical data root already selected for this call.
+export function cacheKey(value: string): string {
+  return JSON.stringify([getDataDir(), value]);
 }
 
 // Helper functions for paper cache with TTL
 export function getPaperFromCache(recid: string): Paper | undefined {
-  const entry = paperCache.get(recid);
+  const entry = paperCache.get(cacheKey(recid));
   if (entry && !isExpired(entry.timestamp, CACHE_TTL.METADATA)) {
     return entry.data;
   }
@@ -75,12 +75,12 @@ export function getPaperFromCache(recid: string): Paper | undefined {
 }
 
 export function setPaperToCache(recid: string, paper: Paper): void {
-  paperCache.set(recid, { data: paper, timestamp: Date.now() });
+  paperCache.set(cacheKey(recid), { data: paper, timestamp: Date.now() });
 }
 
 // Helper functions for references cache with TTL
 export function getReferencesFromCache(recid: string): PaperSummary[] | undefined {
-  const entry = referencesCache.get(recid);
+  const entry = referencesCache.get(cacheKey(recid));
   if (entry && !isExpired(entry.timestamp, CACHE_TTL.REFERENCES)) {
     return entry.data;
   }
@@ -88,12 +88,12 @@ export function getReferencesFromCache(recid: string): PaperSummary[] | undefine
 }
 
 export function setReferencesToCache(recid: string, refs: PaperSummary[]): void {
-  referencesCache.set(recid, { data: refs, timestamp: Date.now() });
+  referencesCache.set(cacheKey(recid), { data: refs, timestamp: Date.now() });
 }
 
 // Helper functions for paper summary cache with TTL
 export function getPaperSummaryFromCache(recid: string): PaperSummary | undefined {
-  const entry = paperSummaryCache.get(recid);
+  const entry = paperSummaryCache.get(cacheKey(recid));
   if (entry && !isExpired(entry.timestamp, CACHE_TTL.METADATA)) {
     return entry.data;
   }
@@ -101,7 +101,7 @@ export function getPaperSummaryFromCache(recid: string): PaperSummary | undefine
 }
 
 export function setPaperSummaryToCache(recid: string, summary: PaperSummary): void {
-  paperSummaryCache.set(recid, { data: summary, timestamp: Date.now() });
+  paperSummaryCache.set(cacheKey(recid), { data: summary, timestamp: Date.now() });
 }
 
 /** Batch set paper summaries to cache */
@@ -109,7 +109,7 @@ export function batchSetPaperSummariesToCache(papers: PaperSummary[]): void {
   const now = Date.now();
   for (const paper of papers) {
     if (paper.recid) {
-      paperSummaryCache.set(paper.recid, { data: paper, timestamp: now });
+      paperSummaryCache.set(cacheKey(paper.recid), { data: paper, timestamp: now });
     }
   }
 }
@@ -122,15 +122,18 @@ export function clearAllCaches(): void {
   authorRecordCache.clear();
 }
 
-/** BAI cached for an author record id; `null` when a cached lookup found none, `undefined` when not cached. */
-export function getAuthorBaiFromCache(recid: string): string | null | undefined {
-  const entry = authorRecordCache.get(recid);
-  if (!entry || isExpired(entry.timestamp, CACHE_TTL.METADATA)) return undefined;
-  return entry.bai ?? null;
+export function getAuthorBaiFromCache(recid: string, refresh: boolean): AuthorRecordCacheEntry | undefined {
+  if (refresh) {
+    // After a failed refresh a previous BAI must not mask recovery.
+    authorRecordCache.delete(cacheKey(recid));
+    return undefined;
+  }
+  const entry = authorRecordCache.get(cacheKey(recid));
+  return entry && !isExpired(entry.timestamp, CACHE_TTL.METADATA) ? entry : undefined;
 }
 
-export function setAuthorBaiToCache(recid: string, bai: string | undefined): void {
-  authorRecordCache.set(recid, { timestamp: Date.now(), ...(bai ? { bai } : {}) });
+export function setAuthorBaiToCache(recid: string, bai: string, acquisition: Acquisition): void {
+  authorRecordCache.set(cacheKey(recid), { timestamp: Date.now(), bai, acquisition });
 }
 
 export function getCacheStats() {

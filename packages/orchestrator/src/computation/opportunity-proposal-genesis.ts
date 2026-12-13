@@ -1,70 +1,14 @@
+import { runDirFor } from '../run-paths.js';
 import { createHash } from 'node:crypto';
 import { shortId } from '@nullius/shared';
-import * as fs from 'node:fs';
 import * as path from 'node:path';
 import type { ComputationManifestV1, ComputationResultV1, MutationProposalV1 } from '@nullius/shared';
 import { writeJsonAtomic } from './io.js';
-import { listRunDirectories } from '../run-directories.js';
+import { matchingExecutions, readExecutionHistory, type ExecutionHistory } from './execution-history.js';
 import { mutationProposalFingerprint, shouldSuppressProposal } from '../proposal-decisions.js';
 
-function packageSignature(manifest: ComputationManifestV1): { workflowSignature: string; packageNames: string[]; toolNames: string[]; ecosystems: string[] } | null {
-  const packageNames = [
-    ...(manifest.dependencies?.mathematica_packages ?? []).map(pkg => `mathematica:${pkg}`),
-    ...(manifest.dependencies?.julia_packages ?? []).map(pkg => `julia:${pkg}`),
-    ...(manifest.dependencies?.python_packages ?? []).map(pkg => `python:${pkg}`),
-  ].sort();
-  if (packageNames.length === 0) {
-    return null;
-  }
-  const toolNames = [...new Set(manifest.steps.map(step => step.tool))].sort();
-  const ecosystems = [...new Set(packageNames.map(name => name.split(':')[0] ?? name))].sort();
-  return {
-    workflowSignature: [...toolNames, ...packageNames].join('|'),
-    packageNames,
-    toolNames,
-    ecosystems,
-  };
-}
-
-function readJsonIfExists<T>(filePath: string): T | null {
-  if (!fs.existsSync(filePath)) {
-    return null;
-  }
-  return JSON.parse(fs.readFileSync(filePath, 'utf-8')) as T;
-}
-
-function successfulRunStats(params: {
-  projectRoot: string;
-  workflowSignature: string;
-}): {
-  exactMatches: string[];
-  allSuccessfulRuns: string[];
-  ecosystems: Set<string>;
-} {
-  const exactMatches: string[] = [];
-  const allSuccessfulRuns: string[] = [];
-  const ecosystems = new Set<string>();
-  for (const run of listRunDirectories(params.projectRoot).filter(run => !run.ambiguous)) {
-    const entry = run.run_id;
-    const runDir = path.join(params.projectRoot, run.relative_path);
-    if (entry.startsWith('.')) continue;
-    const result = readJsonIfExists<ComputationResultV1>(path.join(runDir, 'artifacts', 'computation_result_v1.json'));
-    if (!result || result.execution_status !== 'completed') continue;
-    const manifest = readJsonIfExists<ComputationManifestV1>(path.join(runDir, 'computation', 'manifest.json'));
-    if (!manifest) continue;
-    const signature = packageSignature(manifest);
-    if (!signature) continue;
-    allSuccessfulRuns.push(entry);
-    signature.ecosystems.forEach(ecosystem => ecosystems.add(ecosystem));
-    if (signature.workflowSignature === params.workflowSignature) {
-      exactMatches.push(entry);
-    }
-  }
-  return { exactMatches, allSuccessfulRuns, ecosystems };
-}
-
 function mutationArtifactPath(projectRoot: string, runId: string, kind: 'optimize' | 'innovate'): string {
-  return path.join(projectRoot, 'artifacts', 'runs', runId, `mutation_proposal_${kind}_v1.json`);
+  return path.join(runDirFor(projectRoot, runId), `mutation_proposal_${kind}_v1.json`);
 }
 
 function strategyFor(kind: 'optimize' | 'innovate'): MutationProposalV1['strategy'] {
@@ -78,7 +22,7 @@ function buildProposal(params: {
   runId: string;
   signalSummary: string[];
 }): MutationProposalV1 {
-  const hash = createHash('sha1').update(params.signalSummary.join('|')).digest('hex').slice(0, 8);
+  const hash = createHash('sha1').update(params.signalSummary[1]!).digest('hex').slice(0, 8);
   return {
     proposal_id: `mp_${shortId()}`,
     mutation_type: params.kind,
@@ -97,31 +41,29 @@ export function maybeGenerateOpportunityProposals(params: {
   runId: string;
   manifest: ComputationManifestV1;
   computationResult: ComputationResultV1;
+  history?: ExecutionHistory;
 }): {
-  optimize: { proposalPath: string; proposal: MutationProposalV1 } | { suppressed: true; proposalFingerprint: string; decision: string } | null;
-  innovate: { proposalPath: string; proposal: MutationProposalV1 } | { suppressed: true; proposalFingerprint: string; decision: string } | null;
+  optimize: { proposalPath: string; proposal: MutationProposalV1 } | { suppressed: true; proposalFingerprint: string; priorProposalId: string; decision: string } | null;
+  innovate: { proposalPath: string; proposal: MutationProposalV1 } | { suppressed: true; proposalFingerprint: string; priorProposalId: string; decision: string } | null;
 } {
   if (params.computationResult.execution_status !== 'completed') {
     return { optimize: null, innovate: null };
   }
-  const signature = packageSignature(params.manifest);
-  if (!signature) {
-    return { optimize: null, innovate: null };
-  }
-  const stats = successfulRunStats({
-    projectRoot: params.projectRoot,
-    workflowSignature: signature.workflowSignature,
-  });
+  if (params.runId !== params.computationResult.run_id) return { optimize: null, innovate: null };
+  const matches = matchingExecutions(params.history ?? readExecutionHistory(params.projectRoot), params.computationResult);
+  const signature = matches.find(row => row.runId === params.runId);
+  if (!signature?.packageNames.length || matches.length < 2) return { optimize: null, innovate: null };
 
-  let optimize: { proposalPath: string; proposal: MutationProposalV1 } | { suppressed: true; proposalFingerprint: string; decision: string } | null = null;
-  if (stats.exactMatches.length >= 3) {
+  const ecosystems = [...new Set(signature.packageNames.map(name => name.split(':')[0]!))];
+  let optimize: { proposalPath: string; proposal: MutationProposalV1 } | { suppressed: true; proposalFingerprint: string; priorProposalId: string; decision: string } | null = null;
+  if (matches.length >= 3) {
     const proposal = buildProposal({
       kind: 'optimize',
       runId: params.runId,
       signalSummary: [
         'opportunity:optimize',
         `workflow_signature:${signature.workflowSignature}`,
-        `successful_runs:${stats.exactMatches.length}`,
+        `completed_executions:${matches.length}`,
         ...signature.packageNames,
       ],
     });
@@ -135,7 +77,8 @@ export function maybeGenerateOpportunityProposals(params: {
       optimize = {
         suppressed: true,
         proposalFingerprint,
-        decision: suppression.decision?.decision ?? 'dismissed',
+        priorProposalId: suppression.decision!.proposal_id,
+        decision: suppression.decision!.decision,
       };
     } else {
       const proposalPath = mutationArtifactPath(params.projectRoot, params.runId, 'optimize');
@@ -144,16 +87,16 @@ export function maybeGenerateOpportunityProposals(params: {
     }
   }
 
-  let innovate: { proposalPath: string; proposal: MutationProposalV1 } | { suppressed: true; proposalFingerprint: string; decision: string } | null = null;
-  if (stats.exactMatches.length >= 4 && signature.ecosystems.length >= 2) {
+  let innovate: { proposalPath: string; proposal: MutationProposalV1 } | { suppressed: true; proposalFingerprint: string; priorProposalId: string; decision: string } | null = null;
+  if (matches.length >= 4 && ecosystems.length >= 2) {
     const proposal = buildProposal({
       kind: 'innovate',
       runId: params.runId,
       signalSummary: [
         'opportunity:innovate',
         `workflow_signature:${signature.workflowSignature}`,
-        `successful_runs:${stats.exactMatches.length}`,
-        `ecosystems:${signature.ecosystems.join(',')}`,
+        `completed_executions:${matches.length}`,
+        `ecosystems:${ecosystems.join(',')}`,
         ...signature.toolNames,
       ],
     });
@@ -167,7 +110,8 @@ export function maybeGenerateOpportunityProposals(params: {
       innovate = {
         suppressed: true,
         proposalFingerprint,
-        decision: suppression.decision?.decision ?? 'dismissed',
+        priorProposalId: suppression.decision!.proposal_id,
+        decision: suppression.decision!.decision,
       };
     } else {
       const proposalPath = mutationArtifactPath(params.projectRoot, params.runId, 'innovate');

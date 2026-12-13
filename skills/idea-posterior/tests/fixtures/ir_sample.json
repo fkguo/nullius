@@ -7,7 +7,7 @@
       "id": "github:trial_idea::worth",
       "label": "worth",
       "type": "claim",
-      "content": "The controlled trial idea merits sustained verification because it can distinguish two recorded explanations.",
+      "content": "The controlled trial distinguishes two recorded explanations for the observed response.",
       "exported": true,
       "metadata": {"reader_role": "conclusion"}
     },
@@ -31,7 +31,7 @@
           {
             "action_label": "github:trial_idea::action::_anon_action_000",
             "pattern": "observation",
-            "rationale": "evidence_family: executed-check; correlation_model: single; anchor: executed discriminating-check artifact (trial fixture)",
+            "rationale": "evidence_family: executed-check; correlation_model: single; anchor: artifact runs/trial/response.json",
             "warrants": ["github:trial_idea::_anon_000"]
           }
         ]
@@ -43,16 +43,16 @@
       "exported": false
     },
     {
-      "id": "github:trial_idea::verification_cost",
-      "label": "verification_cost",
+      "id": "github:trial_idea::testability",
+      "label": "testability",
       "type": "claim",
-      "content": "One bounded trial at a specified operating point can decide whether the predicted separation is present.",
+      "content": "The two explanations predict different response signs under the same condition.",
       "exported": false,
       "metadata": {"reader_role": "criterion"}
     },
     {
-      "id": "github:trial_idea::ev_cost",
-      "label": "ev_cost",
+      "id": "github:trial_idea::ev_scope",
+      "label": "ev_scope",
       "type": "claim",
       "content": "The available trial covers one operating condition and cannot distinguish the broader hypothesis.",
       "exported": false,
@@ -62,17 +62,17 @@
           {
             "action_label": "github:trial_idea::action::_anon_action_003",
             "pattern": "observation",
-            "rationale": "evidence_family: scope-limitation; correlation_model: single; anchor: idea_card minimal_compute_plan (trial fixture)",
+            "rationale": "evidence_family: scope-limitation; correlation_model: single; anchor: artifact runs/comparison/scope.json",
             "warrants": ["github:trial_idea::_anon_003"]
           }
         ]
       }
     },
     {
-      "id": "github:trial_idea::downstream_reach",
-      "label": "downstream_reach",
+      "id": "github:trial_idea::generality",
+      "label": "generality",
       "type": "claim",
-      "content": "The trial discriminator can be reused in two subsequent comparisons of the same measured response.",
+      "content": "The discriminator applies under two different sets of assumptions.",
       "exported": false,
       "metadata": {"reader_role": "criterion"}
     },
@@ -85,10 +85,18 @@
       "metadata": {"reader_role": "criterion"}
     },
     {
-      "id": "github:trial_idea::testability_timing",
-      "label": "testability_timing",
+      "id": "github:trial_idea::new_applications",
+      "label": "new_applications",
       "type": "claim",
-      "content": "The required response and comparison data are available for an immediate discriminating trial.",
+      "content": "The discriminator could resolve a remaining ambiguity in a second comparison.",
+      "exported": false,
+      "metadata": {"reader_role": "criterion"}
+    },
+    {
+      "id": "github:trial_idea::novelty",
+      "label": "novelty",
+      "type": "claim",
+      "content": "The closest prior work left the sign of the response undetermined.",
       "exported": false,
       "metadata": {"reader_role": "criterion"}
     }
@@ -107,16 +115,24 @@
       "premises": ["github:trial_idea::worth"],
       "conclusion": "github:trial_idea::tension_resolution",
       "conditional_probabilities": [0.25, 0.75],
-      "steps": [{"reasoning": "reader_reasoning: Demonstrating a scoped resolution weakly increases the case for sustained verification. anchor: gate_result_v1 generic fixture"}],
+      "steps": [{"reasoning": "reader_reasoning: Demonstrating a scoped resolution weakly increases the evidence for a scientific advance. anchor: gate_result_v1 generic fixture"}],
       "strategy_id": "infer_tension_worth"
     },
     {
       "type": "infer",
-      "premises": ["github:trial_idea::worth"],
-      "conclusion": "github:trial_idea::ev_cost",
+      "premises": ["github:trial_idea::testability"],
+      "conclusion": "github:trial_idea::ev_scope",
       "conditional_probabilities": [0.75, 0.25],
-      "steps": [{"reasoning": "reader_reasoning: Limited discriminatory coverage weakly lowers the case for sustained verification. anchor: trial_report_v1 generic fixture"}],
-      "strategy_id": "infer_scope_worth"
+      "steps": [{"reasoning": "reader_reasoning: Limited discriminatory coverage weakly lowers the evidence for a scientific advance. anchor: trial_report_v1 generic fixture"}],
+      "strategy_id": "infer_scope_testability"
+    },
+    {
+      "type": "infer",
+      "premises": ["github:trial_idea::worth"],
+      "conclusion": "github:trial_idea::testability",
+      "conditional_probabilities": [0.25, 0.75],
+      "steps": [{"reasoning": "reader_reasoning: Distinguishable predictions make a substantive advance more plausible. anchor: recorded comparison"}],
+      "strategy_id": "infer_testability_worth"
     }
   ]
 }

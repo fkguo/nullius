@@ -67,8 +67,9 @@ A deep survey is **not** 50 papers. The page size (25/50) is fetch granularity, 
 coverage target: a real topic's `total` is routinely in the hundreds to thousands, the
 candidate pool you screen runs well past one page, and the core set you deep-read is bounded
 by saturation — references and citations of the core set stop yielding new core papers — not
-by any fixed count. A survey that fetched one or two pages and stopped is shallow by
-construction, regardless of how good the notes on those few papers are.
+by any fixed count. A small corpus can fit on one page. Check the retrieval
+total and the remaining reference and citation frontier before deciding
+whether the survey is complete.
 
 **Measure saturation as you expand — two integers per round.** Core-set expansion runs in
 rounds: screen the references and citations (the frontier) of the current core set, admit
@@ -241,6 +242,17 @@ silently substitute a corrected expression for the printed source form. A prime,
 dummy-variable rename, or notation cleanup is a normalization and must appear in the
 change log even when it leaves the mathematics unchanged.
 
+When reproducing a calculation with an omitted input, follow the paper's
+own citation to the original appendix, table, supplement or correction.
+Record the passage linking the calculation to that source and the row or
+equation giving the value, unit, definition and applicable case in the
+existing ledger. If several sets are tabulated, identify which one the
+target actually selects. A shared method or author leaves that choice
+undetermined. Keep conflicting passages visible until resolved. An assumed
+choice supports only a conditional reconstruction. Retain the original
+comparison before testing updated inputs separately. A new prediction
+without a reproduction claim can start with the best applicable inputs.
+
 If a note claims that all formulas in a paper or section were checked, first make a
 scope inventory containing every displayed equation and every adjacent formula-like
 condition in that scope. Record a locator and fidelity status for each entry. A
@@ -284,7 +296,11 @@ vocabulary, makes the note fail the research-team `knowledge_layers` gate.
 `metadata_only` and `unavailable` papers never anchor Gaia likelihoods. For
 `full_text_read`, the minimum checked sections are introduction,
 formalism/method, results/discussion, and conclusion/outlook: important caveats
-often live at the end of a paper.
+often live at the end of a paper. These are content categories. For an
+unsectioned paper, record the actual passages covering each category,
+including caveats in appendices or footnotes. A section heading does not
+establish that its contents were read. Do not assert coverage of material
+that is absent or unread.
 
 Each close-prior entry must also carry `source_links`, `read_locators`, and
 `read_sections`. If you only saw the abstract, the note stays metadata-only and

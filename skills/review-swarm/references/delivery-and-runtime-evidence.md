@@ -1,58 +1,47 @@
 Command, script and asset paths in this reference are relative to the `review-swarm` skill directory. Markdown links are relative to this reference. Cross-section names follow the routes in [SKILL.md](../SKILL.md).
 
-## Contract checking (delivery shape)
+## Contract checking and incomplete reviews
 
-`--check-review-contract` validates output format compliance and records results in `meta.json`.
-Contract failures never trigger backend fallback and never mark the lane failed — content
-matters more than format, and the output is always retained. They DO withhold the lane from
-convergence/credit aggregation (`excluded_contract_invalid` in the convergence record, and no
-dual-review comparison seat): an unfinished delivery cannot occupy a seat. The remedy is the
-disposition rule below, never silent exclusion.
+`--check-review-contract` checks one explicit verdict and the corresponding report structure.
+The launcher retains the original bytes and records the result in `meta.json`. A failed check
+does not cause automatic backend fallback. The command may have succeeded while the review
+remains ineligible for comparison, completed quorum and convergence (`excluded_contract_invalid`).
 
-If you want models to output a specific format, include format instructions in your system/user prompt.
-
-### Malformed delivery ≠ rejected opinion (disposition rule)
-
-A failed contract check means the reviewer has not finished **delivering** — never that the
-review's substance was weighed and found wanting. The contract validates delivery shape
-(parseable verdict line, the fixed severity homes, archivability against the next round);
-it has no opinion about the reasoning inside. Dispose of a contract-invalid review in
-exactly one way:
-
-- **Rerun same-model with the missing pieces named** (the runner records them in
-  `contract_errors` and a `contract_remedy` hint). The reviewer already did the reading;
-  re-emitting in contract shape is one cheap round. The [Gemini and OpenCode caveats](backend-overrides-and-tool-modes.md)
-  are instances of this rule, not backend-specific allowances.
-- **Never record a hybrid terminal state.** "Format-invalid but substantively supportive"
-  must not enter a convergence count, a formal status line, or a closeout packet — not as
-  a downgraded vote, not as a qualified-consensus footnote. Convergence counts
-  contract-valid verdicts only; every other seat is either rerun until valid or honestly
-  recorded as "this seat delivered no valid review". Once same-model rerun attempts are
-  exhausted (bounded by your retry budget), the leader applies the fallback policy exactly
-  as for any other failed seat — substitution or honest degradation; the runner itself
-  never auto-falls-back on contract grounds. The invalid output is retained for diagnosis.
-- **The inverse also holds.** Contract-valid says nothing about substance: a well-formed
-  placeholder verdict is still rejected by the substantive checks (blank/short-output
-  detection, source-grounding requirements).
-
-The failure mode this rule closes: a reviewer reads the material, reaches a grounded
-verdict, misses required sections — and the leader "honestly downgrades" it to a
-format-disqualified side opinion, excluded from convergence yet still cited. That inverts
-substance-over-format twice: the substance is discarded where it counts (the gate) and
-kept where it cannot be checked (the prose). Rerun the seat; count only what is both
-contract-valid and substantively grounded.
-
-Standalone checker:
+Use the standalone checker on a report with the same contract.
 
 ```bash
-python3 scripts/bin/check_review_output_contract.py /tmp/dual_review/claude_output.md
+python3 scripts/bin/check_review_output_contract.py /path/to/report.md
 ```
 
-Contract auto-detects output format:
-- **Markdown**: `VERDICT: READY/NOT_READY` first line + required headers (`## Blockers`, `## High-severity`, `## Non-blocking`, etc.) — the three severity buckets give every grade of the canonical ladder a fixed home
-- **JSON**: Valid JSON object with `blocking_issues` (array), `verdict` (`PASS`/`FAIL`), `summary`
+- **Markdown** includes one `VERDICT: READY` or `VERDICT: NOT_READY` declaration.
+  The verdict can precede or follow the findings. Address the six topics in the role
+  template with headings or labeled values such as `Blockers: none`. A title, comments,
+  numbering, emphasis and different heading levels are allowed. For READY, explicitly report
+  no blockers, e.g. `none` or `No blocking issues.`. A local subheading does not end the
+  Blockers section. Keep calculations in the analysis or JSON summary. When
+  a reviewer writes “none” followed by a qualification, inspect it in context.
+  Preserve the original. If the explanation leaves the decision unclear, ask
+  the reviewer to resolve it. Count one decision for the original and any clarification.
+  Quoted code and HTML comments cannot supply headings or verdicts.
+- **JSON** requires a single object with unique keys, a `verdict` of `PASS` or `FAIL`, a nonblank
+  string `summary` and a `blocking_issues` array. PASS requires an empty array and must agree
+  with declared coverage, missing dependencies and outstanding context requests. For a notebook
+  batch, complete local reading leaves joint assessment to the cross-section review. The host
+  checks source identity, anchors and coverage against the actual inventory.
+- The checker accepts a complete outer Markdown fence, differences in case and spacing on
+  verdict tokens and Markdown headings, and emphasis around a Markdown verdict label.
+  Preserve the original and use the parsed result directly. These differences cost no extra call.
 
-JSON outputs wrapped in markdown code fences (`` ```json ... ``` ``) are automatically unwrapped.
+Inspect `contract_errors` and the original report before deciding on a repeat. A clear negative
+verdict remains a completed review when the contract is satisfied. Missing sections, contradictory
+declarations or unclear blocker disposition need clarification for a formal vote. Ask the same
+reviewer for the specific missing evidence or clarification within the remaining budget. If delivery
+stays incomplete, document fallback or unavailability. Retain findings for investigation without
+crediting the seat. The leader may never supply missing reasoning or turn ambiguous prose into a vote.
+
+The lead must assess the arguments against the frozen sources, verify identity and independence,
+and resolve disagreements. A valid shape, length or similarity score cannot establish correctness.
+A short, well-grounded answer can suffice.
 
 Read [`references/two-phase-protocol.md`](two-phase-protocol.md) when a review is run with the opt-in `--two-phase` protocol or declared review criteria (the `Two-phase review protocol` section, moved there verbatim).
 

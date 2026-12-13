@@ -19,6 +19,26 @@ afterEach(() => {
 });
 
 describe('executeComputationManifest', () => {
+  it.each(['logs/a/pre_snapshot_v1.json', 'LOGS/a/stdout.txt', 'execution_status.json',
+    'artifacts/verification_coverage_v1.json', 'artifacts/computation_result_v1.json'])(
+    'refuses runtime-owned output %s before dispatch', async output => {
+      const projectRoot = makeTmpDir();
+      registerCleanup(projectRoot);
+      const runDir = path.join(projectRoot, 'root-workspace');
+      fs.mkdirSync(runDir);
+      fs.writeFileSync(path.join(runDir, 'job.py'), 'pass');
+      const manifestPath = path.join(runDir, 'job.json');
+      fs.writeFileSync(manifestPath, JSON.stringify({
+        schema_version: 1, entry_point: { script: 'job.py', tool: 'python' },
+        steps: [{ id: 'a', tool: 'python', script: 'job.py', expected_outputs: [output] }],
+        environment: { python_version: '3.11', platform: 'any' }, dependencies: {},
+      }));
+      await expect(executeComputationManifest({ projectRoot, runId: 'reserved', runDir, manifestPath, dryRun: true }))
+        .rejects.toThrow(/runtime-owned/);
+      expect(fs.existsSync(path.join(runDir, output))).toBe(false);
+    },
+  );
+
   it('supports dry_run validation without executing any step', async () => {
     const projectRoot = makeTmpDir();
     registerCleanup(projectRoot);

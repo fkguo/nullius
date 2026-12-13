@@ -1,6 +1,9 @@
+import { sha256File } from '../src/computation/io.js';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { payloadHash } from '@nullius/idea-engine';
+import { assumptionClaim } from './reviewedMethodFixture.js';
 import { afterEach, describe, expect, it } from 'vitest';
 import { handleToolCall } from '../src/tooling.js';
 
@@ -32,7 +35,7 @@ describe('orch_run_stage_idea', () => {
     CLEANUP_DIRS.push(tmpDir);
     const runDir = path.join(tmpDir, 'artifacts', 'runs', 'run-1');
     const handoffPath = path.join(tmpDir, 'idea_handoff_c2_v1.json');
-    writeJson(handoffPath, {
+    const handoff = {
       campaign_id: 'cccccc01',
       node_id: 'nnnnnn02',
       idea_id: 'dddddd03',
@@ -45,17 +48,19 @@ describe('orch_run_stage_idea', () => {
       },
       idea_card: {
         thesis_statement: 'Stage an idea into an existing run without provider-owned orchestration policy.',
-        claims: [{ claim_text: 'Claim A' }],
+        claims: [assumptionClaim('Claim A')],
+        minimal_compute_plan: [{ step: 'Check Hypothesis A', method: 'direct evaluation', estimated_difficulty: 'moderate' }],
         testable_hypotheses: ['Hypothesis A'],
         required_observables: ['observable_a'],
       },
-    });
+    };
+    writeJson(handoffPath, handoff);
 
     const res = await handleToolCall('orch_run_stage_idea', {
       run_id: 'run-1',
       project_root: tmpDir,
       run_dir: runDir,
-      handoff_path: handoffPath,
+      handoff_path: handoffPath, external_handoff_sha256: sha256File(handoffPath),
     }, 'full');
 
     const payload = extractPayload(res);
@@ -70,5 +75,8 @@ describe('orch_run_stage_idea', () => {
     };
     expect(outlineSeed.source_handoff_uri).toBe(handoffPath);
     expect(outlineSeed.thesis).toContain('existing run');
+    const { hints } = JSON.parse(fs.readFileSync(path.join(runDir, 'artifacts', 'idea_handoff_hints_v1.json'), 'utf8'));
+    expect(hints.handoff_sha256).toBe(payloadHash(handoff));
+    expect(hints).not.toHaveProperty('method_spec');
   });
 });

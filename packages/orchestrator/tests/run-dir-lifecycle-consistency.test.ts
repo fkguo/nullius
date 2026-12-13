@@ -30,6 +30,8 @@ const READERS = [
   'src/orch-tools/verification.ts',
   'src/orch-tools/final-conclusions.ts',
   'src/orch-tools/team-summary.ts',
+  'src/computation/execution-history.ts',
+  'src/computation/repair-gene-library.ts',
   'src/computation/skill-proposal-genesis.ts',
   'src/computation/opportunity-proposal-genesis.ts',
   'src/cli-run.ts',

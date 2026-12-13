@@ -203,7 +203,8 @@ function calculateCentrality(
  */
 function detectClusters(
   edgeStats: Map<string, { papers: number; citations: number }>,
-  minPapers: number
+  minPapers: number,
+  contributions: Array<{ participants: string[] }>,
 ): CollaborationCluster[] {
   // Build adjacency list for strong collaborations
   const adjacency = new Map<string, Set<string>>();
@@ -245,14 +246,10 @@ function detectClusters(
     }
 
     if (component.length >= 2) {
-      // Count papers in cluster
-      let paperCount = 0;
-      for (const [key, stats] of edgeStats) {
-        const [a1, a2] = key.split('|||');
-        if (component.includes(a1) && component.includes(a2)) {
-          paperCount += stats.papers;
-        }
-      }
+      // A paper shared by three people contributes three pairs but one paper.
+      const members = new Set(component);
+      const paperCount = contributions.filter(({ participants }) =>
+        participants.filter(name => members.has(name)).length >= 2).length;
 
       clusters.push({
         id: clusterId++,
@@ -443,7 +440,7 @@ export async function buildCollaborationNetwork(
     .slice(0, limit);
 
   // Step 7: Detect clusters
-  const clusters = detectClusters(edgeStats, min_papers);
+  const clusters = detectClusters(edgeStats, min_papers, contributions);
 
   // Step 8: Calculate network statistics
   const totalAuthors = authorStats.size;

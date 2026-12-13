@@ -865,7 +865,7 @@ def _change_html(tmp_path: Path, block: dict, before: str, after: str, index: in
     surface["sha256"] = surface["review"]["sha256"] = _sha256(path)
 
 
-def _semantic_result(tmp_path: Path, block: dict, expected_kind: str | None) -> None:
+def _semantic_result(tmp_path: Path, block: dict, expected_kind: str | None) -> dict:
     code, payload = _run(_write_manifest(tmp_path, block))
     if expected_kind is None:
         assert code == 0, payload
@@ -875,6 +875,7 @@ def _semantic_result(tmp_path: Path, block: dict, expected_kind: str | None) -> 
         assert payload["result"] == "verdict_mismatch"
         assert expected_kind in _kinds(payload), payload
     _assert_payload_matches_schema(payload)
+    return payload
 
 
 def test_final_semantics_is_required_not_evidence_only(tmp_path: Path) -> None:
@@ -904,10 +905,11 @@ def test_final_value_unit_corruption_refused_after_repin(tmp_path: Path, before:
     _semantic_result(tmp_path, block, "value-unit-mismatch")
 
 
-def test_known_wrong_unit_cannot_be_whitelisted_as_translation(tmp_path: Path) -> None:
+@pytest.mark.parametrize("unit", ["ms", "ｍｓ", "ms\u200b", "ms\ufe0f"])
+def test_known_wrong_unit_cannot_be_whitelisted_as_translation(tmp_path: Path, unit: str) -> None:
     block = _bundle(tmp_path)
-    _change_html(tmp_path, block, '>s<', '>ms<')
-    block["final_display"]["surfaces"][0]["unit_labels"] = {"s": "ms"}
+    _change_html(tmp_path, block, '>s<', f'>{unit}<')
+    block["final_display"]["surfaces"][0]["unit_labels"] = {"s": unit}
     _semantic_result(tmp_path, block, "value-unit-mismatch")
 
 
@@ -1156,6 +1158,63 @@ def test_distinct_unavailable_statuses_preserved(tmp_path: Path, status: str, vi
     _semantic_result(tmp_path, block, None)
 
 
+def test_same_html_number_is_valid_only_for_available_source(tmp_path: Path) -> None:
+    block = _bundle(tmp_path)
+    surface = block["final_display"]["surfaces"][0]
+    digest = surface["sha256"]
+    _semantic_result(tmp_path, block, None)
+    _change_source(tmp_path, block, lambda s: s["quantities"][0]["raw"].update(value=None, status="missing"))
+    direct = _semantic_result(tmp_path, block, "status-mismatch")
+    assert "cell 'a'" in direct["findings"][0]["message"]
+    surface["status_labels"] = {"missing": "1.23"}
+    alias = _semantic_result(tmp_path, block, "status-mismatch")
+    assert "status_labels.missing" in alias["findings"][0]["message"]
+    assert _sha256(tmp_path / surface["path"]) == digest
+
+
+@pytest.mark.parametrize("status,label", [
+    ("failed", "0"), ("failed", "0.000"), ("failed", "-0.00"), ("failed", "−0.00"),
+    ("not_applicable", "+2.0e-3"), ("not_applicable", "＋２．０E−３"),
+    ("missing", ".5"), ("missing", "1E+99999"), ("missing", "2,1 × 10⁻³"),
+    ("missing", "٠٫٠"), ("failed", "0\u200b"),
+])
+def test_unavailable_translation_cannot_be_numeric(tmp_path: Path, status: str, label: str) -> None:
+    block = _bundle(tmp_path)
+    _change_source(tmp_path, block, lambda s: s["quantities"][0]["raw"].update(value=None, status=status))
+    _change_html(tmp_path, block, '>1.23<', f'>{label}<')
+    block["final_display"]["surfaces"][0]["status_labels"] = {status: label}
+    payload = _semantic_result(tmp_path, block, "status-mismatch")
+    assert f"status_labels.{status}" in payload["findings"][0]["message"]
+
+
+@pytest.mark.parametrize("alias", ["0", "available", "FAILED", "失\u200b败"])
+def test_invalid_status_alias_refused_even_if_unused(tmp_path: Path, alias: str) -> None:
+    block = _bundle(tmp_path)
+    block["final_display"]["surfaces"][0]["status_labels"] = {"failed": "失败", "missing": alias}
+    _semantic_result(tmp_path, block, "status-mismatch")
+
+
+@pytest.mark.parametrize("status,label", [("failed", "失败"), ("missing", "缺测（第 3 组）"), ("not_applicable", "—")])
+def test_translated_status_leaves_measured_values_intact(tmp_path: Path, status: str, label: str) -> None:
+    block = _bundle(tmp_path)
+    _add_translation(tmp_path, block)
+    _change_source(tmp_path, block, lambda s: s["quantities"][0]["raw"].update(value=None, status=status))
+    _change_html(tmp_path, block, '>1.23<', f'>{status}<')
+    _change_html(tmp_path, block, '>1.23<', f'>{label}<', index=1)
+    _change_html(tmp_path, block, '>2.35<', '>+2.35E+0<', index=1)
+    block["final_display"]["surfaces"][1]["status_labels"] = {status: label}
+    _semantic_result(tmp_path, block, None)
+
+
+def test_failed_source_cannot_carry_zero_even_with_correct_translation(tmp_path: Path) -> None:
+    block = _bundle(tmp_path)
+    _change_source(tmp_path, block, lambda s: s["quantities"][0]["raw"].update(value="0", status="failed"))
+    _change_html(tmp_path, block, '>1.23<', '>失败<')
+    block["final_display"]["surfaces"][0]["status_labels"] = {"failed": "失败"}
+    payload = _semantic_result(tmp_path, block, "source-invalid")
+    assert "quantity_a" in payload["findings"][0]["message"]
+
+
 def test_failure_cannot_be_relabelled_as_missing(tmp_path: Path) -> None:
     block = _bundle(tmp_path)
     _change_source(tmp_path, block, lambda s: s["quantities"][0]["raw"].update(value=None, status="failed"))
@@ -1245,20 +1304,37 @@ def test_primary_surface_protected_even_without_valid_acceptance_block(tmp_path:
     assert primary.read_bytes() == before
 
 
-def test_reviewed_extracted_surface_has_semantic_checks(tmp_path: Path) -> None:
-    block = _bundle(tmp_path)
+def _extract_cells(tmp_path: Path, block: dict, value: str) -> None:
     surface = block["final_display"]["surfaces"][0]
     extraction = tmp_path / "final-cells.json"
     extraction.write_text(json.dumps({"surface_sha256": surface["sha256"], "cells": [
-        {"id": "a", "label": "Interval A", "value": "1.23", "unit": "s"},
+        {"id": "a", "label": "Interval A", "value": value, "unit": "s"},
         {"id": "b", "label": "Interval B", "value": "2.35", "unit": "s"}]}), encoding="utf-8")
     surface.update(format="extracted", extraction={"path": extraction.name, "sha256": _sha256(extraction)})
+
+
+def test_reviewed_extracted_surface_has_semantic_checks(tmp_path: Path) -> None:
+    block = _bundle(tmp_path)
+    _extract_cells(tmp_path, block, "1.23")
     _semantic_result(tmp_path, block, None)
-    record = json.loads(extraction.read_text())
-    record["cells"][0]["value"] = "1234"
-    extraction.write_text(json.dumps(record), encoding="utf-8")
-    surface["extraction"]["sha256"] = _sha256(extraction)
+    _extract_cells(tmp_path, block, "1234")
     _semantic_result(tmp_path, block, "value-unit-mismatch")
+
+
+def test_extracted_status_checks_both_label_and_readout(tmp_path: Path) -> None:
+    block = _bundle(tmp_path)
+    _change_source(tmp_path, block, lambda s: s["quantities"][0]["raw"].update(value=None, status="failed"))
+    surface = block["final_display"]["surfaces"][0]
+    surface["status_labels"] = {"failed": "失败"}
+    _change_html(tmp_path, block, '>1.23<', '>失败<')
+    _extract_cells(tmp_path, block, "失败")
+    _semantic_result(tmp_path, block, None)
+    _change_html(tmp_path, block, '>失败<', '>&minus;&nbsp;0<')
+    _extract_cells(tmp_path, block, "−\u00a00")
+    payload = _semantic_result(tmp_path, block, "status-mismatch")
+    assert "numeric" in payload["findings"][0]["message"]
+    surface["status_labels"] = {"failed": "−\u00a00"}
+    _semantic_result(tmp_path, block, "status-mismatch")
 
 
 def test_builtin_units_cannot_be_redefined_to_mask_error(tmp_path: Path) -> None:
@@ -1637,3 +1713,20 @@ def test_quantity_that_prints_any_cell_must_print_all_its_components(tmp_path: P
         {"id": "b", "label": "Interval B", "value": "2.35", "unit": "s"}]), encoding="utf-8")
     surface["sha256"] = surface["review"]["sha256"] = _sha256(path)
     _semantic_result(tmp_path, block, "component-order-mismatch")
+
+
+def test_null_manifest_cannot_pass_without_a_display(tmp_path: Path) -> None:
+    path = tmp_path / "figure.json"
+    path.write_text("null", encoding="utf-8")
+    code, payload = _run(path)
+    assert code == 2 and payload["result"] == "invalid_manifest"
+    assert "manifest-unreadable" in _kinds(payload)
+
+
+@pytest.mark.parametrize("label", ["0 × 10^(−3)", "0 ⋅ 10⁻⁸", "0 · 10⁻⁸", "0\ufe0f", "\u034f", "\u2800"])
+def test_status_requires_a_visible_nonnumeric_label(tmp_path: Path, label: str) -> None:
+    block = _bundle(tmp_path)
+    _change_source(tmp_path, block, lambda s: s["quantities"][0]["raw"].update(value=None, status="missing"))
+    _extract_cells(tmp_path, block, label)
+    block["final_display"]["surfaces"][0]["status_labels"] = {"missing": label}
+    _semantic_result(tmp_path, block, "status-mismatch")

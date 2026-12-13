@@ -1,8 +1,18 @@
-import { readRunDirectoryInventory } from './run-directories.js';
+import { artifactHref, artifactPath, registryLinks, visibleRegistryMarkers } from './registry-links.js';
+import { StateManager } from './state-manager.js';
+import { readRunDirectoryInventory, runIdentityIssue, RUN_ROOTS } from './run-directories.js';
+import { assertComputationManifestValid } from './computation/manifest.js';
+import { assertComputationResultValid } from './computation/result-schema.js';
+import { makeRunArtifactUri } from './computation/artifact-refs.js';
+import { assertNoSymlinkComponents, escapesBase } from './computation/path-safety.js';
+import { checkRetainedInputs, stepOutputNames, verifiedStepOutputs } from './computation/production-evidence.js';
+import { toPosixRelative } from './computation/io.js';
+import type { ExecutionStatusFile } from './computation/types.js';
+import { resolveVerifiedRunArtifact } from './orch-tools/validation-chain-binding.js';
 import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { withLedgerLock, writeBytesAtomicDurable } from '@nullius/shared';
+import { ULID_PATTERN, withLedgerLock, writeBytesAtomicDurable } from '@nullius/shared';
 import { readValidityLedger, validityLedgerPath, type RunValidity, type ValidityLedgerView } from './validity-ledger.js';
 import { effectiveCodeIdentity } from './run-origin.js';
 import type { RunOriginV1 } from '@nullius/shared';
@@ -22,7 +32,6 @@ import type { RunOriginV1 } from '@nullius/shared';
 export const RESULT_REGISTRY_START = '<!-- RESULT_REGISTRY_START -->';
 export const RESULT_REGISTRY_END = '<!-- RESULT_REGISTRY_END -->';
 const SAFE_RESULT_ID = /^[a-z0-9][a-z0-9._-]*$/;
-const MARKDOWN_LINK = /\[[^\]]*\]\(([^)]+)\)/;
 const SHA256_HEX = /^[0-9a-f]{64}$/;
 const RESULT_TABLE_COLUMNS = 6;
 
@@ -32,7 +41,13 @@ export type ResultRegistryRow = {
   artifact_target: string | null;
   artifact_sha256: string;
   run_id: string;
+  /** Explicit cross-run dependency. The row digest binds the source bytes. */
+  source?: { run_id: string; origin_event_id: string };
   effective_commit: string | null;
+  /** Directly recorded attempt without a Git revision. Never a reconstructed date. */
+  origin_event_id?: string;
+  /** Set only on a fresh, full check, never inferred from a Git revision. */
+  checked_workspace_inputs?: true;
   has_snapshot: boolean;
   /** The run cell's +untracked marker: the binding is head_plus_untracked
    *  — the tracked tree is exact but untracked files were present, so the
@@ -88,18 +103,33 @@ function blockBounds(text: string): { start: number; end: number } | null {
   if (text.split(RESULT_REGISTRY_END).length !== 2) return null;
   const start = text.indexOf(RESULT_REGISTRY_START) + RESULT_REGISTRY_START.length;
   const end = text.indexOf(RESULT_REGISTRY_END);
-  return start < end ? { start, end } : null;
+  return start < end && visibleRegistryMarkers(text, RESULT_REGISTRY_START, RESULT_REGISTRY_END)
+    ? { start, end } : null;
 }
 
 /** Parse the "run_id @ shortsha[+snapshot]" current-run cell. When the tail
  *  after the last " @ " is not a commit, the WHOLE cell is the run id —
  *  never silently truncate an exotic id at a separator that happened to
  *  match. */
-function parseRunCell(cell: string): { run_id: string; effective_commit: string | null; has_snapshot: boolean; has_untracked: boolean } {
+function parseRunCell(cell: string): Pick<ResultRegistryRow, 'run_id' | 'effective_commit' | 'has_snapshot' | 'has_untracked' | 'source' | 'origin_event_id'> {
+  const source = /^(.+) <- (.+) @ ([0-9A-Z]{26})$/.exec(cell.replace(/`/g, '').trim());
+  if (source && ULID_PATTERN.test(source[3]!)) {
+    return { ...parseRunBinding(source[1]!), source: { run_id: source[2]!, origin_event_id: source[3]! } };
+  }
+  return parseRunBinding(cell);
+}
+
+function parseRunBinding(cell: string) {
   const trimmed = cell.replace(/`/g, '').trim();
   const at = trimmed.lastIndexOf(' @ ');
   if (at < 0) return { run_id: trimmed, effective_commit: null, has_snapshot: false, has_untracked: false };
   let tail = trimmed.slice(at + 3).trim();
+  if (tail.startsWith('event:') && ULID_PATTERN.test(tail.slice(6))) {
+    return {
+      run_id: trimmed.slice(0, at).trim(), effective_commit: null, origin_event_id: tail.slice(6),
+      has_snapshot: false, has_untracked: false,
+    };
+  }
   // Render order is <sha>[+snapshot][+untracked]; strip outermost first.
   const hasUntracked = tail.endsWith('+untracked');
   if (hasUntracked) tail = tail.slice(0, -'+untracked'.length);
@@ -117,19 +147,27 @@ export function parseResultRegistry(projectRoot: string): ResultRegistryState {
   const state: ResultRegistryState = { block_found: false, rows: [], current: [], issues, duplicate_ids: duplicateIds };
   const indexPath = path.join(projectRoot, 'project_index.md');
   if (!fs.existsSync(indexPath)) return state;
-  const text = fs.readFileSync(indexPath, 'utf-8');
+  const bytes = fs.readFileSync(indexPath);
+  const text = bytes.toString('utf8');
+  if (!Buffer.from(text).equals(bytes)) issues.push(issue('malformed_result_row', 'project_index.md is not valid UTF-8'));
   const bounds = blockBounds(text);
-  if (!bounds) return state;
+  if (!bounds) {
+    if (text.includes(RESULT_REGISTRY_START) || text.includes(RESULT_REGISTRY_END)) {
+      issues.push(issue('malformed_result_row', 'expected one visible result registry block'));
+    }
+    return state;
+  }
   state.block_found = true;
   const block = text.slice(bounds.start, bounds.end);
   const seen = new Set<string>();
+  let tableRows = 0;
   for (const line of block.split('\n')) {
     const trimmedLine = line.trim();
-    if (!trimmedLine.startsWith('|')) {
+    if (!/^ {0,3}\|/.test(line)) {
       // A non-empty, non-comment line inside the block that is not a table
       // row renders as content on GitHub while being invisible here — the
       // written-row-unseen misdiagnosis. Reported, never silently skipped.
-      if (trimmedLine.length > 0 && !trimmedLine.startsWith('<!--')) {
+      if (trimmedLine.length > 0 && !/^<!--(?:(?!-->).)*-->$/.test(trimmedLine)) {
         issues.push(issue('malformed_result_row', `non-table line inside the registry block: ${trimmedLine.slice(0, 80)}`));
       }
       continue;
@@ -142,7 +180,12 @@ export function parseResultRegistry(projectRoot: string): ResultRegistryState {
       issues.push(issue('malformed_result_row', `table line has ${cells.length} cells, expected ${RESULT_TABLE_COLUMNS}: ${line.trim().slice(0, 80)}`));
       continue;
     }
-    if (cells[0] === 'Result ID' || /^-+$/.test(cells[0]!.replace(/\s/g, '')) || cells[0] === '') continue;
+    // Header conventions have varied. Only the two structural positions
+    // can be a header and separator. Never discard a malformed data row.
+    tableRows++;
+    if (tableRows === 1 && /^(?:Result ID|Result)$/.test(cells[0]!)
+      && cells.every(cell => /^[A-Za-z0-9 &-]+$/.test(cell))) continue;
+    if (tableRows === 2 && cells.every(cell => /^:?-+:?$/.test(cell))) continue;
     const resultId = cells[0]!.replace(/`/g, '');
     if (!SAFE_RESULT_ID.test(resultId)) {
       issues.push(issue('invalid_result_id', `result id ${JSON.stringify(resultId)} is not a safe id`));
@@ -154,17 +197,17 @@ export function parseResultRegistry(projectRoot: string): ResultRegistryState {
       continue;
     }
     seen.add(resultId);
-    const link = MARKDOWN_LINK.exec(cells[1]!);
+    const links = registryLinks(cells[1]!);
+    const target = links?.length === 1 ? artifactPath(links[0]!.href) : null;
+    if (!target) issues.push(issue('invalid_result_artifact_target',
+      `${resultId} requires one visible project-relative artifact link (at most one link, no traversal or fragment)`));
     const runCell = parseRunCell(cells[3]!);
     state.rows.push({
       result_id: resultId,
       description: cells[1]!,
-      artifact_target: link ? link[1]!.trim() : null,
+      artifact_target: target,
       artifact_sha256: cells[2]!.replace(/`/g, ''),
-      run_id: runCell.run_id,
-      effective_commit: runCell.effective_commit,
-      has_snapshot: runCell.has_snapshot,
-      has_untracked: runCell.has_untracked,
+      ...runCell,
       supersedes: cells[4]!.replace(/`/g, '') || 'none',
       superseded_by: cells[5]!.replace(/`/g, '') || 'none',
     });
@@ -282,17 +325,17 @@ export function resolveResultArtifact(
     issues.push(issue('result_artifact_link_missing', `${resultId} has no artifact Markdown link`));
     return null;
   }
-  if (target.startsWith('/') || /^[a-z]+:/i.test(target)) {
+  if (target.startsWith('/') || target.includes('\\') || /^[a-z]+:/i.test(target)) {
     issues.push(issue('invalid_result_artifact_target', `${resultId} must use a project-relative link`));
     return null;
   }
-  const relative = target.split('#')[0]!;
+  const relative = target;
   const parts = relative.split('/').filter(part => part.length > 0);
   if (parts.includes('..')) {
     issues.push(issue('invalid_result_artifact_target', `${resultId} target cannot contain parent traversal`));
     return null;
   }
-  const rootReal = fs.existsSync(projectRoot) ? fs.realpathSync(projectRoot) : projectRoot;
+  const rootReal = fs.existsSync(projectRoot) ? fs.realpathSync.native(projectRoot) : projectRoot;
   let cursor = rootReal;
   for (const part of parts) {
     cursor = path.join(cursor, part);
@@ -309,12 +352,200 @@ export function resolveResultArtifact(
     issues.push(issue('result_artifact_missing', `${resultId} artifact ${relative} is not a regular file`));
     return null;
   }
-  const real = fs.realpathSync(cursor);
+  const real = fs.realpathSync.native(cursor);
   if (real !== cursor && !real.startsWith(rootReal + path.sep)) {
     issues.push(issue('result_artifact_escapes_project', `${resultId} artifact escapes the project root`));
     return null;
   }
-  return cursor;
+  return real;
+}
+
+/** Only a directly recorded attempt can replace the Git cell with an event.
+ * A later timestamp alignment, even to a plausible commit, is not a capture. */
+function directEvent(run: RunValidity): string | undefined {
+  return !run.backfilled && run.origin?.binding_quality === 'unbound' ? run.origin.event_id : undefined;
+}
+
+type ResultAttribution = Pick<ResultRegistryRow, 'checked_workspace_inputs' | 'result_id' | 'run_id' | 'source' | 'artifact_target' | 'artifact_sha256' | 'superseded_by'>;
+type Inventory = ReturnType<typeof readRunDirectoryInventory>;
+
+function artifactOwner(target: string | null): { runId: string; directory: string } | null {
+  if (!target) return null;
+  const normalized = path.posix.normalize(target);
+  for (const root of RUN_ROOTS) {
+    const prefix = root.split(path.sep).join('/') + '/';
+    if (!normalized.startsWith(prefix)) continue;
+    const [id, ...rest] = normalized.slice(prefix.length).split('/');
+    if (id && rest.length) return { runId: id, directory: prefix + id };
+  }
+  return null;
+}
+
+/** No file reads. The index can check both identities without rehashing
+ *  every artifact on each stamp. The full validator also checks real paths. */
+export function resultSourceIssue(
+  row: ResultAttribution,
+  ledger: ValidityLedgerView,
+  inventory: Inventory,
+): ResultRegistryIssue | null {
+  const id = row.result_id;
+  const identity = runIdentityIssue(inventory, row.run_id);
+  if (identity) return issue('result_run_ambiguous', `${id}: ${identity.code}: ${identity.message}`);
+  const owner = artifactOwner(row.artifact_target);
+  if (!owner || owner.runId === row.run_id) {
+    return row.source ? issue('result_source_mismatch', `${id} names a source for a file outside that run`) : null;
+  }
+  if (row.source?.run_id !== owner.runId) {
+    return issue('result_source_mismatch',
+      `${id} names run ${row.run_id} but the artifact belongs to ${owner.runId}; declare --source ${owner.runId}@<sha256>`);
+  }
+  const sourceIssue = runIdentityIssue(inventory, owner.runId);
+  if (sourceIssue) return issue('result_source_ambiguous', `${id} source: ${sourceIssue.code}: ${sourceIssue.message}`);
+  const source = ledger.runs.get(owner.runId);
+  if (!source?.stamped || !source.origin || source.no_authoritative_identity || source.conflicting_stamps
+    || source.attempts.chain_defect || source.attempts.conflicting_attempts || (!effectiveCodeIdentity(source.origin) && !directEvent(source))
+    || source.origin.event_id !== row.source.origin_event_id
+    || !inventory.runs.some(run => run.relative_path.split(path.sep).join('/') === owner.directory)) {
+    return issue('result_source_unbound', `${id} source ${owner.runId} has no matching, unambiguous origin for the declared attempt`);
+  }
+  if (row.superseded_by === 'none' && (source.validity !== 'active' || source.attempts.latest_failed)) {
+    return issue('result_source_not_active', `${id} source ${owner.runId} is ${source.attempts.latest_failed ? 'resultless' : source.validity}`);
+  }
+  return null;
+}
+
+/** A workspace can be relocated anywhere in the run. Walk only the file's
+ *  ancestors. A residual manifest or execution status still identifies the
+ *  workspace when the terminal receipt is missing. */
+function hasWorkspaceMarker(root: string, file: string): boolean {
+  for (let dir = path.dirname(file); !escapesBase(path.relative(root, dir)); dir = path.dirname(dir)) {
+    if (fs.lstatSync(path.join(dir, 'execution_status.json'), { throwIfNoEntry: false })) return true;
+    const manifest = path.join(dir, 'manifest.json');
+    const info = fs.lstatSync(manifest, { throwIfNoEntry: false });
+    if (info) {
+      if (!info.isFile()) throw new Error('unsafe manifest path');
+      const data = JSON.parse(fs.readFileSync(manifest, 'utf8'));
+      if (data?.entry_point && Array.isArray(data.steps)) return true;
+    }
+    if (dir === root) break;
+  }
+  return false;
+}
+
+// Receipts can be lost together. The independent execution ledger records
+// the workspace even for a relocated project or a nonstandard manifest.
+// Parse it lazily, once per registry read, only if terminal evidence is absent.
+function executionWorkspaces(projectRoot: string) {
+  let byRun: Map<string, Set<string>> | undefined;
+  return (runId: string, directory: string, relative: string): boolean => {
+    if (!byRun) {
+      const ledger = new StateManager(projectRoot).ledgerPath;
+      const paths = new Map<string, Set<string>>();
+      const lines = fs.existsSync(ledger) ? fs.readFileSync(ledger, 'utf8').split('\n') : [];
+      for (const line of lines) {
+        if (!line.includes('execution_status')) continue;
+        const event = JSON.parse(line);
+        const status = event?.details?.execution_status;
+        if (!['execution_completed', 'execution_failed'].includes(event?.event_type) || typeof status !== 'string') continue;
+        const workspaces = paths.get(event.run_id) ?? new Set<string>();
+        workspaces.add(status.split(path.sep).join('/'));
+        paths.set(event.run_id, workspaces);
+      }
+      byRun = paths;
+    }
+    for (const status of byRun.get(runId) ?? []) {
+      const prefix = '/' + directory + '/';
+      const start = ('/' + status).lastIndexOf(prefix);
+      if (start < 0) continue;
+      const workspace = path.posix.dirname(('/' + status).slice(start + prefix.length));
+      if (!escapesBase(path.posix.relative(workspace, relative))) return true;
+    }
+    return false;
+  };
+}
+
+/** Check the recorded production evidence for this file without re-executing
+ *  the computation or requiring the original runtime on the reading machine. */
+function checkResultProduction(
+  projectRoot: string,
+  row: ResultAttribution,
+  file: string,
+  ledger: ValidityLedgerView,
+  executed = executionWorkspaces(projectRoot),
+): ResultRegistryIssue | null {
+  try {
+    const root = fs.realpathSync.native(projectRoot);
+    const actual = toPosixRelative(root, file);
+    const owner = artifactOwner(actual);
+    if (actual !== path.posix.normalize(row.artifact_target!)) {
+      return issue('invalid_result_artifact_target', `${row.result_id} must name the canonical artifact path ${actual}`);
+    }
+    if (!owner) {
+      if (hasWorkspaceMarker(root, file)) throw new Error('unbound workspace outside a stamped run directory');
+      return null;
+    }
+    const runDir = path.join(root, owner.directory);
+    const relative = toPosixRelative(runDir, file);
+    if (relative.startsWith('attempts/')) throw new Error('archived attempts cannot supply a current result');
+    const terminalPath = path.join(runDir, 'artifacts/computation_result_v1.json');
+    assertNoSymlinkComponents(runDir, terminalPath, 'terminal receipt');
+    const terminal = fs.lstatSync(terminalPath, { throwIfNoEntry: false });
+    if (!terminal) {
+      if (hasWorkspaceMarker(runDir, file) || executed(owner.runId, owner.directory, relative)) {
+        throw new Error('missing terminal receipt');
+      }
+      return null;
+    }
+    if (!terminal.isFile()) throw new Error('invalid terminal receipt');
+    const result = assertComputationResultValid(JSON.parse(fs.readFileSync(terminalPath, 'utf8')));
+    if (result.run_id !== owner.runId) throw new Error('terminal receipt run mismatch');
+    const config = resolveVerifiedRunArtifact(runDir, owner.runId, result.manifest_ref, 'manifest');
+    const workspace = path.dirname(config.filePath);
+    const outputUri = makeRunArtifactUri(owner.runId, relative);
+    const outputs = result.produced_artifact_refs.filter(ref => ref.uri === outputUri);
+    if (escapesBase(path.relative(workspace, file)) && !outputs.length && !hasWorkspaceMarker(runDir, file)) return null;
+    if (outputs.length !== 1 || outputs[0]!.kind !== 'structured_result' || outputs[0]!.sha256 !== row.artifact_sha256
+      || outputs[0]!.size_bytes !== fs.statSync(file).size) {
+      throw new Error('no unique terminal output reference with this path and SHA-256');
+    }
+    const statuses = result.produced_artifact_refs.filter(ref => ref.kind === 'execution_status');
+    if (statuses.length !== 1) throw new Error('missing or ambiguous execution status');
+    const receipt = resolveVerifiedRunArtifact(runDir, owner.runId, statuses[0]!, 'execution status');
+    const status = JSON.parse(receipt.bytes.toString('utf8')) as ExecutionStatusFile;
+    if (receipt.filePath !== path.join(workspace, 'execution_status.json') || status.schema_version !== 1
+      || status.run_id !== owner.runId || !status.origin_event_id || status.origin_event_id !== ledger.runs.get(owner.runId)?.origin?.event_id
+      || status.status !== result.execution_status || status.started_at !== result.started_at || status.completed_at !== result.finished_at
+      || status.manifest_path !== toPosixRelative(runDir, config.filePath) || status.manifest_sha256 !== result.manifest_ref.sha256) {
+      throw new Error('execution status does not match the run, launch attempt, terminal receipt or manifest');
+    }
+    const manifest = assertComputationManifestValid(JSON.parse(config.bytes.toString('utf8')));
+    const declarations = manifest.steps.filter(step =>
+      stepOutputNames(manifest, step).some(output => path.resolve(workspace, output) === file));
+    const steps = status.steps.filter(step => step.id === declarations[0]?.id);
+    const step = steps[0];
+    if (declarations.length !== 1 || steps.length !== 1 || !step || step.script !== declarations[0]!.script?.trim()
+      || step.tool !== declarations[0]!.tool) throw new Error('no unique producing step declared in the manifest');
+    const postPath = path.join(workspace, step.post_snapshot_path);
+    const postUri = makeRunArtifactUri(owner.runId, toPosixRelative(runDir, postPath));
+    const snapshots = result.produced_artifact_refs.filter(ref => ref.uri === postUri);
+    if (snapshots.length !== 1 || snapshots[0]!.kind !== 'execution_log' || snapshots[0]!.sha256 !== step.post_snapshot_sha256) {
+      throw new Error(`step ${step.id} post-exit snapshot conflicts with its terminal reference`);
+    }
+    const preUri = makeRunArtifactUri(owner.runId, toPosixRelative(runDir, path.join(workspace, step.pre_snapshot_path)));
+    const pre = result.produced_artifact_refs.filter(ref => ref.uri === preUri);
+    if (pre.length !== 1 || pre[0]!.kind !== 'execution_log' || pre[0]!.sha256 !== step.pre_snapshot_sha256) {
+      throw new Error(`step ${step.id} pre-spawn snapshot conflicts with its terminal reference`);
+    }
+    checkRetainedInputs(runDir, manifest, step, status);
+    const verified = verifiedStepOutputs(workspace, step, status.manifest_sha256);
+    if (verified.filter(ref => ref.relative_path === toPosixRelative(workspace, file) && ref.sha256 === row.artifact_sha256).length !== 1) {
+      throw new Error(`step ${step.id} lacks a matching completed post-exit output snapshot`);
+    }
+    row.checked_workspace_inputs = true;
+  } catch (error) {
+    return issue('result_production_mismatch', `${row.result_id}: production evidence invalid: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  return null;
 }
 
 /** Full validation: structure + artifact hashes + chain shape + run
@@ -336,19 +567,21 @@ export function resolveResultArtifact(
  *  keeps the two from drifting. `known` is the ledger entry for
  *  row.run_id (undefined when the ledger has none). */
 export function currentRowLedgerDefective(
-  row: Pick<ResultRegistryRow, 'effective_commit' | 'has_snapshot' | 'has_untracked' | 'artifact_sha256'>,
+  row: Pick<ResultRegistryRow, 'effective_commit' | 'origin_event_id' | 'has_snapshot' | 'has_untracked' | 'artifact_sha256' | 'artifact_target'>,
   known: RunValidity | undefined,
 ): boolean {
   // A malformed SHA-256 cell is a zero-IO row defect (format only; the
   // content comparison stays with the validator's artifact read).
-  if (!/^[0-9a-f]{64}$/.test(row.artifact_sha256)) return true;
+  if (!row.artifact_target || !/^[0-9a-f]{64}$/.test(row.artifact_sha256)) return true;
   if (!known || !known.stamped) return true;
   if (known.validity !== 'active') return true;
   if (known.no_authoritative_identity || known.conflicting_stamps) return true;
   if (known.attempts.chain_defect || known.attempts.conflicting_attempts) return true;
   if (known.attempts.latest_failed) return true;
   const effective = known.origin ? effectiveCodeIdentity(known.origin as RunOriginV1) : null;
-  if (!effective) return true; // aligned_heuristic / unbound / no payload
+  if (!effective) return !row.origin_event_id || row.origin_event_id !== directEvent(known)
+    || row.effective_commit !== null || row.has_snapshot || row.has_untracked;
+  if (row.origin_event_id) return true;
   if (row.effective_commit === null) return true;
   if (!effective.startsWith(row.effective_commit)) return true;
   const originRecord = known.origin as unknown as Record<string, unknown> | null;
@@ -367,24 +600,28 @@ export function validateResultRegistry(
   const defective = new Set<string>();
   const out = Object.assign(state, { defective_result_ids: defective });
   if (!state.block_found) return out;
+  const executed = executionWorkspaces(projectRoot);
   const issuesBefore = (): number => state.issues.length;
   const markIfGrew = (row: ResultRegistryRow, before: number): void => {
     if (state.issues.length > before) defective.add(row.result_id);
   };
-  const ambiguousIds = new Set(readRunDirectoryInventory(projectRoot).runs.filter(run => run.ambiguous).map(run => run.run_id));
+  const inventory = readRunDirectoryInventory(projectRoot);
   const byId = new Map(state.rows.map(row => [row.result_id, row]));
   const ledger = ledgerView ?? readValidityLedger(projectRoot);
   for (const id of state.duplicate_ids) defective.add(id);
   checkChains(state.rows, state.issues, defective);
   for (const row of state.rows) {
     const before = issuesBefore();
-    if (ambiguousIds.has(row.run_id)) state.issues.push(issue('result_run_ambiguous', `${row.result_id} names run ${row.run_id}, which exists in multiple read roots`));
+    const sourceIssue = resultSourceIssue(row, ledger, inventory);
+    if (sourceIssue) state.issues.push(sourceIssue);
     if (!SHA256_HEX.test(row.artifact_sha256)) {
       state.issues.push(issue('invalid_result_sha256', `${row.result_id} SHA-256 cell is not a 64-hex digest`));
     } else {
       const artifactPath = resolveResultArtifact(projectRoot, row.result_id, row.artifact_target, state.issues);
       if (artifactPath) {
         const digest = createHash('sha256').update(fs.readFileSync(artifactPath)).digest('hex');
+        const productionIssue = checkResultProduction(projectRoot, row, artifactPath, ledger, executed);
+        if (productionIssue) state.issues.push(productionIssue);
         if (digest !== row.artifact_sha256) {
           state.issues.push(issue('result_artifact_mutated', `${row.result_id} artifact no longer matches its registered SHA-256`));
         }
@@ -401,7 +638,7 @@ export function validateResultRegistry(
       state.issues.push(issue('broken_result_supersession', `${row.result_id} and ${row.superseded_by} do not record both relation directions`));
     }
     // Run liveness: EVERY row needs its stamp; current rows additionally
-    // need an active, unquarantined run with a consistent exact identity.
+    // need an active, unquarantined run and the recorded attempt identity.
     const known = ledger.runs.get(row.run_id);
     if (!known || !known.stamped) {
       state.issues.push(issue('result_run_unstamped', `${row.result_id} names run ${row.run_id}, which carries no origin stamp`));
@@ -428,15 +665,15 @@ export function validateResultRegistry(
         if (known.validity !== 'active') {
           state.issues.push(issue('result_run_not_active', `${row.result_id} names run ${row.run_id}, whose ledger state is ${known.validity}`));
         }
-        if (!effective) {
-          state.issues.push(issue('result_run_not_exact', `${row.result_id} names run ${row.run_id}, whose stamp has no exact code identity (aligned/unbound bindings cannot back a current result)`));
+        if (!effective && !directEvent(known)) {
+          state.issues.push(issue('result_run_not_exact', `${row.result_id} has no directly recorded origin for ${row.run_id}`));
         }
-        if (row.effective_commit === null) {
-          // A hand-written current row without the "@ sha" identity cell
-          // states no commit at all — that absence is itself a defect, not
-          // a free pass past the mismatch check below.
+        if (effective && row.effective_commit === null) {
           state.issues.push(issue('result_row_commit_missing', `${row.result_id}'s current-run cell records no code identity ("run_id @ sha" expected)`));
         }
+      }
+      if ((row.origin_event_id || directEvent(known)) && row.origin_event_id !== directEvent(known)) {
+        state.issues.push(issue('result_run_event_mismatch', `${row.result_id} must reference the recorded origin event for ${row.run_id}`));
       }
       if (row.effective_commit && effective && !effective.startsWith(row.effective_commit)) {
         state.issues.push(issue('result_run_commit_mismatch', `${row.result_id} records commit ${row.effective_commit} but the run's stamp says ${effective.slice(0, 12)}`));
@@ -468,12 +705,22 @@ export function validateResultRegistry(
   return out;
 }
 
+type ResultSelection = {
+  resultId: string;
+  runId: string;
+  artifactRelPath: string;
+  /** Cross-run declaration in the form <source-id>@<full-sha256>. */
+  source?: string;
+  description?: string;
+  supersedes?: string;
+};
+
 /** Write/update one registry row and maintain both direction columns.
  *  Hand edits stay legal — this writer just makes the common flow one
  *  command. The block must already exist (scaffolded, or added by hand). */
 export function setCurrentResult(
   projectRoot: string,
-  input: { resultId: string; runId: string; artifactRelPath: string; description?: string; supersedes?: string },
+  input: ResultSelection,
 ): { row: ResultRegistryRow } {
   const indexPath = path.join(projectRoot, 'project_index.md');
   if (!fs.existsSync(indexPath)) throw new Error('project_index.md not found; run nullius init first');
@@ -490,7 +737,7 @@ export function setCurrentResult(
 
 function setCurrentResultLocked(
   projectRoot: string,
-  input: { resultId: string; runId: string; artifactRelPath: string; description?: string; supersedes?: string },
+  input: ResultSelection,
 ): { row: ResultRegistryRow } {
   if (!SAFE_RESULT_ID.test(input.resultId)) {
     throw new Error(`result id ${JSON.stringify(input.resultId)} must match ${SAFE_RESULT_ID}`);
@@ -503,11 +750,13 @@ function setCurrentResultLocked(
   if (input.runId.includes('`')) {
     throw new Error('run id must not contain backticks (the registry cell is backtick-wrapped)');
   }
-  // Link-syntax safety: ')' would truncate the markdown link target on
-  // re-parse, and '#' silently splits as a fragment, hashing a different
-  // file than the row names. Both refused up front.
-  if (/[()#]/.test(input.artifactRelPath)) {
-    throw new Error("artifact path must not contain '(', ')' or '#' (they break the markdown link round-trip)");
+  // A redundant ./ or // in a CLI filename has no URI semantics.
+  if (!path.posix.isAbsolute(input.artifactRelPath) && !input.artifactRelPath.split('/').includes('..')) {
+    input = { ...input, artifactRelPath: path.posix.normalize(input.artifactRelPath) };
+  }
+  const href = artifactHref(input.artifactRelPath);
+  if (artifactPath(href) !== input.artifactRelPath) {
+    throw new Error('artifact must be a project-relative path without empty components or parent traversal');
   }
   const indexPath = path.join(projectRoot, 'project_index.md');
   if (!fs.existsSync(indexPath)) throw new Error('project_index.md not found; run nullius init first');
@@ -531,6 +780,9 @@ function setCurrentResultLocked(
   const artifactAbsolute = resolveResultArtifact(projectRoot, input.resultId, input.artifactRelPath, preflight);
   if (!artifactAbsolute) {
     throw new Error(preflight.map(entry => entry.message).join('; ') || `artifact ${input.artifactRelPath} is not registrable`);
+  }
+  if (fs.realpathSync.native(artifactAbsolute) === fs.realpathSync.native(indexPath)) {
+    throw new Error('project_index.md cannot register itself as a result');
   }
   const digest = createHash('sha256').update(fs.readFileSync(artifactAbsolute)).digest('hex');
   const ledgerBytes = fs.existsSync(validityLedgerPath(projectRoot)) ? fs.readFileSync(validityLedgerPath(projectRoot)) : Buffer.alloc(0);
@@ -561,11 +813,9 @@ function setCurrentResultLocked(
     );
   }
   const effective = known.origin ? effectiveCodeIdentity(known.origin as RunOriginV1) : null;
-  if (!effective) {
-    throw new Error(
-      `run ${input.runId} has no exact code identity (its stamp is aligned_heuristic or unbound); `
-      + 'a current result must name an exactly-bound run',
-    );
+  const event = directEvent(known);
+  if (!effective && !event) {
+    throw new Error(`run ${input.runId} has no exact code identity or direct origin event; a retrospective estimate cannot identify the producing attempt`);
   }
   const originRecord = known.origin as unknown as Record<string, unknown> | null;
   const snapshotMarker = originRecord && typeof originRecord.snapshot_commit === 'string' ? '+snapshot' : '';
@@ -573,7 +823,33 @@ function setCurrentResultLocked(
   // were present at capture — the sha alone would over-claim, so the cell
   // carries the qualifier and the read side keeps it honest.
   const untrackedMarker = originRecord?.binding_quality === 'head_plus_untracked' ? '+untracked' : '';
-  const runCell = `${input.runId} @ ${effective.slice(0, 12)}${snapshotMarker}${untrackedMarker}`;
+  let source: ResultRegistryRow['source'];
+  if (input.source !== undefined) {
+    assertCellSafe('source', input.source);
+    const separator = input.source.lastIndexOf('@');
+    if (separator <= 0 || input.source.slice(separator + 1) !== digest) {
+      throw new Error('--source requires <run-id>@<sha256> matching the file SHA-256');
+    }
+    const id = input.source.slice(0, separator);
+    const origin = ledger.runs.get(id)?.origin;
+    if (!origin) throw new Error(`source run ${id} carries no origin stamp`);
+    source = { run_id: id, origin_event_id: origin.event_id };
+  }
+  const binding = effective ? `${effective.slice(0, 12)}${snapshotMarker}${untrackedMarker}` : `event:${event}`;
+  const runCell = `${input.runId} @ ${binding}`
+    + (source ? ` <- ${source.run_id} @ ${source.origin_event_id}` : '');
+  const attribution: ResultAttribution = {
+    result_id: input.resultId, run_id: input.runId, artifact_target: input.artifactRelPath,
+    artifact_sha256: digest, superseded_by: 'none', ...(source ? { source } : {}),
+  };
+  const validateAttribution = (): void => {
+    const ids = new Set([input.runId]);
+    if (source) ids.add(source.run_id);
+    const defect = resultSourceIssue(attribution, ledger, readRunDirectoryInventory(projectRoot, ids))
+      ?? checkResultProduction(projectRoot, attribution, artifactAbsolute, ledger);
+    if (defect) throw new Error(defect.message);
+  };
+  validateAttribution();
 
   const state = parseResultRegistry(projectRoot);
   if (state.duplicate_ids.size > 0) {
@@ -582,6 +858,10 @@ function setCurrentResultLocked(
       + 'resolve the ambiguous rows by hand before registering a result; no row was written',
     );
   }
+  // Preserve interspersed human text (reported separately by validation).
+  // Never guess which row to change if a link or result id is unreadable.
+  const invalidRows = state.issues.filter(entry => entry.code !== 'malformed_result_row');
+  if (invalidRows.length) throw new Error(invalidRows.map(entry => entry.message).join('; '));
   const existing = state.rows.find(row => row.result_id === input.resultId);
   // Chain protection at the writer (the validator would catch all of these
   // later, but a one-command flow must not mint a defective row with exit 0):
@@ -617,46 +897,26 @@ function setCurrentResultLocked(
       );
     }
   }
-  // Description: a provided plain-text description keeps its text and gains
-  // the artifact link; a provided linked description must link the SAME
-  // artifact (the hash column hashes that path — a divergent link would
-  // describe one file and hash another).
-  let description: string;
-  if (input.description !== undefined) {
-    // Exactly-one-link rule (report-registry parity): the single link must
-    // name the hashed artifact — a second divergent link would describe one
-    // file while the hash column vouches for another.
-    const links = [...input.description.matchAll(new RegExp(MARKDOWN_LINK.source, 'g'))];
-    if (links.length > 1) {
-      throw new Error('--description must contain at most one Markdown link (the hashed artifact)');
+  const original = input.description ?? existing?.description;
+  let description = `[${input.resultId}](${href})`;
+  if (original !== undefined) {
+    const links = registryLinks(original);
+    if (!links || links.length > 1) {
+      throw new Error('--description must contain at most one Markdown link, explicit and visible');
     }
-    const linked = links[0];
-    if (linked) {
-      if (linked[1]!.trim() !== input.artifactRelPath) {
-        throw new Error(
-          `--description links ${linked[1]} but --artifact is ${input.artifactRelPath}; `
-          + 'the description link must name the hashed artifact',
-        );
-      }
-      description = input.description;
+    const link = links[0];
+    if (!link) {
+      description = `${original} — [artifact](${href})`;
     } else {
-      description = `${input.description} — [artifact](${input.artifactRelPath})`;
+      if (input.description !== undefined && artifactPath(link.href) !== input.artifactRelPath) {
+        throw new Error('the description link must name the hashed artifact');
+      }
+      // Rewrite just the parsed destination, never link-shaped code in the
+      // preceding prose. A carried description can move to a new artifact.
+      const label = original.slice(link.start, link.labelEnd);
+      description = original.slice(0, link.start) + `${label}](${href})` + original.slice(link.end);
     }
-  } else if (existing) {
-    // Carried-forward descriptions obey the same one-link rule as provided
-    // ones — a hand-edited second link would ride along re-emitted and
-    // unvouched (the hash column vouches only for the first).
-    const carriedLinks = [...existing.description.matchAll(new RegExp(MARKDOWN_LINK.source, 'g'))];
-    if (carriedLinks.length > 1) {
-      throw new Error(
-        `${input.resultId}'s existing description carries ${carriedLinks.length} Markdown links; `
-        + 'pass an explicit --description with at most one link (the hashed artifact)',
-      );
-    }
-    description = existing.description.replace(/\]\([^)]*\)/, `](${input.artifactRelPath})`);
-    assertCellSafe('carried-forward description', description);
-  } else {
-    description = `[${input.resultId}](${input.artifactRelPath})`;
+    assertCellSafe('description', description);
   }
   const newLine = `| \`${input.resultId}\` | ${description} | \`${digest}\` | \`${runCell}\` | \`${supersedes}\` | \`none\` |`;
   // Airtight round-trip: the exact line about to be written must re-parse to
@@ -665,13 +925,14 @@ function setCurrentResultLocked(
   {
     const cells = newLine.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map(cell => cell.trim());
     const reparsedRun = cells.length === RESULT_TABLE_COLUMNS ? parseRunCell(cells[3]!) : null;
-    const reparsedLink = cells.length === RESULT_TABLE_COLUMNS ? MARKDOWN_LINK.exec(cells[1]!) : null;
+    const links = cells.length === RESULT_TABLE_COLUMNS ? registryLinks(cells[1]!) : null;
     if (
       cells.length !== RESULT_TABLE_COLUMNS
       || cells[0]!.replace(/`/g, '') !== input.resultId
       || !reparsedRun || reparsedRun.run_id !== input.runId
-      || reparsedRun.effective_commit === null
-      || !reparsedLink || reparsedLink[1]!.trim() !== input.artifactRelPath
+      || reparsedRun.source?.run_id !== source?.run_id || reparsedRun.source?.origin_event_id !== source?.origin_event_id
+      || reparsedRun.effective_commit !== (effective?.slice(0, 12) ?? null) || reparsedRun.origin_event_id !== event
+      || links?.length !== 1 || links[0]!.href !== href || artifactPath(links[0]!.href) !== input.artifactRelPath
     ) {
       throw new Error('internal refusal: the registry line would not round-trip; no row was written');
     }
@@ -708,6 +969,10 @@ function setCurrentResultLocked(
   // a crash mid-write must not truncate it, and the rename gives concurrent
   // readers a consistent before-or-after view.
   writeBytesAtomicDurable(indexPath, text.slice(0, bounds.start) + newBlock + text.slice(bounds.end), mode, () => {
+    if (resolveResultArtifact(projectRoot, input.resultId, input.artifactRelPath, []) !== artifactAbsolute) {
+      throw new Error('concurrent registry input edit');
+    }
+    validateAttribution();
     const sameLedger = fs.readFileSync(validityLedgerPath(projectRoot)).equals(ledgerBytes);
     const sameArtifact = createHash('sha256').update(fs.readFileSync(artifactAbsolute)).digest('hex') === digest;
     if (!sameLedger || !sameArtifact || !fs.readFileSync(indexPath).equals(originalBytes) || (fs.statSync(indexPath).mode & 0o7777) !== mode) {
@@ -716,16 +981,13 @@ function setCurrentResultLocked(
   });
   return {
     row: {
-      result_id: input.resultId,
+      ...attribution,
       description,
-      artifact_target: input.artifactRelPath,
-      artifact_sha256: digest,
-      run_id: input.runId,
-      effective_commit: effective.slice(0, 12),
+      effective_commit: effective?.slice(0, 12) ?? null,
+      ...(event ? { origin_event_id: event } : {}),
       has_snapshot: snapshotMarker.length > 0,
       has_untracked: untrackedMarker.length > 0,
       supersedes,
-      superseded_by: 'none',
     },
   };
 }

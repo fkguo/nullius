@@ -51,7 +51,7 @@ For each key conclusion, write atomic steps:
 - D1: `<statement>`
   - inputs:
   - assumptions:
-  - steps (>=3):
+  - steps needed to reproduce the conclusion:
   - result:
   - checks (limits/sign/dimension):
 
@@ -70,7 +70,7 @@ Tick in order; do not skip:
 
 1. [ ] Problem Interpretation is complete and consistent
 2. [ ] Principles are complete and each has a source
-3. [ ] Derivation chain has no skipped steps (key steps have >=3 sub-steps)
+3. [ ] Derivation chain has no skipped steps (explain each non-obvious step)
 4. [ ] Key definitions are consistent (same name, same object)
 5. [ ] At least one external consistency check (known limit / reference / baseline)
 6. [ ] If disagreement remains: switch to Correction or Fork (write the discriminating test)

@@ -12,6 +12,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from agent_reply import read_answer
+
 _CAPTURE_BIN = Path(__file__).resolve().parents[3] / "review-swarm/scripts/bin"
 if str(_CAPTURE_BIN) not in sys.path:
     sys.path.insert(0, str(_CAPTURE_BIN))
@@ -186,14 +188,7 @@ def validate_original_transport(evidence: dict[str, Any], project_root: Path) ->
     if material["requests.system"] != material["final.system"]:
         raise ValueError("original system differs between invocations")
     # Parse exactly the request-stage raw output used by the proxy.
-    raw = material["requests.output"]
-    decoder = json.JSONDecoder(); request = None
-    for i, c in enumerate(raw):
-        if c == "{":
-            try: request, _ = decoder.raw_decode(raw[i:]); break
-            except ValueError: pass
-    if not isinstance(request, dict):
-        raise ValueError("unreadable original proxy request")
+    request = read_answer(material["requests.output"])
     request = request.get("requests", request)
     if not isinstance(request, dict):
         raise ValueError("invalid original proxy request")

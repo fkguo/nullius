@@ -116,6 +116,10 @@ if [[ -n "${SYSTEM_PROMPT_FILE}" && ! -f "${SYSTEM_PROMPT_FILE}" ]]; then
   echo "System prompt file not found: ${SYSTEM_PROMPT_FILE}" >&2
   exit 2
 fi
+if [[ -d "${OUT}" || "${OUT}" -ef "${PROMPT_FILE}" || ( -n "${SYSTEM_PROMPT_FILE}" && "${OUT}" -ef "${SYSTEM_PROMPT_FILE}" ) ]]; then
+  echo "Output must be a file path distinct from the prompt inputs." >&2
+  exit 2
+fi
 case "${SANDBOX}" in
   read-only|workspace-write|danger-full-access) ;;
   *)
@@ -242,6 +246,7 @@ fi
 # is appended afterward so it can still override.
 # No --full-auto is ever emitted (it would force workspace-write).
 CMD_ARGS=()
+ATTEMPT_OUT=""
 build_cmd_args() {
   # $1 = "exec" (default) or "resume". The `codex exec resume` subcommand does NOT accept --sandbox
   # or -p/--profile (verified against `codex exec resume --help`): the sandbox is preserved through
@@ -278,7 +283,7 @@ build_cmd_args() {
     CMD_ARGS+=(-c "${cfg}")
   done
 
-  CMD_ARGS+=(-o "${OUT}")
+  CMD_ARGS+=(-o "${ATTEMPT_OUT:-${OUT}}")
 
   # Read prompt from stdin
   CMD_ARGS+=(-)
@@ -430,6 +435,8 @@ classify_deterministic_failure() {
 
 attempt=1
 while true; do
+  # A prior output or a failed attempt must never stand in for a fresh completion.
+  ATTEMPT_OUT="$(mktemp "${OUT}.attempt.XXXXXX")"
   # Rebuild the args each attempt: --resume-on-retry can switch the mode from a fresh `exec` to a
   # `resume` mid-loop, and the two modes take different sandbox/profile arguments.
   if [[ -n "${RESUME_TARGET}" ]]; then
@@ -464,30 +471,28 @@ while true; do
     fi
   fi
 
-  if [[ $code -eq 0 ]]; then
-    if [[ -s "${OUT}" ]]; then
-      exit 0
-    elif [[ -f "${OUT}" ]]; then
-      echo "Warning: codex exited 0 but output file is empty: ${OUT} — treating as failure, will retry" >&2
-    else
-      echo "Warning: codex exited 0 but output file not found: ${OUT}" >&2
-      exit 1
-    fi
+  if [[ $code -eq 0 ]] && LC_ALL=C grep -q '[^[:space:]]' "${ATTEMPT_OUT}"; then
+    mv -f "${ATTEMPT_OUT}" "${OUT}"
+    exit 0
   fi
-
-  # Deterministic failures reproduce identically on every retry: fail
-  # immediately with the diagnostic instead of burning the backoff budget.
-  # Classified on the TAIL of the combined log only — codex exec streams the
-  # prompt and agent text into the same log, and a full-log grep would
-  # false-positive on text that merely QUOTES an error string; the fatal
-  # diagnostic lands at the end.
-  if [[ $code -ne 0 ]]; then
-    tail -n 40 "${ATTEMPT_LOG}" >"${ATTEMPT_TAIL}" 2>/dev/null || true
+  if [[ -s "${ATTEMPT_OUT}" ]]; then
+    echo "Incomplete Codex output retained at ${ATTEMPT_OUT}" >&2
+  else
+    rm -f "${ATTEMPT_OUT}"
+  fi
+  if [[ $code -eq 0 ]]; then
+    echo "Codex exited without a fresh nonblank last message." >&2
+    code=1
+  else
+    # The log also holds prompts and answers. Only the terminal diagnostic
+    # can classify this failure, never a quote earlier in the transcript.
+    awk 'NF { last=$0 } END { print last }' "${ATTEMPT_LOG}" >"${ATTEMPT_TAIL}"
     # Clap rejects an option before starting a session and prints its usage to the same log.
     if [[ "$code" -eq 2 ]] && grep -Eiq '^Usage: codex( exec)? ' "${ATTEMPT_LOG}" &&
         python3 "$(dirname "${BASH_SOURCE[0]}")/client_compat.py" options codex "${ATTEMPT_LOG}"; then
       exit "$code"
     fi
+    if [[ $code -ge 128 ]]; then exit "$code"; fi
     if det_reason="$(classify_deterministic_failure "${code}" "${ATTEMPT_TAIL}")"; then
       echo "Codex failed with a deterministic error (${det_reason}); not retrying." >&2
       exit $code

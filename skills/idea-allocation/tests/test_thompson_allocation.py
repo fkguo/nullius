@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import struct
 import subprocess
 import sys
 from pathlib import Path
@@ -47,6 +49,7 @@ def admitted_node(node_id: str, value: float, count: int):
             "evidence_count": count,
             "updated_at": "2026-07-01T00:00:00Z",
             "status": "current",
+            "assessment_scope": "scientific_merit",
         },
         "literature_coverage": {
             "status": "saturated",
@@ -81,6 +84,25 @@ def test_split_nodes_excludes_archived_and_waiting():
         "de1ta000", "eps110n0", "10ta0000", "kappa000", "1ambda00",
     }
     assert {n["node_id"] for n in groups["archived"]} == {"zeta0000"}
+
+
+def test_failed_audit_holds_even_a_high_scoring_admitted_node():
+    campaign_id, nodes = load_fixture_nodes()
+    target = next(node for node in nodes if node["node_id"] == "a1pha000")
+    target["grounding_audit"] = {"status": "fail", "failures": ["unsupported"]}
+    decision = ta.build_decision(campaign_id, nodes, seed=7, deep_slots=10,
+                                 recon_slots=5, generated_at="2026-07-05T00:00:00Z")
+    row = next(r for r in decision["candidates"] if r["node_id"] == target["node_id"])
+    assert row["allocation"] == "hold" and not row["allocation_eligible"]
+    assert row["sampled_value"] is None and "grounding audit failed" in row["budget_note"]
+    assert "edited by hand" not in row["budget_note"]
+    reviewing = dict(target, lifecycle_state="admission_review", posterior=None)
+    review = ta.build_decision(campaign_id, [reviewing], seed=7, deep_slots=1,
+                               recon_slots=1, generated_at="2026-07-05T00:00:00Z")
+    assert review["candidates"][0]["allocation"] == "hold"
+    assert ta.validate_allocation_decision(review) == []
+    target["grounding_audit"] = {"status": "pass", "failures": []}
+    assert target in ta.split_nodes(nodes)["sampled"]
 
 
 def test_slot_cut_counts_and_ranking():
@@ -167,28 +189,158 @@ def test_coverage_incomplete_with_posterior_is_not_sampled_or_eligible(tmp_path)
     assert ta.validate_allocation_decision(decision) == []
 
 
-def test_coverage_incomplete_can_be_explicit_exploratory(tmp_path):
-    exploratory = admitted_node("a1pha000", 0.95, 30)
-    exploratory["literature_coverage"] = {
-        "status": "coverage_incomplete",
-        "exploratory_allocation": True,
-        "survey_ref": f"project://artifacts/literature/a1pha000-literature_survey_v1.json#sha256:{'c' * 64}",
-        "close_prior_matrix_ref": f"project://artifacts/literature/a1pha000-close-prior-matrix.json#sha256:{'d' * 64}",
-    }
-    path = make_store(tmp_path, [exploratory])
+def exploratory_node(node_id="a1pha000"):
+    node = admitted_node(node_id, 0.95, 30)
+    node["lifecycle_state"] = "needs_refresh"
+    node["posterior"]["status"] = "provisional"
+    node["literature_coverage"].update(status="coverage_incomplete", exploratory_allocation=True)
+    return node
+
+
+@pytest.mark.parametrize("deep,recon,expected", [
+    (1, 1, "reconnaissance"), (2, 0, "hold"), (0, 1, "hold"),
+])
+def test_exploration_uses_only_remaining_reconnaissance(tmp_path, deep, recon, expected):
+    formal = admitted_node("beta0000", 0.2, 3)
+    path = make_store(tmp_path, [exploratory_node("gamma000"), exploratory_node(), formal])
     campaign_id, loaded = nodes_store.load_nodes_file(str(path))
-    decision = ta.build_decision(
-        campaign_id, loaded, seed=5, deep_slots=1, recon_slots=0,
-        generated_at="2026-07-05T00:00:00Z",
-    )
-    entry = decision["candidates"][0]
+    args = (5, deep, recon, "2026-07-05T00:00:00Z")
+    decision = ta.build_decision(campaign_id, loaded, *args)
+    ranked, entry, last = decision["candidates"]
+    assert ranked == ta.build_decision(campaign_id, [formal], *args)["candidates"][0]
+    assert last["allocation"] == "hold" and last["sampled_value"] is None
     assert entry["node_id"] == "a1pha000"
-    assert entry["allocation"] == "deep_investment"
-    assert entry["allocation_eligible"] is True
+    assert entry["allocation"] == expected
+    assert entry["sampled_value"] is None
+    assert entry["allocation_eligible"] is False
     assert entry["exploratory_allocation"] is True
     assert entry["literature_coverage_status"] == "coverage_incomplete"
     assert "exploratory allocation" in entry["budget_note"]
     assert ta.validate_allocation_decision(decision) == []
+
+
+@pytest.mark.parametrize("state,status,waiver,missing", [
+    ("admitted", "current", True, None),
+    ("admitted", "provisional", True, None),
+    ("needs_refresh", "provisional", False, None),
+    ("needs_refresh", "current", True, None),
+    ("needs_refresh", "stale", True, None),
+    ("needs_refresh", "provisional", True, "survey_ref"),
+    ("needs_refresh", "provisional", True, "close_prior_matrix_ref"),
+])
+def test_incomplete_coverage_cannot_force_promotion(tmp_path, state, status, waiver, missing):
+    node = exploratory_node()
+    node["lifecycle_state"] = state
+    node["posterior"]["status"] = status
+    node["literature_coverage"]["exploratory_allocation"] = waiver
+    if missing:
+        del node["literature_coverage"][missing]
+    cid, loaded = nodes_store.load_nodes_file(str(make_store(tmp_path, [node])))
+    assert nodes_store.waiting_return_state(loaded[0]) == "needs_refresh"
+    decision = ta.build_decision(cid, loaded, 5, 2, 2, "2026-07-05T00:00:00Z")
+    entry = decision["candidates"][0]
+    assert entry["allocation"] == "hold"
+    assert entry["sampled_value"] is None and not entry["allocation_eligible"]
+    assert ta.validate_allocation_decision(decision) == []
+
+
+def test_unscoped_posteriors_remain_visible_without_drawing_or_taking_exploration_slots(tmp_path):
+    historical = admitted_node("a1pha000", 1.0, 500)
+    provisional = exploratory_node("beta0000")
+    reviewing = admitted_node("eta00000", 0.9, 10)
+    reviewing["lifecycle_state"] = "admission_review"
+    for node in [historical, provisional, reviewing]:
+        del node["posterior"]["assessment_scope"]
+    current = admitted_node("gamma000", 0.5, 2)
+    exploratory = exploratory_node("mv000000")
+    path = make_store(tmp_path, [historical, provisional, reviewing, current, exploratory])
+    original = path.read_bytes()
+    result = run_cli([
+        "--nodes", str(path), "--seed", "7", "--deep-slots", "1", "--recon-slots", "1",
+        "--generated-at", "2026-07-05T00:00:00Z",
+    ], cwd=tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert path.read_bytes() == original
+    decision = json.loads(next((tmp_path / "artifacts" / "allocations").glob("*.json")).read_bytes())
+    rows = decision["candidates"]
+    control = ta.build_decision(CAMPAIGN_ID, [current, exploratory], 7, 1, 1, "2026-07-05T00:00:00Z")
+    assert rows[:2] == control["candidates"]
+    assert [row["allocation"] for row in rows[:2]] == ["deep_investment", "reconnaissance"]
+    assert rows[1]["exploratory_allocation"] is True
+    assert len(rows) == 5
+    for node, row in zip([historical, provisional, reviewing], rows[2:]):
+        assert row["node_id"] == node["node_id"]
+        assert row["posterior_value"] == node["posterior"]["value"]
+        assert row["posterior_status"] == node["posterior"]["status"]
+        assert row["allocation"] == "hold" and row["sampled_value"] is None
+        assert not row["allocation_eligible"] and not row["exploratory_allocation"]
+        assert "assessment_scope" in row["budget_note"]
+    with pytest.raises(ValueError, match="assessment_scope"):
+        ta.draw_samples([historical], 7)
+
+
+@pytest.mark.parametrize("scope", [None, "", "budget", True])
+def test_malformed_scope_is_not_an_unscoped_historical_record(tmp_path, scope):
+    node = admitted_node("a1pha000", 0.75, 8)
+    node["posterior"]["assessment_scope"] = scope
+    with pytest.raises(nodes_store.StoreError, match="assessment_scope"):
+        nodes_store.load_nodes_file(str(make_store(tmp_path, [node])))
+
+
+def test_loader_preserves_report_and_rechecks_extraction_binding(tmp_path):
+    node = admitted_node("a1pha000", 0.7, 3)
+    node["revision"] = 2
+    graph = "project://artifacts/graph#sha256:" + "a" * 64
+    node["literature_coverage"]["report_ref"] = "project://report.json#sha256:" + "b" * 64
+    extraction = dict(version=1, campaign_id=CAMPAIGN_ID, node_id=node["node_id"],
+                      root_label="worth", revision=1, ir_ref=graph.replace("#", "/ir.json#"),
+                      beliefs_ref="project://beliefs.json#sha256:" + "c" * 64)
+    basis = dict(extraction, gaia_package_ref=graph, evidence_count=3,
+                 assessment_scope="scientific_merit", value_hex=struct.pack(">d", 0.7).hex())
+    encoded = json.dumps(basis, sort_keys=True, separators=(",", ":")).encode()
+    extraction["digest"] = "sha256:" + hashlib.sha256(encoded).hexdigest()
+    node["posterior"].update(extraction=extraction, gaia_package_ref=graph)
+
+    def load():
+        return nodes_store.load_nodes_file(str(make_store(tmp_path, [node])))[1][0]
+
+    loaded = load()
+    assert loaded["literature_coverage"]["report_ref"] == node["literature_coverage"]["report_ref"]
+    assert loaded["posterior"]["extraction"] == extraction
+    assert ta.split_nodes([loaded])["sampled"] == [loaded]
+    for target, key, invalid in [
+        (node["posterior"], "value", 0.701),
+        (node["posterior"], "evidence_count", 4),
+        (node["posterior"], "gaia_package_ref", graph[:-1] + "b"),
+        (extraction, "campaign_id", "00000000"),
+        (extraction, "node_id", "beta0000"),
+        (node, "revision", 1),
+        (node["literature_coverage"], "report_ref", "unbound"),
+    ]:
+        original, target[key] = target[key], invalid
+        with pytest.raises(nodes_store.StoreError):
+            load()
+        target[key] = original
+    del node["revision"]
+    with pytest.raises(nodes_store.StoreError, match="revision"):
+        load()
+    node["revision"] = 2
+    del node["posterior"]["assessment_scope"]
+    with pytest.raises(nodes_store.StoreError, match="digest mismatch"):
+        load()
+    del basis["assessment_scope"]
+    historical = json.dumps(basis, sort_keys=True, separators=(",", ":")).encode()
+    extraction["digest"] = "sha256:" + hashlib.sha256(historical).hexdigest()
+    old = load()
+    assert old["posterior"]["extraction"] == extraction
+    assert ta.split_nodes([old])["data_blocked"] == [old]
+    node["posterior"]["assessment_scope"] = "scientific_merit"
+    with pytest.raises(nodes_store.StoreError, match="digest mismatch"):
+        load()
+    extraction["digest"] = "sha256:" + hashlib.sha256(encoded).hexdigest()
+    del node["literature_coverage"]["report_ref"]
+    with pytest.raises(nodes_store.StoreError):
+        load()
 
 
 def test_stale_posterior_is_not_sampled_even_with_saturated_coverage(tmp_path):
@@ -374,6 +526,68 @@ def test_cli_seed_reproducibility_byte_for_byte(tmp_path):
     assert samples_a != samples_c
 
 
+def test_cli_same_second_slot_changes_and_replays_preserve_prior_bytes(tmp_path):
+    source = make_store(tmp_path, [admitted_node("a1pha000", 0.7, 3)])
+    args = ["--nodes", str(source), "--generated-at", "2026-07-05T00:00:00Z"]
+
+    def run(deep, recon=0, seed=777):
+        result = run_cli(args + ["--seed", str(seed), "--deep-slots", str(deep),
+                                 "--recon-slots", str(recon)], cwd=tmp_path)
+        assert result.returncode == 0, result.stderr
+        decision_id = result.stdout.split("decision_id=")[1].splitlines()[0]
+        path = tmp_path / "artifacts" / "allocations" / f"allocation-{decision_id}.json"
+        record = json.loads(path.read_bytes())
+        assert record["inputs"]["deep_slots"] == deep
+        assert record["inputs"]["recon_slots"] == recon
+        assert record["random_seed"] == seed
+        return path, path.stat().st_ino, path.read_bytes()
+
+    one, zero = run(1), run(0)
+    assert one[0] != zero[0]
+    assert json.loads(one[2])["candidates"][0]["allocation"] == "deep_investment"
+    assert json.loads(zero[2])["candidates"][0]["allocation"] == "hold"
+    assert run(1) == one and run(0) == zero
+    # Unused capacity matters even if all candidates receive identical rows.
+    assert len({one[0], zero[0], run(1, recon=1)[0], run(1, seed=778)[0]}) == 4
+    one[0].write_bytes(b"{interrupted")
+    error = run_cli(args + ["--seed", "777", "--deep-slots", "1", "--recon-slots", "0"], cwd=tmp_path)
+    assert error.returncode == 2 and "refusing to overwrite" in error.stderr
+    assert one[0].read_bytes() == b"{interrupted"
+    assert zero[0].read_bytes() == zero[2]
+
+
+@pytest.mark.parametrize("failure", ["fsync", "link", "after_link", "concurrent"])
+def test_publication_does_not_expose_partial_or_replace_other_bytes(tmp_path, monkeypatch, failure):
+    cid, nodes = load_fixture_nodes()
+    decision = ta.build_decision(cid, nodes, 777, 1, 0, "2026-07-05T00:00:00Z")
+    path = tmp_path / f"allocation-{decision['decision_id']}.json"
+    publish = ta.os.link
+
+    def interrupt(*args):
+        assert not path.exists()
+        if failure == "after_link":
+            publish(*args)
+        if failure == "concurrent":
+            path.write_bytes(b'{"different":"content"}')
+            raise FileExistsError
+        raise OSError("interrupted")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ta.os, "fsync" if failure == "fsync" else "link", interrupt)
+        with pytest.raises(OSError):
+            ta.write_artifact(decision, str(tmp_path))
+    if failure == "concurrent":
+        assert path.read_bytes() == b'{"different":"content"}'
+    elif failure == "after_link":
+        before = path.read_bytes()
+        assert json.loads(before) == decision
+        assert ta.write_artifact(decision, str(tmp_path)).read_bytes() == before
+    else:
+        assert not path.exists()
+        assert ta.write_artifact(decision, str(tmp_path)) == path
+    assert list(tmp_path.iterdir()) == [path]
+
+
 def test_cli_dry_run_writes_nothing(tmp_path):
     result = run_cli(
         [
@@ -424,6 +638,15 @@ def test_cli_campaign_id_mismatch_fails(tmp_path):
     )
     assert result.returncode != 0
     assert "campaign_id mismatch" in result.stderr
+
+
+def test_native_map_rejects_other_campaign_node(tmp_path):
+    node = admitted_node("a1pha000", 0.8, 3)
+    node["campaign_id"] = "00000000"
+    path = tmp_path / "nodes_latest.json"
+    path.write_text(json.dumps({node["node_id"]: node}), encoding="utf-8")
+    with pytest.raises(nodes_store.StoreError, match="campaign_id mismatch"):
+        nodes_store.load_nodes_file(str(path), CAMPAIGN_ID)
 
 
 def test_cli_rejects_dashed_uuid_campaign_id(tmp_path):
@@ -505,6 +728,7 @@ def test_mapping_form_of_nodes_accepted(tmp_path):
                             "evidence_count": 10,
                             "updated_at": "2026-07-01T00:00:00Z",
                             "status": "current",
+                            "assessment_scope": "scientific_merit",
                         },
                         "literature_coverage": {
                             "status": "saturated",
@@ -589,26 +813,29 @@ def test_cli_reads_engine_top_level_node_map_directly(tmp_path):
 # Engine id convention (8-char short ids)
 # ---------------------------------------------------------------------------
 
+def decision_inputs():
+    return dict(algorithm_version=1, deep_slots=1, recon_slots=0, nodes_sha256="sha256:" + "ab" * 32)
+
+
 def test_decision_id_is_deterministic_and_engine_convention():
-    """Same semantic inputs (campaign id, seed, generated_at, store digest)
-    must always give the same decision_id, and the id must follow the engine
-    short-id convention."""
-    digest = "ab" * 32
-    args = (CAMPAIGN_ID, 42, "2026-07-05T00:00:00Z", digest)
+    inputs = decision_inputs()
+    args = (CAMPAIGN_ID, 42, "2026-07-05T00:00:00Z", inputs)
     first = nodes_store.derive_decision_id(*args)
     second = nodes_store.derive_decision_id(*args)
     assert first == second
     assert nodes_store.SHORT_ID_RE.match(first)
     # Every input component participates in the derivation.
-    assert nodes_store.derive_decision_id("11111111", 42, "2026-07-05T00:00:00Z", digest) != first
-    assert nodes_store.derive_decision_id(CAMPAIGN_ID, 43, "2026-07-05T00:00:00Z", digest) != first
-    assert nodes_store.derive_decision_id(CAMPAIGN_ID, 42, "2026-07-05T00:00:01Z", digest) != first
-    assert nodes_store.derive_decision_id(CAMPAIGN_ID, 42, "2026-07-05T00:00:00Z", "cd" * 32) != first
+    assert nodes_store.derive_decision_id("11111111", 42, "2026-07-05T00:00:00Z", inputs) != first
+    assert nodes_store.derive_decision_id(CAMPAIGN_ID, 43, "2026-07-05T00:00:00Z", inputs) != first
+    assert nodes_store.derive_decision_id(CAMPAIGN_ID, 42, "2026-07-05T00:00:01Z", inputs) != first
+    for key, changed in [("nodes_sha256", "sha256:" + "cd" * 32), ("algorithm_version", 2),
+                         ("deep_slots", 0), ("recon_slots", 1)]:
+        assert nodes_store.derive_decision_id(*args[:-1], {**inputs, key: changed}) != first
 
 
 def test_derived_decision_ids_use_the_full_engine_alphabet():
     derived = [
-        nodes_store.derive_decision_id(CAMPAIGN_ID, seed, "2026-07-05T00:00:00Z", "ab" * 32)
+        nodes_store.derive_decision_id(CAMPAIGN_ID, seed, "2026-07-05T00:00:00Z", decision_inputs())
         for seed in range(64)
     ]
     chars = set("".join(derived))
@@ -622,9 +849,11 @@ def test_build_decision_id_reproducible_across_calls():
     campaign_id, nodes = load_fixture_nodes()
     kwargs = dict(seed=7, deep_slots=1, recon_slots=1, generated_at="2026-07-05T00:00:00Z")
     one = ta.build_decision(campaign_id, nodes, **kwargs)
-    two = ta.build_decision(campaign_id, nodes, **kwargs)
-    assert one["decision_id"] == two["decision_id"]
+    two = ta.build_decision(campaign_id, list(reversed(nodes)), **kwargs)
+    assert one == two
     assert nodes_store.SHORT_ID_RE.match(one["decision_id"])
+    nodes[0]["revision"] = 12345
+    assert ta.build_decision(campaign_id, nodes, **kwargs)["decision_id"] != one["decision_id"]
 
 
 def test_loader_rejects_retired_dashed_uuid_campaign_id(tmp_path):

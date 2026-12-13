@@ -36,6 +36,15 @@ def error(value):
 if case == 'blank': text('  ')
 elif case == 'nonzero': text('retained partial'); sys.exit(7)
 elif case.startswith('length'):
+    if calls == 1 and case == 'length_then_mixed':
+        print(json.dumps({'type':'text','sessionID':'other','part':{'messageID':'reply-1','text':'foreign'}}))
+    if calls == 1 and case == 'length_then_invalid':
+        print('malformed event')
+    if calls == 1 and case == 'length_then_after_stop':
+        print(json.dumps({'type':'step_finish','sessionID':'generic-session','part':{'messageID':'reply-1','reason':'stop'}}))
+    if calls == 2 and case == 'length_then_duplicate_terminal':
+        text('discarded')
+        print(json.dumps({'type':'step_finish','sessionID':'generic-session','part':{'messageID':'reply-2','reason':'length'}}))
     if case != 'length_reasoning_only' and not (case == 'length_then_blank' and calls > 1):
         final = 'continuation without LF' if case == 'length_then_no_lf' else 'continuation  \\n\\n'
         text('partial' if calls == 1 else final)
@@ -162,6 +171,10 @@ def run_swarm_probe(tmp_path, case, usage=None):
     ("length_then_foreign", False, "exit_code_1", 2),
     ("length_then_no_terminal", False, "exit_code_1", 2),
     ("length_then_wrong_message", False, "exit_code_1", 2),
+    ("length_then_duplicate_terminal", False, "exit_code_1", 2),
+    ("length_then_after_stop", False, "exit_code_1", 1),
+    ("length_then_mixed", False, "exit_code_1", 1),
+    ("length_then_invalid", False, "exit_code_1", 1),
     ("length_then_replay", False, "exit_code_1", 2),
     ("length_then_trailing_step", False, "exit_code_1", 2),
     ("transient", False, "transient_transport", 1),

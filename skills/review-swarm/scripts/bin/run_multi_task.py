@@ -29,7 +29,6 @@ import select
 import signal
 import shutil
 import subprocess
-import runtime_capture_observation
 import sys
 import tempfile
 import threading
@@ -58,6 +57,7 @@ _EXIT_NEEDS_USER_DECISION = 4
 _DEFAULT_TIMEOUT_SECS = 0
 _DEFAULT_MAX_ATTEMPTS = 3
 _DEFAULT_BACKEND_TOOL_MODES = {
+    "kimi": "none",
     "claude": "none",
     "gemini": "none",
     "opencode": "none",
@@ -73,6 +73,7 @@ _RECORDED_ONLY_BACKEND_TOOL_MODES = {
     "codex": "review",
 }
 _ALLOWED_BACKEND_TOOL_MODES = {
+    "kimi": {"none"},
     "claude": {"none", "review"},
     "gemini": {"none", "review"},
     "opencode": {"none", "workspace"},
@@ -86,14 +87,14 @@ _SCRIPT_DIR = Path(__file__).resolve().parent
 if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
 
+import runtime_capture_observation
 from review_contract import (
     check_review_contract_file,
-    check_review_contract_text,
+    parse_review_report,
     check_two_phase_conformance,
     declared_criteria_categories,
     extract_review_criteria_block,
     first_verdict,
-    first_verdict_text,
     sanitize_contract_text,
     sanitize_contract_output,
     sanitize_gemini_output,
@@ -342,7 +343,10 @@ def _apply_prompt_limit(
         raise ValueError(f"{label} exceeds configured prompt limit ({limit_meta['type']}={limit_meta['value']}): {src}")
 
     suffix = src.suffix or ".txt"
-    dst = out_dir / f"{label}.truncated{suffix}"
+    # Never write a derived prefix over a caller's input or a previous observation.
+    out_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=out_dir, prefix=f"{label}.truncated.", suffix=suffix, delete=False) as prefix:
+        dst = Path(prefix.name)
     trunc_meta: dict[str, Any] = {}
     if max_bytes is not None:
         trunc_meta = _truncate_utf8_bytes_prefix(src, dst, max_bytes=max_bytes)
@@ -420,7 +424,7 @@ def _is_blank_file(path: Path) -> bool:
 
 
 def _word_set(text: str) -> set[str]:
-    return set(re.findall(r"[A-Za-z0-9_]+", text.lower()))
+    return set(re.findall(r"\w+", text.casefold()))
 
 
 def _compute_similarity(paths: list[Path]) -> dict[str, Any]:
@@ -1552,7 +1556,11 @@ def _run_two_phase_one(
     if _is_blank_file(phase1_out):
         return _phase_failure(r1, "phase1_empty_output")
 
-    phase1_text = phase1_out.read_text(encoding="utf-8", errors="replace")
+    try:
+        phase1_text = phase1_out.read_text(encoding="utf-8")
+    except UnicodeDecodeError:
+        info.update(criteria_ok=False, criteria_errors=["criteria are not valid UTF-8"])
+        return _phase_failure(r1, "phase1_criteria_invalid")
     criteria_block, criteria_obj, criteria_errors = extract_review_criteria_block(phase1_text)
     info["criteria_ok"] = len(criteria_errors) == 0
     info["criteria_errors"] = criteria_errors
@@ -1597,12 +1605,14 @@ def _finalize_two_phase_result(result: dict[str, Any], *, trace_path: Path) -> N
         phase1_path = Path(str(info.get("phase1_out", "")))
         phase2_path = Path(str(result.get("out", "")))
         try:
-            phase1_text = phase1_path.read_text(encoding="utf-8", errors="replace")
-            phase2_text = phase2_path.read_text(encoding="utf-8", errors="replace")
+            phase1_text = phase1_path.read_text(encoding="utf-8")
+            phase2_text = phase2_path.read_text(encoding="utf-8")
         except Exception as exc:
             info["conformance_ok"] = False
             info["conformance_errors"] = [f"failed to read phase outputs: {exc}"]
         else:
+            if _execution_backend(result) == "gemini":
+                phase2_text = sanitize_gemini_text(phase2_text)
             conformance_errors = check_two_phase_conformance(phase1_text, phase2_text)
             info["conformance_ok"] = len(conformance_errors) == 0
             info["conformance_errors"] = conformance_errors
@@ -1704,34 +1714,35 @@ def _postprocess_result(
 
     # Keep the exact observed output immutable. Normalization is an in-memory
     # contract view; result['out'] continues to identify the original report.
-    original_text = out_path.read_text(encoding="utf-8", errors="replace") if out_path.is_file() else None
-    view = original_text
+    try:
+        view = out_path.read_text(encoding="utf-8") if out_path.is_file() else None
+        unreadable = f"missing file: {out_path}"
+    except UnicodeDecodeError:
+        view = None
+        unreadable = "review is not valid UTF-8"
     if check_review_contract and view is not None:
         view = sanitize_gemini_text(view) if backend == "gemini" else sanitize_contract_text(view)
 
     blank_output = _is_blank_file(out_path)
     result["blank_output"] = blank_output
-    result["verdict"] = first_verdict_text(view) if view is not None else None
+    result["verdict"], errors = parse_review_report(view) if view is not None else (None, [unreadable])
 
     contract_ok: Optional[bool] = None
     contract_errors: list[str] = []
     if check_review_contract:
-        contract_errors = check_review_contract_text(view) if view is not None else [f"missing file: {out_path}"]
+        contract_errors = errors
         contract_ok = len(contract_errors) == 0
     result["contract_ok"] = contract_ok
     if contract_errors:
         result["contract_errors"] = contract_errors
     elif "contract_errors" in result:
         result.pop("contract_errors", None)
-    # Disposition hint for the leader (SKILL.md "Malformed delivery ≠ rejected
-    # opinion"): a contract-invalid delivery that still carries a verdict is an
-    # UNFINISHED delivery — the one disposition is a same-model format rerun.
-    # It must never be folded into convergence as a downgraded or side opinion.
-    if contract_ok is False and result.get("verdict"):
+    # An explicit label alone does not resolve an incomplete delivery.
+    if contract_ok is False and view and not blank_output:
         result["contract_remedy"] = (
-            "same-model rerun naming the missing pieces (see contract_errors); "
-            "a malformed delivery is an incomplete delivery, never a downgraded "
-            "opinion — exclude it from convergence until a contract-valid rerun lands"
+            "inspect the original and contract_errors. Withhold credit until the reviewer "
+            "resolves missing evidence or contradictions. Request targeted clarification "
+            "from the same model within budget if needed."
         )
     else:
         result.pop("contract_remedy", None)
@@ -1749,8 +1760,7 @@ def _postprocess_result(
     elif blank_output:
         failure_reason = "empty_output"
     # NOTE: contract_fail is informational only — does NOT trigger fallback.
-    # Content matters more than format. Contract compliance is recorded in
-    # contract_ok/contract_errors for downstream consumers but never blocks.
+    # The delivery status is distinct from review eligibility.
 
     result["failure_reason"] = failure_reason
     result["failure_class"] = _classify_failure(failure_reason)
@@ -2140,6 +2150,8 @@ def _lane_exclusion_reason(
         return "contract_invalid"
     if result.get("partial"):
         return "partial_output"
+    if result.get("input_truncated"):
+        return "truncated_input"
     if contaminated_indices and int(result.get("index", -1)) in contaminated_indices:
         return "AMBIENT_CONTEXT_CONTAMINATED"
     resolved = result.get("resolved") if isinstance(result.get("resolved"), dict) else None
@@ -2566,7 +2578,7 @@ def _parse_args() -> argparse.Namespace:
         metavar="BACKEND=MODE",
         help=(
             "Per-backend tool-mode override. Repeatable. "
-            "Supported: claude=none|review, gemini=none|review, opencode=none|workspace."
+            "Supported: kimi=none, claude=none|review, gemini=none|review, opencode=none|workspace."
         ),
     )
     ap.add_argument(
@@ -2608,13 +2620,13 @@ def _parse_args() -> argparse.Namespace:
         "--max-prompt-overflow",
         choices=["fail", "truncate"],
         default="fail",
-        help="When prompt exceeds limit: fail-fast (default) or truncate.",
+        help="Fail on overflow (default), or truncate for diagnostic use without review credit.",
     )
 
     ap.add_argument(
         "--check-convergence",
         action="store_true",
-        help="Check if outputs converge (similarity >= threshold).",
+        help="Report lexical similarity, verdict agreement and quorum. Does not decide acceptance.",
     )
     ap.add_argument(
         "--convergence-threshold",
@@ -2945,6 +2957,7 @@ def _main(home_stack: contextlib.ExitStack) -> int:
         )
         return 2
 
+    truncated_inputs: set[Path] = set()
     if args.max_prompt_bytes is not None or args.max_prompt_chars is not None:
         _append_jsonl(
             trace_path,
@@ -2958,57 +2971,27 @@ def _main(home_stack: contextlib.ExitStack) -> int:
         )
 
         inputs_dir = out_dir / "inputs"
+
+        def limited(path: Path, label: str) -> Path:
+            effective = _apply_prompt_limit(
+                path, label=label, out_dir=inputs_dir, trace_path=trace_path,
+                max_bytes=args.max_prompt_bytes, max_chars=args.max_prompt_chars,
+                overflow=args.max_prompt_overflow,
+            )
+            if effective != path:
+                truncated_inputs.add(effective)
+            return effective
+
         try:
-            system_prompt = _apply_prompt_limit(
-                system_prompt,
-                label="system",
-                out_dir=inputs_dir,
-                trace_path=trace_path,
-                max_bytes=args.max_prompt_bytes,
-                max_chars=args.max_prompt_chars,
-                overflow=args.max_prompt_overflow,
-            )
-            user_prompt = _apply_prompt_limit(
-                user_prompt,
-                label="prompt",
-                out_dir=inputs_dir,
-                trace_path=trace_path,
-                max_bytes=args.max_prompt_bytes,
-                max_chars=args.max_prompt_chars,
-                overflow=args.max_prompt_overflow,
-            )
+            system_prompt = limited(system_prompt, "system")
+            user_prompt = limited(user_prompt, "prompt")
             if scope_prompt is not None:
-                scope_prompt = _apply_prompt_limit(
-                    scope_prompt,
-                    label="scope",
-                    out_dir=inputs_dir,
-                    trace_path=trace_path,
-                    max_bytes=args.max_prompt_bytes,
-                    max_chars=args.max_prompt_chars,
-                    overflow=args.max_prompt_overflow,
-                )
+                scope_prompt = limited(scope_prompt, "scope")
             for backend, override_prompt in list(backend_prompt_overrides.items()):
-                backend_prompt_overrides[backend] = _apply_prompt_limit(
-                    override_prompt,
-                    label=f"{backend}_prompt",
-                    out_dir=inputs_dir,
-                    trace_path=trace_path,
-                    max_bytes=args.max_prompt_bytes,
-                    max_chars=args.max_prompt_chars,
-                    overflow=args.max_prompt_overflow,
-                )
+                backend_prompt_overrides[backend] = limited(override_prompt, f"{backend}_prompt")
             for backend, override_system in list(backend_system_overrides.items()):
-                if override_system is None:
-                    continue
-                backend_system_overrides[backend] = _apply_prompt_limit(
-                    override_system,
-                    label=f"{backend}_system",
-                    out_dir=inputs_dir,
-                    trace_path=trace_path,
-                    max_bytes=args.max_prompt_bytes,
-                    max_chars=args.max_prompt_chars,
-                    overflow=args.max_prompt_overflow,
-                )
+                if override_system is not None:
+                    backend_system_overrides[backend] = limited(override_system, f"{backend}_system")
         except Exception as exc:
             _append_jsonl(trace_path, {"ts": _utc_now(), "event": "prompt_guard_error", "error": str(exc)})
             print(f"ERROR: {exc}", file=sys.stderr)
@@ -3433,9 +3416,15 @@ def _main(home_stack: contextlib.ExitStack) -> int:
     # attests nothing. Credit decisions below use the same resolution.
     for r in results:
         r["seat_budget"] = seat_budgets[int(r["index"])].snapshot()
-        r["execution_tool_mode"] = _recorded_tool_mode(
-            _execution_backend(r), backend_tool_modes
-        )
+        backend = _execution_backend(r)
+        r["execution_tool_mode"] = _recorded_tool_mode(backend, backend_tool_modes)
+        # Check the actual post-fallback inputs. A clipped default is irrelevant
+        # for a seat using a complete backend override (and vice versa).
+        r["input_truncated"] = bool(truncated_inputs.intersection((
+            scope_prompt,
+            _effective_system_path(backend=backend, default_system=system_prompt, system_overrides=backend_system_overrides),
+            _effective_prompt_path(backend=backend, default_prompt=user_prompt, prompt_overrides=backend_prompt_overrides),
+        )))
 
     # Independence is decided before convergence/comparison so excluded lanes
     # (workspace tool mode, dispatcher-declared contamination) receive zero
@@ -3451,11 +3440,7 @@ def _main(home_stack: contextlib.ExitStack) -> int:
     _append_jsonl(trace_path, {"ts": _utc_now(), "event": "independence", **independence})
 
     def _contract_invalid(r: dict[str, Any]) -> bool:
-        # Disposition rule (SKILL.md "Malformed delivery ≠ rejected opinion"):
-        # a contract-invalid delivery is an UNFINISHED delivery — it must not
-        # occupy a comparison seat or enter the similarity set until its
-        # same-model normalization rerun lands. contract_ok is None when the
-        # check was not requested; only an explicit False excludes.
+        # Unchecked reports are excluded separately.
         return r.get("contract_ok") is False
 
     def _credit_eligible(r: dict[str, Any]) -> bool:
@@ -3490,18 +3475,21 @@ def _main(home_stack: contextlib.ExitStack) -> int:
             sim_value = 0.0
 
         quorum_satisfied = len(independence["participating_families"]) >= (independence["cross_family_minimum"] or 1)
-        converged = len(output_files) >= 2 and quorum_satisfied and float(sim_value) >= args.convergence_threshold
+        verdicts = {r.get("verdict") for r in credit_results}
+        agreement = len(output_files) >= 2 and len(verdicts) == 1 and None not in verdicts
+        converged = agreement and quorum_satisfied and float(sim_value) >= args.convergence_threshold
         convergence_info = {
             "threshold": args.convergence_threshold,
             "similarity": similarity,
             "converged": converged,
+            "verdict_agreement": agreement,
             "quorum_satisfied": quorum_satisfied,
             "evaluated_outputs": [str(p) for p in output_files],
             # Successful lanes whose output was withheld from the similarity
             # set (zero convergence credit) — visible, never silent.
             "excluded_non_independent": excluded_non_independent,
             # Successful lanes withheld because the delivery failed the
-            # review-output contract: unfinished, pending a same-model rerun.
+            # review-output contract and requires clarification.
             "excluded_contract_invalid": excluded_contract_invalid,
         }
         _append_jsonl(trace_path, {"ts": _utc_now(), "event": "convergence_check", **convergence_info})

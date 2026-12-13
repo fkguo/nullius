@@ -85,7 +85,10 @@ export type {
   ResearchLoopPacketV1,
   TaskTransition,
 } from "./research-loop-packet-v1.js";
-export type { ResearchOutcomeV1 } from "./research-outcome-v1.js";
+export type {
+  ResearchOutcomeV1,
+  CurrentRdiCandidate,
+} from "./research-outcome-v1.js";
 export * from "./research-signal-v1.js";
 export * from "./research-strategy-v1.js";
 export type { RunOriginV1 } from "./run-origin-v1.js";

@@ -13,7 +13,7 @@ import {
   nodePosterior,
   type NodeLifecycleState,
 } from './node-shared.js';
-import { ensureCampaignNotCompleted, loadCampaignOrError } from './campaign-state.js';
+import { ensureCampaignNotCompleted, loadCampaignWithNodes } from './campaign-state.js';
 
 interface Disposition {
   node_id: string;
@@ -125,9 +125,8 @@ export function executeNodeApplyEvidenceEvent(options: {
       return replay.payload;
     }
 
-    const campaign = loadCampaignOrError(options.store, campaignId);
+    const { campaign, nodes } = loadCampaignWithNodes(options.store, campaignId);
     ensureCampaignNotCompleted(campaign);
-    const nodes = options.store.loadNodes<Record<string, unknown>>(campaignId);
 
     // Validation pass: collect EVERY failure before applying anything.
     const failures: DispositionFailure[] = [];

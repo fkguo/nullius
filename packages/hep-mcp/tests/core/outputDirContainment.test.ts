@@ -3,7 +3,8 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 
-vi.mock('../../src/api/client.js', () => ({
+vi.mock('../../src/api/client.js', async importOriginal => ({
+  ...await importOriginal<typeof import('../../src/api/client.js')>(),
   search: vi.fn(),
   searchByUrl: vi.fn(),
   getPaper: vi.fn(),
@@ -973,7 +974,7 @@ describe('round-5 argument, name and response checks', () => {
   });
 
   const VALID_PAPER = { recid: '1', title: 'T', authors: [] };
-  const NEXT = 'https://inspirehep.net/api/literature?q=x&size=1&page=2';
+  const NEXT = 'https://inspirehep.net/api/literature?q=t%3Ax*&size=1000&page=2';
   it.each([
     [{ total: 2, papers: [VALID_PAPER], next_url: NEXT }, /has_more is not a boolean/],
     [{ total: 2, papers: [VALID_PAPER], has_more: true }, /has_more without a next_url/],
@@ -1170,7 +1171,7 @@ describe('round-5 argument, name and response checks', () => {
 
   it('a search export refuses an empty page that claims more records follow', async () => {
     vi.mocked(api.search).mockResolvedValueOnce({ total: 5, papers: [P('1')], has_more: true, next_url: NEXT } as any);
-    vi.mocked(api.searchByUrl).mockResolvedValueOnce({ total: 5, papers: [], has_more: true, next_url: `${NEXT}&x=1` } as any);
+    vi.mocked(api.searchByUrl).mockResolvedValueOnce({ total: 5, papers: [], has_more: true, next_url: NEXT.replace('page=2', 'page=3') } as any);
     const result = await handleToolCall('hep_inspire_search_export', { project_root: alias, output_dir: 'empty', query: 't:x' });
     const error = errorOf(result);
     expect(error).toMatchObject({ code: 'UPSTREAM_ERROR', data: { invalid_provider_answer: true } });
@@ -1185,7 +1186,7 @@ describe('round-5 argument, name and response checks', () => {
     expect(error.message).toMatch(/returned 2 records but reported a total of 1/);
   });
 
-  it('the response record keeps INSPIRE\'s raw response, also when it carries no recid', async () => {
+  it('the response record keeps the client projection, also when it carries no recid', async () => {
     vi.mocked(api.getPaper).mockResolvedValueOnce({ recid: '123', title: 'Raw title', extra: { kept: true } } as any);
     vi.mocked(api.getPaper).mockResolvedValueOnce({ title: 'No recid here' } as any);
     const result = await handleToolCall('hep_inspire_resolve_identifiers', { project_root: alias, output_dir: 'raw', identifiers: ['123', '456'] });
@@ -1244,7 +1245,7 @@ describe('round-5 argument, name and response checks', () => {
 
   it('identifier resolution accepts a numeric recid as its digit string', async () => {
     vi.mocked(api.getPaper).mockResolvedValue({ recid: 456 } as any);
-    const result = await handleToolCall('hep_inspire_resolve_identifiers', { project_root: alias, output_dir: 'out', identifiers: ['123'] });
+    const result = await handleToolCall('hep_inspire_resolve_identifiers', { project_root: alias, output_dir: 'out', identifiers: ['00456'] });
     expect(result.isError).toBeFalsy();
     const payload = JSON.parse(result.content[0]!.text) as { mapping_path: string };
     const line = JSON.parse(fs.readFileSync(path.join(tmpDir, 'project', payload.mapping_path), 'utf-8').trim()) as { recid: string };

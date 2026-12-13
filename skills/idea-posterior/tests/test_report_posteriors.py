@@ -58,3 +58,9 @@ def test_rejects_out_of_range_posterior_value() -> None:
         assert "must be in [0, 1]" in str(exc)
     else:
         raise AssertionError("expected out-of-range posterior to be rejected")
+
+
+def test_markdown_wrappers_keep_their_shape_and_all_declarations_are_checked():
+    text = "- **Posterior value:** **0.92556**. Posterior value: __0.12345__."
+    assert posteriors.normalize_text(text) == "- **Posterior value:** **0.926**. Posterior value: __0.123__."
+    assert posteriors.normalize_text("No posterior was reported.") == "No posterior was reported."

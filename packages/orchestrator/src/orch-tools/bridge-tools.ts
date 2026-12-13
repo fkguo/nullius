@@ -14,7 +14,7 @@ import {
 } from '../computation/followup-runtime.js';
 import { progressRunFollowups } from '../computation/progress-followups.js';
 import { assertComputationResultValid } from '../computation/result-schema.js';
-import { writeJsonAtomic } from '../computation/io.js';
+import { editFollowupResult, reviewBridgeRef } from '../computation/followup-bridges.js';
 import { executeTeamRuntimeFromToolParams } from '../team-execution-bridge.js';
 import type { AgentToolHandlerContext } from './agent-runtime.js';
 import type { DelegatedFollowupTeamConfig } from '../computation/feedback-followups.js';
@@ -210,19 +210,25 @@ export async function handleOrchRunStageIdea(params: {
   run_dir: string;
   handoff_path: string;
   handoff_uri?: string;
+  external_handoff_sha256?: string;
 }) {
-  const { runDir } = admitProjectRun(params);
+  const { projectRoot, runDir } = admitProjectRun(params);
   // A relative path would be read against the server's working directory.
   if (!path.isAbsolute(params.handoff_path)) {
     throw invalidParams('handoff_path must be an absolute path', { handoff_path: params.handoff_path });
   }
   const staged = stageIdeaArtifactsIntoRunFromPath({
+    projectRoot,
     handoffPath: params.handoff_path,
     handoffUri: params.handoff_uri,
+    externalHandoffSha256: params.external_handoff_sha256,
     runDir,
   });
   return {
     status: 'staged',
+    source_kind: staged.hintsSnapshot.hints?.revision ? 'promotion' : 'external',
+    handoff_sha256: staged.hintsSnapshot.hints?.handoff_sha256,
+    source_handoff_uri: staged.outlineSeed.source_handoff_uri,
     run_id: params.run_id,
     run_dir: params.run_dir,
     outline_seed_path: path.relative(runDir, staged.outlineSeedPath).split(path.sep).join('/'),
@@ -230,7 +236,7 @@ export async function handleOrchRunStageIdea(params: {
     next_actions: [
       {
         tool: 'orch_run_plan_computation',
-        reason: 'Compile the staged outline seed and hints into execution_plan_v1.json and computation/manifest.json before any execution.',
+        reason: 'Supply method_path and method_sha256 for the reviewed JSON containing handoff_sha256, files and run_card. Planning does not run code.',
       },
     ],
   };
@@ -262,10 +268,14 @@ export async function handleOrchRunPlanComputation(params: {
   project_root: string;
   run_id: string;
   run_dir: string;
+  method_path: string;
+  method_sha256: string;
   dry_run?: boolean;
 }) {
   const { projectRoot, runDir } = admitProjectRun(params);
   return planComputationFromRunDir({
+    methodPath: params.method_path,
+    methodSha256: params.method_sha256,
     dryRun: params.dry_run,
     projectRoot,
     runDir,
@@ -336,9 +346,8 @@ function findBridgeUri(params: {
   if (params.handoffKind === 'feedback') {
     return null;
   }
-  const expectedArtifactName = params.handoffKind === 'writing'
-    ? 'artifacts/writing_followup_bridge_v1.json'
-    : 'artifacts/review_followup_bridge_v1.json';
+  if (params.handoffKind === 'review') return reviewBridgeRef(params.computationResult)?.uri ?? null;
+  const expectedArtifactName = 'artifacts/writing_followup_bridge_v1.json';
   const match = params.computationResult.followup_bridge_refs.find(ref => ref.uri.includes(encodeURIComponent(expectedArtifactName)));
   return match?.uri ?? null;
 }
@@ -460,20 +469,14 @@ function syncCompletedFollowupTaskIntoComputationResult(params: {
   if (assignment?.status !== 'completed') {
     return;
   }
-  const computationResultPath = path.join(params.runDir, 'artifacts', 'computation_result_v1.json');
-  const computationResult = loadComputationResultFromRunDir({
-    runId: params.runId,
-    runDir: params.runDir,
+  editFollowupResult(params, computationResult => {
+    const task = computationResult.workspace_feedback.tasks.find(item => item.task_id === params.launchResult.task_id);
+    if (!task || task.status === 'completed') return;
+    task.status = 'completed';
+    task.updated_at = utcNowIso();
+    computationResult.workspace_feedback.active_task_ids = computationResult.workspace_feedback.active_task_ids
+      .filter(taskId => taskId !== params.launchResult.task_id);
   });
-  const task = computationResult.workspace_feedback.tasks.find(item => item.task_id === params.launchResult.task_id);
-  if (!task || task.status === 'completed') {
-    return;
-  }
-  task.status = 'completed';
-  task.updated_at = utcNowIso();
-  computationResult.workspace_feedback.active_task_ids = computationResult.workspace_feedback.active_task_ids
-    .filter(taskId => taskId !== params.launchResult.task_id);
-  writeJsonAtomic(computationResultPath, assertComputationResultValid(computationResult));
 }
 
 export async function handleOrchRunProgressFollowups(

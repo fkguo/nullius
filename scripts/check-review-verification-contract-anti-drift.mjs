@@ -111,7 +111,7 @@ requireAll(RUNNER_FILE, read(RUNNER_FILE), [
   ['sidecar nonemptiness reuse (no verdict contract)', 'if [[ "${RESUME}" -eq 1 && -s "${sc_out}" ]]; then'],
 ]);
 requireAll(TAG_TOOL_FILE, read(TAG_TOOL_FILE), [
-  ['verdict heading criterion', 'VERDICT_HEADING_RE'],
+  ['visible verdict heading criterion', 'report_sections(reviewer_text(text), *VERDICT_HEADINGS)'],
   ['round-advance guard suggestion', 'prefer resuming the SAME tag'],
   ['strict refuse flag', '--refuse-unverdicted'],
   ['unreadable-is-indeterminate status', '"indeterminate" if unreadable else "no_verdict"'],

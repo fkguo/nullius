@@ -13,6 +13,7 @@ export type ParsedCliArgs =
     runDir: string | null;
     manifestPath: string | null;
     dryRun: boolean;
+    retryIncomplete?: boolean;
   }
   | {
     command: 'verify';
@@ -29,12 +30,14 @@ export type ParsedCliArgs =
     referenceProvenance: Array<{ reference_id: string; uri: string; sha256: string }>;
     disputedDimensions: string[];
     requiredNegativeControlIds: string[];
+    supersedesCheckRunUri?: string;
+    supersessionReason?: string;
     checkKind: string;
     confidenceLevel: 'low' | 'medium' | 'high';
     confidenceScore: number | null;
     notes: string | null;
   }
-  | { command: 'final-conclusions'; projectRoot: string | null; runId: string; note: string | null }
+  | { command: 'final-conclusions'; projectRoot: string | null; runId: string; claim?: string; note: string | null }
   | {
     command: 'proposal-decision';
     projectRoot: string | null;
@@ -77,6 +80,7 @@ export type ParsedCliArgs =
     resultId: string;
     runId: string;
     artifact: string;
+    source?: string;
     description: string | null;
     supersedes: string | null;
   }
@@ -91,8 +95,9 @@ export type ParsedCliArgs =
   }
   | { command: 'report-validate'; projectRoot: string | null }
   | { command: 'pause'; projectRoot: string | null; note: string | null }
+  | { command: 'abandon'; projectRoot: string | null; runId: string }
   | { command: 'resume'; projectRoot: string | null; note: string | null; force: boolean }
-  | { command: 'approve'; projectRoot: string | null; approvalId: string; note: string | null }
+  | { command: 'approve' | 'reject'; projectRoot: string | null; approvalId: string; note: string | null }
   | {
     command: 'integrity-record';
     projectRoot: string | null;
@@ -373,7 +378,7 @@ function parseIntegrityRecordArgs(args: string[]): {
   return { approvalId, modes, notes, skipped };
 }
 
-function parseApproveArgs(args: string[]): { approvalId: string; note: string | null } {
+function parseApprovalArgs(args: string[], command: string): { approvalId: string; note: string | null } {
   let approvalId: string | null = null;
   let note: string | null = null;
   for (let index = 0; index < args.length; index += 1) {
@@ -387,15 +392,16 @@ function parseApproveArgs(args: string[]): { approvalId: string; note: string | 
       approvalId = arg;
       continue;
     }
-    throw new Error(`unknown approve argument: ${arg}`);
+    throw new Error(`unknown ${command} argument: ${arg}`);
   }
   if (!approvalId) {
-    throw new Error('approve requires an approval_id');
+    throw new Error(`${command} requires an approval_id`);
   }
   return { approvalId, note };
 }
 
-function parseFinalConclusionsArgs(args: string[]): { runId: string; note: string | null } {
+function parseFinalConclusionsArgs(args: string[]): { runId: string; note: string | null; claim?: string } {
+  let claim: string | undefined;
   let runId: string | null = null;
   let note: string | null = null;
   for (let index = 0; index < args.length; index += 1) {
@@ -410,12 +416,17 @@ function parseFinalConclusionsArgs(args: string[]): { runId: string; note: strin
       index += 1;
       continue;
     }
+    if (arg === '--claim' && !claim) {
+      claim = readOptionValue(args, index, '--claim');
+      index += 1;
+      continue;
+    }
     throw new Error(`unknown final-conclusions argument: ${arg}`);
   }
   if (!runId) {
     throw new Error('final-conclusions requires --run-id <id>');
   }
-  return { runId, note };
+  return { runId, note, ...(claim ? { claim } : {}) };
 }
 
 function parseProposalDecisionArgs(args: string[]): {
@@ -512,6 +523,7 @@ function parseResultArgs(args: string[]): {
   resultId: string;
   runId: string;
   artifact: string;
+  source?: string;
   description: string | null;
   supersedes: string | null;
 } {
@@ -521,6 +533,7 @@ function parseResultArgs(args: string[]): {
   let resultId: string | null = null;
   let runId: string | null = null;
   let artifact: string | null = null;
+  let source: string | undefined;
   let description: string | null = null;
   let supersedes: string | null = null;
   for (let index = 1; index < args.length; index += 1) {
@@ -540,6 +553,12 @@ function parseResultArgs(args: string[]): {
       index += 1;
       continue;
     }
+    if (arg === '--source') {
+      if (source !== undefined) throw new Error('result set-current accepts one --source');
+      source = readOptionValue(args, index, '--source');
+      index += 1;
+      continue;
+    }
     if (arg === '--supersedes') {
       supersedes = readOptionValue(args, index, '--supersedes');
       index += 1;
@@ -555,7 +574,7 @@ function parseResultArgs(args: string[]): {
   if (!resultId) throw new Error('result set-current requires a result id');
   if (!runId) throw new Error('result set-current requires --run <run_id>');
   if (!artifact) throw new Error('result set-current requires --artifact <path>');
-  return { action: 'set-current', resultId, runId, artifact, description, supersedes };
+  return { action: 'set-current', resultId, runId, artifact, description, supersedes, ...(source !== undefined ? { source } : {}) };
 }
 
 function parseTraceArgs(args: string[]): {
@@ -727,24 +746,7 @@ function parseDecisionArgs(args: string[]): {
   return { action, text, by, resolves, relates, json };
 }
 
-function parseVerifyArgs(args: string[]): {
-  runId: string;
-  status: 'passed' | 'failed' | 'blocked';
-  summary: string;
-  evidencePaths: string[];
-  checkerPath: string;
-  checkerRuntime: string;
-  checkerHelperPaths: string[];
-  quantityId: string;
-  layerId: string;
-  referenceProvenance: Array<{ reference_id: string; uri: string; sha256: string }>;
-  disputedDimensions: string[];
-  requiredNegativeControlIds: string[];
-  checkKind: string;
-  confidenceLevel: 'low' | 'medium' | 'high';
-  confidenceScore: number | null;
-  notes: string | null;
-} {
+function parseVerifyArgs(args: string[]): Omit<Extract<ParsedCliArgs, { command: 'verify' }>, 'command' | 'projectRoot'> {
   let runId: string | null = null;
   let status: 'passed' | 'failed' | 'blocked' | null = null;
   let summary: string | null = null;
@@ -757,6 +759,8 @@ function parseVerifyArgs(args: string[]): {
   const referenceProvenance: Array<{ reference_id: string; uri: string; sha256: string }> = [];
   const disputedDimensions: string[] = [];
   const requiredNegativeControlIds: string[] = [];
+  let supersedesCheckRunUri: string | undefined;
+  let supersessionReason: string | undefined;
   let legacyCheckerCommandSupplied = false;
   let legacyReceiptSupplied = false;
   let checkKind = 'decisive_verification';
@@ -851,6 +855,16 @@ function parseVerifyArgs(args: string[]): {
       index += 1;
       continue;
     }
+    if (arg === '--supersedes-check-run-uri' || arg === '--supersession-reason') {
+      const value = readOptionValue(args, index, arg).trim();
+      if (!value || (arg === '--supersedes-check-run-uri' ? supersedesCheckRunUri : supersessionReason)) {
+        throw new Error(`verify expects a single nonempty ${arg}`);
+      }
+      if (arg === '--supersedes-check-run-uri') supersedesCheckRunUri = value;
+      else supersessionReason = value;
+      index += 1;
+      continue;
+    }
     if (arg === '--validation-chain-receipt') {
       readOptionValue(args, index, '--validation-chain-receipt');
       legacyReceiptSupplied = true;
@@ -892,6 +906,9 @@ function parseVerifyArgs(args: string[]): {
   if (!status) throw new Error('verify requires --status <passed|failed|blocked>');
   if (!summary) throw new Error('verify requires --summary "..."');
   if (evidencePaths.length === 0) throw new Error('verify requires at least one --evidence-path <path>');
+  if (Boolean(supersedesCheckRunUri) !== Boolean(supersessionReason)) {
+    throw new Error('verify requires --supersedes-check-run-uri and --supersession-reason together');
+  }
   if (legacyReceiptSupplied) {
     throw new Error('--validation-chain-receipt is no longer accepted for decisive verification; use --checker-path and --checker-runtime so Nullius executes the checker');
   }
@@ -918,6 +935,7 @@ function parseVerifyArgs(args: string[]): {
     referenceProvenance,
     disputedDimensions,
     requiredNegativeControlIds,
+    ...(supersedesCheckRunUri ? { supersedesCheckRunUri, supersessionReason } : {}),
     checkKind,
     confidenceLevel,
     confidenceScore,
@@ -931,8 +949,13 @@ function parseRunArgs(args: string[]): Omit<Extract<ParsedCliArgs, { command: 'r
   let runDir: string | null = null;
   let manifestPath: string | null = null;
   let dryRun = false;
+  let retryIncomplete = false;
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index]!;
+    if (arg === '--retry-incomplete') {
+      retryIncomplete = true;
+      continue;
+    }
     if (arg === '--dry-run') {
       dryRun = true;
       continue;
@@ -959,7 +982,7 @@ function parseRunArgs(args: string[]): Omit<Extract<ParsedCliArgs, { command: 'r
     }
     throw new Error(`unknown run argument: ${arg}`);
   }
-  return { workflowId, runId, runDir, manifestPath, dryRun };
+  return { workflowId, runId, runDir, manifestPath, dryRun, ...(retryIncomplete ? { retryIncomplete } : {}) };
 }
 
 function parseWorkflowPlanArgs(args: string[]): Omit<Extract<ParsedCliArgs, { command: 'workflow-plan' }>, 'command' | 'projectRoot'> {
@@ -1176,10 +1199,14 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
       return { command: 'report-validate', projectRoot };
     case 'pause':
       return { command: 'pause', projectRoot, ...parseNoteArgs('pause', rest) };
+    case 'abandon':
+      if (rest.length !== 2 || rest[0] !== '--run-id') throw new Error('abandon requires --run-id <run_id>');
+      return { command: 'abandon', projectRoot, runId: readOptionValue(rest, 0, '--run-id') };
     case 'resume':
       return { command: 'resume', projectRoot, ...parseResumeArgs(rest) };
+    case 'reject':
     case 'approve':
-      return { command: 'approve', projectRoot, ...parseApproveArgs(rest) };
+      return { command, projectRoot, ...parseApprovalArgs(rest, command) };
     case 'integrity-record':
       return { command: 'integrity-record', projectRoot, ...parseIntegrityRecordArgs(rest) };
     case 'workflow-plan':

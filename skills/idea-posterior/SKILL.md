@@ -1,25 +1,21 @@
 ---
 name: idea-posterior
-description: "Turn a research idea into an auditable posterior: run an admission gate before any graph is built, decompose the idea into five source-grounded sub-criteria, encode them as a Gaia argument graph (gaia-lang, pinned 0.5.0a4), run exact inference, and write the posterior back to the idea store. Enforces a parameter honesty discipline — three fixed likelihood grades on the Jeffreys evidence scale, a mandatory anchor note on every number, MaxEnt fallback when an anchor fails review — plus pairwise expansion for mutual exclusivity, tournament-result absorption, revival by appending evidence, and review that audits anchors rather than scores. Use when admitting an idea into a tracked portfolio, when new evidence (literature, trial computation, tournament result) should move an idea's posterior, or when auditing why a posterior is what it is."
+description: "Assess the scientific merit of a research idea from verified evidence. Use for admission, evidence updates and posterior audits. Define six scientific questions, check close prior work, build a Gaia argument graph (gaia-lang 0.5.0a4), run exact inference and write its posterior to the idea store. Keep verification resources and panel preferences separate."
+
 ---
 
 # Idea Posterior
 
-Use this skill to hold beliefs about research ideas in an inspectable form:
-every idea worth tracking gets one Gaia argument graph whose top-level claim is
-"this idea merits sustained verification effort", whose structure records the
-argument, and whose exact-inference posterior is written back to the idea
-store. The point is not the number itself but the audit trail behind it: every
-probability in the graph traces to an anchored source or is absent by design.
-
-Beliefs and decisions are separate layers. The graph holds beliefs; budget
-allocation, tournament execution, and portfolio scheduling read the posterior
-but live outside the graph and outside this skill.
+The exported hypothesis `worth` states the scientific contribution that
+would follow from the idea. The graph records the evidence for and against
+that contribution. Its posterior is conditional on the chosen hypotheses,
+likelihoods and sources. It gives neither a calibrated probability of success
+nor a recommendation about spending time or money.
 
 ## Scope and boundaries
 
 - **Gaia owns the belief layer only**: argument structure, posterior
-  computation, and absorption of new evidence including tournament results.
+  computation, and updates from verified evidence.
 - The admission decision procedure (below) runs before any graph exists; its
   verdict is recorded as an artifact, not as graph content.
 - Whether a cited source actually supports a claimed statement is verified
@@ -30,9 +26,14 @@ but live outside the graph and outside this skill.
   numerical soundness and the independent reproduction check taught by
   `research-harness`. This skill does not re-teach either.
 - Resource allocation and match scheduling are portfolio-scheduler concerns;
-  this skill only defines how a finished match result updates belief.
+  keep a preference separate from independently verified evidence.
 
 ## Installation and version pin
+
+Writeback requires `research-team` for literature ledgers and its dependency
+`citation-triangulation` for source identity. The market installs both
+alongside this skill by default. For a manual copy, keep all three in the
+same skills directory. Read-only extraction can run on its own.
 
 Gaia is pinned to an exact version. Upgrading is an explicit, reviewed action,
 never a side effect of environment drift.
@@ -200,6 +201,25 @@ deep-read paper -> extracted proposition -> claim-grounding quote and locator
 paper count, provider metadata record, or subagent summary cannot directly
 "count as a score."
 
+For each observation that can change `worth`, identify its source in the
+last clause of the `observe()` rationale.
+
+- For a literature result, use `anchor: claim_grounding <source_link>`.
+  Copy the proposition into the observation. Exactly one `gaia_anchors`
+  entry in the close-prior matrix must have that source link and proposition.
+  Whitespace may differ. Preserve case, signs and punctuation. The entry
+  supplies `anchor_source: claim_grounding`, the checked `quote` and
+  `locator`, and a `source_link` from a source-read matrix entry.
+- For a measurement, derivation or calculation, use
+  `anchor: artifact <reference>` with the actual record. Do not cite a
+  literature source as an artifact. These observations require no paper
+  entry. Disconnected notes and neutral paths add no observations to check.
+
+Writeback verifies the correspondence between graph and matrix. Reviewers
+still check that the source was classified correctly, that each quote at
+the given location supports the proposition, and that other records exist
+and support the observation.
+
 Negative novelty claims ("no existing work does X") need reviewer gating:
 close-prior matrix, critique-search record, closest-hit same-scope exclusion
 reasons, and an independent reviewer check of the search terms plus the top
@@ -222,46 +242,51 @@ again with a `current` result — the lifecycle machine has no shortcut edge
 back to `admitted` from a demoted state; re-admission is always a fresh
 posterior derivation.
 
-## Sub-criterion decomposition
+## Six questions about scientific merit
 
-The worth of an admitted idea decomposes into five sub-criteria. Each becomes
-one claim in the graph; each names its evidence sources so that every update
-has a place to point.
+Before evaluating candidates, record the questions, the scope of comparison,
+the standards for support and refutation, and what evidence would change each
+judgment. Use the same criteria across the comparison. Each criterion becomes
+one idea-specific hypothesis in the graph. Their names correspond to the six
+scientific dimensions in `idea-pairwise-match`.
 
-| Sub-criterion | Question it answers | Evidence sources |
+| Dimension | Graph label | Question and evidence |
 |---|---|---|
-| `tension_resolution` | How far does the idea resolve an anchored open tension? Conceptual and structural tensions carry the same weight as numerical ones: incompatible frameworks, an approximation in use without justification, a missing mechanism. | tensions section of the literature survey artifact (`literature_survey_v1`) |
-| `downstream_reach` | How long is the chain of downstream problems the idea feeds, and how broad is its generality — how many phenomenon domains does it unify or apply to? Breadth is a first-class dimension, rewarded non-linearly through the grade-promotion rule below; the top of the breadth scale is reserved for frameworks whose generality spans essentially every domain of a discipline. | idea card claims, each with `support_type` and `evidence_uris` |
-| `mechanism_insight` | How much new, testable mechanistic understanding does the idea supply? | idea card claims; survey artifact |
-| `testability_timing` | Can the idea be tested, and is the verification window open now — data, tools, and comparison points available on a relevant horizon? | idea card claims |
-| `verification_cost` | Does a bounded, decisive first check exist? Only the belief-relevant part enters the graph: evidence that such a check exists raises feasibility belief. The budget decision itself stays outside. | the idea card's `minimal_compute_plan` field; trial computation artifacts |
+| Mechanism insight | `mechanism_insight` | What can we now explain, and why? Give a mechanism or organizing principle and a consequence that distinguishes it from a redescription. |
+| Novelty | `novelty` | What is absent from the closest prior result under comparable assumptions? Cite the precise result and its limits. Look for earlier work that would erase the claimed difference. |
+| Generality | `generality` | Which conclusions survive changes of setting or assumptions? Give independent examples and the boundaries where the argument fails. |
+| New applications | `new_applications` | What specific problem becomes solvable or what new use becomes possible? Trace the proposed result to that use and cite evidence for the connection. |
+| Problem significance | `tension_resolution` | Which important question does this answer, faulty premise does it reveal, or key uncertainty does it resolve? Show what changes for our understanding. Earlier accounts need not disagree. |
+| Testability | `testability` | Which observable outcome or logical consequence distinguishes the prediction from a competing account? State what could refute it. The resources needed for a test play no part. |
 
-**A tension is anchored by the literature that engages it, not by machinery
-that assumes it.** `tension_resolution` is graded off the tensions section of a
-real `literature_survey_v1` that surfaces both the strongest existing
-*statement* of the tension and the strongest existing *challenge or competing
-resolution* — the prior work that already argues, quantifies, or disputes it. A
-single citable source may supply the *statement* half, but it never excuses the
-challenge search: the competing or critical prior work is searched either way,
-and when a diligent search finds none, that null result is recorded explicitly
-and the tension is graded at the weakest grade — an unengaged tension is not a
-substantiated one. Method or formalism papers that merely exhibit the apparatus
-the idea reasons about are evidence for `mechanism_insight`, not anchors for
-`tension_resolution`: they show the machinery exists, not that the tension is
-real and open.
+Identify the closest results, alternatives and criticisms in the source
+texts. Record their locations, the search for counterexamples and the
+limits of that search. A panel judgment does not replace this work. If a
+comparison uncovers a new source, verify the relevant proposition before
+using the source once.
 
-Two obligations remain separate. The literature establishes that a tension
-exists and is relevant enough for admission; it does not establish that the
-proposed idea resolves it. A raising likelihood into `tension_resolution`
-requires idea-specific resolution evidence: a derived mechanism that closes
-the stated gap, an executed test that discriminates the competing accounts, or
-an explicitly scoped demonstrated partial resolution. Its rationale includes
-one machine-readable clause before the anchor:
-`resolution_evidence: mechanism`,
-`resolution_evidence: discriminating_test`, or
-`resolution_evidence: demonstrated_partial_resolution`. A proposed test or
-compute plan may support `testability_timing` or `verification_cost`; until it
-is executed and bears on resolution, it cannot raise `tension_resolution`.
+Each question needs an explicit proposition. When the evidence is missing,
+state what remains unknown for that idea. Leave the claim without a prior
+or likelihood connection and describe the gap in the report. A finding
+on one question can enter the graph while the other five remain unknown.
+No evidence means no update. Assign neither a zero nor a default vote.
+No rule imposes equal weights. Justify each likelihood
+on its own merits and avoid counting the same result along several paths.
+
+For `tension_resolution`, identify the question, open assumption or gap in
+the survey and cite what establishes its importance. Search for the strongest
+competing account, contrary evidence or prior resolution. Record an unsuccessful
+search explicitly. Without an anchored challenge, the weakest grade is the
+ceiling for a supported resolution claim. A source that establishes only
+the importance of the question provides no evidence for its resolution.
+
+A raising likelihood into `tension_resolution` needs a derived mechanism,
+a discriminating result, or a demonstrated partial resolution with a stated
+scope. Mark its rationale before the anchor with one of
+`resolution_evidence: mechanism`, `resolution_evidence: discriminating_test`
+or `resolution_evidence: demonstrated_partial_resolution`. A prediction can
+establish what a test would distinguish. A plan to conduct the test does
+not establish the outcome.
 
 ## Parameter honesty discipline
 
@@ -322,31 +347,50 @@ invented numbers is worse than no posterior: it looks like knowledge.
   authorship sentinel are refused. The rationale contract is structural:
   authors may state criteria in the language appropriate to the idea, while
   the marked rationale records why the evidence changes that criterion at the
-  selected likelihood grade. Separately, the six exact scaffold axis
-  sentences are authoring placeholders and are refused if left unchanged.
+  selected likelihood grade. A classification alone gives no explanation.
+  Field labels accept capitalization, spaces before the colon and full-width
+  punctuation. Use one final `anchor:` clause. Preserve reference spelling,
+  evidence-family tokens and scientific notation. Separate multiple references
+  in an inference note with a semicolon and a space. Keep semicolons inside
+  identifiers intact. Line wrapping or changing spaces in a scaffold sentence
+  still leaves a placeholder.
 
-- **Grade promotion for breadth.** A `downstream_reach` update may use the
-  strong grade (ratio 30) only when the reach claim has anchored impact
-  chains in at least three independent phenomenon domains, each domain
-  anchored separately. Single-domain reach uses the weak or substantial
-  grade. Counting domains means counting anchors, one per domain — an
+- **Grade promotion for breadth.** A `generality` update may use the
+  strong grade (ratio 30) only with evidence from at least three
+  independent domains, each anchored separately. A single example supports
+  at most the substantial grade. Counting domains means counting anchors, one per domain — an
   unanchored domain does not count. A raising strong-grade
-  `downstream_reach` update must carry the domain list in its rationale as
+  `generality` update must carry the domain list in its rationale as
   a machine-checkable clause, `domains: <one>; <two>; <three>` (three or
-  more entries, `;` or `|` separated), before the trailing anchor note;
-  the extraction script refuses a raising strong reach update without it.
+  more distinct names, `;` or `|` separated), before the trailing anchor
+  note. End the list before adding more prose. Repeated names count once
+  after Unicode, case and whitespace normalization. The source scan and
+  compiled graph check both enforce the three-name minimum.
   Whether the listed domains are genuinely independent and genuinely
   anchored stays a review question.
 
-- **Utility and cost never enter the graph.** Beliefs and decisions are
-  separate layers. No quantity of money, hours, or hardware ever appears in
-  the graph — not as a claim, not in a rationale, not as a likelihood
-  choice. What the `verification_cost` claim holds is a *belief about a
-  fact*: that a bounded, decisive first check exists, anchored by a written
-  compute plan or a passed trial run. The budget decision that consumes the
-  posterior happens downstream, outside the graph. Test for violations by
-  asking: does this statement give a *reason to prefer* the idea (utility —
-  out), or *evidence that a checkable fact is true* (belief — in)?
+- **Keep verification costs separate.** Record the time, effort, budget,
+  equipment, readiness, access and convenience of checking each idea only
+  in a planning note for the researcher. Exclude them from the assessment materials and all
+  scientific judgments, including admission, priors, likelihood grades,
+  evidence selection and counts, ordering and ties. A technically demanding
+  experiment may still distinguish two predictions perfectly. A study of a
+  method may establish its scientific reach by demonstrating what problems
+  it solves. The expense of verifying that study is a separate question.
+  Hold the scientific evidence fixed and vary the resource note to check
+  that the posterior and evidence count stay identical. Read the rationales
+  for indirect appeals to convenience, including ones labelled testability.
+
+- **Comparing methods for the same task.** At scoring time, use only a
+  rough estimate of algorithmic performance under the same target accuracy
+  and resource budget. Derive it from the problem size, asymptotic growth,
+  dominant operations and memory requirements. State assumptions and
+  uncertainties, including where the expected advantage might disappear.
+  Do not require measurements or run benchmarks for scoring. An estimate
+  may inform a specific claim of new capability or novelty. Explain its
+  limitations and count the argument once within the existing criteria.
+  Never present it as an observed speedup, add a performance axis or
+  compare the verification burden of different research directions.
 
 - **Lindley–Jeffreys trap.** Testing a point hypothesis against a diffuse
   alternative manufactures enormous Bayes factors — a single observation
@@ -377,25 +421,28 @@ invented numbers is worse than no posterior: it looks like knowledge.
   extraction, both renderers, and writeback. A package with an empty or
   different `__all__` is refused with a migration command instead of producing
   an unmarked conclusion. The module variable name must be `worth` (extraction
-  keys on that label). Do not
-  `register_prior` it — or any claim — unless a genuine external prior
-  exists. A `register_prior` justification follows the same anchor
+  keys on that label). Never observe `worth`, set its prior, or use it as
+  evidence for another claim. Its only role in an update is the hypothesis
+  in `infer(criterion, hypothesis=worth, ...)`. In the compiled graph this
+  puts `worth` in `premises` and the criterion in `conclusion`. Other claims
+  can use a genuine external prior. A `register_prior` justification follows the same anchor
   discipline as every other number: it ends with `anchor: <artifact
   reference or resolvable URI>`, and a prior whose anchor fails review is
   deleted so the claim reverts to MaxEnt. No prior means MaxEnt, by design.
 
 - **Reader roles are explicit metadata, not prose matching.** The scaffold
-  marks `worth` with `reader_role="conclusion"` and its five structural
+  marks `worth` with `reader_role="conclusion"` and its six structural
   criteria with `reader_role="criterion"`. Existing scientifically sound
   packages without these markers remain readable as long as they carry
   substantive infer rationales; the renderer labels their intermediate nodes
   conservatively. Role detection does not inspect prose. Independently, each
-  of the six reasoning claims must state an idea-specific research proposition:
+  of the seven reasoning claims must state an idea-specific research proposition:
   extraction, rendering, reporting, and writeback reject empty claims and the
-  scaffold's exact generic axis sentences. This prevents a comparison-axis
+  scaffold's generic axis sentences even after reflow. This prevents a comparison-axis
   definition from being presented as the explanation of an idea's score.
 
-- **Standard wiring per sub-criterion.** Anchored facts enter as
+- **Evidence paths.** Only the six declared criteria can update `worth`
+  directly. Anchored facts enter as
   `observe()`; an `infer()` updates the sub-criterion claim from each
   observation with a graded likelihood pair; a second `infer()` updates
   `worth` from the sub-criterion. Enter each piece of evidence once. If one
@@ -418,15 +465,15 @@ invented numbers is worse than no posterior: it looks like knowledge.
   exclusivity over n rival hypotheses into all pairwise `exclusive()` calls.
   This is a recorded upstream limitation (see the issue log section).
 
-- **Trial computation evidence.** A small-scale feasibility or
-  order-of-magnitude result enters as `observe()` only after passing the
+- **Trial computation evidence.** A measured scientific consequence of a trial
+  may enter as `observe()` only after passing the
   existing numerical disciplines (`numerical-reliability-gate`; independent
   reproduction check from `research-harness`). Its anchor names the passed
   computation artifact. An unchecked number does not enter the graph, however
   encouraging it looks.
 
 - **Revival is just new evidence.** When new literature, a passed trial
-  computation, or a tournament result arrives for a dormant idea, append the
+  computation, or another verified observation arrives for a dormant idea, append the
   corresponding `observe()` and `infer()` statements, re-run inference, and
   write the posterior back. No revival approval step exists; the posterior
   moves because evidence moved. One store mechanic: if the node was archived,
@@ -436,43 +483,20 @@ invented numbers is worse than no posterior: it looks like knowledge.
   from the archive straight to `admitted`) — then the fresh writeback
   re-admits it through the normal derivation.
 
-## Absorbing pairwise tournament results
+## Interpreting a pairwise comparison
 
-Tournament execution is external; a finished match arrives as a
-`pairwise_match_v1` artifact with a match identifier and a panel verdict.
-Absorb it into both contestants' graphs:
+A `pairwise_match_v1` records a panel's preference between two ideas on
+predeclared criteria. Preserve the full tally and the arguments. For a
+research decision, check any new source or calculation raised in those
+arguments. Use that evidence once and cite its source. Repeating a
+judgment about the same material adds no independent measurement.
 
-```python
-match_win = observe(
-    "The idea won its pairwise match against a rival idea under the "
-    "committed judging criteria.",
-    rationale=(
-        "evidence_family: pairwise-match-id; correlation_model: single; "
-        "anchor: pairwise_match_v1 <match_id> at <artifact path>"
-    ),
-)
-infer(
-    match_win,
-    hypothesis=worth,
-    p_e_given_h=0.90, p_e_given_not_h=0.09,   # unanimous verdict: substantial
-    rationale=(
-        "reader_reasoning: A unanimous panel verdict under committed "
-        "criteria raises worth. "
-        "anchor: pairwise_match_v1 <match_id> at <artifact path>"
-    ),
-)
-```
-
-- **Unanimous verdicts** (all judges one way, e.g. 4-0 or 3-0) use the
-  substantial grade (ratio 10).
-- **Split verdicts** (e.g. 3-1 or 2-1) use the weak grade (ratio 3).
-- **Ties** produce no update at all.
-- **Symmetry.** The loser's graph absorbs the same match with the same grade
-  in the lowering direction (swap the two conditional probabilities). A win
-  raises, a loss lowers, with equal strength.
-- The `rationale` must carry `reader_reasoning:`, cite the match artifact path, and end with
-  `anchor: pairwise_match_v1 <match_id>`; a match result with no artifact
-  reference is not absorbable.
+Keep each judge's research notes, criterion scores and preference in the
+comparison record. Scores, margins and votes never supply automatic
+likelihoods, priors or evidence counts. Historical graphs may encode
+preferences or planning criteria. Preserve them as historical assessments
+and prepare a separate graph from the scientific evidence for any new
+decision. See [historical packages](references/migration.md).
 
 ## Workflow: three scripts
 
@@ -491,7 +515,7 @@ stage fails.
    ```
 
    Runs `gaia build init my-idea-gaia` in the destination and writes the
-   skeleton module: a `worth` claim plus the five sub-criterion claims, with
+   skeleton module: a `worth` claim plus the six sub-criterion claims, with
    comment guidance restating the likelihood grades, the anchor-note format,
    and the pairwise-exclusivity rule. The skeleton compiles as generated
    (all claims MaxEnt, no evidence). Refuses to overwrite an existing
@@ -515,7 +539,7 @@ stage fails.
    discipline: probability pairs must be literal numbers in the three
    grades; rationales and `register_prior` justifications must be literal
    strings ending with an `anchor: <reference>` note; a raising
-   strong-grade `downstream_reach` update must carry its `domains:`
+   strong-grade `generality` update must carry its `domains:`
    clause; statement names are resolved through import aliases, and
    referencing a statement name without calling it (assignment aliasing,
    passing it around) is itself a violation. Anything unprovable —
@@ -528,7 +552,10 @@ stage fails.
    script refuses to store it. What the scan does and does not promise is
    stated plainly under "Scan boundary" below; deliberately obfuscated
    authoring is review's business, and review stays the authority on
-   substance either way. Then runs `gaia build compile`, verifies that `worth`
+   substance either way. Named planning criteria are excluded even in
+   exploration. Preserve older packages in place. The script checks prior
+   compiled data and source names, then runs `gaia build compile`, verifies
+   the six scientific hypotheses and that `worth`
    is the unique exported conclusion, runs `gaia build check`,
    `gaia run infer`, and — unless `--no-render` — renders a viewable graph
    after inference: an interactive single-file `argument-graph.html` built
@@ -579,11 +606,16 @@ stage fails.
    malformed, stale, unreadable,
    or escaping artifacts produce no `doc_href`. The HTML is installed first
    and the manifest last, so a crash can leave only an unverifiable page,
-   never an authorized stale one. Rendering
-   never gates the posterior — a render failure is reported and skipped. It
-   then parses `.gaia/beliefs.json` (the entry labelled
-   `worth`) and `.gaia/ir.json` (observation supports, one per
-   `observe()` statement), and prints:
+   never an authorized stale one. Rendering is optional. Before rendering,
+   extraction reads the `worth` belief whose identifier matches the exported
+   root. Extraction and both page renderers reject duplicate belief
+   identifiers and a conflicting `ir_hash` in the belief file. The graph
+   header reports only the exported root, even when other components
+   have larger values. `evidence_count` counts distinct declared families with a unique
+   likelihood-bearing path to that root. Disconnected notes and steps with
+   equal conditional probabilities add no votes. If the raw observation
+   count differs, the extractor prints both counts on stderr. The family
+   labels alone cannot establish independence. A read-only estimate follows.
 
    ```json
    {
@@ -612,7 +644,9 @@ stage fails.
 3. **Write the posterior back to the idea store.**
 
    ```bash
-   python3 scripts/run_infer_and_extract.py --package <pkg> |
+   python3 scripts/run_infer_and_extract.py --package <pkg> \
+     --campaign-id <campaign> --node-id <node> --revision <reviewed_node_revision> \
+     --project-root <absolute_project_root> |
    python3 scripts/posterior_writeback.py \
      --campaign-id <campaign> --node-id <node> \
      --store-root <store_root> \
@@ -640,9 +674,11 @@ stage fails.
      | node <repo>/packages/idea-engine/bin/idea-rpc.mjs
    ```
 
-   After a legal write the engine moves the lifecycle itself: a `current`
-   posterior yields `admitted` (the only state strict ranking and allocation
-   sample), anything else yields `needs_refresh`. Never set those two states
+   Use the node revision returned after declaring review and recording any
+   audits. If the node changes, review the latest card and extract again.
+   An extraction without the target and revision is for inspection only.
+   A `current` posterior yields `admitted`, required for formal ranking and
+   deep investment. Other writes yield `needs_refresh`. Never set these states
    by hand around a writeback — the derivation is the single writer that
    keeps lifecycle and stored posterior consistent. The consistency runs in
    both directions: `node.set_posterior` remains the only writer of posterior
@@ -658,10 +694,17 @@ stage fails.
    missing close-prior matrix, missing critique search, one-sided
    above-weakest `tension_resolution`, metadata-only Gaia anchors,
    untriangulated core-paper identity, failed source-fidelity audit, or a
-   `coverage_incomplete` result that claims current/allocation-eligible status.
-   `coverage_incomplete` may be written only as provisional guidance; it can be
-   allocation eligible only when `--allow-exploratory-allocation` is passed and
-   the matrix declares the allocation exploratory.
+   `coverage_incomplete` result that claims current status.
+   Incomplete coverage stays provisional. Exploratory allocation requires
+   `exploratory_allocation=true`, `allocation_eligible=true` and
+   `--allow-exploratory-allocation` together. An explicit prohibition cannot
+   be waived. With no exploration, a prohibited provisional score remains
+   available for review. Formal admission requires saturated coverage.
+   A matrix entry marked `stale_or_provisional=true` blocks a current
+   score. Check that source links, identifiers and identity providers
+   describe the same work, including across an exact survey-key match.
+   A journal DOI and a preprint identifier can coexist. A version change
+   alone does not change the underlying archive identifier.
 
    The matrix and compiled graph are checked together. A singular
    `tension_resolution.grade` must equal the actual raising likelihood grade
@@ -674,29 +717,37 @@ stage fails.
    coverage is saturated and `allocation_eligible` is false. Rebuild the
    matrix and graph, then declare the resulting readiness state.
 
-   The `project://` reference is also verified against the project on disk: it
-   must resolve under the project root (the
-   nearest ancestor of `--store-root` containing `.nullius/`, or an
-   explicit `--project-root`) and its `#sha256:` pin must match the exact bytes
-   of the package's current `.gaia/ir.json`; the same check requires `worth` to
-   remain its unique exported conclusion. A reference nobody could follow, or
-   one whose graph changed after extraction, is refused with the refresh
-   command (re-run `run_infer_and_extract.py`) instead of being archived
-   into the store. The idempotency key is a deterministic digest of
-   campaign, node, package reference, value, and evidence count: retrying
-   the same write is a no-op, while any real change produces a new key.
-   Two consequences of that default are surfaced rather than left silent:
+   Writeback re-extracts the exact value and count. The `extraction` record
+   binds the target, reviewed revision, root label, extraction version,
+   graph, belief file and both quantities. Keep the generated JSON unchanged.
+   For writeback the extractor includes `assessment_scope: scientific_merit`
+   at the top level of the posterior and binds it into the extraction
+   digest. The writer verifies both before issuing the request.
+   This declares the intended scope.
+   Independent review must still check the substance. An older score
+   without that declaration is historical even if its stored status is
+   `current`. Before relying on an existing portfolio, check each
+   source and reassess any score derived from resource or timing judgments.
+   The engine checks the declared target, digest and
+   revision. File verification belongs to the script.
 
-   - When the posterior is identical to an **earlier** write (for example,
-     restoring a node to a previous state after intervening revisions), the
-     key collides with that write's key and the store **replays** the
-     archived response — no new revision is created. The script detects
-     this via the response's `idempotency.is_replay` and warns on stderr
-     instead of reporting a fresh write.
-   - When a fresh revision is the intent despite identical content, pass
-     `--new-write`, which mints a unique key for the invocation. To retry
-     that specific write after a failure, reuse the key it printed via
-     `--idempotency-key` rather than repeating `--new-write`.
+   Supply the actual survey, matrix and report paths. Writeback pins all
+   three by their exact bytes. Leave their references out of the matrix
+   unless declaring a matching project-relative locator. A matrix cannot
+   include its own hash. Keep the content-addressed snapshots and the
+   adjacent report copy with the project. The report copy shares its
+   source directory to preserve relative links.
+
+   Retry with the same extraction and materials to replay a prior response.
+   The default key includes all five input versions and the coverage decision.
+   A changed report or coverage assessment needs a fresh extraction at the
+   current revision. `--new-write` selects a fresh key and still requires
+   the current revision. Use the printed `--idempotency-key` to retry it.
+
+   A substantive change to the closest prior retires the old assessment.
+   Review the revised claim and submit a fresh assessment. A correction to
+   historical trace metadata or a uniquely receipted survey alias leaves
+   the active assessment intact.
 
 ## Report — `posterior_report_v1`
 
@@ -704,9 +755,12 @@ The scripts above produce the machine artifacts; the human-facing summary is
 `posterior_report_v1.md` in the idea's artifact directory. Its job is to make
 the posterior *auditable at a glance*: it states the admission verdict and
 route, each sub-criterion's grade and its anchor, and the final posterior with
-its `gaia_package_ref`. Display the posterior value rounded to three decimals
-for humans, while the exact machine value remains in JSON artifacts and the
-idea-store snapshot. When the render step produced one, it also links the
+its `gaia_package_ref`. Use a line such as `Posterior value: 0.673` for a
+three-decimal display. Writeback checks every explicit `Posterior value`
+field, including Markdown emphasis, and any project reference labelled
+`Graph` or `gaia_package_ref`. Narrative reports without a value field
+produce a warning because their prose cannot be checked mechanically.
+Exact values remain in JSON artifacts and the idea-store snapshot. When the render step produced one, it also links the
 viewable argument graph (`argument-graph.html`) so a reader can open the
 graph the posterior came from. That page shows every statement in full and
 each update's direction and strength, so it doubles as a reading surface for
@@ -715,13 +769,18 @@ posterior, what lowers it, what evidence is still required) belongs in this
 report and in the portfolio status report below, which travel with the
 project and survive re-renders.
 
-The report must include a close-prior matrix. For every close prior, list the
+Present the close-prior comparison in the reader's language, as a table or
+as individual entries. For every close prior, list the
 reference/link, read status, source link, locator, same-scope status, supported
 sub-propositions, weakened novelty claims, identity-triangulation verdict,
 source-fidelity audit status, and whether the posterior should be marked
 stale/provisional. The matrix also records critique-search queries and top
 hits, same-scope exclusion reasons for closest hits, and reviewer notes for
-negative novelty claims. Missing matrix, missing critique search, or missing
+negative novelty claims. The JSON matrix remains required. Writeback checks
+its fields and looks for a matching link destination for each entry in the
+report. Use an inline Markdown link or a web address in angle brackets.
+Review the report against the matrix for omissions or conflicting claims.
+Missing matrix, missing critique search, or missing
 reviewer gate means the report is provisional and cannot support allocation
 eligibility.
 
@@ -746,17 +805,24 @@ python3 skills/idea-posterior/scripts/build_portfolio_status_report.py \
 Per node it renders: lifecycle state, literature-coverage status, the store
 posterior (three decimals for humans; exact machine values in the JSON
 artifact), a relative link to the graph page, and — read directly from the
-compiled graph — the top support and top lowering drivers, each with its
-signed strength and the author's recorded reasoning. Two disciplines are
-built in:
+compiled graph — the largest local increases and decreases in conditional
+probability. Each names its premise, target and reasoning. These local
+differences do not measure the change in the root posterior.
 
+- **Missing evidence.** For verified graphs, `unknown_from_observations`
+  lists criteria without an informative observation path to `worth`.
+  These gaps are distinct from findings against an idea.
 - **Score families stay separate.** The table shows the store posterior with
   its recorded status; nodes without a written-back posterior show a
   placeholder, never a triage number promoted into the posterior column.
-- **Stale posteriors are flagged, not trusted.** When the graph's current
-  root belief no longer equals the stored posterior, the row is flagged: the
-  stored value is historical evidence, not allocation guidance, until the
-  posterior is re-extracted and written back.
+- **Check graph freshness before allocation.** A changed or unreadable
+  graph or a conflicting belief triggers a visible warning. For script
+  extractions the report checks the original belief pin and connected
+  family count, and points to the original graph and belief snapshots on
+  mismatch. Review the evidence and extract again before allocation.
+  Report JSON distinguishes `stored_posterior_status` from the report's
+  `posterior_status` and lists `raw_observation_count` separately from
+  `graph_evidence_count` when the graph is available.
 
 Run the same two normalizers on this report as on posterior reports, and
 check deterministic Markdown hygiene (math escaping, link portability) with

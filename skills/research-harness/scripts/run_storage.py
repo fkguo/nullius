@@ -35,6 +35,8 @@ Size policy
      "run_roots": ["artifacts/runs"], "store_root": "/absolute/path"}
   Run roots are plain relative paths, none inside another, and must not pass
   through a symbolic link (files behind one are refused or flagged).
+  Stow and materialize take one direct child of a run root. Configuring
+  team/runs for inventory never gives write access to historical evidence.
 
 Subcommands
   install-hook      install the staged storage check in the repository's pre-commit hook.
@@ -328,20 +330,34 @@ def case_insensitive(directory: Path) -> bool:
                   "delete it by hand", file=sys.stderr)
 
 
+def checkout_root(start: Path) -> Path | None:
+    """Discover Git from a resolved path without crossing a nested project's boundary."""
+    proc = git(["rev-parse", "--show-toplevel"], start, check=False)
+    if proc.returncode != 0:
+        return None
+    checkout = Path(os.fsdecode(proc.stdout.removesuffix(b"\n"))).resolve()
+    for directory in (start, *start.parents):
+        if directory == checkout:
+            return checkout
+        if (directory / ".nullius").is_dir():
+            return None
+    return None
+
+
 class Repo:
     """A checkout (main or linked worktree) of a git repository."""
 
-    def __init__(self, start: Path, *, read_only: bool = False):
+    def __init__(self, start: Path = Path("."), *, project_root: str | Path | None = None, read_only: bool = False):
         self.read_only = read_only
-        start = Path(start).resolve()
-        if start.is_file():
+        start = Path(project_root if project_root is not None else start).resolve()
+        if project_root is None and start.is_file():
             start = start.parent
-        if not start.exists():
-            raise StorageError(f"path does not exist: {start}")
-        proc = git(["rev-parse", "--show-toplevel"], start, check=False)
-        if proc.returncode != 0:
-            raise StorageError(f"not inside a git working tree: {start}")
-        self.toplevel = Path(proc.stdout.decode().strip()).resolve()
+        if not start.is_dir():
+            raise StorageError(f"not a directory: {start}")
+        checkout = checkout_root(start)
+        if checkout is None or (project_root is not None and checkout != start):
+            raise StorageError(f"project needs its own Git checkout; cannot use an enclosing Git repository: {start}")
+        self.toplevel = checkout
         common = git_text(["rev-parse", "--git-common-dir"], self.toplevel)
         self.common_dir = (self.toplevel / common).resolve() if not os.path.isabs(common) else Path(common).resolve()
         git_dir = git_text(["rev-parse", "--git-dir"], self.toplevel)
@@ -366,7 +382,8 @@ class Repo:
         if self._ignorecase is None:
             # Measured where bulk outputs live: the first existing run root, else the checkout.
             where = next((self.toplevel / r for r in self.run_roots
-                          if (self.toplevel / r).is_dir() and not (self.toplevel / r).is_symlink()), self.toplevel)
+                          if (self.toplevel / r).is_dir() and (self.toplevel / r).resolve() == self.toplevel / r
+                          and not historical_run_path(self.toplevel / r)), self.toplevel)
             # Read commands must not create a filesystem probe. Conservative
             # folding is safe: each alias is still checked by device/inode.
             self._ignorecase = True if self.read_only else self.ignorecase_configured or case_insensitive(where)
@@ -1235,7 +1252,7 @@ def admission(repo: Repo, threshold: int, snapshot: bool = False) -> dict:
 
 def cmd_inventory(args) -> int:
     """Index identities and filesystem sizes only; no probes, hashes or writes."""
-    repo = Repo(args.project_root, read_only=True)
+    repo = Repo(project_root=args.project_root, read_only=True)
     index = {rel: pair for rel, pair in blob_ids(repo, ["ls-files", "--stage", "-z"]).items()
              if pair[0] in ("100644", "100755")}
     sizes = object_sizes(repo, [oid for _, oid in index.values()])
@@ -1328,7 +1345,7 @@ def cmd_inventory(args) -> int:
 
 
 def cmd_check(args) -> int:
-    repo = Repo(args.project_root, read_only=True)
+    repo = Repo(project_root=args.project_root, read_only=True)
     threshold = resolve_threshold(repo, args.threshold)
     if args.staged or args.snapshot:
         review = admission(repo, threshold, snapshot=args.snapshot)
@@ -1407,18 +1424,51 @@ def inside_of(child: Path, base: Path) -> bool:
         return False
 
 
-def resolve_run_dir(repo: Repo, run_dir: str) -> Path:
+def historical_run_path(path: Path) -> bool:
+    parts = tuple(part.casefold() for part in path.parts)
+    return any(parts[i:i + 2] == ("team", "runs") for i in range(len(parts) - 1))
+
+
+def writable_store(store: Path) -> Path:
+    # An external destination can be a non-Git project, including through
+    # a directory alias. Never create store shards inside its run evidence.
+    resolved = store.resolve()
+    for parent in (resolved, *resolved.parents):
+        if parent.name.casefold() == "runs" and parent.parent.name.casefold() in {"artifacts", "team"}:
+            raise StorageError(f"choose a content store outside the run root {parent}")
+    return store
+
+
+def single_run_location(repo: Repo, path: Path) -> bool:
+    # A policy can add other trees, but cannot redefine the managed
+    # run boundary by listing its parent or a subdirectory as a root.
+    parts = tuple(part.casefold() for part in path.relative_to(repo.toplevel).parts)
+    return (path.parent in (repo.toplevel / rel for rel in repo.run_roots)
+            and (parts[:2] != ("artifacts", "runs") or len(parts) == 3))
+
+
+def resolve_run_dir(repo: Repo, run_dir: str, *, writing: bool) -> Path:
     path = Path(run_dir)
     if not path.is_absolute():
         path = Path.cwd() / path
     if path.is_symlink() or not path.is_dir():
         raise StorageError(f"run directory must be a real directory: {path}")
+    spelled = path
     path = Path(os.path.realpath(path))
     if not is_under(path, repo.toplevel):
         raise StorageError(f"{path} resolves outside the repository {repo.toplevel} (a symlinked run root?)")
     # Both sides are real paths: run roots passing through a symbolic link are excluded.
     symlinked = repo.symlinked_run_roots()
     roots = [repo.toplevel / root for root in repo.run_roots if root not in symlinked]
+    historical = repo.toplevel / "team/runs"
+    if writing:
+        if historical_run_path(spelled) or historical_run_path(path):
+            raise StorageError(f"{path}: team/runs is historical read-only evidence")
+        if not single_run_location(repo, path):
+            raise StorageError(f"{path}: select one run directory directly under a writable run root")
+    elif inside_of(path, historical) and historical.resolve() == historical:
+        # Historical records remain verifiable without adding a write root.
+        roots.append(historical)
     if not any(inside_of(path, base) for base in roots):
         hint = (f"; run root(s) {', '.join(symlinked)} pass through a symbolic link and are refused"
                 if symlinked else "")
@@ -1491,15 +1541,15 @@ def path_list(items: "list[str]") -> str:
 
 def make_read_only(path: Path) -> None:
     st = path.lstat()
-    if stat.S_ISREG(st.st_mode):
+    if stat.S_ISREG(st.st_mode) and st.st_mode & 0o222:
         os.chmod(path, stat.S_IMODE(st.st_mode) & ~0o222)
 
 
 def cmd_stow(args) -> int:
-    repo = Repo(args.project_root if args.project_root else args.run_dir, read_only=args.dry_run)
-    run_dir = resolve_run_dir(repo, args.run_dir)
+    repo = Repo(args.run_dir, project_root=args.project_root, read_only=args.dry_run)
+    run_dir = resolve_run_dir(repo, args.run_dir, writing=True)
     threshold = resolve_threshold(repo, args.threshold)
-    store = repo.store(args.store)
+    store = writable_store(repo.store(args.store))
     committed, pending = committed_and_pending(repo, [repo.rel(run_dir)])
     existing = load_manifest(run_dir)
     manifest = existing or {"schema": MANIFEST_SCHEMA, "entries": []}
@@ -1581,7 +1631,12 @@ def cmd_stow(args) -> int:
             "run-storage: these file names cannot be recorded in a manifest or ignore rule; rename them and stow "
             "again (nothing was changed):", *[f"  {pr}: {r!r}" for r, pr in unexpressible]], EXIT_ERROR)
     plan = [(rel_run, run_dir / rel_run) for rel_run in restore] + candidates
-    sizes = {rel_run: full.lstat().st_size for rel_run, full in plan}
+    sizes = {}
+    for rel_run, full in plan:
+        info = full.lstat()
+        if info.st_nlink > 1 and info.st_mode & 0o222:
+            raise StorageError(f"{full} has multiple hard links. Making it read-only would change other paths")
+        sizes[rel_run] = info.st_size
     lines = [f"run-storage: {len(plan)} bulk file(s), {human(sum(sizes.values()))}, from {repo.rel(run_dir)} "
              f"into {store}"]
     if legacy:
@@ -1727,8 +1782,8 @@ def entry_status(run_dir: Path, store: Path, entry: dict) -> dict:
 
 
 def cmd_verify(args) -> int:
-    repo = Repo(args.project_root if args.project_root else args.run_dir)
-    run_dir = resolve_run_dir(repo, args.run_dir)
+    repo = Repo(args.run_dir, project_root=args.project_root, read_only=True)
+    run_dir = resolve_run_dir(repo, args.run_dir, writing=False)
     store = repo.store(args.store)
     manifest = load_manifest(run_dir)
     if manifest is None:
@@ -1738,17 +1793,20 @@ def cmd_verify(args) -> int:
     lines = [f"run-storage verify {repo.rel(run_dir)}: {len(statuses)} entr(y/ies)"]
     for s in statuses:
         lines.append(f"  {s['status']:>14}  {s['path']}")
-    if any(s["status"] == "in_store_only" for s in statuses):
-        lines.append("  in_store_only entries are intact in the store; `materialize` makes them readable in place")
-    if any(s["status"] == "ok_in_place_only" for s in statuses):
-        lines.append("  ok_in_place_only entries lost their store copy; `stow` stores them again")
+    if historical_run_path(run_dir) or not single_run_location(repo, run_dir):
+        lines.append("  This record is read-only. Recover any stored bytes in a separate directory.")
+    else:
+        if any(s["status"] == "in_store_only" for s in statuses):
+            lines.append("  in_store_only entries are intact in the store; `materialize` makes them readable in place")
+        if any(s["status"] == "ok_in_place_only" for s in statuses):
+            lines.append("  ok_in_place_only entries lost their store copy; `stow` stores them again")
     emit({"run_dir": str(run_dir), "store": str(store), "entries": statuses}, args.json, lines)
     return EXIT_FINDINGS if bad else EXIT_OK
 
 
 def cmd_materialize(args) -> int:
-    repo = Repo(args.project_root if args.project_root else args.run_dir)
-    run_dir = resolve_run_dir(repo, args.run_dir)
+    repo = Repo(args.run_dir, project_root=args.project_root)
+    run_dir = resolve_run_dir(repo, args.run_dir, writing=True)
     store = repo.store(args.store)
     manifest = load_manifest(run_dir)
     if manifest is None:
@@ -2143,7 +2201,7 @@ def check_one_worktree(path: Path, base: str, main_root: "Path | None", store: P
     if not path.is_dir():
         report.update(verdict="keep", reasons=["path does not exist (prune stale metadata with `git worktree prune`)"])
         return report
-    wt = Repo(path)
+    wt = Repo(project_root=path)
     path = wt.toplevel
     report["worktree"] = str(path)
     if not wt.is_linked_worktree:
@@ -2288,7 +2346,7 @@ HOOK_MARKER = "# run_storage.py pre-commit check"
 
 
 def cmd_install_hook(args) -> int:
-    repo = Repo(args.project_root)
+    repo = Repo(project_root=args.project_root)
     hooks_dir = Path(git_text(["rev-parse", "--git-path", "hooks"], repo.toplevel))
     if not hooks_dir.is_absolute():
         hooks_dir = (repo.toplevel / hooks_dir).resolve()
@@ -2319,7 +2377,7 @@ def cmd_install_hook(args) -> int:
 
 
 def cmd_sparse_exclude_bulk(args) -> int:
-    repo = Repo(args.worktree or ".")
+    repo = Repo(project_root=args.worktree)
     if not repo.is_linked_worktree:
         raise StorageError("sparse exclusion requires a linked worktree; the main checkout keeps its files")
     threshold = resolve_threshold(repo, args.threshold)
@@ -2337,6 +2395,7 @@ def cmd_sparse_exclude_bulk(args) -> int:
         meta, _, rel = item.partition("\t")
         parts = meta.split()
         if (len(parts) == 4 and parts[0] in ("100644", "100755") and parts[3].isdigit()
+                and not historical_run_path(Path(rel))
                 and not is_storage_record(rel) and bulk_candidate(repo, rel, int(parts[3]), threshold)):
             bulk.append({"path": rel, "size": int(parts[3])})
     bulk.sort(key=lambda r: r["path"])
@@ -2394,7 +2453,7 @@ def cmd_sparse_exclude_bulk(args) -> int:
 
 
 def cmd_worktree_check(args) -> int:
-    repo = Repo(args.project_root or (args.worktree if args.worktree else "."))
+    repo = Repo(project_root=args.project_root or args.worktree)
     base = args.base or default_base(repo)
     store = repo.store(args.store)
     trees = list_worktrees(repo)
@@ -2838,8 +2897,8 @@ def cmd_report(args) -> int:
 
 def store_for_path(path: Path, override: str | None) -> Path:
     directory = path if path.is_dir() else path.parent
-    if git(["rev-parse", "--show-toplevel"], directory, check=False).returncode == 0:
-        return Repo(directory).store(override)
+    if checkout_root(directory.resolve()) is not None:
+        return writable_store(Repo(directory).store(override))
     if not override:
         raise StorageError(f"{path} is outside a working tree; pass --store")
     store = Path(override).expanduser().resolve()
@@ -2848,7 +2907,7 @@ def store_for_path(path: Path, override: str | None) -> Path:
         existing = existing.parent
     if not existing.is_dir() or git(["rev-parse", "--git-dir"], existing, check=False).returncode == 0:
         raise StorageError("an external content store must be outside a Git repository")
-    return store
+    return writable_store(store)
 
 
 def cmd_store_put(args) -> int:
@@ -3044,8 +3103,6 @@ SUBCOMMANDS = ("check", "stow", "verify", "materialize", "inventory", "worktree-
 def main(argv: "list[str] | None" = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    if getattr(args, "project_root", None) is None and args.command in ("check", "inventory", "install-hook"):
-        args.project_root = "."
     try:
         return args.func(args)
     except (StorageError, OSError, subprocess.SubprocessError) as exc:

@@ -30,6 +30,15 @@ describe('idea-rpc command-line bridge', () => {
     }
   });
 
+  it('drains large responses to a pipe before exiting with the RPC error', () => {
+    const rootDir = mkdtempSync(join(tmpdir(), 'idea-rpc-cli-'));
+    tempDirs.push(rootDir);
+    const method = 'unknown.' + 'x'.repeat(500_000);
+    const { stdout, status } = runCli({ method, store_root: rootDir });
+    expect(status).toBe(1);
+    expect(JSON.parse(stdout).error.data.details.method).toBe(method);
+  });
+
   it('drives a set_posterior round trip through stdin/stdout', () => {
     const rootDir = mkdtempSync(join(tmpdir(), 'idea-rpc-cli-'));
     tempDirs.push(rootDir);
@@ -71,7 +80,11 @@ describe('idea-rpc command-line bridge', () => {
           close_prior_matrix_ref: `project://artifacts/literature/${nodeId}-close-prior-matrix.json#sha256:${'d'.repeat(64)}`,
         },
         node_id: nodeId,
-        posterior: { evidence_count: 4, value: 0.55 },
+        posterior: {
+          assessment_scope: 'scientific_merit',
+          reviewed_revision: JSON.parse(review.stdout).result.node.revision,
+          evidence_count: 4, value: 0.55,
+        },
       },
     });
     expect(status).toBe(0);
@@ -79,10 +92,10 @@ describe('idea-rpc command-line bridge', () => {
     expect(response.error).toBeUndefined();
     const result = response.result as Record<string, unknown>;
     expect((result.node as Record<string, unknown>).node_id).toBe(nodeId);
-    expect(((result.node as Record<string, unknown>).posterior as Record<string, unknown>).value).toBe(0.55);
+    expect(result.node).toMatchObject({ posterior: { assessment_scope: 'scientific_merit', value: 0.55 } });
 
     const storedNode = service.read.store.loadNodes<Record<string, unknown>>(campaignId)[nodeId]!;
-    expect((storedNode.posterior as Record<string, unknown>).value).toBe(0.55);
+    expect(storedNode.posterior).toMatchObject({ assessment_scope: 'scientific_merit', value: 0.55 });
     expect(storedNode.lifecycle_state).toBe('admitted');
     expect(storedNode.revision).toBe(3);
   });

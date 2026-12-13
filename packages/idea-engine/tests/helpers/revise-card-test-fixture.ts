@@ -111,6 +111,8 @@ export function setPosterior(service: IdeaEngineRpcService, campaignId: string, 
     campaign_id: campaignId,
     node_id: nodeId,
     posterior: {
+      assessment_scope: 'scientific_merit',
+      reviewed_revision: currentNode(service, campaignId, nodeId).revision,
       value: 0.71,
       evidence_count: 6,
       status,

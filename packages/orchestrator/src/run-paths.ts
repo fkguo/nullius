@@ -10,9 +10,19 @@ export const RUNS_ROOT_RELATIVE = path.join('artifacts', 'runs');
 /** Prefix of the error a bridge tool maps to an environment (unsafe_fs) failure rather than a caller error. */
 export const HISTORICAL_RUN_UNAVAILABLE_PREFIX = 'HISTORICAL_RUN_UNAVAILABLE';
 
+// New identifiers share a directory with the ledger and navigation files.
+// Read historical names through readRunDirFor, without imposing new ID rules.
+const RUN_ROOT_FILES = new Set(['validity_ledger.jsonl', 'validity_ledger.jsonl.lock', '.gitattributes', 'round_chain_proposal.json', 'bulk_manifest.json', '.gitignore', '.git']);
+export function writableRunName(id: string): boolean {
+  return /^[A-Za-z0-9._-]{1,128}$/.test(id) && id !== '.' && !id.includes('..')
+    && !RUN_ROOT_FILES.has(id.toLowerCase());
+}
+
 /** Execution admission, including identity collisions with read-only history. */
 export function assertWritableRunId(projectRoot: string, runId: string): void {
-  if (!runId || path.basename(runId) !== runId || runId === '.' || runId === '..') throw new Error('RUN_ID_INVALID: run_id must be one path segment');
+  if (!writableRunName(runId)) {
+    throw new Error('RUN_ID_INVALID: run_id must be one safe path segment of at most 128 characters, distinct from run-root files');
+  }
   const historical = path.join(projectRoot, 'team', 'runs', runId);
   try {
     fs.lstatSync(historical);

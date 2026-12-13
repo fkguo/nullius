@@ -9,6 +9,7 @@ Set MOCK_RPC_ERROR=1 to answer with an error instead.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sys
@@ -33,27 +34,35 @@ def main() -> int:
         return 0
     params = request.get("params", {})
     pack = params.get("pack", {})
+    def digest(value):
+        raw = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        return "sha256:" + hashlib.sha256(raw.encode()).hexdigest()
+
+    pack_hash = digest(pack)
     print(json.dumps({
-        "id": None,
+        "id": 1,
         "jsonrpc": "2.0",
         "result": {
+            "archive_hash": "sha256:" + "0" * 64,
+            "created_at": "2026-07-06T00:00:00Z",
+            "budget_snapshot": {"steps_used": 0, "steps_remaining": 1, "nodes_used": 1, "nodes_remaining": 0},
             "campaign_id": params.get("campaign_id"),
             "idempotency": {
                 "idempotency_key": params.get("idempotency_key"),
                 "is_replay": False,
-                "payload_hash": "sha256:" + "0" * 64,
+                "payload_hash": digest({k: v for k, v in params.items() if k != "idempotency_key"}),
             },
             "imported": [
                 {
-                    "idea_id": "mockidea",
-                    "node_id": "mocknode",
+                    "idea_id": "01234567",
+                    "node_id": "01234568",
                     "operator_family": "LiteratureMining",
                     "operator_id": "litmine.tension_resolution.v1",
                 },
             ],
             "imported_count": len(pack.get("candidates", [])),
-            "pack_artifact_ref": "file:///mock/artifacts/generation/pack-mock.json",
-            "pack_hash": "sha256:" + "1" * 64,
+            "pack_artifact_ref": "project://store/campaigns/cmpn0001/artifacts/generation/pack-01234569.json#" + pack_hash,
+            "pack_hash": pack_hash,
             "rejected_count": len(pack.get("rejected_candidates", [])),
         },
     }))

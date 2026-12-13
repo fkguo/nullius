@@ -17,7 +17,17 @@ for i,d in enumerate(packet["derivations"]):
  source=d["derivation"]
  records.append({"index":i,"input_independent":a.models!="claude/contaminated","execution_independent":True,"construction_independent":a.models!="claude/rerun","method_applicable":a.models!="claude/method-defect","diagnostic":a.models!="claude/non-diagnostic","unresolved_defects":[],"evidence":{axis:{"source_span":d["construction_body"] if axis=="construction" else source,"reason":"Offline examiner witness inspected the exact raw-input sum construction and observed execution for "+axis} for axis in ("input","execution","construction","applicability","diagnostic")}})
 result={"methods":["independent direct sum","independent direct sum"],"families":["fixture"],"independence_assessments":records}
-open(a.out,"w").write(json.dumps(result))
+if a.models=="claude/methods-absent": result.pop("methods")
+if a.models=="claude/methods-empty": result["methods"]=[]
+if a.models=="claude/methods-boolean": result["methods"]=True
+if a.models=="claude/methods-blank": result["methods"]=[" ", "another description"]
+if a.models=="claude/families-invalid": result["families"]=[{}]
+if a.models=="claude/methods-renamed": result["methods"]=["first label", "other label"]
+if a.models=="claude/missing-construction": records[0]["evidence"].pop("construction")
+response=json.dumps(result)
+if a.models=="claude/two-replies": response+=response
+if a.models=="claude/repeated-key": response=response.replace('"input_independent": true','"input_independent": false, "input_independent": true')
+open(a.out,"w").write(response)
 if a.models=="claude/failure":sys.exit(1)
 ''', encoding="utf-8")
     backend_shell = proj / "fixture_assessor_backend.sh"

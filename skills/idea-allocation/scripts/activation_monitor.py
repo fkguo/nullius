@@ -6,21 +6,20 @@ Scans ``nodes_latest.json`` for the two condition-carrying lifecycle states —
 ``admission_blocked`` (missing evidence that admission review needs) — groups
 them by ``activation_condition.kind``, and prints a check report: what to
 verify for each kind, plus a ready-to-paste lifecycle-transition command for
-every node whose condition is already satisfied.
+every node with a satisfied condition and a known positive revision.
 
 The suggested transition target respects the engine's lifecycle machine:
 
 - a satisfied ``waiting_activation`` node returns to the state its stored
-  data supports (no posterior -> ``candidate``; current posterior with
+  data supports (no posterior -> ``candidate``; current scientific assessment with
   scoring-eligible coverage -> ``admitted``; otherwise ``needs_refresh``);
 - a satisfied ``admission_blocked`` node re-enters ``admission_review``.
 
 This script never mutates the store. The actual transition is performed by
 the caller through the campaign store's thin RPC helper
 (``packages/idea-engine/bin/idea-rpc.mjs``); the report only prints the
-suggested command. The suggested ``idempotency_key`` is a deterministic uuid5
-of (campaign_id, node_id, target state), so pasting the same suggestion twice
-is safe if the store honours idempotency keys.
+suggested command. The command pins the revision. Its deterministic key
+distinguishes repeat visits to the same state while preserving exact retries.
 
 ``last_checked_at`` semantics: this monitor only READS the field. Whoever
 actually performs a check (or the transition) is responsible for updating
@@ -99,18 +98,25 @@ def build_rpc_payload(
     ``campaign_id`` and ``node_id`` are engine short ids (validated at store
     load). ``idempotency_key`` is pinned by the engine RPC contract
     (idea_runtime_rpc_v1.openrpc.json) as a free-form non-empty string — not
-    a short id — so its deterministic uuid5 derivation stays as is.
+    a short id. Include the observed condition and visit in the key.
     """
     node_id = node["node_id"]
     target = transition_target(node)
-    idempotency_key = str(
-        uuid.uuid5(ACTIVATION_KEY_NAMESPACE, f"{campaign_id}|{node_id}|{target}")
-    )
+    revision = node.get("revision")
+    if type(revision) is not int or revision < 1:
+        raise ValueError("activation requires a positive node revision")
+    condition = node["activation_condition"]
+    if node["lifecycle_state"] not in CONDITION_CARRYING_STATES or condition["satisfied"] is not True:
+        raise ValueError("activation requires a satisfied condition on a parked node")
+    visit = [campaign_id, node_id, revision, node["lifecycle_state"], target,
+             condition["kind"], condition["description"]]
+    idempotency_key = str(uuid.uuid5(ACTIVATION_KEY_NAMESPACE, json.dumps(visit, separators=(",", ":"))))
     return {
         "method": "node.set_lifecycle",
         "params": {
             "campaign_id": campaign_id,
             "node_id": node_id,
+            "expected_revision": revision,
             "idempotency_key": idempotency_key,
             "lifecycle_state": target,
         },
@@ -167,6 +173,7 @@ def render_report(
         f"(waiting_activation: {waiting_count}, admission_blocked: {total - waiting_count})"
     )
 
+    ready = []
     for kind in ACTIVATION_KINDS:
         entries = groups[kind]
         if not entries:
@@ -182,13 +189,12 @@ def render_report(
                 f"last_checked_at={_last_checked_text(node)}]"
             )
             lines.append(f"    condition: {condition['description']}")
-
-    ready = [
-        node
-        for kind in ACTIVATION_KINDS
-        for node in groups[kind]
-        if node["activation_condition"]["satisfied"]
-    ]
+            if condition["satisfied"]:
+                revision = node.get("revision")
+                if type(revision) is int and revision > 0:
+                    ready.append(node)
+                else:
+                    lines.append("    read-only: missing or invalid revision, refresh the node before acting")
     ready.sort(key=lambda n: n["node_id"])
     lines.append("")
     lines.append(
@@ -200,7 +206,7 @@ def render_report(
     for node in ready:
         condition = node["activation_condition"]
         lines.append(
-            f"- {node['node_id']} ({node['lifecycle_state']}, {condition['kind']} -> "
+            f"- {node['node_id']} revision {node['revision']} ({node['lifecycle_state']}, {condition['kind']} -> "
             f"{transition_target(node)}): {condition['description']}"
         )
         payload = build_rpc_payload(campaign_id, node, store_root)

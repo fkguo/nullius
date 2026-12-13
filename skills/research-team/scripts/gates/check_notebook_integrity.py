@@ -35,6 +35,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
 
+from capsule_fields import milestone_kind as _parse_milestone_kind, field
+from md_utils import without_examples
 from team_config import load_team_config  # type: ignore
 
 
@@ -79,30 +81,10 @@ def _extract_block(text: str, start_marker: str, end_marker: str) -> tuple[str |
     return text[a:b].strip(), a, b
 
 
-def _parse_milestone_kind(capsule: str) -> str:
-    for ln in capsule.splitlines():
-        m = re.match(r"^\s*(?:-\s*)?Milestone kind\s*:\s*(.+?)\s*$", ln, flags=re.IGNORECASE)
-        if not m:
-            continue
-        v = m.group(1).strip().lower()
-        if v in ("theory", "theory-only", "analytic", "derivation"):
-            return "theory"
-        if v in ("dataset", "data_prep", "data-prep", "dataprep", "data", "generate-data"):
-            return "dataset"
-        if v in ("computational", "compute", "computation", "numeric", "numerics", "simulation", "dns"):
-            return "computational"
-        return v
-    return "computational"
-
-
 def _parse_min_headline_numbers(capsule: str) -> int | None:
-    m = re.search(r"^\s*(?:-\s*)?Min headline numbers\s*:\s*(\d+)\s*(?:#.*)?$", capsule, flags=re.IGNORECASE | re.MULTILINE)
-    if not m:
-        return None
-    try:
-        return int(m.group(1))
-    except Exception:
-        return None
+    raw = field(without_examples(capsule), "Min headline numbers") or ""
+    count = raw.split("#", 1)[0].strip()
+    return int(count) if count.isdecimal() else None
 
 
 def _is_placeholder_review_excerpt(excerpt: str) -> bool:

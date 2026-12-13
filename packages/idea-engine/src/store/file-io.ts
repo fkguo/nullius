@@ -2,6 +2,7 @@ import { randomBytes } from 'crypto';
 import {
   closeSync,
   fsyncSync,
+  linkSync,
   mkdirSync,
   openSync,
   readFileSync,
@@ -36,7 +37,11 @@ export function writeTextFileAtomic(path: string, text: string): void {
 
 // `render` runs once the staging file exists, so a serialization failure is a
 // failed write that removes it.
-function writeStagedText(path: string, render: () => string): void {
+export function writeImmutableJson(path: string, payload: unknown): void {
+  writeStagedText(path, () => JSON.stringify(payload, null, 2), true);
+}
+
+function writeStagedText(path: string, render: () => string, exclusive = false): void {
   mkdirSync(dirname(path), { recursive: true });
   // Fresh staging name beside the target, so the rename stays within one
   // directory and no entry left at a predictable name is reused.
@@ -67,6 +72,11 @@ function writeStagedText(path: string, render: () => string): void {
     throw error;
   }
 
+  if (exclusive) {
+    // Publish complete bytes without replacing an existing name.
+    try { linkSync(tempPath, path); } finally { removeStaged(); }
+    return;
+  }
   // The rename is the commit. A staging file whose rename failed is removed;
   // once the rename has returned, the staging name is never touched again.
   try {

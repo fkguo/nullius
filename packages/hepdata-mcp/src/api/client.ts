@@ -1,4 +1,5 @@
-import { notFound, upstreamError } from '@nullius/shared';
+import { invalidParams, notFound, upstreamError } from '@nullius/shared';
+import { mapQualifiers, type Qualifiers, type QualifierMapping, type TableHeader } from './qualifiers.js';
 import { hepdataFetch } from './rateLimiter.js';
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -6,14 +7,22 @@ import { hepdataFetch } from './rateLimiter.js';
 // ─────────────────────────────────────────────────────────────────────────────
 
 export interface HepDataSearchResult {
+  /** Unfiltered count reported by HEPData. */
   total: number;
+  identity_issues?: Array<{
+    hepdata_id: number;
+    field: 'inspire_recid' | 'doi' | 'arxiv_id';
+    expected: number | string;
+    observed: number | string | null;
+    reason: 'conflict' | 'unverified';
+  }>;
   results: Array<{
     hepdata_id: number;
     title: string;
     inspire_recid: number | null;
     arxiv_id: string | null;
     collaborations: string[];
-    data_tables_count: number;
+    data_tables_count: number | null;
     doi: string | null;
   }>;
 }
@@ -34,7 +43,9 @@ export interface HepDataTableData {
   name: string;
   description: string;
   doi: string | null;
-  headers: Array<{ name: string; colspan: number }>;
+  headers: TableHeader[];
+  qualifiers?: Qualifiers;
+  qualifier_mapping: QualifierMapping;
   values: Array<{
     x: Array<{ value?: string; low?: string; high?: string }>;
     y: Array<{
@@ -70,7 +81,7 @@ export interface SearchParams {
 // down to this value so a single search can never trigger an unbounded crawl.
 export const HEPDATA_MAX_RESULTS_CAP = 200;
 
-function normalizeInspireRecid(value: unknown): number | null {
+function positiveRecordNumber(value: unknown): number | null {
   if (typeof value === 'number') {
     if (Number.isSafeInteger(value) && value > 0) return value;
     return null;
@@ -100,6 +111,20 @@ type RawSearchResult = {
   doi: string | null;
 };
 
+export const SEARCH_KEY_CONSTRAINT = 'Use at most one of inspire_recid, arxiv_id, doi and query';
+
+export function hasCompatibleSearchKeys(params: SearchParams): boolean {
+  return [params.inspire_recid, params.arxiv_id, params.doi, params.query].filter(v => v != null).length <= 1;
+}
+
+function arxivId(value: string): string {
+  return value.trim().replace(/^arxiv:\s*/i, '');
+}
+
+function doiId(value: string): string {
+  return value.trim().replace(/^(?:doi:\s*|https?:\/\/(?:dx\.)?doi\.org\/)/i, '');
+}
+
 function buildSearchQuery(params: SearchParams, page: number, size: number): URLSearchParams {
   const qs = new URLSearchParams({
     page: String(page),
@@ -110,9 +135,9 @@ function buildSearchQuery(params: SearchParams, page: number, size: number): URL
   if (params.inspire_recid != null) {
     qs.set('q', `ins${params.inspire_recid}`);
   } else if (params.arxiv_id != null) {
-    qs.set('q', params.arxiv_id.replace(/^arXiv:/i, '').trim());
+    qs.set('q', arxivId(params.arxiv_id));
   } else if (params.doi != null) {
-    qs.set('q', params.doi);
+    qs.set('q', doiId(params.doi));
   } else if (params.query != null) {
     qs.set('q', params.query);
   }
@@ -130,12 +155,12 @@ function buildSearchQuery(params: SearchParams, page: number, size: number): URL
 
 function normalizeSearchResult(r: RawSearchResult): HepDataSearchResult['results'][number] {
   return {
-    hepdata_id: r.id,
+    hepdata_id: positiveRecordNumber(r.id)!,
     title: r.title,
-    inspire_recid: normalizeInspireRecid(r.inspire_id),
+    inspire_recid: positiveRecordNumber(r.inspire_id),
     arxiv_id: r.arxiv_id ?? null,
     collaborations: r.collaborations ?? [],
-    data_tables_count: r.total_tables ?? 0,
+    data_tables_count: r.total_tables ?? null,
     doi: r.doi ?? null,
   };
 }
@@ -152,10 +177,38 @@ async function fetchSearchPage(
     throw upstreamError(`HEPData search failed: ${response.status} ${response.statusText}`);
   }
   const data = await response.json() as { total: number; results: RawSearchResult[] };
-  return { total: data.total, raw: data.results ?? [] };
+  if (!Number.isSafeInteger(data?.total) || data.total < 0 || !Array.isArray(data.results) ||
+      data.results.length > Math.max(0, data.total - (page - 1) * size) || data.results.some(row => !positiveRecordNumber(row?.id))) {
+    throw upstreamError('HEPData returned an invalid search page');
+  }
+  return { total: data.total, raw: data.results };
+}
+
+function checkIdentity(params: SearchParams, row: HepDataSearchResult['results'][number]) {
+  const field = (['inspire_recid', 'arxiv_id', 'doi'] as const).find(key => params[key] != null);
+  if (!field) return;
+  const expected = params[field]!;
+  const observed = row[field];
+  const issue = (reason: 'conflict' | 'unverified') => ({ hepdata_id: row.hepdata_id, field, expected, observed, reason });
+  if (observed == null) return issue('unverified');
+  if (field === 'inspire_recid') return observed === expected ? undefined : issue('conflict');
+  if (typeof observed !== 'string' || !observed.trim()) return issue('unverified');
+  if (field === 'doi') {
+    return doiId(observed).toLowerCase() === doiId(params.doi!).toLowerCase() ? undefined : issue('conflict');
+  }
+  const wanted = arxivId(params.arxiv_id!).toLowerCase();
+  const actual = arxivId(observed).toLowerCase();
+  const version = /v[0-9]+$/;
+  if (wanted.replace(version, '') !== actual.replace(version, '')) return issue('conflict');
+  if (version.test(wanted) && wanted !== actual) return issue(version.test(actual) ? 'conflict' : 'unverified');
+  return undefined;
 }
 
 export async function searchRecords(params: SearchParams): Promise<HepDataSearchResult> {
+  if (!hasCompatibleSearchKeys(params)) throw invalidParams(SEARCH_KEY_CONSTRAINT);
+  if ((params.arxiv_id != null && !arxivId(params.arxiv_id)) || (params.doi != null && !doiId(params.doi))) {
+    throw invalidParams('An identifier must include a value after its prefix');
+  }
   const size = Math.min(params.size ?? 10, 25);
   const startPage = params.page ?? 1;
 
@@ -171,18 +224,28 @@ export async function searchRecords(params: SearchParams): Promise<HepDataSearch
   // the page was empty. The short-page check uses the requested `size`.
   let page = startPage;
   let lastPageLen = first.raw.length;
-  while (accumulated.length < cap && lastPageLen >= size && lastPageLen > 0) {
+  const remaining = first.total - (startPage - 1) * size;
+  while (accumulated.length < Math.min(cap, remaining) && lastPageLen >= size && lastPageLen > 0) {
     page += 1;
     const next = await fetchSearchPage(params, page, size);
+    if (next.total !== first.total) throw upstreamError('HEPData result count changed during search');
     lastPageLen = next.raw.length;
     if (lastPageLen === 0) break;
     accumulated.push(...next.raw);
   }
 
-  return {
-    total: first.total,
-    results: accumulated.slice(0, cap).map(normalizeSearchResult),
-  };
+  const ids = accumulated.map(row => positiveRecordNumber(row.id));
+  if (new Set(ids).size !== ids.length) throw upstreamError('HEPData repeated a record during search');
+
+  // Apply the budget to candidates, including rejected records. A fuzzy
+  // response must never cause extra requests to fill a quota of matches.
+  const identity_issues: NonNullable<HepDataSearchResult['identity_issues']> = [];
+  const results = accumulated.slice(0, cap).map(normalizeSearchResult).filter(row => {
+    const issue = checkIdentity(params, row);
+    if (issue) identity_issues.push(issue);
+    return !issue;
+  });
+  return { total: first.total, results, ...(identity_issues.length ? { identity_issues } : {}) };
 }
 
 export async function getRecord(hepdataId: number): Promise<HepDataRecord> {
@@ -205,19 +268,25 @@ export async function getRecord(hepdataId: number): Promise<HepDataRecord> {
     data_tables: Array<{ id: number; name: string; doi: string | null }>;
   };
   const data = await response.json() as RawRecord;
+  if (positiveRecordNumber(data.recid) !== hepdataId) {
+    throw upstreamError('HEPData returned a different or missing record number', { expected: hepdataId, observed: data.recid });
+  }
+  if (!data.record || !Array.isArray(data.data_tables) || data.data_tables.some(t => !positiveRecordNumber(t?.id))) {
+    throw upstreamError('HEPData record is missing its table listing or contains an invalid table ID');
+  }
   const rec = data.record;
 
   return {
-    hepdata_id: data.recid,
+    hepdata_id: hepdataId,
     title: rec.title,
-    inspire_recid: normalizeInspireRecid(rec.inspire_id),
+    inspire_recid: positiveRecordNumber(rec.inspire_id),
     arxiv_id: rec.arxiv_id ?? null,
     doi: rec.doi ?? null,
     hepdata_doi: rec.hepdata_doi ?? null,
     collaborations: rec.collaborations ?? [],
     abstract: rec.abstract ?? rec.data_abstract ?? '',
-    data_tables: (data.data_tables ?? []).map(t => ({
-      table_id: t.id,
+    data_tables: data.data_tables.map(t => ({
+      table_id: positiveRecordNumber(t.id)!,
       name: t.name,
       doi: t.doi ?? null,
     })),
@@ -233,23 +302,26 @@ export async function getTable(
   if (!response.ok) throw upstreamError(`HEPData table fetch failed: ${response.status}`);
 
   // Text-renderable non-json formats are returned verbatim.
-  if (format === 'yaml' || format === 'csv') return response.text();
+  if (format === 'yaml' || format === 'csv') {
+    const text = await response.text();
+    if (!text.trim() || /^\s*<(?:!doctype html|html)\b/i.test(text)) {
+      throw upstreamError('HEPData returned an empty or HTML table');
+    }
+    return text;
+  }
 
-  type RawTable = {
-    name: string;
-    description: string;
-    doi: string | null;
-    headers: Array<{ name: string; colspan: number }>;
-    values: HepDataTableData['values'];
-  };
-  const data = await response.json() as RawTable;
-
+  const data = await response.json() as Omit<HepDataTableData, 'qualifier_mapping'>;
+  if (!Array.isArray(data?.headers) || !Array.isArray(data.values) ||
+      ('table_id' in data && positiveRecordNumber(data.table_id) !== tableId)) {
+    throw upstreamError('Missing or mismatched HEPData table');
+  }
+  const { headers, values } = data;
   return {
-    name: data.name,
-    description: data.description,
+    ...data,
     doi: data.doi ?? null,
-    headers: data.headers ?? [],
-    values: data.values ?? [],
+    headers,
+    values,
+    qualifier_mapping: mapQualifiers(tableId, headers, values, data.qualifiers),
   };
 }
 
@@ -271,6 +343,25 @@ export async function downloadSubmission(
   // is a sibling on the same /download/submission/{id}/{format} endpoint.
   const response = await hepdataFetch(`/download/submission/${hepdataId}/${format}`);
   if (response.status === 404) throw notFound(`HEPData submission not found: ${hepdataId}`);
-  if (!response.ok) throw upstreamError(`HEPData download failed: ${response.status}`);
-  return response.arrayBuffer();
+  if (response.status !== 200) throw upstreamError(`HEPData download failed: ${response.status}`);
+  const bytes = await response.arrayBuffer();
+  const body = Buffer.from(bytes);
+  // Reject error pages and wrong containers before assigning a data URI.
+  // A recognizable container alone does not validate the tables inside.
+  if (format === 'json') {
+    let value: unknown;
+    try { value = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(body)); }
+    catch { throw upstreamError('HEPData did not return JSON'); }
+    if (!value || typeof value !== 'object' || 'error' in value ||
+        (!Array.isArray(value) && !Object.keys(value).length) ||
+        ('recid' in value && positiveRecordNumber(value.recid) !== hepdataId) ||
+        ('hepdata_id' in value && positiveRecordNumber(value.hepdata_id) !== hepdataId)) {
+      throw upstreamError('Invalid or mismatched HEPData JSON submission');
+    }
+  } else if (format === 'original' ? body.length < 52 || body.readUInt32LE() !== 0x04034b50 ||
+      body.lastIndexOf(Buffer.from([0x50, 0x4b, 5, 6]), body.length - 22) < 30
+    : body.length < 18 || body.readUInt16BE() !== 0x1f8b || body[2] !== 8) {
+    throw upstreamError('Unexpected HEPData submission container', { format });
+  }
+  return bytes;
 }

@@ -21,17 +21,8 @@ export function readEvalSetFixture(name: string): EvalSet {
 
 export function assertEvalSnapshot(name: string, payload: unknown): void {
   const p = path.join(SNAPSHOTS_DIR, `${name}.json`);
-  const update = process.env.EVAL_UPDATE_SNAPSHOTS === '1';
-  if (update) {
-    fs.mkdirSync(SNAPSHOTS_DIR, { recursive: true });
-    fs.writeFileSync(p, `${JSON.stringify(payload, null, 2)}\n`, 'utf-8');
-    return;
-  }
-
   if (!fs.existsSync(p)) {
-    throw new Error(
-      `Missing eval snapshot: ${p}. Run 'pnpm -r test:eval:update' to generate/update baselines.`
-    );
+    throw new Error(`Missing eval snapshot: ${p}. Supply an independently reviewed reference.`);
   }
 
   const baseline = JSON.parse(fs.readFileSync(p, 'utf-8')) as unknown;

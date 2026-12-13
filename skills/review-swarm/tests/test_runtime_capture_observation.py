@@ -241,7 +241,7 @@ def native_records(hint=True, text="Original complete report λ\n"):
 
 
 def observed_native(tmp_path, *, records=None, raw=None, report=None, exit_code=0,
-                    budget_changes=None, mutate_input=False, extra_files=None, backend="kimi"):
+                    budget_changes=None, mutate_input=False, extra_files=None, backend="kimi", tool_mode="none"):
     """Fresh actual subprocess bytes; these fixtures never call a model or import saved captures."""
     project = tmp_path / "project"; project.mkdir()
     system = project / "system"; system.write_bytes(b"Neutral system\r\n")
@@ -273,7 +273,7 @@ def observed_native(tmp_path, *, records=None, raw=None, report=None, exit_code=
     cmd = [sys.executable, str(script), "--system-prompt-file", str(system),
            "--prompt-file", str(prompt), "--out", str(output)]
     if backend == "opencode":
-        cmd.append("--final-response-only")
+        cmd.extend(["--final-response-only", "--tool-mode", tool_mode])
     process = run_multi_task._run_with_timeout(cmd, timeout_secs=10, context_tokens=50000, backend=backend)
     return output, root / "budget.json", hashes, process, cmd, files
 
@@ -361,6 +361,52 @@ def test_native_prompt_rejects_incomplete_unknown_and_unbound_shapes(tmp_path, i
     assert not (tmp_path / "project/report.runtime-observation.json").exists()
 
 
+@pytest.mark.parametrize("case", ["before", "after", "fragment", "tool", "missing", "numbering", "limit", "nested"])
+def test_native_retry_metadata_cannot_hide_or_replace_an_answer(tmp_path, case):
+    records = native_records()
+    report = records[1]["content"]
+    retry = {"role": "meta", "type": "turn.step.retrying", "failed_attempt": 1, "next_attempt": 2,
+             "max_attempts": 10, "delay_ms": 400.5, "error_name": "connection", "error_message": "interrupted"}
+    records.insert(2 if case == "after" else 1, retry)
+    if case == "before":
+        output, budget, hashes, process, _, _ = observed_native(tmp_path, records=records, report=report)
+        assert process["exit_code"] == 0
+        runtime.verify_capture_observation(budget, output, hashes, str(Path.cwd()), 50000)
+        return
+    if case == "fragment": records.insert(1, {"role": "assistant", "content": "partial"})
+    if case == "tool": retry["tool_calls"] = [{"id": "unresolved"}]
+    if case == "missing": del records[2]
+    if case == "numbering": retry["next_attempt"] = 1
+    if case == "limit": retry["max_attempts"] = 1
+    if case == "nested": retry["error_message"] = {"role": "assistant"}
+    with pytest.raises(ValueError):
+        observed_native(tmp_path, records=records, report=report)
+    assert not (tmp_path / "project/report.runtime-observation.json").exists()
+
+
+@pytest.mark.parametrize("case", ["empty", "workspace", "tool_use", "tool_result", "error", "invalid_text"])
+def test_opencode_retry_preserves_tool_scope_and_step_identity(tmp_path, case):
+    def event(kind, **part):
+        return {"type": kind, "sessionID": "same", "part": {"messageID": "m", **part}}
+    records = [event("step_start"), event("step_start")]
+    if case in ("tool_use", "tool_result", "workspace"):
+        records += [event("tool_result" if case == "tool_result" else "tool_use"),
+                    event("step_finish", reason="tool-calls"), event("step_start")]
+    if case == "error": records += [event("step_finish", reason="error"), event("step_start")]
+    if case == "invalid_text": records.append(event("text", text=None))
+    records += [event("text", text="answer"), event("step_finish", reason="stop")]
+    args = dict(records=records, report="answer", backend="opencode",
+                tool_mode="workspace" if case == "workspace" else "none")
+    if case in ("empty", "workspace"):
+        output, budget, hashes, process, _, _ = observed_native(tmp_path, **args)
+        assert process["exit_code"] == 0
+        runtime.verify_capture_observation(budget, output, hashes, str(Path.cwd()), 50000)
+    else:
+        with pytest.raises(ValueError):
+            observed_native(tmp_path, **args)
+        assert not (tmp_path / "project/report.runtime-observation.json").exists()
+
+
 def test_native_nonzero_process_cannot_issue_successful_capture(tmp_path):
     output, budget, hashes, process, _, _ = observed_native(tmp_path, exit_code=9)
     assert process["exit_code"] == 9
@@ -428,3 +474,52 @@ def test_new_patch_still_rejects_new_record_fields(tmp_path):
     records[1]["unrecognized"] = "additional original material"
     with pytest.raises(ValueError, match="Kimi Code 2.6.17: update Nullius"):
         observed_native(tmp_path, records=records)
+
+
+@pytest.mark.parametrize("case", [
+    "two", "three", "joined", "foreign", "replay", "truncated", "no_finish", "compacted",
+    "two_finishes", "zero_output", "model_change", "nonzero_exit", "wrong_message", "four",
+])
+def test_continuation_keeps_only_the_complete_response(tmp_path, case):
+    count = {"two": 2, "four": 4}.get(case, 3)
+    attempts = []
+    final = "Complete λ"
+    for index in range(1, count + 1):
+        last = index == count
+        message = str(1 if last and case == "replay" else index)
+        tokens = {"input": 100 * index, "output": 0 if last and case == "zero_output" else 3,
+                  "reasoning": 0, "cache": {"read": 1, "write": 2}}
+        part = {"messageID": message, "text": final if last else "draft"}
+        if last and case == "foreign":
+            part["sessionID"] = "foreign"
+        events = [{"type": "text", "sessionID": "same", "part": part}]
+        if last and case == "two_finishes":
+            events[:0] = [{"type": "text", "sessionID": "same", "part": {"messageID": message, "text": "draft"}},
+                          {"type": "step_finish", "sessionID": "same",
+                           "part": {"messageID": message, "reason": "length", "tokens": tokens}}]
+        if last and case == "compacted":
+            events.append({"type": "compaction", "sessionID": "same"})
+        if not (last and case == "no_finish"):
+            events.append({"type": "step_finish", "sessionID": "same", "part": {
+                "messageID": "other" if last and case == "wrong_message" else message,
+                "reason": "stop" if last and case != "truncated" else "length", "tokens": tokens}})
+        stdout, stderr = f"attempt_{index}.stdout", f"attempt_{index}.stderr"
+        (tmp_path / stdout).write_text("".join(json.dumps(event) + "\n" for event in events))
+        (tmp_path / stderr).touch()
+        attempts.append({"index": index, "stdout": stdout, "stderr": stderr, "status": "exited",
+                         "requested_model": "changed" if case == "model_change" and index == 2 else "fixture",
+                         "exit_code": int(case == "nonzero_exit" and index == 1)})
+    (tmp_path / "continuation_prompt.log").write_text("Submit the complete report.")
+    (tmp_path / "budget.json").write_text(json.dumps({"attempts": attempts}))
+    if case not in ("two", "three"):
+        with pytest.raises(ValueError, match="unavailable"):
+            runtime.validate_opencode_capture(tmp_path, "draft" + final if case in ("joined", "two_finishes") else final)
+        return
+    files, observed = runtime.validate_opencode_capture(tmp_path, final)
+    assert tmp_path / "attempt_1.stdout" in files
+    assert "draft" in (tmp_path / "attempt_1.stdout").read_text()
+    assert observed["responses"] == count
+    assert observed["report_text_sha256"] == hashlib.sha256(final.encode()).hexdigest()
+    assert observed["step_usage"] == [
+        {"input_tokens": i * 100 + 3, "output_tokens": 3, "window_tokens": i * 100 + 6}
+        for i in range(1, count + 1)]

@@ -114,6 +114,18 @@ class PromptGuardTests(unittest.TestCase):
             self.assertEqual(events[-1]["dropped_invalid_utf8_bytes"], 1)
             self.assertEqual(events[-1]["truncated_sha256"], sha256(out.read_bytes()).hexdigest())
 
+    def test_prefix_destination_never_overwrites_an_original(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / "prompt.truncated.txt"
+            src.write_text("original")
+            limited = self.mod._apply_prompt_limit(
+                src, label="prompt", out_dir=root, trace_path=root / "trace",
+                max_bytes=None, max_chars=3, overflow="truncate",
+            )
+            self.assertEqual(src.read_text(), "original")
+            self.assertEqual(limited.read_text(), "ori")
+
     def test_chars_over_limit_truncate(self):
         with tempfile.TemporaryDirectory() as td:
             td_path = Path(td)

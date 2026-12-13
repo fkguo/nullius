@@ -54,7 +54,7 @@ function buildWorkspace(input: FeedbackAuthorityInput, writingSeed?: WritingFoll
   const nodes: ResearchNode[] = [
     { node_id: ids.question, kind: 'question' as const, title: input.objective_title },
     { node_id: ids.idea, kind: 'idea' as const, title: `Declared feedback context for ${input.objective_title}` },
-    { node_id: ids.compute, kind: 'compute_attempt' as const, title: `Approved computation for ${input.objective_title}` },
+    { node_id: ids.compute, kind: 'compute_attempt' as const, title: `Computation for ${input.objective_title}` },
     {
       node_id: ids.decision,
       kind: 'decision' as const,
@@ -165,7 +165,7 @@ function deriveDeclaredFeedbackState(
   const runtime = new ResearchLoopRuntime({ workspace: buildWorkspace(input, writingSeed), policy: interactiveResearchLoopPolicy() });
   const computeTask = runtime.injectTask({
     kind: 'compute',
-    title: `Execute approved computation for ${input.objective_title}`,
+    title: `Execute computation for ${input.objective_title}`,
     target_node_id: ids.compute,
     source: 'system',
     actor_id: null,

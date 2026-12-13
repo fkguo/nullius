@@ -20,7 +20,7 @@ Your task:
 9) If the capsule declares "Min headline numbers: 0" and there are no numeric claims, treat this audit as N/A in your narrative and focus on algorithm-risk flags; set Verdict to pass unless you found a blocking numerical risk.
 10) If the milestone DoD/acceptance criteria for numerics are purely ceremonial (no concrete files/thresholds), FLAG it as a reproducibility risk.
 
-Output format (strict):
+Report the following information. Use the labels below so the reader can locate each decision.
 ## Numerics Audit Summary
 Scope: numerics-only
 

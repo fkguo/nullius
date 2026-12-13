@@ -1,4 +1,4 @@
-import { upstreamError, type Paper } from '@nullius/shared';
+import { invalidParams, upstreamError, type Paper } from '@nullius/shared';
 
 const CROSSREF_API_URL = 'https://api.crossref.org';
 const MIN_REQUEST_INTERVAL_MS = 500;
@@ -31,6 +31,7 @@ interface CrossRefWork {
   URL?: string;
   abstract?: string;
   type?: string;
+  subtype?: string;
 }
 
 function extractYear(work: CrossRefWork): number | undefined {
@@ -46,28 +47,41 @@ function crossrefTypeToPaper(work: CrossRefWork): Paper {
   const doi = work.DOI?.trim() || undefined;
   const title = work.title?.[0]?.trim() || 'Untitled';
 
-  const authors: string[] = (work.author ?? [])
-    .map(a => {
-      if (a.name) return a.name;
-      const parts = [a.given, a.family].filter(Boolean);
-      return parts.length > 0 ? parts.join(' ') : '';
-    })
-    .filter(Boolean)
-    .slice(0, 200);
+  const isJournal = work.type === 'journal-article';
+  if (!isJournal && !(work.type === 'posted-content' && work.subtype === 'preprint')) {
+    throw invalidParams('Choose the Zotero itemType and supply the record with source.type=item.', {
+      doi, crossref_type: work.type, subtype: work.subtype,
+    });
+  }
+
+  const author_details = (work.author ?? []).map((author, index) => {
+    const name = author?.name?.trim();
+    const first_name = author?.given?.trim();
+    const last_name = author?.family?.trim();
+    if (name && !first_name && !last_name) return { full_name: name };
+    if (!name && last_name) {
+      return { full_name: [first_name, last_name].filter(Boolean).join(' '), first_name, last_name };
+    }
+    throw invalidParams('Incomplete or ambiguous Crossref author. Supply the corrected record with source.type=item.', {
+      author_index: index, author_count: work.author?.length,
+    });
+  });
 
   const year = extractYear(work);
   const journal = work['container-title']?.[0]?.trim() || undefined;
 
   return {
     title,
-    authors,
+    authors: author_details.map(author => author.full_name),
+    author_details,
     doi,
     year,
     doi_url: doi ? `https://doi.org/${doi}` : undefined,
     abstract: work.abstract?.replace(/<[^>]*>/g, '').trim() || undefined,
-    publication: journal || work.volume || work.issue || work.page
+    publication: isJournal
       ? {
           journal,
+          year,
           volume: work.volume,
           issue: work.issue,
           pages: work.page,

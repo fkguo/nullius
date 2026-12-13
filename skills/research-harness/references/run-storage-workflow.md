@@ -4,11 +4,11 @@ Read the section relevant to the current operation. Commands and script paths ar
 
 ## Run Storage: Bulk Outputs Out of Git History
 
-Every tracked byte exists once in the object store and once per checkout — the main checkout and every linked agent worktree — and the origin pins (`refs/nullius/runs/<sanitized id>`, `refs/nullius/attempts/<sanitized id>/<n>`) keep every blob of a stamped snapshot alive permanently. A project whose tracked run outputs are large numerical dumps and large text tables therefore pays for the same bytes several times over, and can never reclaim them without rewriting pinned evidence. The policy: source, frozen inputs, essential results and provenance are preserved according to their purpose; **bulk** outputs stay out of git history while remaining readable in place with their original bytes and a tracked hash.
+Git is optional. When using Git, tracked outputs add to checkout size and snapshot references retain the corresponding objects. New references under `refs/nullius/runs/` include a digest of the full run ID. Retry references under `refs/nullius/attempts/` distinguish the snapshot and attempt as well. Preserve existing references. For a calculation without Git, keep its scripts, inputs, configuration and outputs with the recorded origin event or in a retrievable archive.
 
 Read [`references/run-storage.md`](run-storage.md) when editing `.nullius/storage_policy.json`, declaring `path_rules`, or checking what origin capture admits (the policy file, path-rule, inventory and origin-capture paragraphs, moved there verbatim).
 
-**After a run has finished writing its outputs**, stow them:
+For bulk outputs in Git projects, use `stow` on a single writable run after output is complete. Use `verify` for historical evidence. If a failed run already has a storage manifest, keep that run intact and start a fresh one.
 
 ```bash
 python3 scripts/run_storage.py stow artifacts/runs/<run_id>        # --dry-run to preview; --json reports commit_needed

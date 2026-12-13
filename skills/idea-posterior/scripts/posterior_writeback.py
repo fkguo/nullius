@@ -7,12 +7,15 @@ Contract (idea-engine ``bin/idea-rpc.mjs``): a single JSON object on stdin,
     {"method": "node.set_posterior",
      "params": {"campaign_id": ..., "node_id": ..., "idempotency_key": ...,
                 "posterior": {"value": ..., "evidence_count": ...,
-                              "gaia_package_ref": ...},
-                "literature_coverage": {"status": ...}},
-     "store_root": ...}
+                              "assessment_scope": "scientific_merit",
+                              "gaia_package_ref": ..., "extraction": ..., "status": ...},
+                "literature_coverage": {"status": ..., "survey_ref": ...,
+                                        "close_prior_matrix_ref": ..., "report_ref": ...}},
+     "store_root": ..., "project_root": ...}
 
-and a JSON-RPC response on stdout; a non-null ``error`` member means the
-write failed.
+and a single JSON-RPC response on stdout. A matching result confirms the
+write or its replay. An engine rejection exits 1. If the result cannot be
+verified, check the store or retry with the same materials and key.
 
 Before anything is sent, the close-prior survey, matrix, and report are
 validated. ``coverage_incomplete`` can write only provisional posterior
@@ -25,18 +28,10 @@ package's current compiled IR. A reference nobody could follow — or one whose 
 after extraction — is refused with the refresh command instead of being
 archived into the store.
 
-The idempotency key defaults to a deterministic digest of campaign, node,
-package reference (which pins the exact compiled ``ir.json`` artifact), value,
-and evidence count — re-running the same write is a no-op at the store, while any
-change in the posterior produces a new key.
-
-The deterministic default has one sharp corner: a posterior identical to an
-EARLIER write (say, restoring a node to a previous state after intervening
-revisions) collides with that write's key, and the store replays the archived
-response — no new revision is created. The script surfaces this through the
-response's ``idempotency.is_replay`` flag instead of letting it pass as a
-fresh write; when a fresh revision is the intent, ``--new-write`` mints a
-unique key for the invocation.
+The script checks the extraction against the live graph and beliefs, then
+pins the five input files by content. The default idempotency key covers
+the complete extraction, target revision, and coverage record. A retry
+replays the earlier response. A new write must target the current revision.
 
 Standard library only; the RPC caller is invoked as a subprocess.
 """
@@ -50,6 +45,7 @@ import re
 import subprocess
 import sys
 import uuid
+from decimal import Decimal
 from pathlib import Path
 from urllib.parse import unquote
 
@@ -59,15 +55,20 @@ if str(SCRIPT_DIR) not in sys.path:
 
 from validate_close_prior_gate import (  # noqa: E402
     literature_coverage_from_gate,
-    load_json,
     validate_gate,
-    validate_tension_resolution_consistency,
+    validate_graph_consistency,
 )
+from posterior_materials import coverage_materials  # noqa: E402
+from run_infer_and_extract import ASSESSMENT_SCOPE, extract_posterior  # noqa: E402
 from normalize_report_links import (  # noqa: E402
     normalize_file as report_links_need_normalization,
     report_link_issues,
 )
-from normalize_report_posteriors import normalize_file as report_posteriors_need_normalization  # noqa: E402
+from normalize_report_posteriors import (  # noqa: E402
+    POSTERIOR_VALUE_RE,
+    normalize_file as report_posteriors_need_normalization,
+    rounded_posterior,
+)
 from idea_package_contract import (  # noqa: E402
     audit_evidence_families,
     compiled_ir_pin,
@@ -75,9 +76,14 @@ from idea_package_contract import (  # noqa: E402
     require_authored_infer_rationales,
     require_idea_specific_reasoning_claims,
     require_unique_exported_root,
+    resource_field,
 )
 
 REQUIRED_POSTERIOR_FIELDS = ("value", "evidence_count", "gaia_package_ref")
+GRAPH_REFERENCE_RE = re.compile(
+    r"(?<![a-z0-9])(?:graph|gaia_package_ref)[ \t*_`]*[:：=][ \t*_`]*"
+    r"(project://[^\s`*<>]+)", re.IGNORECASE,
+)
 
 # The package reference must be machine-portable AND pin the exact compiled IR
 # bytes: project://<project-relative path>#sha256:<64 lowercase hex>, resolved against
@@ -93,6 +99,24 @@ REF_PIN_RE = re.compile(r"project://[^\s#/][^\s#]*#sha256:[0-9a-f]{64}$")
 
 def validate_posterior(posterior: dict) -> dict:
     """Keep exactly the contract fields; reject malformed values."""
+    if not isinstance(posterior, dict):
+        raise ValueError("posterior JSON must be an object")
+    if any(resource_field(key) for key in posterior):
+        raise ValueError("keep verification estimates outside the scientific posterior")
+    if "assessment_scope" in posterior and (
+        posterior["assessment_scope"] != ASSESSMENT_SCOPE
+        or not isinstance(posterior.get("extraction"), dict)
+    ):
+        raise ValueError("assessment_scope requires a scientific extraction")
+    misplaced = {
+        "allocation_eligible", "exploratory_allocation", "literature_coverage",
+        "coverage_status", "posterior_status",
+    }.intersection(posterior)
+    if misplaced:
+        raise ValueError(
+            f"unexpected coverage fields {sorted(misplaced)} in posterior JSON. "
+            "Supply allocation and readiness decisions in the close-prior matrix"
+        )
     missing = [k for k in REQUIRED_POSTERIOR_FIELDS if k not in posterior]
     if missing:
         raise ValueError(f"posterior JSON missing fields: {missing}")
@@ -136,6 +160,8 @@ def validate_posterior(posterior: dict) -> dict:
         "value": float(value),
         "evidence_count": evidence_count,
         "gaia_package_ref": ref,
+        **({"assessment_scope": posterior["assessment_scope"]} if "assessment_scope" in posterior else {}),
+        **({"extraction": posterior["extraction"]} if "extraction" in posterior else {}),
     }
 
 
@@ -232,28 +258,71 @@ def verify_package_ref(ref: str, project_root: Path) -> dict:
     return ir_doc
 
 
-def derive_idempotency_key(campaign_id: str, node_id: str, posterior: dict) -> str:
-    """Deterministic key: same posterior write -> same key.
-
-    The basis is a JSON array, an unambiguous encoding: no choice of
-    delimiter characters inside the fields (newlines included) can make two
-    different (campaign, node, posterior) triples collide. The value enters
-    via ``repr``, the shortest round-trip representation of a Python float,
-    so any two distinct float values produce distinct digests.
-    """
+def derive_idempotency_key(
+    campaign_id: str, node_id: str, posterior: dict, coverage: dict
+) -> str:
+    """Every stored input, including evidence versions, defines the intent."""
     basis = json.dumps(
-        [
-            campaign_id,
-            node_id,
-            posterior["gaia_package_ref"],
-            repr(posterior["value"]),
-            posterior["evidence_count"],
-        ],
-        ensure_ascii=True,
-        separators=(",", ":"),
+        [campaign_id, node_id, posterior, coverage],
+        sort_keys=True, ensure_ascii=True, separators=(",", ":"), allow_nan=False,
     )
     digest = hashlib.sha256(basis.encode("utf-8")).hexdigest()[:32]
     return f"idea-posterior-{digest}"
+
+
+def _payload_hash(params: dict) -> str:
+    """Engine request hash for this method's fixed ASCII keys and one probability."""
+    def encode(value):
+        if isinstance(value, dict):
+            return "{" + ",".join(json.dumps(k) + ":" + encode(value[k]) for k in sorted(value)) + "}"
+        if type(value) is float:
+            # ECMAScript uses fixed point down to 1e-6 and unpadded exponents below.
+            if value == 0:
+                return "0"
+            if 0 < value < 1e-6:
+                return repr(value).replace("e-0", "e-")
+            return format(Decimal(repr(value)), "f").removesuffix(".0")
+        return json.dumps(value, ensure_ascii=False, allow_nan=False)
+
+    payload = {k: v for k, v in params.items() if k != "idempotency_key"}
+    return "sha256:" + hashlib.sha256(encode(payload).encode()).hexdigest()
+
+
+def _validate_write_receipt(result: dict, params: dict) -> None:
+    """Match this extraction and its exact target, including on historical replay."""
+    if not isinstance(result, dict) or result.get("campaign_id") != params["campaign_id"]:
+        raise ValueError("missing result or wrong campaign")
+    if not isinstance(result.get("budget_snapshot"), dict):
+        raise ValueError("incomplete write result")
+    receipt = result.get("idempotency")
+    if (not isinstance(receipt, dict)
+            or receipt.get("idempotency_key") != params["idempotency_key"]
+            or type(receipt.get("is_replay")) is not bool
+            or receipt.get("payload_hash") != _payload_hash(params)):
+        raise ValueError("wrong request identity or replay metadata")
+    node = result.get("node")
+    expected = params["posterior"]
+    lifecycle = "admitted" if expected["status"] == "current" else "needs_refresh"
+    if (not isinstance(node, dict) or node.get("node_id") != params["node_id"]
+            or not isinstance(node.get("idea_id"), str)
+            or not re.fullmatch(r"[0123456789abcdefghjkmnpqrstvwxyz]{8}", node["idea_id"])
+            or type(node.get("revision")) is not int
+            or node["revision"] != expected["extraction"]["revision"] + 1
+            or node.get("lifecycle_state") != lifecycle):
+        raise ValueError("wrong node, revision or lifecycle")
+    stored = node.get("posterior")
+    if (not isinstance(stored, dict) or not isinstance(node.get("updated_at"), str) or not node["updated_at"]
+            or stored.get("updated_at") != node["updated_at"]
+            or type(stored.get("value")) not in (int, float)
+            or type(stored.get("evidence_count")) is not int):
+        raise ValueError("missing or invalid stored posterior")
+    # Node serializes boundary probabilities 0.0 and 1.0 as JSON integers.
+    summary = {**stored, "value": float(stored["value"])}
+    del summary["updated_at"]
+    actual = [summary, node.get("literature_coverage")]
+    requested = [expected, params["literature_coverage"]]
+    if json.dumps(actual, sort_keys=True) != json.dumps(requested, sort_keys=True):
+        raise ValueError("stored posterior or coverage differs from the request")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -317,9 +386,8 @@ def main(argv: list[str] | None = None) -> int:
         "--new-write",
         action="store_true",
         help="mint a unique idempotency key for this invocation, so the "
-        "store records a fresh write even when an identical posterior was "
-        "written before (the deterministic default would replay that "
-        "earlier write instead). To retry THIS write after a failure, "
+        "store can distinguish another attempt at the current node revision. "
+        "To retry THIS write after a failure, "
         "reuse the key printed on stderr via --idempotency-key rather "
         "than passing --new-write again",
     )
@@ -337,17 +405,10 @@ def main(argv: list[str] | None = None) -> int:
         source = str(path)
 
     try:
-        posterior = validate_posterior(json.loads(raw))
+        submitted = json.loads(raw)
+        posterior = validate_posterior(submitted)
     except (json.JSONDecodeError, ValueError) as exc:
         sys.stderr.write(f"error: invalid posterior JSON from {source}: {exc}\n")
-        return 2
-
-    try:
-        survey = load_json(Path(args.literature_survey_json))
-        matrix = load_json(Path(args.close_prior_matrix_json))
-        report_text = Path(args.posterior_report_md).read_text(encoding="utf-8")
-    except (OSError, ValueError) as exc:
-        sys.stderr.write(f"error: close-prior gate input could not be read: {exc}\n")
         return 2
 
     if args.project_root:
@@ -366,6 +427,17 @@ def main(argv: list[str] | None = None) -> int:
                 "a nullius project.\n"
             )
             return 2
+    try:
+        materials = coverage_materials(
+            project_root, Path(args.literature_survey_json),
+            Path(args.close_prior_matrix_json), Path(args.posterior_report_md),
+        )
+        survey = json.loads(materials["survey_ref"].data)
+        matrix = json.loads(materials["close_prior_matrix_ref"].data)
+        report_text = materials["report_ref"].data.decode("utf-8")
+    except (OSError, ValueError) as exc:
+        sys.stderr.write(f"error: close-prior gate input could not be read: {exc}\n")
+        return 2
     gate_problems = validate_gate(
         survey,
         matrix,
@@ -378,16 +450,15 @@ def main(argv: list[str] | None = None) -> int:
         for problem in gate_problems:
             sys.stderr.write(f"  - {problem}\n")
         return 2
-    literature_coverage = literature_coverage_from_gate(matrix)
-
     try:
+        literature_coverage = literature_coverage_from_gate(matrix, materials, archive=True)
         compiled_ir = verify_package_ref(
             posterior["gaia_package_ref"], project_root
         )
     except ValueError as exc:
         sys.stderr.write(f"error: {exc}\n")
         return 2
-    consistency_problems = validate_tension_resolution_consistency(
+    consistency_problems = validate_graph_consistency(
         matrix, compiled_ir
     )
     if consistency_problems:
@@ -432,8 +503,47 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 2
 
+    try:
+        extraction = posterior.get("extraction")
+        if not isinstance(extraction, dict):
+            raise ValueError("missing extraction record. Re-extract with --campaign-id, --node-id and --revision")
+        rel, _ = split_package_ref(posterior["gaia_package_ref"])
+        actual = extract_posterior(
+            project_root / rel, "worth", project_root,
+            campaign_id=args.campaign_id, node_id=args.node_id,
+            revision=extraction.get("revision"), materials=materials,
+        )
+        # Compare at machine precision. The root ID, file pins, extractor
+        # version and input revision travel with both recomputed quantities.
+        if (posterior["value"] != actual["value"]
+                or posterior.get("assessment_scope") != actual["assessment_scope"]
+                or posterior["evidence_count"] != actual["evidence_count"]
+                or posterior["gaia_package_ref"] != actual["gaia_package_ref"]
+                or json.dumps(extraction, sort_keys=True) != json.dumps(actual["extraction"], sort_keys=True)):
+            raise ValueError("posterior value, evidence count or extraction inputs do not match. Re-extract from the reviewed package")
+        expected_display = rounded_posterior(str(actual["value"]))
+        display_values = [m["value"] for m in POSTERIOR_VALUE_RE.finditer(report_text)]
+        if any(value != expected_display for value in display_values):
+            raise ValueError("posterior report display does not match the extracted value")
+        for declared_ref in GRAPH_REFERENCE_RE.findall(report_text):
+            if declared_ref.rstrip(".,;)。_") != actual["gaia_package_ref"]:
+                raise ValueError("posterior report graph reference does not match the extracted graph")
+        if not display_values:
+            sys.stderr.write("warning: no explicit Posterior value field. Narrative text was not compared to the extracted score.\n")
+        status = "current" if literature_coverage["status"] == "saturated" else "provisional"
+        if "status" in submitted and submitted["status"] != status:
+            raise ValueError("posterior status conflicts with the coverage decision")
+        for item in materials.values():
+            item.preserve()
+        # A declaration about the reviewed assessment, not a second inference
+        # or proof that a reviewer independently checked its meaning.
+        posterior = {**actual, "status": status}
+    except (OSError, ValueError) as exc:
+        sys.stderr.write(f"error: {exc}\n")
+        return 2
+
     key = args.idempotency_key or derive_idempotency_key(
-        args.campaign_id, args.node_id, posterior
+        args.campaign_id, args.node_id, posterior, literature_coverage
     )
     if args.new_write:
         # Keep the deterministic digest as prefix (auditable content family),
@@ -449,13 +559,14 @@ def main(argv: list[str] | None = None) -> int:
             "literature_coverage": literature_coverage,
         },
         "store_root": args.store_root,
+        "project_root": str(project_root),
     }
 
     # Emit the key BEFORE the write attempt: if the caller dies after the
     # store committed but before the response was read, this line is the
     # only record that allows retrying THAT write via --idempotency-key —
     # a --new-write salt is minted in-process and cannot be re-derived.
-    sys.stderr.write(f"using idempotency key {key}\n")
+    print(f"using idempotency key {key}", file=sys.stderr, flush=True)
 
     try:
         proc = subprocess.run(
@@ -466,46 +577,32 @@ def main(argv: list[str] | None = None) -> int:
             timeout=120,
             check=False,
         )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        sys.stderr.write(f"error: could not run the RPC caller: {exc}\n")
-        return 2
-
-    # Parse the envelope before judging the exit code: the real RPC caller
-    # (bin/idea-rpc.mjs) prints the JSON-RPC error envelope on stdout AND
-    # exits 1, so a store rejection must be reported as such (exit 1), not
-    # as an infrastructure failure of the caller (exit 2).
-    try:
-        response = json.loads(proc.stdout)
-    except json.JSONDecodeError:
-        response = None
-    if not isinstance(response, dict):
-        response = None
-
-    if response is not None and response.get("error") is not None:
+        # A real engine rejection has an error envelope AND a nonzero exit.
+        try:
+            response = json.loads(proc.stdout)
+        except json.JSONDecodeError:
+            response = None
+        if isinstance(response, dict) and response.get("jsonrpc") == "2.0":
+            error = response.get("error")
+            if ("result" not in response and isinstance(error, dict)
+                    and type(error.get("code")) is int and isinstance(error.get("message"), str)):
+                sys.stderr.write(f"error: store rejected the write: {json.dumps(error)}\n")
+                return 1
+        if proc.returncode != 0:
+            raise ValueError(f"RPC caller exited {proc.returncode}")
+        if (not isinstance(response, dict) or response.get("jsonrpc") != "2.0"
+                or "error" in response or type(response.get("id")) not in (int, str)):
+            raise ValueError("invalid JSON-RPC success envelope")
+        _validate_write_receipt(response.get("result"), request["params"])
+    except (OSError, ValueError, OverflowError, subprocess.TimeoutExpired) as exc:
         sys.stderr.write(
-            "error: store rejected the write: "
-            f"{json.dumps(response['error'])}\n"
-        )
-        return 1
-
-    if proc.returncode != 0:
-        sys.stderr.write(
-            f"error: RPC caller exited {proc.returncode}.\n"
-            f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}\n"
-        )
-        return 2
-
-    if response is None:
-        sys.stderr.write(
-            "error: RPC caller did not return JSON on stdout.\n"
-            f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}\n"
+            f"error: write outcome unknown ({exc}). Check the store or retry the same "
+            f"extraction and materials with the same --idempotency-key {key}.\n"
         )
         return 2
 
     print(json.dumps(response, indent=2, sort_keys=True))
-    rpc_result = response.get("result") or {}
-    idempotency = rpc_result.get("idempotency") or {}
-    if idempotency.get("is_replay"):
+    if response["result"]["idempotency"]["is_replay"]:
         # Replay is correct for a retry of the same write, but silent replay
         # is a trap when the intent was a fresh write of content identical
         # to an earlier one (live-project regression, 2026-07): the store
@@ -514,8 +611,8 @@ def main(argv: list[str] | None = None) -> int:
             "WARNING: the store REPLAYED an earlier identical write "
             f"(idempotency key {key}); no new revision was created, and "
             "the node summary above shows the store state as of that "
-            "earlier write. If you meant to re-assert this posterior as a "
-            "fresh write on the current node, re-run with --new-write.\n"
+            "earlier write. For a new assessment, re-extract at the "
+            "current revision. --new-write cannot bypass that check.\n"
         )
     else:
         sys.stderr.write(f"posterior written (idempotency key {key})\n")

@@ -58,7 +58,14 @@ describe('detectIdentifier', () => {
       const r = detectIdentifier('https://openalex.org/W2741809807');
       expect(r?.type).toBe('openalex_url');
       expect(r?.entity).toBe('works');
-      expect(r?.normalized).toContain('W2741809807');
+      expect(r?.normalized).toBe('W2741809807');
+    });
+
+    it('canonicalizes one trailing slash and rejects arbitrary or empty segments', () => {
+      expect(detectIdentifier('https://openalex.org/w707/')?.normalized).toBe('W707');
+      for (const id of ['W707//', '/W707', 'W707/W777', 'W707?foo']) {
+        expect(detectIdentifier(`https://openalex.org/${id}`)).toBeNull();
+      }
     });
 
     it('detects openalex.org URL without https', () => {
@@ -73,13 +80,23 @@ describe('detectIdentifier', () => {
       const r = detectIdentifier('10.1038/nature12373');
       expect(r?.type).toBe('doi');
       expect(r?.entity).toBe('works');
-      expect(r?.normalized).toBe('doi:10.1038/nature12373');
+      expect(r?.normalized).toBe('10.1038/nature12373');
     });
 
     it('detects DOI with https://doi.org prefix', () => {
       const r = detectIdentifier('https://doi.org/10.1038/nature12373');
       expect(r?.type).toBe('doi');
-      expect(r?.normalized).toBe('doi:10.1038/nature12373');
+      expect(r?.normalized).toBe('10.1038/nature12373');
+    });
+
+    it('decodes only the resolver path, retaining escaped delimiters and literal DOI suffixes', () => {
+      const doi = '10.1234/ab?c#p%3f';
+      for (const input of [doi, 'doi:' + doi, 'https://doi.org/10.1234/ab%3Fc%23p%253F?ref=x#p2']) {
+        expect(detectIdentifier(input)?.normalized).toBe(doi);
+      }
+      for (const bad of ['https://doi.org/10.1234/%ZZ', 'https://doi.org/10.1234/?x', 'https://other.example/10.1234/ab']) {
+        expect(detectIdentifier(bad)).toBeNull();
+      }
     });
 
     it('detects DOI with doi: prefix', () => {
@@ -93,13 +110,13 @@ describe('detectIdentifier', () => {
       const r = detectIdentifier('0000-0001-2345-6789');
       expect(r?.type).toBe('orcid');
       expect(r?.entity).toBe('authors');
-      expect(r?.normalized).toBe('orcid:0000-0001-2345-6789');
+      expect(r?.normalized).toBe('0000-0001-2345-6789');
     });
 
     it('detects ORCID URL', () => {
       const r = detectIdentifier('https://orcid.org/0000-0001-2345-6789');
       expect(r?.type).toBe('orcid');
-      expect(r?.normalized).toBe('orcid:0000-0001-2345-6789');
+      expect(r?.normalized).toBe('0000-0001-2345-6789');
     });
   });
 
@@ -134,7 +151,7 @@ describe('detectIdentifier', () => {
       const r = detectIdentifier('pmid:12345678');
       expect(r?.type).toBe('pmid');
       expect(r?.entity).toBe('works');
-      expect(r?.normalized).toBe('pmid:12345678');
+      expect(r?.normalized).toBe('12345678');
     });
   });
 

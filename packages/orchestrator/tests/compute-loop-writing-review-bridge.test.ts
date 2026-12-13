@@ -1,5 +1,6 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { loadVerifiedRunJson } from '../src/orch-tools/validation-chain-binding.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
@@ -409,9 +410,10 @@ describe('compute-loop writing/review bridges', () => {
       task_kind: 'review',
     });
 
-    const reviewBridge = JSON.parse(
-      fs.readFileSync(path.join(runDir, 'artifacts', 'review_followup_bridge_v1.json'), 'utf-8'),
-    ) as {
+    const currentBridge = computationResult.followup_bridge_refs.find(ref => ref.uri === reviewTask.metadata?.bridge_uri)!;
+    expect(computationResult.workspace_feedback.workspace.nodes.find(node => node.node_id === reviewTask.target_node_id)?.metadata?.review_bridge_uri)
+      .toBe(currentBridge.uri);
+    const reviewBridge = loadVerifiedRunJson(runDir, runId, currentBridge, 'review bridge') as {
       target: { target_node_id: string; seed_payload: { source_artifact_name?: string; target_draft_node_id?: string } };
       handoff: { target_node_id: string; payload: { issue_node_id?: string; target_draft_node_id?: string } };
       context: { draft_source_artifact_name?: string };

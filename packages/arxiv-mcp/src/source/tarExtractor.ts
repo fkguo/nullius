@@ -38,19 +38,27 @@ function ensureWithinParent(parentDir: string, childPath: string): string {
  */
 export async function extractTarGz(archivePath: string, destDir: string): Promise<string[]> {
   const files: string[] = [];
+  const paths = new Set<string>();
+  let incomplete = false;
 
   await tar.extract({
     file: archivePath,
     cwd: destDir,
+    strict: true,
     filter: (entryPath, entry) => {
       const entryType = (entry as { type?: string } | undefined)?.type;
-      if (entryType && entryType !== 'File' && entryType !== 'Directory') return false;
       try {
-        ensureWithinParent(destDir, entryPath);
-        return true;
+        const file = ensureWithinParent(destDir, entryPath);
+        if (entryType === 'Directory') return true;
+        if (entryType === 'File' && !paths.has(file)) {
+          paths.add(file);
+          return true;
+        }
       } catch {
-        return false;
+        // An omitted entry could change which inputs are available to the paper.
       }
+      incomplete = true;
+      return false;
     },
     onentry: (entry) => {
       if (entry.type === 'File') {
@@ -59,6 +67,7 @@ export async function extractTarGz(archivePath: string, destDir: string): Promis
     },
   });
 
+  if (incomplete) throw new Error('Archive has unsupported, duplicate or unsafe entries');
   return files;
 }
 
@@ -80,110 +89,81 @@ export async function extractGz(archivePath: string, destPath: string): Promise<
   return written as FileIdentity;
 }
 
-/**
- * Check if a file is a tar archive by reading magic bytes.
- */
-export async function isTarArchive(filePath: string): Promise<boolean> {
+function tarHeader(prefix: string): boolean {
+  if (prefix.length < 512) return false;
   try {
-    const fd = fs.openSync(filePath, 'r');
-    const buffer = Buffer.alloc(512);
-    fs.readSync(fd, buffer, 0, 512, 0);
-    fs.closeSync(fd);
-
-    // Check for tar magic at offset 257: "ustar"
-    const magic = buffer.slice(257, 262).toString('ascii');
-    if (magic === 'ustar') return true;
-
-    // Old-style tar — checksum at offset 148-155
-    const checksum = buffer.slice(148, 156).toString('ascii').trim();
-    if (checksum && /^[0-7\s]+$/.test(checksum)) return true;
-
-    return false;
+    return new tar.Header(Buffer.from(prefix.slice(0, 512), 'latin1')).cksumValid;
   } catch {
     return false;
   }
+}
+
+export async function isTarArchive(filePath: string): Promise<boolean> {
+  return tarHeader(readPreamble(filePath));
+}
+
+/** Accept plain TeX commands and math fragments without requiring a LaTeX preamble. */
+export function checkTexPrefix(prefix: string): void {
+  if (prefix.includes('\0') || /^\s*(?:%PDF-|<!doctype\s+html|<html\b)/i.test(prefix)
+    || !/\\[a-zA-Z@]+|\$[^$]+\$/.test(prefix)) {
+    throw new Error('No recognizable TeX source in response');
+  }
+}
+
+/** Consume the gzip trailer and verify its checksum, retaining just a prefix in memory. */
+export async function verifySourceArchive(archive: string): Promise<void> {
+  if (!await isTarArchive(archive)) {
+    let prefix = '';
+    await pipeline(fs.createReadStream(archive), zlib.createGunzip(), async (chunks: AsyncIterable<Buffer>) => {
+      for await (const chunk of chunks) {
+        if (prefix.length < 65536) prefix += chunk.toString('latin1', 0, 65536 - prefix.length);
+      }
+    });
+    if (!tarHeader(prefix)) {
+      checkTexPrefix(prefix);
+      return;
+    }
+  }
+  await tar.list({ file: archive, strict: true });
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Find Main TeX File
 // ─────────────────────────────────────────────────────────────────────────────
 
+/** Main-file heuristics need only a prefix, including on large bundled sources. */
+export function readPreamble(file: string): string {
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+  try {
+    const prefix = Buffer.allocUnsafe(64 * 1024);
+    const n = fs.readSync(fd, prefix);
+    return prefix.toString('latin1', 0, n);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 /**
  * Find main .tex file in extracted LaTeX project.
  * Uses multiple strategies to identify the main file.
  */
 export function findMainTexFile(destDir: string, files: string[]): string | undefined {
-  let texFiles = files.filter(f => f.endsWith('.tex'));
-
-  // If no .tex files, look for files without extension that contain LaTeX content
-  if (texFiles.length === 0) {
-    const potentialTexFiles: string[] = [];
-    for (const f of files) {
-      if (/\.(pdf|png|jpg|jpeg|gif|eps|bib|bbl|cls|sty|bst|aux|log|out|toc|lof|lot|idx|ind|glo|gls|nav|snm|vrb|gz|tar|zip)$/i.test(f)) continue;
-      if (f.startsWith('.')) continue;
-      try {
-        const filePath = path.join(destDir, f);
-        const stat = fs.statSync(filePath);
-        if (stat.isDirectory()) continue;
-        const content = fs.readFileSync(filePath, 'utf-8').slice(0, 5000);
-        if (/\\documentclass/i.test(content)) {
-          potentialTexFiles.push(f);
-        }
-      } catch {
-        // Skip unreadable files
-      }
-    }
-    if (potentialTexFiles.length > 0) texFiles = potentialTexFiles;
-  }
-
-  if (texFiles.length === 0) return undefined;
-  if (texFiles.length === 1) return texFiles[0];
-
-  // Strategy 1: Find file with \documentclass AND \begin{document}
-  const fullCandidates: string[] = [];
-  const docclassCandidates: string[] = [];
-
-  for (const tex of texFiles) {
-    try {
-      const content = fs.readFileSync(path.join(destDir, tex), 'utf-8');
-      const hasDocclass = /\\documentclass/i.test(content);
-      const hasBeginDoc = /\\begin\{document\}/i.test(content);
-
-      if (hasDocclass && hasBeginDoc) fullCandidates.push(tex);
-      else if (hasDocclass) docclassCandidates.push(tex);
-    } catch {
-      // Skip unreadable files
+  // Check extensionless submission roots even when a chapter ends in .tex.
+  // Neither filename nor size is evidence that one of two papers is primary.
+  const texFiles = files.filter(f => /\.(tex|ltx|latex)$/i.test(f));
+  const full: string[] = [];
+  const declared: string[] = [];
+  for (const file of files) {
+    if (path.extname(file) && !/\.(tex|ltx|latex)$/i.test(file)) continue;
+    if (path.basename(file).startsWith('.')) continue;
+    const prefix = readPreamble(path.join(destDir, file))
+      .replace(/(?<!\\)%[^\r\n]*/g, '');
+    if (/\\documentclass\b/.test(prefix)) {
+      declared.push(file);
+      if (/\\begin\s*\{document\}/.test(prefix)) full.push(file);
     }
   }
-
-  if (fullCandidates.length === 1) return fullCandidates[0];
-
-  // Strategy 2: Common main file names
-  const commonNames = [
-    'main.tex', 'paper.tex', 'article.tex', 'manuscript.tex',
-    'draft.tex', 'thesis.tex', 'report.tex', 'document.tex',
-  ];
-  const searchIn = fullCandidates.length > 0 ? fullCandidates : texFiles;
-
-  for (const name of commonNames) {
-    const match = searchIn.find(f => f.toLowerCase() === name);
-    if (match) return match;
-  }
-
-  // Strategy 3: Largest file among candidates
-  if (fullCandidates.length > 1) {
-    let largest = fullCandidates[0];
-    let maxSize = 0;
-    for (const tex of fullCandidates) {
-      try {
-        const size = fs.statSync(path.join(destDir, tex)).size;
-        if (size > maxSize) { maxSize = size; largest = tex; }
-      } catch {
-        // Skip
-      }
-    }
-    return largest;
-  }
-
-  return fullCandidates[0] || docclassCandidates[0] || texFiles.sort()[0];
+  const candidates = full.length ? full : declared.length ? declared : texFiles;
+  if (candidates.length > 1) throw new Error('Ambiguous LaTeX root. Inspect the archive before selecting a document.');
+  return candidates[0];
 }

@@ -88,6 +88,8 @@ function admitNode(
     campaign_id: campaignId,
     node_id: nodeId,
     posterior: {
+      assessment_scope: 'scientific_merit',
+      reviewed_revision: storedNode(service, campaignId, nodeId).revision,
       value: options.value ?? 0.71,
       evidence_count: options.evidenceCount ?? 6,
       status: 'current',
@@ -192,7 +194,11 @@ describe('lifecycle demotion marks the posterior stale', () => {
     service.handle('node.set_posterior', {
       campaign_id: campaignId,
       node_id: nodeId,
-      posterior: { value: 0.4, evidence_count: 2, status: 'provisional' },
+      posterior: {
+        assessment_scope: 'scientific_merit',
+        reviewed_revision: storedNode(service, campaignId, nodeId).revision,
+        value: 0.4, evidence_count: 2, status: 'provisional',
+      },
       literature_coverage: {
         status: 'coverage_incomplete',
         survey_ref: 'project://literature/survey.json',
@@ -240,7 +246,11 @@ describe('lifecycle demotion marks the posterior stale', () => {
     service.handle('node.set_posterior', {
       campaign_id: campaignId,
       node_id: nodeId,
-      posterior: { value: 0.8, evidence_count: 7, status: 'current' },
+      posterior: {
+        assessment_scope: 'scientific_merit',
+        reviewed_revision: storedNode(service, campaignId, nodeId).revision,
+        value: 0.8, evidence_count: 7, status: 'current',
+      },
       literature_coverage: {
         status: 'saturated',
         survey_ref: 'project://literature/survey.json',
@@ -1266,7 +1276,11 @@ describe('node.apply_evidence_event', () => {
     service.handle('node.set_posterior', {
       campaign_id: campaignId,
       node_id: nodeId,
-      posterior: { value: 0.7, evidence_count: 6, status: 'current' },
+      posterior: {
+        assessment_scope: 'scientific_merit',
+        reviewed_revision: storedNode(service, campaignId, nodeId).revision,
+        value: 0.7, evidence_count: 6, status: 'current',
+      },
       literature_coverage: {
         status: 'saturated',
         survey_ref: 'project://literature/survey.json',

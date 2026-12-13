@@ -92,16 +92,16 @@ def _deterministic_plan(
         lines.append(f"- Mode/Profile: `{mode or ''}` / `{profile or ''}`")
     lines.append("")
     lines.append("Run preflight (no external LLM calls):")
+    lines.append("Replace the example tag with one candidate ID and use that same ID for preflight and review.")
     lines.append("")
     lines.append("```bash")
     lines.append('SKILL_DIR="${SKILL_DIR:-$(for r in "${CLAUDE_CONFIG_DIR:-$HOME/.claude}" "${CODEX_HOME:-$HOME/.codex}" "$HOME/.config/opencode" "$HOME/.kimi-code"; do [ -d "$r/skills/research-team" ] && echo "$r/skills/research-team" && break; done || true)}"')
     lines.append('bash "${SKILL_DIR}/scripts/bin/run_team_cycle.sh" \\')
-    lines.append("  --tag 20260502T023000Z-m0-topic \\")
+    lines.append("  --tag 20260502-m0-r001-topic-r1 \\")
     lines.append("  --notes research_contract.md \\")
     lines.append("  --out-dir artifacts \\")
     lines.append("  --member-a-system prompts/_system_member_a.txt \\")
     lines.append("  --member-b-system prompts/_system_member_b.txt \\")
-    lines.append("  --auto-tag \\")
     lines.append("  --preflight-only")
     lines.append("```")
     lines.append("")
@@ -113,7 +113,7 @@ def _deterministic_plan(
     lines.append("```bash")
     lines.append('SKILL_DIR="${SKILL_DIR:-$(for r in "${CLAUDE_CONFIG_DIR:-$HOME/.claude}" "${CODEX_HOME:-$HOME/.codex}" "$HOME/.config/opencode" "$HOME/.kimi-code"; do [ -d "$r/skills/research-team" ] && echo "$r/skills/research-team" && break; done || true)}"')
     lines.append('bash "${SKILL_DIR}/scripts/bin/run_team_cycle.sh" \\')
-    lines.append("  --tag 20260502T023000Z-m0-topic \\")
+    lines.append("  --tag 20260502-m0-r001-topic-r1 \\")
     lines.append("  --notes research_contract.md \\")
     lines.append("  --out-dir artifacts \\")
     lines.append("  --member-a-system prompts/_system_member_a.txt \\")
@@ -121,8 +121,7 @@ def _deterministic_plan(
     lines.append("  --member-a-runner-kind <codex|claude> \\")
     lines.append("  --member-a-runner <path-to-member-a-runner> \\")
     lines.append("  --member-b-runner-kind <codex|claude|gemini> \\")
-    lines.append("  --member-b-runner <path-to-member-b-runner> \\")
-    lines.append("  --auto-tag")
+    lines.append("  --member-b-runner <path-to-member-b-runner>")
     lines.append("```")
     lines.append("")
     lines.append("## 0. Goal (What / Why)")
@@ -159,14 +158,14 @@ def _deterministic_plan(
     lines.append("- Acceptance MUST be evidence-backed and quickly checkable (files/commands/thresholds, not just prose).")
     lines.append("- If full recomputation is impractical, define audit proxy headlines in research_contract.md Audit slices.")
     lines.append("")
-    lines.append("### M0 — Baseline Reproduction")
+    lines.append("### M0 — First discriminating check")
     lines.append("")
     lines.append("- Deliverables:")
     lines.append("  - [research_contract.md](research_contract.md) capsule + excerpt markers filled")
-    lines.append("  - At least 1 reproducible artifact run (manifest/summary/analysis + one main figure embedded)")
+    lines.append("  - State the new question and the first test that could change the conclusion. For a reproduction, recover the original inputs from the paper and its sources before comparing updated inputs.")
     lines.append("- Acceptance:")
     lines.append("  - `run_team_cycle.sh --preflight-only` passes")
-    lines.append("  - At least 1 headline number is machine-extractable from an artifact (e.g. `artifacts/runs/<run_id>/analysis.json:results.H1`)")
+    lines.append("  - Link the derivation or result artifact. For numerical comparisons with published results, show a figure or table with uncertainties appropriate to the question.")
     lines.append("- Review gate:")
     lines.append("  - Team reports saved under [team/](team/) and convergence reached")
     if toolkit_profile:
@@ -180,7 +179,7 @@ def _deterministic_plan(
     lines.append("- Deliverables:")
     lines.append("  - Step-by-step derivation with explicit assumptions and limiting checks")
     lines.append("- Acceptance:")
-    lines.append("  - Both reviewers show >=3 nontrivial intermediate steps and Derivation replication is `pass`")
+    lines.append("  - Reviewers establish the critical steps, assumptions and limiting cases needed to test the claim.")
     if toolkit_profile:
         lines.append("- Toolkit delta:")
         lines.append("  - API spec: (fill)")
@@ -216,7 +215,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--root", type=Path, default=Path.cwd(), help="Project root (default: cwd).")
     ap.add_argument("--plan", type=Path, default=None, help="Path to research_plan.md.")
-    ap.add_argument("--force", action="store_true", help="Overwrite even if plan is not a template.")
+    ap.add_argument("--force", action="store_true", help="Replace the existing plan, including partially filled drafts.")
     ap.add_argument("--deterministic", action="store_true", help="Do not call external LLM runners; generate a minimal starter plan deterministically.")
     ap.add_argument("--member-a-model", default="", help="Optional model for plan draft (defaults to runner config).")
     ap.add_argument("--member-b-model", default="", help="Optional model for plan refinement (defaults to runner config).")
@@ -245,7 +244,12 @@ def main() -> int:
         print("Checked:", ", ".join(instr_paths))
         return 2
 
-    prework_path = root / "research_preflight.md"
+    prework = cfg_data.get("prework") or {}
+    rel = str(prework.get("notes_path") or "research_preflight.md") if isinstance(prework, dict) else "research_preflight.md"
+    prework_path = (root / rel).resolve()
+    if not prework_path.is_relative_to(root):
+        print("ERROR: prework.notes_path must stay inside the project")
+        return 2
     prework_text = _read_text(prework_path) if prework_path.is_file() else ""
 
     member_a_system = args.member_a_system
@@ -258,10 +262,9 @@ def main() -> int:
         member_b_system = str(cand) if cand.is_file() else ""
 
     plan_marker = plan_path.read_text(encoding="utf-8", errors="replace") if plan_exists else ""
-    from check_research_plan import _looks_like_template  # type: ignore
 
-    if plan_exists and not _looks_like_template(plan_marker) and not args.force:
-        print("[skip] research_plan.md appears filled; use --force to overwrite.")
+    if plan_marker.strip() and not args.force:
+        print("[skip] Keep the existing research_plan.md, including any partial work.")
         return 0
 
     if args.deterministic:
@@ -298,7 +301,7 @@ def main() -> int:
         "- Include goals, scope, claims, milestones, and acceptance tests.\n"
         "- Add a section 'Task Board' with checkbox tasks formatted as '- [ ] T1: ...'.\n"
         "- Add a 'Progress Log' section with an empty template line.\n"
-        "- Include 'Last updated: <YYYY-MM-DD>' near the top.\n"
+        f"- Include 'Last updated: {datetime.now(timezone.utc).date().isoformat()}' near the top.\n"
         "- Each task should mention the required team cycle step.\n"
         "- Keep tasks small and ordered.\n"
         "\n"

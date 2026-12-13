@@ -4,9 +4,10 @@
  */
 
 import { latexParser } from 'latex-utensils';
-import type { LatexAst, LatexNode, Locator } from './parser.js';
+import type { LatexAst, LatexNode, Locator, ParsedDocument } from './parser.js';
 import { extractText } from './sectionExtractor.js';
-import { nodeToLocator } from './locator.js';
+import { stringifyLatexNodes } from './astStringify.js';
+import { createSourceLocatorMapper, nodeToLocator } from './locator.js';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Types
@@ -38,6 +39,8 @@ export interface Citation {
   optional_arg?: string;
   /** Source location */
   location?: Locator;
+  /** Position in the expanded document, even for repeated visits to one source. */
+  merged_offset?: number;
 }
 
 export interface ExtractCitationsOptions {
@@ -49,6 +52,7 @@ export interface ExtractCitationsOptions {
   include_cross_refs?: boolean;
   /** Source file path for location info */
   file?: string;
+  mapLocation?: (value: Locator) => Locator;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -114,7 +118,8 @@ function extractCitationKeys(node: LatexNode): string[] {
   // Find the required argument (Group)
   for (const arg of node.args) {
     if (latexParser.isGroup(arg)) {
-      const text = extractText(arg.content);
+      // Prose extraction drops literal underscores, merging distinct citation keys.
+      const text = stringifyLatexNodes(arg.content);
       // Split multiple keys: \cite{key1, key2, key3}
       return text.split(',').map(k => k.trim()).filter(k => k.length > 0);
     }
@@ -201,7 +206,7 @@ export function extractCitations(
 
       // Detect citation commands
       if (latexParser.isCommand(node)) {
-        const cmdName = node.name;
+        const cmdName = node.name.replace(/\*$/, '');
         const isCitation = CITATION_COMMANDS.has(cmdName);
         const isCrossRef = CROSS_REF_COMMANDS.has(cmdName);
 
@@ -232,7 +237,8 @@ export function extractCitations(
             context,
             section: currentSection,
             optional_arg: optionalArg,
-            location,
+            location: options.mapLocation?.(location) ?? location,
+            merged_offset: location.unknown ? undefined : location.offset,
           });
         }
       }
@@ -244,9 +250,14 @@ export function extractCitations(
 
       // Recurse into environments and groups
       if (latexParser.isEnvironment(node)) {
-        traverse(node.content);
+        if (node.name !== 'thebibliography') traverse(node.content);
       } else if (latexParser.isGroup(node)) {
         traverse(node.content);
+      } else if (latexParser.isCommand(node) &&
+        !/^(?:[egx]?def|(?:new|renew|provide)command|(?:new|renew)environment|DeclareRobustCommand|nocite)\*?$/.test(node.name)) {
+        for (const arg of node.args) {
+          if (latexParser.isGroup(arg) || latexParser.isOptionalArg(arg)) traverse(arg.content);
+        }
       }
     }
   }
@@ -262,4 +273,14 @@ export function extractCitations(
 
   traverse(docContent);
   return citations;
+}
+
+export function extractDocumentCitations(doc: ParsedDocument, contextWindow?: number): Citation[] {
+  return extractCitations(doc.ast, doc.activeContent ?? doc.content, {
+    file: doc.filePath,
+    context_window: contextWindow,
+    mapLocation: doc.sourceMap && doc.sourceFiles
+      ? createSourceLocatorMapper(doc.sourceMap, file => doc.sourceFiles!.get(file)!)
+      : undefined,
+  });
 }

@@ -84,3 +84,13 @@ describe('Collaboration network: large collaboration folding', () => {
   });
 });
 
+
+it('counts a paper once per cluster regardless of its number of coauthor pairs', async () => {
+  vi.mocked(api.searchAll).mockResolvedValueOnce({
+    papers: ['1', '2'].map(recid => ({ recid, title: 'Paper ' + recid, authors: ['Alice', 'Bob', 'Carol'] })),
+  } as any);
+  const result = await buildCollaborationNetwork({ seed: 'topic', mode: 'topic', min_papers: 1 });
+  expect(result.statistics.total_papers).toBe(2);
+  expect(result.top_collaborations).toHaveLength(3);
+  expect(result.clusters).toMatchObject([{ paper_count: 2 }]);
+});

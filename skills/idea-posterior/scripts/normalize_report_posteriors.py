@@ -15,13 +15,18 @@ from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
 from typing import Iterable, Optional
 
+# Match the field itself, including labels and values wrapped in Markdown.
+# Preserve surrounding markup. A second declaration on the same line must
+# be checked separately, so do not consume the rest of the line.
+POSTERIOR_LABEL_RE = re.compile(
+    r"(?<![a-z0-9])Posterior[ \t]+value[ \t*_`]*[:：=][ \t*_`]*",
+    re.IGNORECASE,
+)
 POSTERIOR_VALUE_RE = re.compile(
-    r"(?P<prefix>^(?:\s*[-*]\s*)?(?:\*\*)?Posterior value(?:\*\*)?:\s*)"
-    r"(?P<open>`?)"
-    r"(?P<value>[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)"
-    r"(?P=open)"
-    r"(?P<suffix>.*)$",
-    re.IGNORECASE | re.MULTILINE,
+    rf"(?P<prefix>{POSTERIOR_LABEL_RE.pattern})"
+    r"(?P<value>[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?)"
+    r"(?![a-z0-9%]|\.\d)",
+    re.IGNORECASE,
 )
 
 THREE_DECIMALS = Decimal("0.001")
@@ -40,8 +45,11 @@ def rounded_posterior(value: str) -> str:
 def normalize_text(text: str) -> str:
     def replace(match: re.Match[str]) -> str:
         value = rounded_posterior(match.group("value"))
-        return f"{match.group('prefix')}{match.group('open')}{value}{match.group('open')}{match.group('suffix')}"
+        return match.group("prefix") + value
 
+    for label in POSTERIOR_LABEL_RE.finditer(text):
+        if not POSTERIOR_VALUE_RE.match(text, label.start()):
+            raise ValueError("Posterior value must declare a numeric probability")
     return POSTERIOR_VALUE_RE.sub(replace, text)
 
 

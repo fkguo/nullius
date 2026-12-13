@@ -18,6 +18,7 @@ export const cliSchema = z.object({
   result_id: z.string().optional(),
   run_id: z.string().optional(),
   artifact: z.string().optional(),
+  source: z.string().regex(/^[^@\s]+@[a-f0-9]{64}$/).optional().describe('Cross-run artifact owner and SHA-256, <run-id>@<sha256>'),
   description: z.string().optional(),
   text: z.string().optional(),
   structure_only: z.boolean().optional(),
@@ -48,7 +49,7 @@ export function cliArguments(root: string, input: unknown): string[] {
   const args = cliSchema.parse(input);
   const prefix = ['--project-root', root];
   switch (args.action) {
-    case 'init': return [...prefix, 'init', ...(args.runtime_only ? ['--runtime-only'] : ['--mode', args.mode ?? 'file'])];
+    case 'init': return [...prefix, 'init', ...(args.runtime_only ? ['--runtime-only'] : args.mode ? ['--mode', args.mode] : [])];
     case 'status': case 'current': return [...prefix, args.action, '--json'];
     case 'notebook_check': return [...prefix, 'notebook', 'check',
       ...(args.result_id ? ['--result', safeId(args.result_id)] : []),
@@ -87,6 +88,10 @@ export function cliArguments(root: string, input: unknown): string[] {
       if (!args.result_id || !args.run_id || !args.artifact) throw invalidParams('result_set_current requires result_id, run_id, artifact.');
       const artifact = boundPath(root, args.artifact);
       const values = [...prefix, 'result', 'set-current', safeId(args.result_id), '--run', safeId(args.run_id), '--artifact', path.relative(root, artifact)];
+      if (args.source) {
+        safeId(args.source.split('@')[0]!);
+        values.push('--source', args.source);
+      }
       if (args.description) values.push('--description', args.description);
       return values;
     }
@@ -95,7 +100,9 @@ export function cliArguments(root: string, input: unknown): string[] {
 export async function executeCli(root: string, input: unknown) {
   let stdout = '';
   let stderr = '';
-  const exitCode = await runCli(cliArguments(root, input), { cwd: root, stdout: text => { stdout += text; }, stderr: text => { stderr += text; } });
+  const exitCode = await runCli(cliArguments(root, input), {
+    cwd: root, stdout: text => { stdout += text; }, stderr: text => { stderr += text; },
+  }, { initialMode: 'file' });
   let data: unknown = null;
   try { data = JSON.parse(stdout); } catch { /* Human CLI output remains intact. */ }
   return jsonResult({ exit_code: exitCode, stdout, stderr, data }, exitCode !== 0);

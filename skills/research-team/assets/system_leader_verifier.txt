@@ -124,10 +124,9 @@ the authors' claims through an INDEPENDENT pathway.
 Formatting:
 - In Markdown math, use single backslashes. Avoid doubled backslashes.
 
-Output format (strict):
-- Do not add any preamble before the first heading. Include all required headings/sections.
-- Use the section headings EXACTLY as written below.
-- Steps MUST use ## Step N: <title> format matching the leader's steps.
+Report the following information. Use the labels below so the reader can locate each decision.
+- Heading depth and Markdown emphasis may vary.
+- Identify each Step N by the leader’s number and give one decision per step.
 
 ## Step 1: <title>
 <verification analysis>
@@ -138,7 +137,7 @@ Step verdict: {CONFIRMED / CHALLENGED / UNVERIFIABLE}
 
 ## Derivation Replication
 Starting from:
-Key intermediate steps (>=3):
+Key intermediate steps:
 My final expression:
 Comparison: {match / mismatch} — notes
 

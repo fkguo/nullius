@@ -1,730 +1,759 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { execFileSync } from 'node:child_process';
 import * as fs from 'node:fs';
-import { createHash } from 'node:crypto';
-import * as os from 'node:os';
 import * as path from 'node:path';
-import { runCli } from '../src/cli.js';
-import { handleOrchRunApprove, handleOrchRunApprovalsList } from '../src/orch-tools/approval.js';
-import { consumeApprovedFinalConclusions } from '../src/orch-tools/final-conclusions.js';
-import { handleOrchRunExport } from '../src/orch-tools/control.js';
+import {
+  _setAtomicWriteAuditHook, createMemoryGraph, type ArtifactRefV1, type FinalConclusionsV1, type VerificationCoverageV1,
+} from '@nullius/shared';
+import * as packets from '../src/approval-packet.js';
+import { SNAPSHOT_NAME } from '../src/export-archive.js';
+import { checkSnapshot } from '../src/export-snapshot.js';
+import { handleOrchRunApprovalsList } from '../src/orch-tools/approval.js';
 import { handleOrchRunStatus } from '../src/orch-tools/create-status-list.js';
-import { handleOrchRunRequestFinalConclusions } from '../src/orch-tools/final-conclusions.js';
-import { handleOrchRunRecordVerification } from '../src/orch-tools/verification.js';
-import { StateManager } from '../src/state-manager.js';
-import type { RunState } from '../src/types.js';
+import { prepareFinalConclusionsApproval, readFinalConclusionsView } from '../src/orch-tools/final-conclusions.js';
 import { readRunListView } from '../src/orch-tools/run-read-model.js';
-import type { ArtifactRefV1 } from '@nullius/shared';
+import { resolveVerifiedRunArtifact, verificationDigest } from '../src/orch-tools/validation-chain-binding.js';
+import { notebookCloseoutGate } from '../src/notebook-result-links.js';
+import { StateManager } from '../src/state-manager.js';
+import { writeJson } from './executeManifestTestUtils.js';
+import {
+  emptyRegistry, makeTempProjectRoot, prepareClaim, prepareCompletedRun, readJson, requirement, sha256, statement,
+} from './finalConclusionsTestSupport.js';
 
-function makeTempProjectRoot(): string {
-  return fs.mkdtempSync(path.join(os.tmpdir(), 'nullius-final-conclusions-'));
+afterEach(() => { vi.restoreAllMocks(); });
+
+type Candidate = Awaited<ReturnType<typeof prepareClaim>>;
+
+function expectNoRequest(manager: StateManager) {
+  expect(manager.readState()).toMatchObject({
+    run_status: 'completed', approval_seq: { A5: 0 }, pending_approval: null, approval_history: [],
+  });
 }
 
-function makeIo(cwd: string) {
-  const stdout: string[] = [];
-  const stderr: string[] = [];
+const unavailable = {
+  status: 'unavailable', gate_decision: 'unavailable', gate_id: 'A5',
+  requires_approval: false, ready_for_final_conclusions: false,
+};
+
+describe('decisive evidence before A5', () => {
+  it('checks the actual output and retains the limited dependency record without inferring a claim', async () => {
+    const f = await prepareClaim();
+    expect(notebookCloseoutGate(f.projectRoot).decision).toBe('pass');
+    const result = f.result();
+    expect(result.verification_refs?.check_run_refs).toMatchObject([{ kind: 'verification_check_run', uri: f.check.check_run_uri }]);
+    const load = (ref: ArtifactRefV1) => readJson(resolveVerifiedRunArtifact(f.runDir, f.runId, ref, 'verification').filePath);
+    const check = load(result.verification_refs!.check_run_refs![0]!) as { validation_chain_binding_ref: ArtifactRefV1 };
+    expect(load(check.validation_chain_binding_ref)).toMatchObject({
+      dependency_closure_status: 'incomplete_declared_and_locked_not_syscall_traced',
+      input_refs: [{ uri: 'rep://runs/M-A5-1/artifact/computation%2Fresult.json' }],
+    });
+    expect(load(result.verification_refs!.subject_verdict_refs![0]!)).toMatchObject({
+      status: 'verified', summary: 'total check: pass', missing_decisive_checks: [],
+      check_run_refs: [{ uri: f.check.check_run_uri }],
+    });
+    expect(load(result.verification_refs!.coverage_refs![0]!)).toMatchObject({
+      summary: { subjects_total: 1, subjects_verified: 1, subjects_failed: 0, subjects_blocked: 0, subjects_not_attempted: 0 },
+      missing_decisive_checks: [],
+    });
+    expect(result.workspace_feedback?.workspace.nodes).toContainEqual(expect.objectContaining({
+      node_id: 'decision:verification:' + f.runId, kind: 'decision',
+      metadata: expect.objectContaining({ boundary: 'verification', verification_status: 'passed' }),
+    }));
+    expect(result.workspace_feedback?.events).toContainEqual(expect.objectContaining({
+      event_type: 'intervention_recorded', payload: expect.objectContaining({
+        intervention_kind: 'verify', boundary: 'verification', verification_status: 'passed',
+      }),
+    }));
+    for (const response of [await f.request(), JSON.parse(await f.cli('final-conclusions', '--run-id', f.runId))]) {
+      expect(response).toMatchObject({ ...unavailable, run_id: f.runId, gate_summary: expect.stringMatching(/closure.*incomplete/i) });
+    }
+    expectNoRequest(f.manager);
+    expect((await f.status()).pending_approval).toBeNull();
+    expect(await handleOrchRunApprovalsList({ ...f.scope, gate_filter: 'all', include_history: false })).toMatchObject({ approvals: [] });
+  });
+
+  it.each(['failed', 'blocked'] as const)('keeps a %s decisive check blocking', async status => {
+    const f = await prepareCompletedRun({ omitLast: status === 'failed' });
+    const dimensions = status === 'blocked' ? ['value', 'endpoints', 'units'] : f.args.disputed_dimensions;
+    expect(await f.verify({ status, disputed_dimensions: dimensions })).toMatchObject({ status, subject_status: status });
+    expect(await f.request()).toMatchObject({ status: 'blocked', gate_decision: 'block', ready_for_final_conclusions: false });
+    expectNoRequest(f.manager);
+  });
+
+  it('does not auto-validate an unchecked output or accept a missing coverage reference', async () => {
+    const f = await prepareCompletedRun();
+    expect(await f.request()).toMatchObject(unavailable);
+    await f.verify();
+    const result = f.result();
+    delete result.verification_refs!.coverage_refs;
+    writeJson(f.resultFile, result);
+    expect(await f.request()).toMatchObject(unavailable);
+    expectNoRequest(f.manager);
+  });
+
+  it('requires an explicit reason to replace a check through the CLI', async () => {
+    const f = await prepareCompletedRun();
+    const args = [
+      'verify', '--run-id', f.runId, '--status', 'passed', '--summary', f.args.summary,
+      '--evidence-path', f.args.evidence_paths[0]!, '--checker-path', f.args.checker_path,
+      '--checker-runtime', f.args.checker_runtime, '--quantity-id', f.args.quantity_id, '--layer-id', f.args.layer_id,
+      '--reference-provenance-json', JSON.stringify(f.args.reference_provenance[0]),
+      ...f.args.disputed_dimensions.flatMap(d => ['--disputed-dimension', d]),
+      '--required-negative-control-id', f.args.required_negative_control_ids[0]!, '--confidence-level', 'high',
+    ];
+    const first = JSON.parse(await f.cli(...args));
+    expect(first).toMatchObject({ recorded: true, status: 'passed', run_id: f.runId });
+    args.push('--supersedes-check-run-uri', first.check_run_uri);
+    await expect(f.cli(...args)).rejects.toThrow(/supersession-reason/);
+    const repeated = JSON.parse(await f.cli(...args, '--supersession-reason', 'Repeat to check stability.'));
+    expect(repeated.check_run_uri).not.toBe(first.check_run_uri);
+    expect(f.result().verification_refs?.check_run_refs).toMatchObject([{ uri: repeated.check_run_uri }]);
+    expect(JSON.parse(await f.cli('final-conclusions', '--run-id', f.runId))).toMatchObject(unavailable);
+  });
+});
+
+
+async function pending(f: Candidate) {
+  const request = await f.submit();
+  expect(request).toMatchObject({
+    status: 'requires_approval', requires_approval: true, gate_decision: 'pass', gate_id: 'A5', approval_id: f.id,
+  });
+  expect(request.approval_packet_sha256).toBe(sha256(fs.readFileSync(f.packet)));
+  expect(f.manager.readState()).toMatchObject({
+    pending_approval: { approval_id: f.id, category: 'A5' }, approval_seq: { A5: 1 }, approval_history: [],
+  });
+  expect(fs.existsSync(f.artifact)).toBe(false);
+  return request;
+}
+
+async function refused(f: Candidate, summary: RegExp) {
+  expect(await f.submit()).toMatchObject({
+    status: expect.stringMatching(/^(not_ready|unavailable)$/), gate_summary: expect.stringMatching(summary),
+    requires_approval: false, ready_for_final_conclusions: false,
+  });
+  expectNoRequest(f.manager);
+  expect(fs.existsSync(f.packet)).toBe(false);
+}
+
+describe('evidence required for the proposed statement', () => {
+  it('accepts a complete quotation with an abbreviation and inline emphasis', async () => {
+    const f = await prepareClaim();
+    const quote = 'In Fig. A the sum is fourteen. Both endpoints are included.';
+    fs.writeFileSync(f.notebookFile, f.text.replace(statement, quote.replace('fourteen', '**fourteen**')));
+    f.review('full-quote');
+    writeJson(f.claimFile, { ...f.claim, statement: quote });
+    await pending(f);
+  });
+
+  it('shows an explicitly superseded failure and the reason in both review views', async () => {
+    const f = await prepareClaim();
+    const checker = fs.readFileSync(f.file(f.args.checker_path!), 'utf8');
+    const bad = 'verification/offset.py';
+    fs.writeFileSync(f.file(bad), checker.replace('answer == expected[q]', 'answer == expected[q] + 1'));
+    const failure = await f.verify({ status: 'failed', checker_path: bad });
+    expect(failure.status).toBe('failed');
+    expect(await f.submit()).toMatchObject({ status: 'blocked', gate_decision: 'block', requires_approval: false });
+    expectNoRequest(f.manager);
+    const reason = 'Remove the erroneous offset in the checker.';
+    await f.verify({ supersedes_check_run_uri: failure.check_run_uri, supersession_reason: reason });
+    await pending(f);
+    for (const name of ['packet.md', 'packet_short.md']) {
+      const text = fs.readFileSync(f.file(f.approvalDir + '/' + name), 'utf8');
+      expect(text).toContain('Superseded check (failed): total check: fail');
+      expect(text).toContain(reason);
+    }
+    expect(fs.readFileSync(f.packet, 'utf8')).toContain(failure.check_run_uri);
+  });
+
+  it('requires a current registration and a unique assertion with a direct link in its own section', async () => {
+    const f = await prepareClaim();
+    const registry = fs.readFileSync(f.index);
+    fs.writeFileSync(f.index, emptyRegistry);
+    await refused(f, /register/i);
+    fs.writeFileSync(f.index, registry);
+
+    const executionSummary = f.result().summary;
+    for (const [i, replacement] of [
+      '', '<!-- ' + statement + ' -->\n\n', statement + ' ' + statement, 'It is false that ' + statement,
+      statement + '\n\n## Unrelated evidence\n\n', executionSummary,
+    ].entries()) {
+      fs.writeFileSync(f.notebookFile, f.text.replace(statement, replacement));
+      f.review('revision-' + i);
+      if (replacement === executionSummary) writeJson(f.claimFile, { ...f.claim, statement: executionSummary });
+      const gate = notebookCloseoutGate(f.projectRoot);
+      expect(gate.decision, replacement + ' — ' + gate.summary).toBe('pass');
+      await refused(f, /statement|link|summary|covered/i);
+    }
+  });
+
+  it('refuses wrong layers, missing dimensions, unregistered results and controls without an observation', async () => {
+    const f = await prepareClaim();
+    const original = f.claim.requirements[0]!;
+    const control = original.controls[0]!;
+    for (const changes of [
+      { layer_id: 'intermediate' }, { disputed_dimensions: [...original.disputed_dimensions, 'units'] },
+      { result_id: 'absent' }, { controls: [{ ...control, id: 'unmeasured' }] },
+      { controls: [{ ...control, artifact: control.artifact.replace('stdout', 'stderr') }] },
+      { controls: [{ ...control, artifact: 'computation/result.json' }] },
+    ]) {
+      writeJson(f.claimFile, { ...f.claim, requirements: [{ ...original, ...changes }] });
+      await refused(f, /0\/1/);
+    }
+    writeJson(f.claimFile, { ...f.claim, unresolved_dependencies: ['Input conversion not determined.'] });
+    await refused(f, /dependenc/i);
+    writeJson(f.claimFile, f.claim);
+    await pending(f);
+  });
+
+  it('counts required quantities separately and binds each control to the check that ran it', async () => {
+    const f = await prepareClaim();
+    const total = f.claim.requirements[0]!;
+    const count = { ...total, quantity_id: 'count', criterion: 'Exactly four integers.' };
+    writeJson(f.claimFile, { ...f.claim, requirements: [total, count] });
+    await refused(f, /1\/2.*count/i);
+    const second = await f.verify({ quantity_id: 'count' });
+    expect(second).toMatchObject({ status: 'passed', subject_status: 'verified' });
+    // The total's control has the same name and a matching digest in its own check.
+    await refused(f, /1\/2.*count/i);
+    const control = requirement(second).controls[0]!;
+    expect(readJson(f.file(control.artifact))).toMatchObject({ expected: 4, actual: 3, rejected: true });
+    count.controls = [{ ...control, expected: 'Reject three.', observed: 'Rejected three in place of four.' }];
+    writeJson(f.claimFile, { ...f.claim, requirements: [total, count] });
+    expect(await pending(f)).toMatchObject({ gate_summary: expect.stringMatching(/2\/2/) });
+  });
+
+  it('does not accept the same named reference from a different run even with identical bytes', async () => {
+    const f = await prepareClaim({ referenceRun: 'other' });
+    const other = path.join(f.projectRoot, 'artifacts/runs/other/verification/definition.json');
+    fs.mkdirSync(path.dirname(other), { recursive: true });
+    fs.copyFileSync(f.reference, other);
+    await refused(f, /reference.*current run/i);
+  });
+
+  it('rejects internally inconsistent counts even when all referenced bytes match their digests', async () => {
+    const f = await prepareClaim();
+    const result = f.result();
+    const ref = result.verification_refs!.coverage_refs![0]!;
+    const file = resolveVerifiedRunArtifact(f.runDir, f.runId, ref, 'coverage').filePath;
+    const coverage = readJson<VerificationCoverageV1>(file);
+    // Deliberately commit a defective aggregate in this fixture. A stale hash
+    // would stop at byte integrity before testing the count against the verdict.
+    coverage.summary.subjects_verified = 0;
+    writeJson(file, coverage);
+    const raw = fs.readFileSync(file);
+    ref.sha256 = sha256(raw);
+    ref.size_bytes = raw.length;
+    writeJson(f.resultFile, result);
+    f.manager.appendLedger('verification_recorded', {
+      run_id: f.runId, details: { verification_index_sha256: verificationDigest(result), check_run_uri: f.check.check_run_uri },
+    });
+    await refused(f, /coverage counts/i);
+  });
+
+  it('requires the original reference bytes and a current review before requesting approval', async () => {
+    const f = await prepareClaim();
+    const source = fs.readFileSync(f.reference);
+    fs.unlinkSync(f.reference);
+    await refused(f, /reference|missing|no such file/i);
+    fs.writeFileSync(f.reference, Buffer.concat([source, Buffer.from(' ')]));
+    await refused(f, /reference|hash/i);
+    fs.writeFileSync(f.reference, source);
+    fs.appendFileSync(f.notebookFile, '\nAdditional context.\n');
+    await refused(f, /review|notebook/i);
+    f.review('updated');
+    await pending(f);
+  });
+});
+
+function pointers(f: Candidate) {
+  const name = f.approvalDir + '/final_conclusions_v1.json';
   return {
-    io: {
-      cwd,
-      stderr: (text: string) => stderr.push(text),
-      stdout: (text: string) => stdout.push(text),
+    final_conclusions_path: 'artifacts/runs/' + f.runId + '/' + name,
+    final_conclusions_uri: 'orch://runs/' + f.runId + '/artifact/' + encodeURIComponent(name),
+  };
+}
+
+function expectPendingOnly(f: Candidate) {
+  const state = f.manager.readState();
+  expect(state).toMatchObject({
+    run_status: 'awaiting_approval', pending_approval: { approval_id: f.id, category: 'A5' }, approval_history: [],
+  });
+  expect(state.gate_satisfied.A5).toBeUndefined();
+  expect(state.artifacts.final_conclusions_v1).toBeUndefined();
+  expect(fs.existsSync(f.artifact)).toBe(false);
+}
+
+async function approved() {
+  const f = await prepareClaim();
+  await pending(f);
+  f.record();
+  await expect(f.approve()).resolves.toMatchObject({ approved: true, ...pointers(f) });
+  return f;
+}
+
+describe('approval of one reviewed conclusion', () => {
+  it('publishes the exact statement once, retaining the reviewed result and the original verification events', async () => {
+    const f = await prepareClaim({ linkResult: true });
+    const result = fs.readFileSync(f.resultFile);
+    const graph = createMemoryGraph({ dbPath: path.join(f.projectRoot, '.nullius/memory-graph.sqlite') });
+    const events = await graph.getRecentEvents(20);
+    expect(events.some(event => event.event_type === 'outcome')).toBe(true);
+
+    const request = await pending(f);
+    const packet = fs.readFileSync(f.packet);
+    expect(JSON.parse(packet.toString())).toMatchObject({
+      approval_id: f.id, run_id: f.runId, gate_id: 'A5',
+      execution_binding: { content: {
+        claim: f.claim, source_sha256: sha256(result),
+        selected: [{ check: { uri: f.check.check_run_uri }, row: { result_id: 'inclusive-sum' } }],
+        dependency_closure_status: 'incomplete_declared_and_locked_not_syscall_traced',
+      } },
+    });
+    expect(fs.readFileSync(f.file(f.approvalDir + '/packet.md'), 'utf8')).toContain(statement);
+    expect(fs.readFileSync(f.resultFile)).toEqual(result);
+    const prior = f.manager.readState().pending_approval;
+    fs.writeFileSync(f.file('unrelated.log'), 'More diagnostics.\n');
+    expect((await pending(f)).approval_packet_sha256).toBe(request.approval_packet_sha256);
+    expect(f.manager.readState().pending_approval).toEqual(prior);
+    expectPendingOnly(f);
+    await expect(f.approve()).rejects.toThrow(/integrity receipt/i);
+    expectPendingOnly(f);
+    f.record();
+    await expect(f.approve()).resolves.toMatchObject({
+      approved: true, category: 'A5', approval_id: f.id, run_status: 'completed', ...pointers(f),
+    });
+    const { final_conclusions_path: target, final_conclusions_uri: uri } = pointers(f);
+    expect(f.manager.readState()).toMatchObject({
+      run_status: 'completed', pending_approval: null, gate_satisfied: { A5: f.id },
+      artifacts: { final_conclusions_v1: target },
+      approval_history: [{ approval_id: f.id, category: 'A5', decision: 'approved', packet_sha256: sha256(packet) }],
+    });
+    expect(fs.readFileSync(f.resultFile)).toEqual(result);
+    expect(fs.readFileSync(f.packet)).toEqual(packet);
+    expect(notebookCloseoutGate(f.projectRoot).decision).toBe('pass');
+    expect(await graph.getRecentEvents(20)).toEqual(events);
+
+    const final = readJson<FinalConclusionsV1>(f.artifact);
+    expect(final).toMatchObject({
+      schema_version: 1, run_id: f.runId, approval_id: f.id, gate_id: 'A5', summary: statement,
+      objective_title: 'Computation for ' + f.runId, source_result_summary: f.result().summary,
+      produced_artifact_refs: f.result().produced_artifact_refs,
+      verification_check_run_refs: [{ uri: f.check.check_run_uri }], verification_summary: { decision: 'pass' },
+      source_result_ref: { sha256: sha256(result) },
+      approval_packet_ref: { sha256: sha256(packet), size_bytes: packet.length },
+      provenance: { orchestrator_component: '@nullius/orchestrator', approved_via: 'orch_run_approve' },
+    });
+    const source = resolveVerifiedRunArtifact(f.runDir, f.runId, final.source_result_ref, 'frozen computation');
+    expect(source.filePath).toBe(f.file(f.approvalDir + '/computation_result_v1.json'));
+    expect(source.bytes).toEqual(result);
+    for (const ref of [...final.produced_artifact_refs, ...final.verification_check_run_refs]) {
+      resolveVerifiedRunArtifact(f.runDir, f.runId, ref, 'approved evidence');
+    }
+
+    const view = { artifact_path: target, artifact_uri: uri, approval_id: f.id, summary: statement, current_acceptance: 'current' };
+    const projection = { projection_status: 'partial', source_final_conclusions_path: target, summary: statement };
+    expect(await f.status()).toMatchObject({
+      run_id: f.runId, run_status: 'completed', pending_approval: null, gate_satisfied: { A5: f.id },
+      final_conclusions: view, final_conclusions_error: null,
+      research_outcome_projection: projection, research_outcome_projection_error: null,
+      project_recent_digest: { latest_final_conclusions: { run_id: f.runId, summary: statement, artifact_uri: uri } },
+    });
+    expect(await f.exportRun()).toMatchObject({
+      current_run_final_conclusions: view, current_run_final_conclusions_error: null,
+      current_run_research_outcome_projection: projection, current_run_research_outcome_projection_error: null,
+    });
+    expect(await handleOrchRunApprovalsList({ ...f.scope, gate_filter: 'all', include_history: true })).toMatchObject({
+      approvals: [{ approval_id: f.id, gate_id: 'A5', status: 'approved' }],
+    });
+    const runs = readRunListView(f.manager, { limit: 10, status_filter: 'all' }).runs;
+    expect(runs.find(run => run.run_id === f.runId)).toMatchObject({ last_status: 'completed' });
+    expect(await f.submit()).toMatchObject({ status: 'already_approved', ready_for_final_conclusions: true, approval_id: f.id });
+    await expect(f.approve()).rejects.toThrow();
+    expect(f.manager.readState().approval_history).toHaveLength(1);
+  });
+
+  it('prints the approved pointers from the CLI and reuses the same pending request through the handler', async () => {
+    const f = await prepareClaim();
+    const request = JSON.parse(await f.cli('final-conclusions', '--run-id', f.runId, '--claim', 'claim.json'));
+    expect(request).toMatchObject({ status: 'requires_approval', approval_id: f.id });
+    expect((await pending(f)).approval_packet_sha256).toBe(request.approval_packet_sha256);
+    const receipt = await f.cli('integrity-record', '--approval-id', f.id, '--modes', 'M3', '--notes', 'Checked endpoint control.');
+    expect(JSON.parse(receipt)).toMatchObject({ approval_id: f.id, packet_sha256: request.approval_packet_sha256 });
+    const text = await f.cli('approve', f.id, '--note', 'Accept only the sum.');
+    expect(text).toContain('approved: ' + f.id);
+    for (const [key, value] of Object.entries(pointers(f))) expect(text).toContain(key + ': ' + value);
+    expect(f.manager.readState().run_status).toBe('completed');
+  });
+});
+
+describe('approval and immutable evidence', () => {
+  it('restores the original state on each request file failure and permits one clean retry', async () => {
+    const f = await prepareClaim();
+    const originals = [f.manager.statePath, f.manager.ledgerPath, f.resultFile];
+    const before = originals.map(file => fs.readFileSync(file));
+    const files = ['computation_result_v1.json', 'packet_short.md', 'packet.md', 'approval_packet_v1.json']
+      .map(name => f.file(f.approvalDir + '/' + name));
+    for (const file of files) {
+      const restore = _setAtomicWriteAuditHook(event => {
+        if (event.kind === 'rename' && event.to === file) throw new Error('Interrupted request write.');
+      });
+      try { await expect(f.submit()).rejects.toThrow(/Interrupted request write/); } finally { restore(); }
+      expectNoRequest(f.manager);
+      expect(originals.map(item => fs.readFileSync(item))).toEqual(before);
+      expect(files.filter(item => fs.existsSync(item))).toEqual([]);
+    }
+    await pending(f);
+  });
+
+  it('evaluates verified packet bytes and refuses a replaced packet or a different caller digest', async () => {
+    const f = await prepareClaim();
+    const request = await pending(f);
+    const bytes = fs.readFileSync(f.packet);
+    f.record();
+    const prepare = (packetBytes: Buffer) => prepareFinalConclusionsApproval({
+      approvalId: f.id, packetBytes, projectRoot: f.projectRoot, state: f.manager.readState(),
+    });
+    expect(() => prepare(undefined as unknown as Buffer)).toThrow(/SHA-verified approval packet bytes/i);
+    writeJson(f.packet, { ...JSON.parse(bytes.toString()), gate_id: 'A4', purpose: 'Different packet.' });
+    const replaced = fs.readFileSync(f.packet);
+    expect(replaced.length).not.toBe(bytes.length);
+    expect(() => prepare(replaced)).toThrow(/SHA-verified approval packet bytes/i);
+    // Preparation must parse the original buffer. Publication rechecks the live packet.
+    const writes = vi.spyOn(packets, 'prepareApprovalFiles');
+    expect(prepare(bytes)).toMatchObject(pointers(f));
+    const proposed = writes.mock.calls[0]![1].find(change => change.file === f.artifact)!;
+    expect(JSON.parse(proposed.after)).toMatchObject({
+      approval_packet_ref: { sha256: sha256(bytes), size_bytes: bytes.length },
+    });
+    writes.mockRestore();
+    await expect(f.approve(String(request.approval_packet_sha256))).rejects.toThrow(/packet changed/);
+    expectPendingOnly(f);
+    expect(fs.readFileSync(f.packet)).toEqual(replaced);
+    fs.writeFileSync(f.packet, bytes);
+    await expect(f.approve(sha256(replaced))).rejects.toThrow(/approval_packet_sha256 mismatch/);
+    expectPendingOnly(f);
+    await expect(f.approve()).resolves.toMatchObject({ approved: true, ...pointers(f) });
+    expect(readJson(f.artifact)).toMatchObject({
+      approval_packet_ref: { sha256: sha256(bytes), size_bytes: bytes.length },
+    });
+  });
+
+  it('guards the same packet digest through publication even when a replacement has the correct gate and id', async () => {
+    const f = await prepareClaim();
+    await pending(f);
+    f.record();
+    const packet = fs.readFileSync(f.packet);
+    const changed = Buffer.from(JSON.stringify({ ...JSON.parse(packet.toString()), purpose: 'Other request.' }));
+    const restore = _setAtomicWriteAuditHook(event => {
+      if (event.kind === 'rename' && event.to === f.artifact) fs.writeFileSync(f.packet, changed);
+    });
+    try { await expect(f.approve()).rejects.toThrow(/packet|changed/i); } finally { restore(); }
+    expect(fs.readFileSync(f.packet)).toEqual(changed);
+    expectPendingOnly(f);
+    fs.writeFileSync(f.packet, packet);
+    await expect(f.approve()).resolves.toMatchObject({ approved: true });
+    expect(readJson(f.artifact)).toMatchObject({ approval_packet_ref: { sha256: sha256(packet), size_bytes: packet.length } });
+  });
+
+  it.each(['deleted result', 'changed input', 'changed reference', 'reviewed revision', 'new passing check'])(
+    'does not use the old pending approval after a %s', async change => {
+      const f = await prepareClaim();
+      await pending(f);
+      f.record();
+      const packet = fs.readFileSync(f.packet);
+      if (change === 'deleted result') fs.unlinkSync(f.resultFile);
+      if (change === 'changed input') writeJson(f.file('computation/bounds.json'), [2, 5]);
+      if (change === 'changed reference') fs.appendFileSync(f.reference, ' ');
+      if (change === 'reviewed revision') {
+        fs.appendFileSync(f.notebookFile, '\nAdditional context.\n');
+        f.review('new-review');
+        expect(notebookCloseoutGate(f.projectRoot).decision).toBe('pass');
+      }
+      if (change === 'new passing check') {
+        const next = await f.verify({ quantity_id: 'count' });
+        expect(next).toMatchObject({ subject_status: 'verified', status: 'passed' });
+        expect(next.check_run_uri).not.toBe(f.check.check_run_uri);
+      }
+      expect(await f.submit()).toMatchObject({ requires_approval: false, ready_for_final_conclusions: false });
+      await expect(f.approve()).rejects.toThrow();
+      expectPendingOnly(f);
+      expect(fs.readFileSync(f.packet)).toEqual(packet);
     },
-    stderr,
-    stdout,
-  };
-}
-
-function createComputationFixture(projectRoot: string, runId: string): { runDir: string; manifestPath: string } {
-  const runDir = path.join(projectRoot, 'artifacts', 'runs', runId);
-  const scriptPath = path.join(runDir, 'computation', 'scripts', 'write_ok.py');
-  const manifestPath = path.join(runDir, 'computation', 'manifest.json');
-  fs.mkdirSync(path.dirname(scriptPath), { recursive: true });
-  fs.writeFileSync(
-    scriptPath,
-    "from pathlib import Path\nPath('outputs').mkdir(parents=True, exist_ok=True)\nPath('outputs/ok.txt').write_text('ok\\n', encoding='utf-8')\n",
-    'utf-8',
   );
-  fs.writeFileSync(
-    manifestPath,
-    JSON.stringify(
-      {
-        schema_version: 1,
-        entry_point: { script: 'scripts/write_ok.py', tool: 'python' },
-        steps: [
-          {
-            id: 'write_ok',
-            tool: 'python',
-            script: 'scripts/write_ok.py',
-            expected_outputs: ['outputs/ok.txt'],
-          },
-        ],
-        environment: { python_version: '3.11', platform: 'any' },
-        dependencies: {},
-      },
-      null,
-      2,
-    ) + '\n',
-    'utf-8',
-  );
-  return { runDir, manifestPath };
-}
 
-function readJson<T>(filePath: string): T {
-  return JSON.parse(fs.readFileSync(filePath, 'utf-8')) as T;
-}
-
-function writeJson(filePath: string, payload: unknown): void {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  fs.writeFileSync(filePath, JSON.stringify(payload, null, 2) + '\n', 'utf-8');
-}
-
-const EXISTING_EVIDENCE_PATH = 'computation/outputs/ok.txt';
-
-async function prepareCompletedRun(): Promise<{
-  manager: StateManager;
-  projectRoot: string;
-  runDir: string;
-  runId: string;
-}> {
-  const projectRoot = makeTempProjectRoot();
-  const manager = new StateManager(projectRoot);
-  manager.ensureDirs();
-  const runId = 'M-A5-1';
-  const state = manager.readState();
-  state.run_id = runId;
-  state.workflow_id = 'computation';
-  state.run_status = 'running';
-  state.gate_satisfied.A3 = 'A3-0001';
-  manager.saveState(state);
-  const { runDir, manifestPath } = createComputationFixture(projectRoot, runId);
-  const { io, stdout } = makeIo(projectRoot);
-  const code = await runCli([
-    'run',
-    '--workflow-id', 'computation',
-    '--run-id', runId,
-    '--run-dir', runDir,
-    '--manifest', manifestPath,
-  ], io);
-  expect(code).toBe(0);
-  expect(JSON.parse(stdout.join(''))).toMatchObject({
-    status: 'completed',
-    run_id: runId,
-  });
-  expect(manager.readState().run_status).toBe('completed');
-  return { manager, projectRoot, runDir, runId };
-}
-
-function fixtureArtifactRef(runId: string, runDir: string, filePath: string, kind: string): ArtifactRefV1 {
-  const relativePath = path.relative(runDir, filePath).split(path.sep).join('/');
-  return {
-    uri: `rep://runs/${encodeURIComponent(runId)}/artifact/${encodeURIComponent(relativePath)}`,
-    sha256: createHash('sha256').update(fs.readFileSync(filePath)).digest('hex'),
-    kind,
-    size_bytes: fs.statSync(filePath).size,
-    produced_by: 'test-fixture',
-  };
-}
-
-function verificationSemanticCliArgs(runId: string, runDir: string): string[] {
-  const reference = fixtureArtifactRef(
-    runId,
-    runDir,
-    path.join(runDir, 'computation', 'manifest.json'),
-    'reference',
-  );
-  return [
-    '--quantity-id', 'quantity:fixture-output',
-    '--layer-id', 'layer:production-output',
-    '--reference-provenance-json', JSON.stringify({
-      reference_id: 'reference:fixture-manifest',
-      uri: reference.uri,
-      sha256: reference.sha256,
-    }),
-    '--disputed-dimension', 'normalization',
-    '--disputed-dimension', 'component-composition',
-    '--required-negative-control-id', 'negative-control:zero-input',
-  ];
-}
-
-function writeValidationChecker(
-  projectRoot: string,
-  runId: string,
-  status: 'passed' | 'failed' | 'blocked',
-): string {
-  const runDir = path.join(projectRoot, 'artifacts', 'runs', runId);
-  const checkerPath = path.join(runDir, 'verification', 'decisive_checker.py');
-  fs.mkdirSync(path.dirname(checkerPath), { recursive: true });
-  const emittedStatus = status === 'passed' ? 'pass' : status === 'failed' ? 'fail' : 'blocked';
-  const emittedSummary = status === 'passed'
-    ? 'Decisive verification completed successfully.'
-    : status === 'failed'
-      ? 'Decisive verification found a mismatch.'
-      : 'Verification is blocked by missing prerequisite evidence.';
-  fs.writeFileSync(checkerPath, [
-    'import argparse, hashlib, json',
-    'from pathlib import Path',
-    'p = argparse.ArgumentParser()',
-    "p.add_argument('--nullius-request', required=True)",
-    "p.add_argument('--nullius-verdict', required=True)",
-    'a = p.parse_args()',
-    'request_bytes = Path(a.nullius_request).read_bytes()',
-    'request = json.loads(request_bytes)',
-    "observations = [{'uri': target['uri'], 'path': target['path'], 'sha256': hashlib.sha256(Path(target['path']).read_bytes()).hexdigest()} for target in request['output_targets']]",
-    `verdict = {'schema_version': 1, 'request_sha256': hashlib.sha256(request_bytes).hexdigest(), 'check_kind': request['check_kind'], 'status': ${JSON.stringify(emittedStatus)}, 'summary': ${JSON.stringify(emittedSummary)}, 'quantity_id': request['quantity_id'], 'layer_id': request['layer_id'], 'disputed_dimensions': request['disputed_dimensions'], 'consumed_output_observations': observations, 'negative_control_results': [{'control_id': control_id, 'status': 'pass'} for control_id in request['required_negative_control_ids']]}`,
-    "Path(a.nullius_verdict).write_text(json.dumps(verdict, indent=2) + '\\n', encoding='utf-8')",
-    `raise SystemExit(${status === 'passed' ? 0 : status === 'failed' ? 1 : 2})`,
-    '',
-  ].join('\n'), 'utf-8');
-  return checkerPath;
-}
-
-async function recordVerification(
-  projectRoot: string,
-  runId: string,
-  status: 'passed' | 'failed' | 'blocked',
-): Promise<Record<string, unknown>> {
-  const checkerPath = writeValidationChecker(projectRoot, runId, status);
-  const manifestRef = fixtureArtifactRef(
-    runId,
-    path.join(projectRoot, 'artifacts', 'runs', runId),
-    path.join(projectRoot, 'artifacts', 'runs', runId, 'computation', 'manifest.json'),
-    'reference',
-  );
-  return handleOrchRunRecordVerification({
-    project_root: projectRoot,
-    run_id: runId,
-    status,
-    summary: status === 'passed'
-      ? 'Decisive verification completed successfully.'
-      : status === 'failed'
-        ? 'Decisive verification found a mismatch.'
-        : 'Verification is blocked by missing prerequisite evidence.',
-    evidence_paths: [EXISTING_EVIDENCE_PATH],
-    checker_path: checkerPath,
-    checker_runtime: 'python3',
-    checker_helper_paths: [],
-    quantity_id: 'quantity:fixture-output',
-    layer_id: 'layer:production-output',
-    reference_provenance: [{ reference_id: 'reference:fixture-manifest', uri: manifestRef.uri, sha256: manifestRef.sha256 }],
-    disputed_dimensions: ['normalization', 'component-composition'],
-    required_negative_control_ids: ['negative-control:zero-input'],
-    confidence_level: 'high',
-  }) as Promise<Record<string, unknown>>;
-}
-
-async function recordVerificationPass(projectRoot: string, runId: string): Promise<Record<string, unknown>> {
-  return recordVerification(projectRoot, runId, 'passed');
-}
-
-function setVerificationUnavailable(runDir: string): void {
-  const resultPath = path.join(runDir, 'artifacts', 'computation_result_v1.json');
-  const result = readJson<Record<string, unknown>>(resultPath);
-  const verificationRefs = (result.verification_refs ?? {}) as Record<string, unknown>;
-  delete verificationRefs.coverage_refs;
-  result.verification_refs = verificationRefs;
-  writeJson(resultPath, result);
-}
-
-async function requestA5(projectRoot: string, runId: string): Promise<Record<string, unknown>> {
-  return handleOrchRunRequestFinalConclusions({
-    project_root: projectRoot,
-    run_id: runId,
-    note: 'ready for A5',
-  }) as Promise<Record<string, unknown>>;
-}
-
-describe('final conclusions consumer', () => {
-  it('keeps A5 unavailable when decisive output verification passes but dependency closure is incomplete', async () => {
-    const { manager, projectRoot, runId } = await prepareCompletedRun();
-    await recordVerificationPass(projectRoot, runId);
-
-    const payload = await handleOrchRunRequestFinalConclusions({
-      project_root: projectRoot,
-      run_id: runId,
-      note: 'ready for A5',
-    }) as Record<string, unknown>;
-
-    expect(payload).toMatchObject({
-      status: 'unavailable',
-      requires_approval: false,
-      gate_id: 'A5',
-      gate_decision: 'unavailable',
-      ready_for_final_conclusions: false,
-      run_id: runId,
+  it('does not silently replace a pending statement and gives a fresh request a different approval id', async () => {
+    const f = await prepareClaim();
+    const request = await pending(f);
+    f.record();
+    const revised = 'Four consecutive integers from two to five sum to fourteen.';
+    fs.writeFileSync(f.notebookFile, f.text.replace(statement, revised));
+    f.review('revised');
+    writeJson(f.claimFile, { ...f.claim, statement: revised });
+    expect(await f.submit()).toMatchObject({ requires_approval: false, ready_for_final_conclusions: false });
+    await expect(f.approve()).rejects.toThrow();
+    expectPendingOnly(f);
+    const result = fs.readFileSync(f.resultFile);
+    expect(await f.cli('reject', f.id, '--note', 'Retire the earlier wording.')).toContain('rejected: ' + f.id);
+    expect(f.manager.readState()).toMatchObject({
+      run_status: 'completed', pending_approval: null,
+      approval_history: [{ approval_id: f.id, decision: 'rejected', note: 'Retire the earlier wording.' }],
     });
-    const state = manager.readState();
-    expect(state.run_status).toBe('completed');
-    expect(state.pending_approval).toBeNull();
-
-    const statusView = await handleOrchRunStatus({ project_root: projectRoot }) as Record<string, unknown>;
-    expect(statusView.pending_approval).toBeNull();
-
-    const approvalsView = await handleOrchRunApprovalsList({
-      project_root: projectRoot,
-      run_id: runId,
-      gate_filter: 'all',
-      include_history: false,
-    }) as { approvals: Array<Record<string, unknown>> };
-    expect(approvalsView.approvals).toEqual([]);
+    const replacement = await f.submit();
+    expect(replacement).toMatchObject({ requires_approval: true, approval_id: 'A5-0002' });
+    expect(replacement.approval_packet_sha256).not.toEqual(request.approval_packet_sha256);
+    expect(sha256(fs.readFileSync(f.packet))).toBe(request.approval_packet_sha256);
+    expect(fs.readFileSync(f.resultFile)).toEqual(result);
+    await expect(f.manager.approveFinalConclusions(
+      f.manager.readState(), 'A5-0002', String(replacement.approval_packet_sha256),
+    )).rejects.toThrow(/integrity receipt/i);
   });
 
-  it('re-evaluates repeated A5 requests as unavailable without creating approval state', async () => {
-    const { manager, projectRoot, runId } = await prepareCompletedRun();
-    await recordVerificationPass(projectRoot, runId);
+  it('rolls back a publication when evidence changes at the final write without undoing the concurrent edit', async () => {
+    const f = await prepareClaim();
+    await pending(f);
+    f.record();
+    const before = fs.readFileSync(f.manager.ledgerPath);
+    const original = fs.readFileSync(f.reference);
+    const changed = Buffer.concat([original, Buffer.from(' ')]);
+    const restore = _setAtomicWriteAuditHook(event => {
+      if (event.kind === 'rename' && event.to === f.artifact) fs.writeFileSync(f.reference, changed);
+    });
+    try { await expect(f.approve()).rejects.toThrow(); } finally { restore(); }
+    expect(fs.readFileSync(f.reference)).toEqual(changed);
+    expect(fs.readFileSync(f.manager.ledgerPath)).toEqual(before);
+    expectPendingOnly(f);
+    fs.writeFileSync(f.reference, original);
+    await expect(f.approve()).resolves.toMatchObject({ approved: true });
+    expect(f.manager.readState().approval_history).toHaveLength(1);
+  });
+});
 
-    const first = await handleOrchRunRequestFinalConclusions({
-      project_root: projectRoot,
-      run_id: runId,
-    }) as Record<string, unknown>;
-    const second = await handleOrchRunRequestFinalConclusions({
-      project_root: projectRoot,
-      run_id: runId,
-    }) as Record<string, unknown>;
-
-    expect(first).toMatchObject({ gate_decision: 'unavailable', requires_approval: false });
-    expect(second).toMatchObject({ gate_decision: 'unavailable', requires_approval: false });
-    expect(manager.readState().approval_seq.A5).toBe(0);
-    expect(manager.readState().pending_approval).toBeNull();
+describe('current and historical decisions', () => {
+  it('retains the recorded statement without authority when local events are lost or contradictory', async () => {
+    const f = await approved();
+    const list = () => handleOrchRunApprovalsList({ project_root: f.projectRoot, gate_filter: 'A5', include_history: true });
+    expect(await list()).toMatchObject({ approvals: [{ status: 'approved' }], errors: [] });
+    const file = f.manager.ledgerPath;
+    const rows = fs.readFileSync(file, 'utf8').trim().split('\n');
+    const approval = rows.find(line => line.includes('approval_approved') && line.includes(f.id))!;
+    expect(approval).toBeTruthy();
+    for (const damaged of [[], [...rows, '{"partial"'], rows.filter(line => !line.includes('approval_requested')),
+      [...rows, approval], [...rows, approval.replace('approval_approved', 'approval_rejected')]]) {
+      if (!damaged.length) fs.unlinkSync(file);
+      else fs.writeFileSync(file, damaged.join('\n') + '\n');
+      expect(await list()).toMatchObject({
+        approvals: [{ status: 'unknown' }], errors: [{ code: 'APPROVAL_HISTORY_INVALID' }],
+      });
+      expect(await f.status()).toMatchObject({
+        final_conclusions: { summary: statement, current_acceptance: 'historical' },
+        research_outcome_projection: null,
+      });
+      expect(await f.submit()).toMatchObject({ ready_for_final_conclusions: false });
+    }
+    const otherRun = JSON.stringify({ ...JSON.parse(approval), run_id: 'unrelated' });
+    fs.writeFileSync(file, [...rows, otherRun].join('\n') + '\n');
+    expect(await list()).toMatchObject({ approvals: [{ status: 'approved' }], errors: [] });
+    fs.appendFileSync(f.packet, ' ');
+    expect(await list()).toMatchObject({ approvals: [{ status: 'unknown' }], errors: [{ code: 'APPROVAL_HISTORY_INVALID' }] });
   });
 
-  it('records decisive verification but does not promote incomplete dependency closure to A5 pass', async () => {
-    const { manager, projectRoot, runId } = await prepareCompletedRun();
-
-    const verification = await recordVerificationPass(projectRoot, runId);
-
-    expect(verification).toMatchObject({
-      recorded: true,
-      run_id: runId,
-      status: 'passed',
-    });
-
-    const result = readJson<Record<string, unknown>>(path.join(projectRoot, 'artifacts', 'runs', runId, 'artifacts', 'computation_result_v1.json'));
-    expect(result.verification_refs).toMatchObject({
-      check_run_refs: [expect.objectContaining({ kind: 'verification_check_run' })],
-    });
-    const verificationDecisionNode = (result.workspace_feedback as Record<string, unknown>).workspace as Record<string, unknown>;
-    expect((verificationDecisionNode.nodes as Array<Record<string, unknown>>)).toEqual(expect.arrayContaining([
-      expect.objectContaining({
-        node_id: `decision:verification:${runId}`,
-        kind: 'decision',
-        metadata: expect.objectContaining({
-          boundary: 'verification',
-          verification_status: 'passed',
-        }),
-      }),
-    ]));
-    expect((result.workspace_feedback as Record<string, unknown>).events).toEqual(expect.arrayContaining([
-      expect.objectContaining({
-        event_type: 'intervention_recorded',
-        payload: expect.objectContaining({
-          intervention_kind: 'verify',
-          boundary: 'verification',
-          verification_status: 'passed',
-        }),
-      }),
-    ]));
-
-    const verdict = readJson<Record<string, unknown>>(path.join(projectRoot, 'artifacts', 'runs', runId, 'artifacts', 'verification_subject_verdict_computation_result_v1.json'));
-    expect(verdict).toMatchObject({
-      status: 'verified',
-      summary: 'Decisive verification completed successfully.',
-      missing_decisive_checks: [],
-    });
-    expect(verdict.check_run_refs).toEqual([expect.objectContaining({ kind: 'verification_check_run' })]);
-
-    const coverage = readJson<Record<string, unknown>>(path.join(projectRoot, 'artifacts', 'runs', runId, 'artifacts', 'verification_coverage_v1.json'));
-    expect(coverage).toMatchObject({
-      summary: {
-        subjects_verified: 1,
-        subjects_failed: 0,
-        subjects_blocked: 0,
-        subjects_not_attempted: 0,
-      },
-      missing_decisive_checks: [],
-    });
-
-    const finalConclusionsRequest = await handleOrchRunRequestFinalConclusions({
-      project_root: projectRoot,
-      run_id: runId,
-    }) as Record<string, unknown>;
-    expect(finalConclusionsRequest).toMatchObject({
-      status: 'unavailable',
-      requires_approval: false,
-      gate_id: 'A5',
-      gate_decision: 'unavailable',
-      ready_for_final_conclusions: false,
-    });
-    expect(manager.readState().pending_approval).toBeNull();
+  it('distinguishes an expired open request from an actionable pending request', async () => {
+    const f = await prepareClaim();
+    await pending(f);
+    const list = () => handleOrchRunApprovalsList({ project_root: f.projectRoot, gate_filter: 'A5', include_history: false });
+    expect(await list()).toMatchObject({ approvals: [{ status: 'pending' }], errors: [] });
+    const state = f.manager.readState();
+    state.pending_approval!.timeout_at = '2000-01-01T00:00:00Z';
+    writeJson(f.manager.statePath, state);
+    expect(await list()).toMatchObject({ approvals: [{ status: 'expired' }], errors: [] });
+    expect(await f.submit()).toMatchObject({ ready_for_final_conclusions: false, requires_approval: false });
   });
 
-  it('fails closed after decisive verification is recorded as failed', async () => {
-    const { manager, projectRoot, runId } = await prepareCompletedRun();
-
-    const verification = await recordVerification(projectRoot, runId, 'failed');
-
-    expect(verification.status).toBe('failed');
-    const request = await handleOrchRunRequestFinalConclusions({
-      project_root: projectRoot,
-      run_id: runId,
-    }) as Record<string, unknown>;
-    expect(request).toMatchObject({
-      status: 'blocked',
-      gate_decision: 'block',
-      ready_for_final_conclusions: false,
-    });
-    expect(manager.readState().pending_approval).toBeNull();
+  it('allows an expired blocked request to be rejected but never approved', () => {
+    const details = { category: 'A5', approval_id: 'A5-0001', packet_sha256: 'a'.repeat(64) };
+    const event = (event_type: string) => ({ run_id: 'test', event_type, details });
+    const history = [event('approval_requested'), { ...event('approval_timeout'), details: { ...details, policy_action: 'block' } }];
+    expect(() => packets.conclusionHistory([...history, event('approval_approved')], 'test')).toThrow(/expired/i);
+    expect(packets.conclusionHistory([...history, event('approval_rejected')], 'test').pending).toBeUndefined();
   });
 
-  it('fails closed after decisive verification is recorded as blocked', async () => {
-    const { manager, projectRoot, runId } = await prepareCompletedRun();
-
-    const verification = await recordVerification(projectRoot, runId, 'blocked');
-
-    expect(verification.status).toBe('blocked');
-    const request = await handleOrchRunRequestFinalConclusions({
-      project_root: projectRoot,
-      run_id: runId,
-    }) as Record<string, unknown>;
-    expect(request).toMatchObject({
-      status: 'blocked',
-      gate_decision: 'block',
-      ready_for_final_conclusions: false,
-    });
-    expect(manager.readState().pending_approval).toBeNull();
-  });
-
-  // Intentionally unavailable until production can emit a genuinely complete
-  // dependency/import closure. Do not fabricate a complete receipt to keep the
-  // historical A5-success consumer tests green.
-  it.skip('approves A5 into a final_conclusions_v1 artifact and keeps run truth completed', async () => {
-    const { manager, projectRoot, runId } = await prepareCompletedRun();
-    await recordVerificationPass(projectRoot, runId);
-    const request = await requestA5(projectRoot, runId);
-
-    const approval = await handleOrchRunApprove({
-      _confirm: true,
-      approval_id: String(request.approval_id),
-      approval_packet_sha256: String(request.approval_packet_sha256),
-      project_root: projectRoot,
-      note: 'ship final conclusions',
-    }) as Record<string, unknown>;
-
-    expect(approval).toMatchObject({
-      approved: true,
-      approval_id: 'A5-0001',
-      category: 'A5',
-      run_status: 'completed',
-      final_conclusions_path: 'artifacts/runs/M-A5-1/final_conclusions_v1.json',
-      final_conclusions_uri: 'orch://runs/M-A5-1/artifact/final_conclusions_v1.json',
-    });
-
-    const state = manager.readState();
-    expect(state.run_status).toBe('completed');
-    expect(state.pending_approval).toBeNull();
-    expect(state.gate_satisfied.A5).toBe('A5-0001');
-    expect(state.approval_history).toEqual([
-      expect.objectContaining({
-        approval_id: 'A5-0001',
-        category: 'A5',
-        decision: 'approved',
-      }),
-    ]);
-    expect(state.artifacts.final_conclusions_v1).toBe('artifacts/runs/M-A5-1/final_conclusions_v1.json');
-
-    const artifactPath = path.join(projectRoot, String(approval.final_conclusions_path));
-    const artifact = readJson<Record<string, unknown>>(artifactPath);
-    expect(artifact).toMatchObject({
-      schema_version: 1,
-      run_id: runId,
-      approval_id: 'A5-0001',
-      gate_id: 'A5',
-      objective_title: 'Approved computation for M-A5-1',
-      source_result_summary: expect.stringContaining('Approved execution completed'),
-      produced_artifact_refs: expect.any(Array),
-      verification_check_run_refs: expect.any(Array),
-      verification_summary: {
-        decision: 'pass',
-      },
-      provenance: {
-        orchestrator_component: '@nullius/orchestrator',
-        trigger_surface: 'post_a5_approval_consumer',
-        approved_via: 'orch_run_approve',
-      },
-    });
-    const updatedResult = readJson<Record<string, unknown>>(path.join(projectRoot, 'artifacts', 'runs', runId, 'artifacts', 'computation_result_v1.json'));
-    expect((((updatedResult.workspace_feedback as Record<string, unknown>).workspace as Record<string, unknown>).nodes)).toEqual(expect.arrayContaining([
-      expect.objectContaining({
-        node_id: `decision:final-conclusions:${runId}`,
-        kind: 'decision',
-        metadata: expect.objectContaining({
-          boundary: 'final_conclusions',
-          status: 'approved',
-          approval_id: 'A5-0001',
-          final_conclusions_path: 'artifacts/runs/M-A5-1/final_conclusions_v1.json',
-        }),
-      }),
-    ]));
-    expect((updatedResult.workspace_feedback as Record<string, unknown>).events).toEqual(expect.arrayContaining([
-      expect.objectContaining({
-        event_type: 'intervention_recorded',
-        payload: expect.objectContaining({
-          intervention_kind: 'approve',
-          boundary: 'final_conclusions_approved',
-          approval_id: 'A5-0001',
-          final_conclusions_path: 'artifacts/runs/M-A5-1/final_conclusions_v1.json',
-        }),
-      }),
-    ]));
-
-    const statusView = await handleOrchRunStatus({ project_root: projectRoot }) as Record<string, unknown>;
-    expect(statusView).toMatchObject({
-      run_id: runId,
-      run_status: 'completed',
-      pending_approval: null,
-      gate_satisfied: {
-        A5: 'A5-0001',
-      },
-      final_conclusions: {
-        artifact_path: 'artifacts/runs/M-A5-1/final_conclusions_v1.json',
-        artifact_uri: 'orch://runs/M-A5-1/artifact/final_conclusions_v1.json',
-        approval_id: 'A5-0001',
-        objective_title: 'Approved computation for M-A5-1',
-        verification_summary: {
-          decision: 'pass',
+  it('exports the recorded approval and receipt and rejects offline edits without a supplied digest', async () => {
+    const f = await approved();
+    const output = await f.cli('export', '--run-id', f.runId);
+    expect(output).toContain('[ok] wrote:');
+    const digest = /snapshot_sha256: ([a-f0-9]{64})/.exec(output)![1]!;
+    const copy = makeTempProjectRoot();
+    execFileSync('unzip', ['-q', path.join(f.projectRoot, 'exports', f.runId + '.zip'), '-d', copy]);
+    expect(fs.existsSync(path.join(copy, '.nullius'))).toBe(false);
+    const packetSha = sha256(fs.readFileSync(f.packet));
+    const checked = checkSnapshot(copy, digest);
+    expect(checked).toMatchObject({
+      run_id: f.runId, consistency: 'matches_supplied_digest', scope: 'recorded_evidence_only',
+      conclusion_events: [
+        { event_type: 'approval_requested', details: { approval_id: f.id, packet_sha256: packetSha } },
+        {
+          event_type: 'approval_approved',
+          details: { approval_id: f.id, packet_sha256: packetSha, final_conclusions_sha256: sha256(fs.readFileSync(f.artifact)) },
+          integrity_receipt: { approval_id: f.id, run_id: f.runId, packet_sha256: packetSha, modes_checked: ['M3'] },
         },
+      ],
+    });
+    expect(checked).not.toHaveProperty('current_acceptance');
+    const snapshot = path.join(copy, SNAPSHOT_NAME);
+    const data = JSON.parse(fs.readFileSync(snapshot, 'utf8'));
+    data.conclusion_events[1].integrity_receipt.modes_checked = ['M4'];
+    writeJson(snapshot, data);
+    expect(() => checkSnapshot(copy)).toThrow(/integrity receipt mismatch/i);
+    data.conclusion_events.pop();
+    writeJson(snapshot, data);
+    expect(() => checkSnapshot(copy)).toThrow(/missing A5 ledger evidence/i);
+  });
+
+  it('keeps the decision historical when only the frozen source has been edited', async () => {
+    const f = await approved();
+    const snapshot = f.file(f.approvalDir + '/computation_result_v1.json');
+    expect(fs.readFileSync(snapshot)).toEqual(fs.readFileSync(f.resultFile));
+    fs.appendFileSync(snapshot, ' ');
+    const stale = { approval_id: f.id, current_acceptance: 'stale', current_reason: expect.stringMatching(/approved source/i) };
+    expect(await f.status()).toMatchObject({ final_conclusions: stale, research_outcome_projection: null });
+    expect(await f.exportRun()).toMatchObject({ current_run_final_conclusions: stale, current_run_research_outcome_projection: null });
+    expect(await f.submit()).toMatchObject({ status: 'not_ready', ready_for_final_conclusions: false });
+  });
+
+  it('invalidates the current view on a subsequent adverse check while keeping the approved bytes', async () => {
+    const f = await approved();
+    const snapshot = f.file(f.approvalDir + '/computation_result_v1.json');
+    const originals = [f.artifact, f.packet, snapshot].map(file => fs.readFileSync(file));
+    const next = await f.verify({ disputed_dimensions: ['value', 'endpoints', 'units'], status: 'blocked' });
+    expect(next).toMatchObject({ subject_status: 'blocked' });
+    expect(fs.readFileSync(f.resultFile)).not.toEqual(originals[2]);
+    const ledger = fs.readFileSync(f.manager.ledgerPath);
+    const stale = { approval_id: f.id, current_acceptance: 'stale', current_reason: expect.stringMatching(/blocked/i) };
+    expect(await f.request()).toMatchObject({
+      status: 'not_ready', approval_id: f.id, ready_for_final_conclusions: false, gate_decision: 'block',
+    });
+    expect(await f.status()).toMatchObject({
+      final_conclusions: stale, research_outcome_projection: null,
+      project_recent_digest: { latest_final_conclusions: { run_id: f.runId, current_acceptance: 'stale' } },
+    });
+    expect(await f.exportRun()).toMatchObject({ current_run_final_conclusions: stale, current_run_research_outcome_projection: null });
+    expect([f.artifact, f.packet, snapshot].map(file => fs.readFileSync(file))).toEqual(originals);
+    expect(fs.readFileSync(f.manager.ledgerPath)).toEqual(ledger);
+  });
+
+  it('uses the recorded digest for history when state lost its pointers and refuses a contradictory pointer', async () => {
+    const f = await approved();
+    const state = f.manager.readState();
+    delete state.artifacts.final_conclusions_v1;
+    delete state.gate_satisfied.A5;
+    writeJson(f.manager.statePath, state);
+    const historical = { final_conclusions: { summary: statement, current_acceptance: 'historical' } };
+    expect(readFinalConclusionsView(f.projectRoot, state)).toMatchObject(historical);
+    expect(await f.status()).toMatchObject({ ...historical, research_outcome_projection: null });
+    expect(await f.submit()).toMatchObject({ ready_for_final_conclusions: false, requires_approval: false });
+    state.artifacts.final_conclusions_v1 = 'elsewhere';
+    expect(readFinalConclusionsView(f.projectRoot, state).final_conclusions).toBeNull();
+    delete state.artifacts.final_conclusions_v1;
+    fs.appendFileSync(f.artifact, ' ');
+    expect(readFinalConclusionsView(f.projectRoot, state).final_conclusions).toBeNull();
+  });
+
+  it('exposes a missing, edited, foreign or summary-only decision consistently without repairing the pointer', async () => {
+    const f = await approved();
+    const original = readJson<FinalConclusionsV1>(f.artifact);
+    const invalid = { code: 'FINAL_CONCLUSIONS_INVALID', run_id: f.runId };
+    for (const replacement of [
+      null, { ...original, summary: 'Other conclusion.' }, { ...original, run_id: 'other' },
+      { summary: original.summary, created_at: original.created_at },
+    ]) {
+      if (replacement === null) fs.unlinkSync(f.artifact);
+      else writeJson(f.artifact, replacement);
+      const status = await f.status();
+      expect(status).toMatchObject({
+        final_conclusions: null, final_conclusions_error: invalid, research_outcome_projection: null,
+        project_recent_digest: { latest_final_conclusions: null },
+      });
+      if (!replacement) expect(status.final_conclusions_error).toMatchObject({ message: expect.stringMatching(/missing/i) });
+      expect(await f.exportRun()).toMatchObject({
+        current_run_final_conclusions: null, current_run_final_conclusions_error: invalid,
+        current_run_research_outcome_projection: null, current_run_research_outcome_projection_error: invalid,
+      });
+      expect(await f.submit()).toMatchObject({ status: 'not_ready', ready_for_final_conclusions: false });
+      expect(f.manager.readState().artifacts.final_conclusions_v1).toEqual(pointers(f).final_conclusions_path);
+    }
+  });
+
+  it('keeps a valid decision visible when a more recent run carries only an unverified summary', async () => {
+    const f = await approved();
+    const bad = 'M-DIGEST-BAD';
+    f.manager.appendLedger('approval_approved', { run_id: bad, details: { category: 'A5' } });
+    writeJson(path.join(f.projectRoot, 'artifacts/runs', bad, 'final_conclusions_v1.json'), {
+      created_at: '2025-01-01T00:00:00Z', summary: 'No underlying decision.',
+    });
+    expect(await f.status()).toMatchObject({
+      project_recent_digest: { latest_final_conclusions: { run_id: f.runId, summary: statement }, reliable: false },
+      project_recent_digest_error: {
+        code: 'PROJECT_RECENT_DIGEST_PARTIAL',
+        read_errors: expect.arrayContaining([expect.objectContaining({ code: 'FINAL_CONCLUSIONS_INVALID', run_id: bad })]),
       },
-      final_conclusions_error: null,
-      research_outcome_projection: {
-        projection_status: 'partial',
-        source_final_conclusions_path: 'artifacts/runs/M-A5-1/final_conclusions_v1.json',
-        objective_title: 'Approved computation for M-A5-1',
-        summary: expect.stringContaining('A5 final conclusions were approved'),
-        missing_for_research_outcome_v1: ['lineage_id', 'strategy_ref', 'metrics', 'rdi_scores'],
+    });
+  });
+
+  it('reads an old unbound decision and keeps a same-numbered active request out of its history', async () => {
+    const f = await prepareClaim();
+    const oldId = 'old-run';
+    const dir = path.join(f.projectRoot, 'artifacts/runs', oldId);
+    const packet = path.join(dir, f.approvalDir, 'approval_packet_v1.json');
+    const source = path.join(dir, 'artifacts/computation_result_v1.json');
+    const file = path.join(dir, 'final_conclusions_v1.json');
+    const time = '2025-01-01T00:00:00Z';
+    writeJson(packet, { run_id: oldId, gate_id: 'A5', approval_id: f.id, requested_at: time });
+    writeJson(source, { run_id: oldId, summary: 'Older result.' });
+    const hash = sha256(fs.readFileSync(packet));
+    writeJson(file, {
+      schema_version: 1, run_id: oldId, gate_id: 'A5', approval_id: f.id, created_at: time,
+      summary: 'Previous decision.', objective_title: 'Historical result', source_result_summary: 'Older result.',
+      source_result_ref: {
+        uri: 'rep://runs/old-run/artifact/artifacts%2Fcomputation_result_v1.json', sha256: sha256(fs.readFileSync(source)),
+        kind: 'computation_result', produced_by: '@nullius/orchestrator',
       },
-      research_outcome_projection_error: null,
+      approval_packet_ref: {
+        uri: 'orch://runs/old-run/artifact/approvals%2FA5-0001%2Fapproval_packet_v1.json', sha256: hash,
+        kind: 'approval_packet', produced_by: '@nullius/orchestrator',
+      },
+      produced_artifact_refs: [], verification_check_run_refs: [],
+      verification_summary: { decision: 'pass', summary: 'Previous check.' },
+      provenance: { orchestrator_component: '@nullius/orchestrator', trigger_surface: 'post_a5_approval_consumer', approved_via: 'orch_run_approve' },
     });
-
-    const exportView = await handleOrchRunExport({
-      project_root: projectRoot,
-      _confirm: true,
-      include_state: true,
-      include_artifacts: true,
-    }) as Record<string, unknown>;
-    expect(exportView.current_run_final_conclusions).toMatchObject({
-      artifact_path: 'artifacts/runs/M-A5-1/final_conclusions_v1.json',
-      approval_id: 'A5-0001',
-      objective_title: 'Approved computation for M-A5-1',
+    // Restore pre-existing history directly. The current writer correctly
+    // refuses to create an A5 decision for a different run.
+    fs.appendFileSync(f.manager.ledgerPath, JSON.stringify({
+      ts: time, event_type: 'approval_approved', run_id: oldId, workflow_id: 'computation', step_id: null,
+      details: { category: 'A5', approval_id: f.id, packet_sha256: hash },
+    }) + '\n');
+    const original = fs.readFileSync(file);
+    await pending(f);
+    const history = (include_history: boolean) => handleOrchRunApprovalsList({
+      project_root: f.projectRoot, run_id: oldId, gate_filter: 'all', include_history,
     });
-    expect(exportView.current_run_final_conclusions_error).toBeNull();
-    expect(exportView.current_run_research_outcome_projection).toMatchObject({
-      projection_status: 'partial',
-      source_final_conclusions_path: 'artifacts/runs/M-A5-1/final_conclusions_v1.json',
-      objective_title: 'Approved computation for M-A5-1',
+    expect(await history(true)).toMatchObject({
+      run_id: oldId, approvals: [{ approval_id: f.id, approval_packet_sha256: hash, status: 'approved' }],
     });
-    expect(exportView.current_run_research_outcome_projection_error).toBeNull();
-
-    const approvalsView = await handleOrchRunApprovalsList({
-      project_root: projectRoot,
-      run_id: runId,
-      gate_filter: 'all',
-      include_history: true,
-    }) as { approvals: Array<Record<string, unknown>> };
-    expect(approvalsView.approvals).toEqual([
-      expect.objectContaining({
-        approval_id: 'A5-0001',
-        gate_id: 'A5',
-        status: 'approved',
-      }),
-    ]);
-
-    const runList = readRunListView(manager, { limit: 10, status_filter: 'all' });
-    expect(runList.runs.find(run => run.run_id === runId)).toMatchObject({
-      last_status: 'completed',
+    expect(await history(false)).toMatchObject({ run_id: oldId, approvals: [] });
+    const historical = { run_id: oldId, current_acceptance: 'historical', summary: 'Previous decision.' };
+    expect(await f.status()).toMatchObject({
+      pending_approval: { approval_id: f.id }, final_conclusions: null, research_outcome_projection: null,
+      project_recent_digest: { latest_final_conclusions: historical },
     });
+    expect(await f.exportRun()).toMatchObject({ project_recent_digest: { latest_final_conclusions: historical } });
+    expect(fs.readFileSync(file)).toEqual(original);
+    fs.appendFileSync(packet, ' ');
+    expect(await history(true)).toMatchObject({ approvals: [{ approval_id: f.id, status: 'unknown' }] });
+    expectPendingOnly(f);
   });
+});
 
-  it.skip('fails closed when A5 approve loses canonical source truth after request time', async () => {
-    const { manager, projectRoot, runDir, runId } = await prepareCompletedRun();
-    await recordVerificationPass(projectRoot, runId);
-    const request = await requestA5(projectRoot, runId);
-    fs.unlinkSync(path.join(runDir, 'artifacts', 'computation_result_v1.json'));
-
-    await expect(handleOrchRunApprove({
-      _confirm: true,
-      approval_id: String(request.approval_id),
-      approval_packet_sha256: String(request.approval_packet_sha256),
-      project_root: projectRoot,
-      note: 'try approve anyway',
-    })).rejects.toThrow();
-
-    const state = manager.readState();
-    expect(state.run_status).toBe('awaiting_approval');
-    expect(state.pending_approval).toMatchObject({
-      approval_id: 'A5-0001',
-      category: 'A5',
-    });
-    expect(state.approval_history).toHaveLength(0);
-    expect(fs.existsSync(path.join(projectRoot, 'artifacts', 'runs', runId, 'final_conclusions_v1.json'))).toBe(false);
-  });
-
-  it.skip('reports a structured final_conclusions error when the pointer exists but the artifact is missing', async () => {
-    const { manager, projectRoot, runDir, runId } = await prepareCompletedRun();
-    await recordVerificationPass(projectRoot, runId);
-    const request = await requestA5(projectRoot, runId);
-    await handleOrchRunApprove({
-      _confirm: true,
-      approval_id: String(request.approval_id),
-      approval_packet_sha256: String(request.approval_packet_sha256),
-      project_root: projectRoot,
-    });
-
-    const artifactPath = path.join(projectRoot, 'artifacts', 'runs', runId, 'final_conclusions_v1.json');
-    fs.unlinkSync(artifactPath);
-
-    const statusView = await handleOrchRunStatus({ project_root: projectRoot }) as Record<string, unknown>;
-    expect(statusView.final_conclusions).toBeNull();
-    expect(statusView.final_conclusions_error).toMatchObject({
-      code: 'FINAL_CONCLUSIONS_MISSING',
-    });
-
-    const exportView = await handleOrchRunExport({
-      project_root: projectRoot,
-      _confirm: true,
-      include_state: false,
-      include_artifacts: true,
-    }) as Record<string, unknown>;
-    expect(exportView.current_run_final_conclusions).toBeNull();
-    expect(exportView.current_run_final_conclusions_error).toMatchObject({
-      code: 'FINAL_CONCLUSIONS_MISSING',
-    });
-    expect(exportView.current_run_research_outcome_projection).toBeNull();
-    expect(exportView.current_run_research_outcome_projection_error).toMatchObject({
-      code: 'RESEARCH_OUTCOME_PROJECTION_UNAVAILABLE',
-    });
-
-    // keep state pointer untouched; this path is meant to surface drift, not heal it silently
-    expect(manager.readState().artifacts.final_conclusions_v1).toBe('artifacts/runs/M-A5-1/final_conclusions_v1.json');
-  });
-
-  it('keeps unbound pre-validation artifacts unavailable instead of auto-validating them', async () => {
-    const { manager, projectRoot, runId } = await prepareCompletedRun();
-
-    const payload = await handleOrchRunRequestFinalConclusions({
-      project_root: projectRoot,
-      run_id: runId,
-    }) as Record<string, unknown>;
-
-    expect(payload).toMatchObject({
-      status: 'unavailable',
-      gate_id: 'A5',
-      gate_decision: 'unavailable',
-      ready_for_final_conclusions: false,
-    });
-    const state = manager.readState();
-    expect(state.run_status).toBe('completed');
-    expect(state.pending_approval).toBeNull();
-  });
-
-  it('fails closed when decisive verification is blocking', async () => {
-    const { manager, projectRoot, runDir, runId } = await prepareCompletedRun();
-    await recordVerification(projectRoot, runId, 'failed');
-
-    const payload = await handleOrchRunRequestFinalConclusions({
-      project_root: projectRoot,
-      run_id: runId,
-    }) as Record<string, unknown>;
-
-    expect(payload).toMatchObject({
-      status: 'blocked',
-      gate_id: 'A5',
-      gate_decision: 'block',
-      ready_for_final_conclusions: false,
-    });
-    expect(manager.readState().pending_approval).toBeNull();
-  });
-
-  it('fails closed when verification truth is unavailable', async () => {
-    const { manager, projectRoot, runDir, runId } = await prepareCompletedRun();
-    setVerificationUnavailable(runDir);
-
-    const payload = await handleOrchRunRequestFinalConclusions({
-      project_root: projectRoot,
-      run_id: runId,
-    }) as Record<string, unknown>;
-
-    expect(payload).toMatchObject({
-      status: 'unavailable',
-      gate_id: 'A5',
-      gate_decision: 'unavailable',
-      ready_for_final_conclusions: false,
-    });
-    expect(manager.readState().pending_approval).toBeNull();
-  });
-
-  it('keeps CLI final-conclusions behavior aligned with the MCP handler', async () => {
-    const { manager, projectRoot, runId } = await prepareCompletedRun();
-    await recordVerificationPass(projectRoot, runId);
-    const { io, stdout } = makeIo(projectRoot);
-
-    const code = await runCli([
-      'final-conclusions',
-      '--run-id', runId,
-      '--note', 'cli request',
-    ], io);
-
-    expect(code).toBe(0);
-    expect(JSON.parse(stdout.join(''))).toMatchObject({
-      status: 'unavailable',
-      requires_approval: false,
-      gate_id: 'A5',
-      gate_decision: 'unavailable',
-      run_id: runId,
-    });
-    const state = manager.readState() as RunState;
-    expect(state.pending_approval).toBeNull();
-  });
-
-  it.skip('prints final-conclusions pointers when CLI approve consumes A5', async () => {
-    const { manager, projectRoot, runDir, runId } = await prepareCompletedRun();
-    await recordVerificationPass(projectRoot, runId);
-    await requestA5(projectRoot, runId);
-    const { io, stdout } = makeIo(projectRoot);
-
-    const code = await runCli(['approve', 'A5-0001', '--note', 'approve via cli'], io);
-
-    expect(code).toBe(0);
-    const text = stdout.join('');
-    expect(text).toContain('approved: A5-0001');
-    expect(text).toContain('final_conclusions_path: artifacts/runs/M-A5-1/final_conclusions_v1.json');
-    expect(text).toContain('final_conclusions_uri: orch://runs/M-A5-1/artifact/final_conclusions_v1.json');
-    expect(manager.readState().run_status).toBe('completed');
-  });
-
-  it('records decisive verification through the CLI front door', async () => {
-    const { projectRoot, runDir, runId } = await prepareCompletedRun();
-    const checkerPath = writeValidationChecker(projectRoot, runId, 'passed');
-    const { io, stdout } = makeIo(projectRoot);
-
-    const code = await runCli([
-      'verify',
-      '--run-id', runId,
-      '--status', 'passed',
-      '--summary', 'Decisive verification completed successfully.',
-      '--evidence-path', EXISTING_EVIDENCE_PATH,
-      '--checker-path', checkerPath,
-      '--checker-runtime', 'python3',
-      ...verificationSemanticCliArgs(runId, runDir),
-      '--confidence-level', 'high',
-    ], io);
-
-    expect(code).toBe(0);
-    const payload = JSON.parse(stdout.join('')) as Record<string, unknown>;
-    expect(payload).toMatchObject({
-      recorded: true,
-      run_id: runId,
-      status: 'passed',
-    });
-  });
-
+describe('project digest reliability', () => {
   it('returns a structured project_recent_digest error when the ledger is missing', async () => {
     const projectRoot = makeTempProjectRoot();
     const manager = new StateManager(projectRoot);
@@ -742,346 +771,30 @@ describe('final conclusions consumer', () => {
     });
   });
 
-  it.skip('keeps project_recent_digest readable when a newer historical artifact is invalid', async () => {
-    const { manager, projectRoot, runId } = await prepareCompletedRun();
-    await recordVerificationPass(projectRoot, runId);
-    const request = await requestA5(projectRoot, runId);
-    await handleOrchRunApprove({
-      _confirm: true,
-      approval_id: String(request.approval_id),
-      approval_packet_sha256: String(request.approval_packet_sha256),
-      project_root: projectRoot,
-      note: 'approve valid digest source',
-    });
 
-    manager.appendLedger('approval_approved', {
-      run_id: 'M-DIGEST-BAD',
-      details: { category: 'A5' },
-    });
-    writeJson(
-      path.join(projectRoot, 'artifacts', 'runs', 'M-DIGEST-BAD', 'final_conclusions_v1.json'),
-      { created_at: 'not-enough-fields' },
-    );
-    const state = manager.readState();
-    state.run_id = 'M-DIGEST-BAD';
-    state.workflow_id = 'computation';
-    state.run_status = 'completed';
-    manager.saveState(state);
-
-    const statusView = await handleOrchRunStatus({ project_root: projectRoot }) as Record<string, unknown>;
-    expect(statusView.project_recent_digest).toMatchObject({
-      latest_final_conclusions: expect.objectContaining({
-        run_id: runId,
-      }),
-    });
-    expect(statusView.project_recent_digest_error).toMatchObject({
-      code: 'PROJECT_RECENT_DIGEST_PARTIAL',
-      read_errors: expect.arrayContaining([
-        expect.objectContaining({
-          code: 'FINAL_CONCLUSIONS_INVALID',
-          run_id: 'M-DIGEST-BAD',
-        }),
-      ]),
-    });
-  });
-});
-
-// ─────────────────────────────────────────────────────────────────────────────
-// B-6 regression — digest reliability flag (torn-stream awareness)
-//
-// Source of bug: project_recent_digest is computed by walking
-// ledger.jsonl. If the ledger had partial/torn lines from a crash
-// mid-append, the digest used to be returned as if it were authoritative
-// — even though it was silently skipping unparseable events. Downstream
-// consumers (status, export, memory-graph) had no signal to distinguish
-// a clean digest from one computed over a partial ledger.
-//
-// Fix: digest.reliable === true iff every ledger line parsed cleanly.
-// Otherwise reliable === false and invalid_lines exposes the count.
-// ─────────────────────────────────────────────────────────────────────────────
-
-describe('B-6 regression — digest reliability flag', () => {
-  it('marks digest.reliable === false when the ledger has malformed lines', async () => {
+  it.each([0, 1, 3])('reports the exact number of torn ledger lines (%i)', async count => {
     const projectRoot = makeTempProjectRoot();
     const manager = new StateManager(projectRoot);
     manager.ensureDirs();
     const state = manager.readState();
-    state.run_id = 'M-DIGEST-TORN';
+    state.run_id = 'digest';
     state.workflow_id = 'computation';
     manager.saveState(state);
-    // Append a deliberately-malformed line to the ledger to simulate a
-    // torn-stream write (e.g. crash mid-append before the durable write
-    // completed). Direct append is the only realistic way to reproduce
-    // this in-test; the durable primitive's contract is "all-or-nothing
-    // per call" but a crash between two calls leaves a partial file.
-    fs.appendFileSync(manager.ledgerPath, '{ "ts": "torn", malformed-json\n', 'utf-8');
-    // Then append a valid event so the digest still has SOME signal.
-    manager.appendLedger('run_init', {
-      run_id: 'M-DIGEST-TORN',
-      workflow_id: 'computation',
-    });
-
-    const statusView = await handleOrchRunStatus({ project_root: projectRoot }) as Record<string, unknown>;
-
-    expect(statusView.project_recent_digest).toBeTruthy();
-    const digest = statusView.project_recent_digest as Record<string, unknown>;
-    expect(digest.reliable).toBe(false);
-    expect(digest.invalid_lines).toBe(1);
-    // The error path still surfaces the LEDGER_PARSE_ERROR for operators.
-    expect(statusView.project_recent_digest_error).toMatchObject({
-      code: 'PROJECT_RECENT_DIGEST_PARTIAL',
-      read_errors: expect.arrayContaining([
-        expect.objectContaining({ code: 'LEDGER_PARSE_ERROR' }),
-      ]),
-    });
-  });
-
-  it('marks digest.reliable === true and omits invalid_lines for a clean ledger', async () => {
-    const projectRoot = makeTempProjectRoot();
-    const manager = new StateManager(projectRoot);
-    manager.ensureDirs();
-    const state = manager.readState();
-    state.run_id = 'M-DIGEST-CLEAN';
-    state.workflow_id = 'computation';
-    manager.saveState(state);
-    manager.appendLedger('run_init', {
-      run_id: 'M-DIGEST-CLEAN',
-      workflow_id: 'computation',
-    });
-
-    const statusView = await handleOrchRunStatus({ project_root: projectRoot }) as Record<string, unknown>;
-
-    expect(statusView.project_recent_digest).toBeTruthy();
-    const digest = statusView.project_recent_digest as Record<string, unknown>;
-    expect(digest.reliable).toBe(true);
-    // invalid_lines is intentionally omitted when reliable to keep the
-    // happy-path digest shape compact.
-    expect('invalid_lines' in digest).toBe(false);
-  });
-
-  it('marks digest.reliable === false with the correct count when multiple lines are torn', async () => {
-    const projectRoot = makeTempProjectRoot();
-    const manager = new StateManager(projectRoot);
-    manager.ensureDirs();
-    const state = manager.readState();
-    state.run_id = 'M-DIGEST-MULTI-TORN';
-    state.workflow_id = 'computation';
-    manager.saveState(state);
-    // Three torn lines interleaved with two valid events.
-    fs.appendFileSync(manager.ledgerPath, '{ broken-1\n', 'utf-8');
-    manager.appendLedger('run_init', { run_id: 'M-DIGEST-MULTI-TORN', workflow_id: 'computation' });
-    fs.appendFileSync(manager.ledgerPath, 'not even close to json\n', 'utf-8');
-    manager.appendLedger('status_changed', { run_id: 'M-DIGEST-MULTI-TORN', workflow_id: 'computation' });
-    fs.appendFileSync(manager.ledgerPath, '{"ts": "still-broken\n', 'utf-8');
-
-    const statusView = await handleOrchRunStatus({ project_root: projectRoot }) as Record<string, unknown>;
-    const digest = statusView.project_recent_digest as Record<string, unknown>;
-    expect(digest.reliable).toBe(false);
-    expect(digest.invalid_lines).toBe(3);
-  });
-});
-
-// ─────────────────────────────────────────────────────────────────────────────
-// B-4 regression — approval SHA-256 TOCTOU
-// Source of bug: handleOrchRunApprove read the approval packet for the
-// SHA-256 integrity check, but consumeApprovedFinalConclusions re-read the
-// SAME file via readJsonFile for JSON.parse. Between the two reads a
-// concurrent writer (or an attacker with write access to the project tree)
-// could swap bytes A for bytes B — first read passes integrity with A,
-// second read parses B, and the consumer acts on un-verified bytes.
-//
-// Fix:
-//   - handleOrchRunApprove reads the packet ONCE into a Buffer
-//   - Hash is computed from that Buffer
-//   - The Buffer (packetBytes) is passed to consumeApprovedFinalConclusions
-//   - The consumer parses from the in-memory bytes — never re-reads disk
-//
-// Direct unit test of consumeApprovedFinalConclusions used here because
-// vitest+ESM cannot spy on `fs.readFileSync` (module namespace not
-// configurable). Driving the bug surface directly is more honest than a
-// fs-spy assertion anyway: we provide *verified* bytes and a *tampered*
-// disk, and assert the consumer used the bytes.
-// ─────────────────────────────────────────────────────────────────────────────
-describe('B-4 regression — approval packet single-buffer read', () => {
-  // These approval-consumer regressions remain preserved but cannot be reached
-  // honestly while every v4 validation receipt declares an incomplete closure.
-  it.skip('consumer parses from packetBytes, NOT from disk — survives tamper-after-hash', async () => {
-    const { manager, projectRoot, runDir, runId } = await prepareCompletedRun();
-    await recordVerificationPass(projectRoot, runId);
-    const request = await requestA5(projectRoot, runId);
-
-    const packetPath = path.join(
-      projectRoot,
-      'artifacts', 'runs', runId, 'approvals', 'A5-0001', 'approval_packet_v1.json',
-    );
-    const packetPathRel = `artifacts/runs/${runId}/approvals/A5-0001/approval_packet_v1.json`;
-
-    // Capture the genuine SHA-verified bytes (gate_id === 'A5')
-    const genuineBytes = fs.readFileSync(packetPath);
-    const genuineSha = createHash('sha256').update(genuineBytes).digest('hex');
-    expect(genuineSha).toBe(String(request.approval_packet_sha256));
-
-    // Tamper the on-disk file AFTER capturing the genuine bytes.
-    // Simulates the attacker mutating the packet between the integrity
-    // check and the consumer parse.
-    const tampered = JSON.parse(genuineBytes.toString('utf-8')) as Record<string, unknown>;
-    tampered.gate_id = 'A4';
-    fs.writeFileSync(packetPath, JSON.stringify(tampered, null, 2), 'utf-8');
-
-    // Call the consumer DIRECTLY with the genuine bytes. With the B-4 fix,
-    // the consumer parses these bytes and sees gate_id === 'A5' → success.
-    // Without the fix, the consumer would re-read packetPath → bytes have
-    // gate_id === 'A4' → throws "final conclusions consumer requires an
-    // A5 approval packet".
-    const state = manager.readState();
-    const result = await consumeApprovedFinalConclusions({
-      approvalId: String(request.approval_id),
-      packetBytes: genuineBytes,
-      packetJsonPath: packetPath,
-      packetPathRel,
-      packetSha256: genuineSha,
-      projectRoot,
-      state,
-    });
-
-    expect(result.final_conclusions_path).toContain('final_conclusions_v1.json');
-    // The produced final_conclusions_v1 artifact should exist on disk.
-    expect(fs.existsSync(path.join(projectRoot, result.final_conclusions_path))).toBe(true);
-  });
-
-  it.skip('end-to-end approve flow succeeds with the single-buffer-read path', async () => {
-    const { manager, projectRoot, runDir, runId } = await prepareCompletedRun();
-    await recordVerificationPass(projectRoot, runId);
-    const request = await requestA5(projectRoot, runId);
-
-    const approval = await handleOrchRunApprove({
-      _confirm: true,
-      approval_id: String(request.approval_id),
-      approval_packet_sha256: String(request.approval_packet_sha256),
-      project_root: projectRoot,
-    }) as Record<string, unknown>;
-
-    expect(approval).toMatchObject({
-      approved: true,
-      approval_id: 'A5-0001',
-      category: 'A5',
-      run_status: 'completed',
-    });
-
-    const state = manager.readState();
-    expect(state.run_status).toBe('completed');
-    expect(state.pending_approval).toBeNull();
-  });
-
-  it.skip('rejects approve when on-disk packet SHA-256 does not match the caller-supplied hash', async () => {
-    const { projectRoot, runDir, runId } = await prepareCompletedRun();
-    await recordVerificationPass(projectRoot, runId);
-    const request = await requestA5(projectRoot, runId);
-
-    // Pre-existing integrity contract: passing a wrong SHA still fails
-    // closed. Guards against future refactors that might accidentally
-    // skip the SHA check while keeping the single-buffer-read pattern.
-    await expect(
-      handleOrchRunApprove({
-        _confirm: true,
-        approval_id: String(request.approval_id),
-        approval_packet_sha256: 'a'.repeat(64),
-        project_root: projectRoot,
-      }),
-    ).rejects.toThrow(/approval_packet_sha256 mismatch/);
-
-    // Sanity: the genuine SHA still approves cleanly (proves the rejection
-    // above wasn't a side-effect of the test setup).
-    const approval = await handleOrchRunApprove({
-      _confirm: true,
-      approval_id: String(request.approval_id),
-      approval_packet_sha256: String(request.approval_packet_sha256),
-      project_root: projectRoot,
-    }) as Record<string, unknown>;
-    expect(approval.approved).toBe(true);
-  });
-
-  it.skip('provenance — approval_packet_ref.sha256 in final_conclusions_v1 derives from SHA-verified bytes, not disk', async () => {
-    // R1 reviewer found a residual TOCTOU: createControlPlaneArtifactRef
-    // re-read the packet from disk to populate approval_packet_ref.sha256
-    // and size_bytes in the persisted final_conclusions_v1.json. After
-    // tamper-after-hash, that recorded SHA would be SHA(B) (tampered disk)
-    // while the runtime decision used bytes A — a self-consistent but
-    // internally-mismatched provenance chain.
-    //
-    // With the R2 fix, the helper takes `prehashedBytes` and derives both
-    // sha256 AND size_bytes from those SHA-verified bytes.
-    const { manager, projectRoot, runDir, runId } = await prepareCompletedRun();
-    await recordVerificationPass(projectRoot, runId);
-    const request = await requestA5(projectRoot, runId);
-
-    const packetPath = path.join(
-      projectRoot,
-      'artifacts', 'runs', runId, 'approvals', 'A5-0001', 'approval_packet_v1.json',
-    );
-    const packetPathRel = `artifacts/runs/${runId}/approvals/A5-0001/approval_packet_v1.json`;
-
-    const genuineBytes = fs.readFileSync(packetPath);
-    const genuineSha = createHash('sha256').update(genuineBytes).digest('hex');
-    expect(genuineSha).toBe(String(request.approval_packet_sha256));
-    const genuineSize = genuineBytes.length;
-
-    // Tamper disk: same gate_id (so the gate check would PASS even on disk
-    // re-read — we don't want the test to short-circuit through the gate
-    // check) but visibly different content so its SHA differs.
-    const tampered = JSON.parse(genuineBytes.toString('utf-8')) as Record<string, unknown>;
-    tampered._tamper_marker = 'mutated_after_hash_check';
-    const tamperedBytes = Buffer.from(JSON.stringify(tampered, null, 2), 'utf-8');
-    const tamperedSha = createHash('sha256').update(tamperedBytes).digest('hex');
-    fs.writeFileSync(packetPath, tamperedBytes);
-    expect(tamperedSha).not.toBe(genuineSha); // sanity
-
-    const state = manager.readState();
-    const result = await consumeApprovedFinalConclusions({
-      approvalId: String(request.approval_id),
-      packetBytes: genuineBytes,
-      packetJsonPath: packetPath,
-      packetPathRel,
-      packetSha256: genuineSha,
-      projectRoot,
-      state,
-    });
-
-    const finalConclusions = readJson<Record<string, unknown>>(
-      path.join(projectRoot, result.final_conclusions_path),
-    );
-    const ref = finalConclusions.approval_packet_ref as Record<string, unknown>;
-    // Provenance MUST record the SHA-verified bytes, not the tampered disk
-    expect(ref.sha256).toBe(genuineSha);
-    expect(ref.size_bytes).toBe(genuineSize);
-    expect(ref.sha256).not.toBe(tamperedSha);
-  });
-
-  it.skip('falls back to disk read when packetBytes is omitted (backward compatibility)', async () => {
-    const { manager, projectRoot, runDir, runId } = await prepareCompletedRun();
-    await recordVerificationPass(projectRoot, runId);
-    const request = await requestA5(projectRoot, runId);
-
-    const packetPath = path.join(
-      projectRoot,
-      'artifacts', 'runs', runId, 'approvals', 'A5-0001', 'approval_packet_v1.json',
-    );
-    const packetPathRel = `artifacts/runs/${runId}/approvals/A5-0001/approval_packet_v1.json`;
-
-    // Caller without packetBytes (e.g. a hypothetical legacy MCP client)
-    // should still work via the disk-read fallback path. This documents
-    // the back-compat behavior — production callers MUST use packetBytes
-    // to close the TOCTOU window.
-    const state = manager.readState();
-    const result = await consumeApprovedFinalConclusions({
-      approvalId: String(request.approval_id),
-      packetJsonPath: packetPath,
-      packetPathRel,
-      packetSha256: String(request.approval_packet_sha256),
-      projectRoot,
-      state,
-    });
-
-    expect(result.final_conclusions_path).toContain('final_conclusions_v1.json');
+    manager.appendLedger('run_init', { run_id: state.run_id });
+    for (let i = 0; i < count; ++i) {
+      fs.appendFileSync(manager.ledgerPath, '{ "unfinished":\n');
+      manager.appendLedger('status_changed', { run_id: state.run_id });
+    }
+    const status = await handleOrchRunStatus({ project_root: projectRoot }) as Record<string, unknown>;
+    if (count === 0) {
+      expect(status.project_recent_digest).toMatchObject({ reliable: true });
+      expect(status.project_recent_digest).not.toHaveProperty('invalid_lines');
+    } else {
+      expect(status.project_recent_digest).toMatchObject({ reliable: false, invalid_lines: count });
+      expect(status.project_recent_digest_error).toMatchObject({
+        code: 'PROJECT_RECENT_DIGEST_PARTIAL',
+        read_errors: expect.arrayContaining([expect.objectContaining({ code: 'LEDGER_PARSE_ERROR' })]),
+      });
+    }
   });
 });

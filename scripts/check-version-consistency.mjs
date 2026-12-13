@@ -13,6 +13,7 @@
 
 import { readFileSync, readdirSync, existsSync } from 'node:fs';
 import { join, dirname } from 'node:path';
+import yaml from 'js-yaml';
 import { fileURLToPath } from 'node:url';
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -55,4 +56,47 @@ for (const name of readdirSync(pkgsDir)) {
   }
 }
 
-console.log(`[version-consistency] ok — all ${pkgFiles.length} packages + VERSION constants at ${canonical}`);
+// The archive's concept DOI can stay constant across releases. A version
+// DOI must be independently supplied for a release, never inferred from a tag.
+const args = process.argv.slice(2);
+if (args.length > 1 || (args.length && !['--tag', '--release'].includes(args[0]))) {
+  fail('usage: check-version-consistency.mjs [--tag | --release]');
+}
+const metadata = yaml.load(readFileSync(join(repoRoot, 'CITATION.cff'), 'utf8'));
+if (metadata?.version !== canonical) fail(`CITATION.cff version must match ${canonical}`);
+const doi = metadata.doi;
+const tagUrl = `https://github.com/fkguo/nullius/releases/tag/v${canonical}`;
+const archived = doi !== undefined;
+const identifiers = Array.isArray(metadata.identifiers) ? metadata.identifiers : [];
+if (archived) {
+  if (typeof doi !== 'string' || !/^10\.\d{4,9}\/[^\s]+$/u.test(doi)) fail('invalid version DOI');
+  const matched = identifiers.filter(item => item?.type === 'doi' && item.value === doi);
+  if (matched.length !== 1 || !String(matched[0].description).includes(` ${canonical} (this version)`)) {
+    fail('CITATION.cff must identify its version DOI separately from the concept DOI');
+  }
+} else if (metadata.url !== tagUrl || identifiers.some(item => item?.type === 'doi')) {
+  fail('before archiving, cite the exact GitHub release without a DOI');
+}
+for (const file of ['README.md', 'docs/README_zh.md']) {
+  const text = readFileSync(join(repoRoot, file), 'utf8');
+  const link = archived ? `https://doi.org/${doi}` : tagUrl;
+  const citationLine = text.split('\n').find(line => line.includes('CITATION.cff') && line.includes(`(${link})`));
+  if (!citationLine?.split(link)[0].includes(canonical)) fail(`${file} version link differs from CITATION.cff`);
+  const entry = text.match(/@software\{nullius,([^`]*)\n\}/u)?.[1] ?? '';
+  if (entry.match(/^\s*version\s*=\s*\{([^}]+)\}/mu)?.[1] !== canonical ||
+      entry.match(/^\s*doi\s*=\s*\{([^}]+)\}/mu)?.[1] !== doi ||
+      (!archived && entry.match(/^\s*url\s*=\s*\{([^}]+)\}/mu)?.[1] !== tagUrl)) fail(`${file} citation differs from CITATION.cff`);
+}
+if (args[0] === '--tag') {
+  const { RELEASE_VERSION, RELEASE_TAG, RELEASE_DOI } = process.env;
+  if (archived || RELEASE_DOI || canonical !== RELEASE_VERSION || RELEASE_TAG !== `v${canonical}`) {
+    fail('supply the approved RELEASE_VERSION and RELEASE_TAG without a DOI before archiving');
+  }
+}
+if (args[0] === '--release') {
+  const { RELEASE_VERSION, RELEASE_DOI } = process.env;
+  if (!RELEASE_VERSION || !RELEASE_DOI) fail('pending approval: supply RELEASE_VERSION and RELEASE_DOI from the confirmed archive record');
+  if (canonical !== RELEASE_VERSION || doi !== RELEASE_DOI) fail('package version or citation differs from the approved archive record');
+}
+console.log(`[version-consistency] ok — ${pkgFiles.length} package manifests, VERSION constants and citations at ${canonical}, ${doi ?? tagUrl}`);
+if (!args.length) console.log('[version-consistency] local consistency only, release approval not checked');

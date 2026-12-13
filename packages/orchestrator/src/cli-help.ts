@@ -1,6 +1,6 @@
 import { NULLIUS_PUBLIC_COMMAND_INVENTORY } from './cli-command-inventory.js';
 import { FINAL_CONCLUSIONS_HELP, REPORT_VALIDATE_HELP } from './cli-conclusion-help.js';
-import { APPROVE_HELP, PAUSE_HELP, RESUME_HELP, STATUS_HELP } from './cli-lifecycle-help.js';
+import { APPROVE_HELP, ABANDON_HELP, PAUSE_HELP, RESUME_HELP, STATUS_HELP } from './cli-lifecycle-help.js';
 import { INIT_HELP } from './cli-scaffold-help.js';
 
 const MAIN_COMMAND_USAGE = NULLIUS_PUBLIC_COMMAND_INVENTORY
@@ -53,16 +53,18 @@ Execute a bounded run slice through the canonical TS run front door.
 Options:
   --workflow-id <id>         "computation" or the persisted state.workflow_id
   --run-id <id>              Defaults to current state.run_id when set
-  --run-dir <path>           Computation only; defaults to <project_root>/artifacts/runs/<run_id>
+  --run-dir <path>           Computation only. Must name <project_root>/artifacts/runs/<run_id> (default)
   --manifest <path>          Computation only; defaults to <run_dir>/computation/manifest.json
   --dry-run                  Validate only; do not execute steps
+  --retry-incomplete         Retry missing paper connections once, with the same project, run and inputs
 
 Behavior:
   Requires an initialized external project root (\`nullius init\`).
   Root A3 policy or prior A3 authority requires a current content-bound approval; changed or missing binding requests fresh root approval. A step-only A3 mismatch fails closed without creating a root request.
-  Native pause lets the current direct child return, then stops as paused even after the final step. Same-run re-entry and resume --force cannot continue a paused native run.
+  Native pause lets the current direct child return, then stops as paused even after the final step. Same-run re-entry and resume --force cannot continue a paused native run. Once all children have returned, use nullius abandon --run-id <run_id> before starting another run.
   One persisted absolute deadline includes preflight and all direct children; retries do not reset it. Unsupported hard CPU, memory and disk constraints refuse at preparation.
-  Computation stamps the run's code origin automatically at launch (after approval, before the first step) when the run dir sits under artifacts/runs/; the outcome is reported as \`origin_stamp\` in the result. A provenance capture error is reported without inventing a binding. A same-tree relaunch is not re-stamped; conflicting completed provenance refuses execution and requires a fresh run id. Inside that run root the directory basename must equal --run-id (one run, one identity).
+  Computation stamps the run's code origin automatically at launch (after approval, before the first step) when the run dir sits under artifacts/runs/; the outcome is reported as \`origin_stamp\` in the result. A provenance capture error is reported without inventing a binding. A completed computation requires a fresh run id even on the same tree. An eligible failed retry archives the previous attempt. Execution logs are diagnostic and do not establish output production.
+  After publication, derivation_warnings identify incomplete follow-up work. Inspect those records without relaunching the computation. Inside that run root the directory basename must equal --run-id (one run, one identity).
   Persisted workflow-plan steps advance in a bounded loop until completion or a blocking failure is reached.
   A \`connection_scan\` step with an empty \`recids\` paper set is skipped with a structured no-input result instead of being reported as a tool failure.
   Workflow-step execution requires a configured local MCP stdio server via \`NULLIUS_RUN_MCP_COMMAND\`
@@ -93,6 +95,9 @@ Options:
   --disputed-dimension <name>   Required; repeatable normalization/component/etc. dimension under dispute
   --required-negative-control-id <id>
                                 Required; repeatable negative-control identifier the verdict must report
+  --supersedes-check-run-uri <uri>
+                                Optional current decisive check to replace with a complete recheck of the same scope
+  --supersession-reason <text>  Required with --supersedes-check-run-uri
   --check-kind <kind>           Requested checker-kind expectation; defaults to decisive_verification; the emitted matching value is recorded
   --confidence-level <level>    Optional low|medium|high; defaults to medium
   --confidence-score <0..1>     Optional confidence score
@@ -102,12 +107,14 @@ Behavior:
   Requires an initialized external project root (\`nullius init\`).
   Nullius resolves and hashes the canonical native runtime, directly spawns the checker without a shell under a sanitized fixed environment, and appends fixed \`--nullius-request\` and \`--nullius-verdict\` arguments. For a Python checker with declared helpers, the checker directory is recorded as the sanitized Python module search path while unsafe implicit path insertion remains disabled. Runtime paths, wrappers, aliases, shells, eval, pipelines, redirects, and extra argv are rejected.
   Quantity, layer, reference provenance, disputed dimensions, and negative controls have no implicit defaults and must be supplied explicitly. The checker must emit \`validation_checker_verdict_v1\` whose request hash matches the Nullius-generated request and whose self-reported output observations match the requested production paths and internally held hashes. A recorded pass does not prove that the checker actually opened those paths or executed the named negative controls. The CLI status is only an expectation that must equal the checker verdict; the CLI summary is a non-authoritative note; the canonical summary and matching check kind are read from the checker verdict. Nullius then writes and later revalidates \`validation_chain_binding_v1\`.
-  The receipt contains adjacent production snapshots and a literal incomplete dependency-closure status; it is not a syscall/import/installed-byte closure. A5 currently remains unavailable. The final-conclusions consumer also supports exactly one canonical subject, verdict, and coverage artifact.
+  A status mismatch returns an error. A valid unexpected failure or block is recorded immediately without replacing prior evidence. An unexpected pass is not published.
+  Each attempt has separate files. Follow computation_result_v1.verification_refs to read the current checks, verdict and coverage. Use a distinct path for revised checker or helper bytes. A later pass cannot clear an earlier failure without explicit replacement.
+  The receipt contains adjacent production snapshots and a literal incomplete dependency-closure status; it is not a syscall/import/installed-byte closure. A5 requires a supported claim and local human approval. The final-conclusions consumer also supports exactly one canonical subject, verdict, and coverage artifact.
   Legacy caller-authored \`--validation-chain-receipt\` input is rejected for decisive verification.
   This is a local single-user verification front door, not a REP / multi-agent interaction surface.
 
 Output:
-  JSON verification result summary is written to stdout.
+  The JSON field status reports this checker. subject_status reports the aggregate verdict across active decisive checks.
 `,
   'final-conclusions': FINAL_CONCLUSIONS_HELP,
   'report-validate': REPORT_VALIDATE_HELP,
@@ -126,6 +133,8 @@ Behavior:
   Validates that the current run has a matching current proposal artifact for the requested kind.
   Writes local decision memory into \`.nullius/proposal_decisions_v1.json\`.
   Does not mutate the proposal artifact itself.
+  Checks the original content and contributing executions before accepting a current decision.
+  Historical notes without a binding cannot suppress later proposals. Inspect status --json for exclusions.
 `,
   decision: `nullius decision <record|pending|list|land>
 
@@ -204,22 +213,22 @@ nullius trace reinstate <run_id> --reason "..." [--event-id <ulid>] [--actor <wh
 Write surface of run origin stamps and the project validity ledger
 (artifacts/runs/validity_ledger.jsonl, append-only, never rewritten).
 
-stamp: bind a run directory to the exact code state that produced it.
-  Records baseline commit, a pinned snapshot of tracked modifications
+stamp: record a run's origin event at creation. Git is optional.
+  With Git, records the baseline commit, a pinned snapshot of tracked modifications
   (refs/nullius/runs/*), the snapshot tree hash, and honest binding quality:
   exact_clean | exact_tracked_snapshot | head_plus_untracked | unbound.
   Untracked files are counted and sampled, never auto-ignored and never
   silently treated as exact. The ledger event is authoritative; the
-  run-directory run_origin.json is a browsing mirror.
+  run-directory run_origin.json is a browsing mirror. Preserve the actual
+  scripts and inputs. A Git tree alone cannot identify everything executed.
   Run stamp at run creation, before the run loads code.
 
 retry: chain the NEXT execution attempt of a run that crashed with no
   retained result — same run id, near-zero ceremony. A run id names one
-  experiment slot; each execution is an attempt bound to its own exact
-  launch-time capture, and the retained outputs are bound by the highest
+  experiment slot. Each execution has its own launch event, and the retained outputs are bound by the highest
   attempt's stamp. The boundary is machine-narrow: a recorded COMPLETED
   execution, a results-registry row naming the run, a decided (superseded/
-  void) run, or a heuristic binding all refuse — "completed but wrong" is
+  void) run, or a backfilled origin all refuse — "completed but wrong" is
   content territory (supersede/void + fresh id, always). Machine-evidenced
   failures chain automatically; hand runs with residue need --reason (the
   declaration is recorded, visibly second-class); an empty surface heals
@@ -234,6 +243,8 @@ supersede / void / reinstate: validity beyond execution status.
   edited). --reason is required prose: why the result no longer counts
   (or counts again). --scope other than "full" records a named partial
   supersession that annotates but never flips overall validity.
+  Bare ids and run paths must identify a unique run across artifacts/runs
+  and team/runs, including --by. Full supersessions cannot form a cycle.
 
 --event-id reuses a previously minted ULID when retrying the SAME logical
   event (crash recovery); a payload mismatch under a reused id is refused.
@@ -244,8 +255,8 @@ backfill: retroactive origin stamps for legacy runs, by timestamp alignment
   evidence (window, nominal-timestamp flag, ambiguous candidates), or
   honestly unbound with a reason. Validity is NEVER backfilled.
 
-propose-chains / confirm-chains: same-slug round chains (r1 → r2 → …, the
-  measured review-driven redo pattern) become a PROPOSAL file
+propose-chains / confirm-chains: consecutive, unambiguous rounds with the
+  same base including any milestone and experiment ordinal become a PROPOSAL file
   (artifacts/runs/round_chain_proposal.json). Nothing touches the ledger
   until you review it (delete pairs you reject) and run confirm-chains,
   which appends the supersede events under your actor identity.
@@ -253,7 +264,7 @@ propose-chains / confirm-chains: same-slug round chains (r1 → r2 → …, the
   current: `nullius current [--json]
 
 Answer, as prose a human reads directly: what the current best result is,
-which exact code revision produced it, where the current manuscript is,
+its recorded run, available Git revision and input checks, where the current manuscript is,
 which notebook sections are current vs stale, and which runs are still
 valid vs superseded or void.
 
@@ -339,7 +350,7 @@ markers: an out-of-sync block is reported by \`nullius status --json\` /
 \`nullius current\` until refreshed. Defect details and crashed-run hints
 stay with \`nullius current\`.
 `,
-  result: `nullius result set-current <result-id> --run <run_id> --artifact <path> [--description "..."] [--supersedes <result-id>]
+  result: `nullius result set-current <result-id> --run <run_id> --artifact <path> [--description "..."] [--supersedes <result-id>] [--source <run-id>@<sha256>]
 
 Register or update a row of the current-results registry in project_index.md
 (the RESULT_REGISTRY block): the project's answer to "what is the current
@@ -347,7 +358,19 @@ best result". Selection is research judgment, made at milestone convergence;
 the machine enforces structure and liveness:
   - the named run must carry an origin stamp and be ACTIVE in the validity
     ledger (not superseded, not void, not quarantined);
-  - the artifact must exist; its SHA-256 is computed and registered;
+  - both run roots are checked for duplicate ids. A file under a different
+    run requires --source <run-id>@<sha256> with its full SHA-256. Both runs
+    must be stamped and active. The source origin and file hash are recorded
+    and rechecked on read. Project-level notes do not require --source.
+  - Git is optional. Without a commit an event:<id> identifies the directly
+    stamped attempt. A retrospective estimate cannot replace that event.
+  - native outputs must match the manifest, launch attempt, producing script,
+    declared workspace inputs, pre-spawn and post-exit snapshots and terminal reference. Older evidence without this
+    proof remains readable. Registration does not grant scientific approval.
+  - --artifact takes a literal project-relative filename. Quote spaces in the
+    shell. The registry encodes its link once and hashes the actual file.
+    --description can supply prose or one visible link to that same file.
+    Invalid existing links require manual repair and stay untouched;
   - --supersedes updates both direction columns, keeping the chain
     consistent like the report registry;
   - result ids are unique; a superseding row leaves exactly one current row
@@ -380,8 +403,13 @@ reader-facing README and LICENSE, and pushing remain explicit human steps
 (the receipt lists them). --dry-run previews the commit, tag, and
 exclusions without writing anything.
 `,
+  reject: `nullius reject <approval_id> [--note "..."]
+
+Reject the pending request. Rejecting A5 ends the review and preserves the completed computation.
+`,
   approve: APPROVE_HELP,
   pause: PAUSE_HELP,
+  abandon: ABANDON_HELP,
   resume: RESUME_HELP,
   export: `nullius export
 
@@ -392,16 +420,19 @@ An ambiguous run ID requires --run-root.
 Pass-through options:
   --run-id <id>
   --run-root <artifacts/runs|team/runs>  Explicit read location for duplicate IDs
-  --out <zip-path>
+  --out <zip-path>   New file outside run and control directories (no overwrite)
   --include-kb-profile
 
-Behavior:
-  Export summary output includes the same project-level recent digest carried by status/export read models
-  when ledger and recent artifacts are readable.
-  Current-run export also includes \`current_run_workflow_outputs\`, \`current_run_workflow_outputs_source\`, \`current_run_resume_context\`,
-  and \`current_run_recovery_context\` when a run is active.
-  Export summary also includes \`project_surface_drift\`, mirroring the status read model's diagnostic-only project-root warnings.
-  Export fails closed when no substantive payload is available, instead of reporting a hollow success.
+Native computation archives include run-evidence.json. Keep the printed
+snapshot_sha256 separately. A partial archive reports EXPORT_PARTIAL and
+cannot pass the offline check. Materialize any missing stored files first.
+
+After extraction into an empty directory:
+  nullius export --check-snapshot <directory> [--snapshot-sha256 <digest>]
+
+This read-only check confirms consistency at export time. Without a trusted
+digest it reports internal consistency only. It grants no approval or right
+to resume. The MCP export tool returns a summary, not a ZIP archive.
 `,
   'workflow-plan': `nullius workflow-plan --recipe <recipe_id> [options]
 
@@ -411,8 +442,8 @@ Options:
   --phase <phase>
   --query <text>
   --topic <text>
-  --seed-recid <recid>
-  --analysis-seed <value>
+  --seed-recid <recid>       Seed for literature_landscape
+  --analysis-seed <value>    Analysis seed for literature_gap_analysis
   --recid <recid>              Repeatable
   --project-id <id>
   --paper-id <id>
@@ -423,8 +454,9 @@ Options:
 
 Behavior:
   Requires an initialized external project root (\`nullius init\`).
-  Use a safe, readable project-local run_id such as \`20260502T023000Z-m3-branch-scan-r1\`.
-  If omitted, workflow-plan derives \`<recipe>-<phase>\` only as a planning placeholder.
+  Use a safe, readable project-local run_id such as \`20260502-m3-r001-branch-scan-r1\`.
+  A completed plan with identical inputs is read-only. Changed inputs require a fresh run_id.
+  If omitted, the derived <recipe>-<phase> is also used for execution.
   Persists the resolved plan into \`.nullius/state.json#/plan\`.
   Derives \`.nullius/plan.md\` from the persisted plan.
   Execution happens later through \`nullius run\`, which advances ready persisted steps in a bounded loop.

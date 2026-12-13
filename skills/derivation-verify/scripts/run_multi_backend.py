@@ -18,7 +18,7 @@ as the per-backend launcher: each deriver/comparator is one runner invocation pi
 spec, writing its raw text to a known path which we parse into the JSON verdict contract.
 
 INPUT (identical to Executor 1; a caller's claims.json ports verbatim):
-  { "context": str, "max_iter": int?, "claims": [ {id, statement, report_format, method0, method1} ] }
+  { "context": str, "max_iter": int?, "claims": [ {id, statement, report_format, method0, method1, decimal_semantics?} ] }
 
 OUTPUT: the verification matrix (Executor 1 schema + cross-model fields). See _summarize().
 
@@ -33,6 +33,8 @@ import argparse
 import concurrent.futures as cf
 import json
 import hashlib
+import io
+import tokenize
 import os
 import re
 import shutil
@@ -40,12 +42,18 @@ import subprocess
 import sys
 import tempfile
 import threading
+from collections import Counter
+from itertools import combinations
 from pathlib import Path
 from typing import Callable, Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from read_coverage import NOT_READ, WRAP_CHARS, freeze_material, read_coverage
-from independence import quoted_in_derivation, derivation_body, assessed_indices, independence_record, packet_transport, valid_derivation_transport, method_risk_passes, observe_runtime_derivation
+from independence import (
+    assessed_indices, derivation_body, exact_scalar, independence_record, invalid_scalar,
+    method_risk_passes, observe_runtime_derivation,
+    packet_transport, quoted_in_derivation, valid_derivation_transport, valid_method_risks,
+)
 
 _THIS = Path(__file__).resolve()
 _SKILLS_ROOT = _THIS.parents[2]  # skills/derivation-verify/scripts/run_multi_backend.py -> skills/
@@ -529,9 +537,12 @@ def extract_json(text: Optional[str], prefer_keys: Optional[set] = None) -> Opti
     parsed: list[dict] = []
     for cand in raw_candidates:
         try:
-            obj = json.loads(cand)
-        except (json.JSONDecodeError, ValueError):
+            obj = json.loads(cand, object_pairs_hook=_unique_keys)
+        except json.JSONDecodeError:
             continue
+        except (ValueError, RecursionError):
+            # Do not fall back to an earlier draft when the final object is ambiguous.
+            return None
         if isinstance(obj, dict):
             parsed.append(obj)
     if not parsed:
@@ -563,7 +574,7 @@ def parse_derivation(text: Optional[str]) -> Optional[dict]:
     return {
         "original_assistant_output": text,
         "additional_assistant_text_present": additional_text,
-        "canonical_answer": ans.strip(),
+        "canonical_answer": ans,  # Raw transport equality is byte-sensitive. Trim only for comparison.
         "derivation_summary": summ.strip() if isinstance(summ, str) else "",
         "derivation": obj.get("derivation", "") if isinstance(obj.get("derivation"), str) else "",
         "confidence": conf if conf in _CONFIDENCE else "low",
@@ -598,9 +609,56 @@ def parse_native_derivation(d) -> Optional[dict]:
     }
 
 
+def _answer_text(value) -> str:
+    if not isinstance(value, str):
+        return ""
+    text = value.strip()
+    if invalid_scalar(text):
+        return ""
+    if re.fullmatch(r"(?i)\(?(?:unadjudicated|unavailable|undecided|unknown|pending|not adjudicated|"
+                    r"not available|n/a|null|tbd|未裁定|待核)(?:\s*[-:—].*)?\)?", text):
+        return ""
+    return text
+
+
+_VERDICT_FIELDS = {"majority_answer", "majority_size", "majority_indices", "adjudicated_matches_majority",
+                   "correct_answer_adjudicated", "adjudication_reason", "independence_assessments",
+                   "method_risk_assessments", "all_equivalent", "outliers"}
+
+
+def _unique_keys(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("repeated JSON key")
+    return obj
+
+
+def comparison_object(text: Optional[str]) -> Optional[dict]:
+    """One ballot per request. Preserve noisy CLI prefixes, but never select among competing replies."""
+    if not isinstance(text, str):
+        return None
+
+    decoder = json.JSONDecoder(object_pairs_hook=_unique_keys)
+    verdict = None
+    cursor = 0
+    while (start := text.find("{", cursor)) >= 0:
+        try:
+            obj, cursor = decoder.raw_decode(text, start)
+        except json.JSONDecodeError:
+            cursor = start + 1
+            continue
+        except (ValueError, RecursionError):
+            return None
+        if _VERDICT_FIELDS.intersection(obj):
+            if verdict is not None:
+                return None
+            verdict = obj
+    return verdict
+
+
 def parse_comparison(text: Optional[str], n_derivations: int) -> Optional[dict]:
     """Validate the comparator JSON, incl. the Executor-2 extensions majority_indices + veto flag."""
-    obj = extract_json(text, prefer_keys={"majority_size", "majority_answer"})
+    obj = comparison_object(text)
     if not isinstance(obj, dict):
         return None
     majority_size = obj.get("majority_size")
@@ -612,22 +670,23 @@ def parse_comparison(text: Optional[str], n_derivations: int) -> Optional[dict]:
         return None
     indices = sorted(raw_idx)
     return {
-        "majority_answer": str(obj.get("majority_answer", "")).strip(),
+        "majority_answer": _answer_text(obj.get("majority_answer")),
         "majority_size": majority_size,
         "majority_indices": indices,
-        "independence_assessments": obj.get("independence_assessments", []),
+        "independence_assessments": obj["independence_assessments"] if isinstance(obj.get("independence_assessments"), list) else [],
         "method_risk_assessments": obj.get("method_risk_assessments", []),
         "all_equivalent": obj.get("all_equivalent") is True,
         "adjudicated_matches_majority": obj.get("adjudicated_matches_majority") is True and majority_size == len(indices),
         "outliers": str(obj.get("outliers", "")).strip() or "none",
-        "correct_answer_adjudicated": str(obj.get("correct_answer_adjudicated", "")).strip(),
+        "correct_answer_adjudicated": _answer_text(obj.get("correct_answer_adjudicated")),
+        "adjudication_reason": _answer_text(obj.get("adjudication_reason")),
     }
 
 
 def parse_lane_assessment(text: Optional[str], index: int) -> Optional[list]:
     """The assessments a per-lane request returned for ITS lane. Entries naming any other index are dropped:
-    that request did not hold the other lanes' material. Duplicates stay, so assessed_indices refuses them."""
-    obj = extract_json(text, prefer_keys={"independence_assessments"})
+    that request did not hold the other lanes' material. Keep duplicates until the request checks uniqueness."""
+    obj = comparison_object(text)
     records = obj.get("independence_assessments") if isinstance(obj, dict) else None
     if not isinstance(records, list):
         return None
@@ -643,13 +702,13 @@ def answer_supported(d: dict, assessment: dict) -> bool:
     if not isinstance(support, dict) or support.get("supports_canonical_answer") is not True:
         return False
     span, reason = support.get("source_span"), support.get("reason")
-    return (isinstance(span, str) and bool(span.strip()) and isinstance(reason, str) and len(reason.strip()) >= 20
+    return (isinstance(span, str) and bool(span.strip()) and isinstance(reason, str) and bool(reason.strip())
             and quoted_in_derivation(span, d))
 
 
 def parse_pair_risk(text: Optional[str], pair: tuple) -> Optional[list]:
     """The method-risk assessments a per-pair request returned for ITS pair only."""
-    obj = extract_json(text, prefer_keys={"method_risk_assessments"})
+    obj = comparison_object(text)
     records = obj.get("method_risk_assessments") if isinstance(obj, dict) else None
     if not isinstance(records, list):
         return None
@@ -665,20 +724,20 @@ SAFE_CMP = {
     "all_equivalent": False, "adjudicated_matches_majority": False,
     "independence_assessments": [],
     "outliers": "comparator backend produced no parseable verdict",
-    "correct_answer_adjudicated": "(unadjudicated — comparator unavailable)",
+    "correct_answer_adjudicated": "", "adjudication_reason": "",
 }
 
 
 def cross_family_confirmations(cmp: dict, families: list[str]) -> int:
-    """# of DISTINCT model families inside the comparator's agreeing cluster (R1)."""
-    fams = {families[i] for i in cmp.get("majority_indices", []) if 0 <= i < len(families)}
+    """# of DISTINCT model families in the final accepted evidence."""
+    fams = {families[i] for i in cmp.get("accepted_indices", []) if type(i) is int and 0 <= i < len(families)}
     return len(fams)
 
 
 def decide_converged(cmp: dict, families: list[str], native_count: int = 0,
-                     derivations: Optional[list[dict]] = None) -> bool:
+                     derivations: Optional[list[dict]] = None, decimal_semantics=None) -> bool:
     """Use the same answer-bound acceptance policy as the runtime consumer."""
-    return claim_status(cmp, derivations or [], families, native_count)[0]
+    return claim_status(cmp, derivations or [], families, native_count, decimal_semantics)[0]
 
 
 def pick_next_spec(pool: list[str], used: list[str]) -> Optional[str]:
@@ -698,16 +757,16 @@ def pick_next_spec(pool: list[str], used: list[str]) -> Optional[str]:
 
 # --------------------------------------------------------------------------------------
 # Capability-first deterministic equivalence (LLM-INDEPENDENT; abstains unless confident).
-# Operates on each deriver's MODEL-DECLARED `checkable_form` (a strict sympy rewrite of its answer) —
-# NOT on the free-text canonical_answer, because naive parsing of free text is unsafe (e.g. implicit
-# multiplication turns "arctan(q/2m)" into a*r*c*t*a*n*..., and "Θ(n log n)" parses to a symbol product).
+# Cluster each deriver's strict checkable_form. Canonical answers can also establish a
+# binding when they already have strict expression syntax. Never infer implicit products
+# or translate prose into an expression.
 # This establishes equivalence of declared forms only. Convergence still requires >=2 assessed
 # independent lanes and agreeing adjudicator recomputation; CAS cannot override a comparator veto.
 # Any doubt in the deterministic comparison -> abstain.
 # --------------------------------------------------------------------------------------
 try:
     import sympy as _sp
-    from sympy.parsing.sympy_parser import parse_expr as _parse_expr, standard_transformations
+    from sympy.parsing.sympy_parser import parse_expr as _parse_expr, standard_transformations, rationalize
     from sympy.core.function import AppliedUndef as _AppliedUndef
     _SYMPY_OK = True
     # Math-only eval namespace for parse_expr (parse_expr eval()s its input, so a hostile checkable_form
@@ -740,7 +799,7 @@ _FORM_DENY = re.compile(
 _FORM_QUOTES = ("'", '"', "`")
 
 
-def _strict_expr(form):
+def _strict_expr(form, decimal_semantics=None):
     """Strict-parse a model-declared sympy form (NO implicit multiplication) inside a builtins-free
     namespace. Return a sympy Expr only if it is a genuine finite algebraic/numeric value we can
     compare; else None (abstain). Rejects code-execution gadgets, string-literal re-entry, undefined
@@ -757,20 +816,35 @@ def _strict_expr(form):
     if not s or len(s) > 4000 or any(q in s for q in _FORM_QUOTES) or _FORM_DENY.search(s):
         return None
     try:
-        e = _parse_expr(s, transformations=standard_transformations, evaluate=True,
+        # Inspect the spelling before evaluating any operation. SymPy's rationalize
+        # transforms auto_number's decimal strings directly, without a Float roundtrip.
+        for token in tokenize.generate_tokens(io.StringIO(s).readline):
+            if token.type == tokenize.COMMENT or (token.type == tokenize.OP and token.string == "."):
+                return None
+            if token.type == tokenize.NAME and token.string in ("Float", "N", "evalf"):
+                return None
+            if token.type != tokenize.NUMBER:
+                continue
+            number = token.string.lower().replace("_", "")
+            if "." in number or "e" in number:
+                mantissa, _, exponent = number.partition("e")
+                if (decimal_semantics != "exact" or number.endswith("j")
+                        or abs(int(exponent or "0")) + len(mantissa) > 4000):
+                    return None
+        e = _parse_expr(s, transformations=standard_transformations + (rationalize,), evaluate=True,
                         global_dict=_SYMPY_NS, local_dict={})
     except Exception:
         return None
     if not isinstance(e, _sp.Expr):
         return None
-    if (e.atoms(_AppliedUndef)
+    if (e.atoms(_AppliedUndef, _sp.Float)
             or e.has(_sp.Order, _sp.Integral, _sp.Sum, _sp.Product, _sp.Derivative)
             or e.has(_sp.zoo, _sp.nan, _sp.oo)):
         return None
     return e
 
 
-def equivalent_forms(a_form, b_form):
+def equivalent_forms(a_form, b_form, decimal_semantics=None):
     """True/False if a CAS can confidently decide a==b; None to abstain (unparseable / undecidable).
 
     Uses sympy `simplify(a-b)==0` (sound True) then `Expr.equals` (symbolic + internal high-precision
@@ -778,7 +852,7 @@ def equivalent_forms(a_form, b_form):
     fixed integer points give false-positives for periodic functions (e.g. sin(pi*x) is 0 at every
     integer), whereas `.equals` samples generic points and returns False there. Undecided -> abstain;
     never guess (a wrong CAS verdict is worse than falling back to the LLM path)."""
-    ea, eb = _strict_expr(a_form), _strict_expr(b_form)
+    ea, eb = _strict_expr(a_form, decimal_semantics), _strict_expr(b_form, decimal_semantics)
     if ea is None or eb is None or (ea.free_symbols ^ eb.free_symbols):
         return None
     try:
@@ -797,7 +871,7 @@ def equivalent_forms(a_form, b_form):
     return None
 
 
-def verified_cross_family(forms: list[str], families: list[str], native_count: int = 0) -> tuple[int, bool]:
+def verified_cross_family(forms: list[str], families: list[str], native_count: int = 0, decimal_semantics=None) -> tuple[int, bool]:
     """Max # of DISTINCT families in any CAS-verified-equal cluster THAT CONTAINS >=1 independent (non-
     native, i.e. CLI-derived) member, and whether ANY pair was CAS-decided. A natives-only cluster (all
     member indices < native_count) does NOT count — host-supplied derivations cannot self-certify without
@@ -814,7 +888,7 @@ def verified_cross_family(forms: list[str], families: list[str], native_count: i
     decidable = False
     for i in range(n):
         for j in range(i + 1, n):
-            r = equivalent_forms(forms[i], forms[j])
+            r = equivalent_forms(forms[i], forms[j], decimal_semantics)
             if r is not None:
                 decidable = True
             if r is True:
@@ -829,48 +903,80 @@ def verified_cross_family(forms: list[str], families: list[str], native_count: i
     return xfam, decidable
 
 
+def _eligible_indices(derivations, assessments):
+    # Check duplicates on the unfiltered records. The method field is specific
+    # to this executor, while assessed_indices is shared with other consumers.
+    if not isinstance(assessments, list):
+        return []
+    assessed = assessed_indices(derivations, assessments)
+    methods = {a["index"] for a in assessments if isinstance(a, dict) and type(a.get("index")) is int
+               and isinstance(a.get("observed_method"), str) and a["observed_method"].strip()}
+    return [i for i in assessed if i in methods and valid_derivation_transport(derivations[i])]
+
+
+def _cluster_answer(answer, derivations, indices, decimal_semantics):
+    # A representative alone cannot authorize a second, explicitly contradictory
+    # scalar. Other canonical formats still require substantive equivalence review.
+    answers = [_answer_text(derivations[i].get("canonical_answer")) for i in indices]
+    if not answers or not all(answers):
+        return False
+    values = {exact_scalar(text, decimal_semantics) for text in [answer, *answers]}
+    if len(values - {None}) > 1:
+        return False
+    represented = False
+    for text in set(answers):
+        agreement = _answer_agreement(answer, text, decimal_semantics)
+        if agreement is False:
+            return False
+        represented |= agreement is True
+    return represented
+
+
+def _answer_agreement(a, b, decimal_semantics):
+    left, right = _answer_text(a), _answer_text(b)
+    if not left or not right:
+        return False
+    if left == right:
+        return True
+    x, y = exact_scalar(left, decimal_semantics), exact_scalar(right, decimal_semantics)
+    if x is not None and y is not None:
+        return x == y
+    return equivalent_forms(left, right, decimal_semantics)
+
+
+def _same_answer(a, b, decimal_semantics):
+    return _answer_agreement(a, b, decimal_semantics) is True
+
+
+def _supports_answer(cmp, decimal_semantics):
+    return (cmp.get("adjudicated_matches_majority") is True and bool(_answer_text(cmp.get("adjudication_reason")))
+            and _same_answer(cmp.get("majority_answer"), cmp.get("correct_answer_adjudicated"), decimal_semantics))
+
+
 def claim_status(cmp: dict, derivations: list[dict], families: list[str],
-                 native_count: int = 0) -> tuple[bool, str, int]:
-    eligible = [i for i in assessed_indices(derivations, cmp.get("independence_assessments", [])) if valid_derivation_transport(derivations[i])]
+                 native_count: int = 0, decimal_semantics=None) -> tuple[bool, str, int]:
+    eligible = _eligible_indices(derivations, cmp.get("independence_assessments", []))
     if cmp.get("assessment_input_sha256") != hashlib.sha256(json.dumps(derivations, ensure_ascii=False, sort_keys=True).encode()).hexdigest():
         eligible = []
-    # CAS checks agreement only; it cannot bypass provenance/applicability review.
-    groups: list[list[int]] = []
-    decidable = False
-    for i in eligible:
-        placed = False
-        for group in groups:
-            same = equivalent_forms(derivations[i].get("checkable_form", ""),
-                                    derivations[group[0]].get("checkable_form", ""))
-            decidable |= same is not None
-            if same is True:
-                group.append(i)
-                placed = True
-                break
-        if not placed:
-            groups.append([i])
     raw_indices = cmp.get("majority_indices", [])
     valid_indices = (isinstance(raw_indices, list) and all(type(i) is int and 0 <= i < len(derivations) for i in raw_indices)
                      and len(set(raw_indices)) == len(raw_indices))
     idx = sorted(i for i in raw_indices if i in eligible) if valid_indices else []
-    answer = cmp.get("majority_answer")
-    representative = (isinstance(answer, str) and bool(answer.strip()) and any(
-        answer.strip() == str(derivations[i].get("canonical_answer", "")).strip() for i in idx))
-    adjudicated = len(idx) >= 2 and type(cmp.get("majority_size")) is int and cmp["majority_size"] == len(raw_indices) and cmp.get("adjudicated_matches_majority") is True
-    if decidable:
-        # Equality is evidence about this cluster only. An inconclusive or
-        # different adjudicated cluster cannot publish some other group's answer.
-        same_group = any(set(idx).issubset(group) for group in groups)
-        bindings = [equivalent_forms(answer, derivations[i].get("checkable_form", "")) for i in idx] if isinstance(answer, str) else []
-        answer_bound = bool(bindings) and all(x is True for x in bindings)
-        if representative and bindings and all(x is not False for x in bindings):
-            answer_bound = True
-        accepted = idx if adjudicated and same_group and answer_bound else []
-        cmp["accepted_indices"] = accepted
-        return bool(accepted), "cas", len({families[i] for i in accepted})
-    accepted = idx if adjudicated and representative else []
+    answer = _answer_text(cmp.get("majority_answer"))
+    representative = _cluster_answer(answer, derivations, idx, decimal_semantics)
+    adjudicated = len(idx) >= 2 and type(cmp.get("majority_size")) is int and cmp["majority_size"] == len(raw_indices) and _supports_answer(cmp, decimal_semantics)
+    # A missing form neither vetoes a reviewed lane nor extends CAS coverage to it.
+    # Only selected evidence can substantiate or contradict the proposed answer.
+    forms = [derivations[i].get("checkable_form", "") for i in idx]
+    checks = [equivalent_forms(a, b, decimal_semantics) for a, b in combinations(forms, 2)]
+    bindings = [equivalent_forms(answer, form, decimal_semantics) for form in forms]
+    bindings.extend(equivalent_forms(derivations[i].get("canonical_answer"), form, decimal_semantics)
+                    for i, form in zip(idx, forms))
+    conflict = False in checks or False in bindings
+    verified = bool(checks) and all(checks) and all(bindings)
+    accepted = idx if adjudicated and representative and not conflict else []
     cmp["accepted_indices"] = accepted
-    return bool(accepted), "llm", len({families[i] for i in accepted})
+    return bool(accepted), "cas" if verified or conflict else "llm", len({families[i] for i in accepted})
 
 
 # --------------------------------------------------------------------------------------
@@ -888,22 +994,24 @@ _DERIVE_SYSTEM = (
 _COMPARE_SYSTEM = (
     "You are an impartial comparator+adjudicator. You are given the canonical answers of candidate derivations of one "
     "claim. Decide which are MATHEMATICALLY EQUIVALENT (not string-equal; e.g. -pi/(4mu) == -(1/4)pi/mu). "
-    "Then INDEPENDENTLY RECOMPUTE the answer yourself. Output ONLY a single fenced ```json block with "
+    "Then INDEPENDENTLY RECOMPUTE the answer yourself. Use the same canonical format as majority_answer when equal. Output ONLY a single fenced ```json block with "
     'EXACTLY these keys: "majority_answer" (canonical answer of the largest equivalent cluster), '
     '"majority_size" (int), "majority_indices" (array of the 0-based input indices in that cluster), '
     '"all_equivalent" (bool), "outliers" (each non-majority index + its specific error, or "none"), '
-    '"correct_answer_adjudicated" (the answer YOU recompute as correct + one-line reason), '
+    '"correct_answer_adjudicated" (your independently recomputed canonical answer alone in the requested format), '
+    '"adjudication_reason" (one sentence explaining the recomputation), '
     '"adjudicated_matches_majority" (bool: does YOUR recomputed answer equal majority_answer?). '
     "No prose outside the json block."
 )
 _COMBINED_SYSTEM = (
     "You are an impartial comparator+adjudicator. You are given candidate derivations of one "
     "claim. Decide which are MATHEMATICALLY EQUIVALENT (not string-equal; e.g. -pi/(4mu) == -(1/4)pi/mu). "
-    "Then INDEPENDENTLY RECOMPUTE the answer yourself. Output ONLY a single fenced ```json block with "
+    "Then INDEPENDENTLY RECOMPUTE the answer yourself. Use the same canonical format as majority_answer when equal. Output ONLY a single fenced ```json block with "
     'EXACTLY these keys: "majority_answer" (canonical answer of the largest equivalent cluster), '
     '"majority_size" (int), "majority_indices" (array of the 0-based input indices in that cluster), '
     '"all_equivalent" (bool), "outliers" (each non-majority index + its specific error, or "none"), '
-    '"correct_answer_adjudicated" (the answer YOU recompute as correct + one-line reason), '
+    '"correct_answer_adjudicated" (your independently recomputed canonical answer alone in the requested format), '
+    '"adjudication_reason" (one sentence explaining the recomputation), '
     '"adjudicated_matches_majority" (bool: does YOUR recomputed answer equal majority_answer?). '
     "Include independence_assessments and method_risk_assessments as required by the user prompt. No prose outside the json block."
 )
@@ -1029,10 +1137,11 @@ def _risk_prompt(ctx: str, c: dict, entries: list[dict], frozen: Optional[dict] 
         f"{ctx}\n\nClaim:\n{c['statement']}\nExpected canonical format: {c['report_format']}\n\n"
         f"This request holds the complete material of TWO candidate derivations, lanes #{pair[0]} and #{pair[1]}.\n\n"
         + _material_section(entries, frozen) + _MATERIAL_RULES +
-        f"Explicit method risk required: {c.get('requires_method_diversity') is True}. Declared risk: {c.get('method_diversity_risk', 'assess shared failure modes substantively')}. "
+        f"Explicit method risk required: {c.get('requires_method_diversity') is True}. Declared risk: {json.dumps(c.get('method_diversity_risk', ''), ensure_ascii=False)}. "
         f"Provide method_risk_assessments with exactly one entry, indices {pair}: {{indices:[i,j], addresses_shared_failure:boolean, methods_distinct:boolean (actual mechanisms, never hint labels), risk:string, method_analysis:string, "
         "evidence:[{index,source_span,reason} from each lane's derivation_context text outside every decodable answer-shaped JSON object when present or its COMPLETE structured derivation BODY as read, never fields of those objects, request or metadata]}. " + _CONTIGUOUS_SPAN + "Approval must explain with both actual derivations why the declared shared "
         "failure mode is independently tested or avoided through substantively distinct mechanisms; differently named hints or rewordings do not establish orthogonality. "
+        "When required, copy the declared risk verbatim into risk once per unordered pair and explain the test in method_analysis. "
         "Missing material or unsupported risk assessment is unavailable, never approval."
     )
 
@@ -1069,10 +1178,11 @@ def _combined_prompt(ctx: str, c: dict, derivations: list[dict], families: list[
         "construction, applicability, diagnostic. Each entry quotes an exact source_span plus a substantive reason: construction/applicability/diagnostic MUST quote, when derivation_context is present, its text OUTSIDE every answer-shaped JSON object (the selected one and any other decodable JSON object with a canonical_answer or derivation_summary key, e.g. drafts or wrappers), or the COMPLETE structured derivation body as read; the fields of those objects are never derivation steps; input/execution may also quote the transport record exactly as shown (request, raw_output, invocation, captured_records) or any of its decoded string values, or derivation_summary. "
         "Reject absent original steps/transport, failed invocations, copied reasoning, original-code reruns, contaminated inputs, "
         "known relevant defects and non-diagnostic checks. Same/similar methods, same family and shared legitimate libraries alone do not reject. "
-        f"Explicit method risk required: {c.get('requires_method_diversity') is True}. Declared risk: {c.get('method_diversity_risk', 'assess shared failure modes substantively')}. "
+        f"Explicit method risk required: {c.get('requires_method_diversity') is True}. Declared risk: {json.dumps(c.get('method_diversity_risk', ''), ensure_ascii=False)}. "
         "Provide method_risk_assessments: array of {indices:[i,j], addresses_shared_failure:boolean, methods_distinct:boolean (actual mechanisms, never hint labels), risk:string, method_analysis:string, "
         "evidence:[{index,source_span,reason} from each lane's derivation_context text outside every decodable answer-shaped JSON object when present or its COMPLETE structured derivation BODY as read, never fields of those objects, request or metadata]}. " + _CONTIGUOUS_SPAN + "Approval must explain with both actual derivations why the declared shared "
         "failure mode is independently tested or avoided through substantively distinct mechanisms; differently named hints or rewordings do not establish orthogonality. "
+        "When required, copy the declared risk verbatim into risk once per unordered pair and explain the test in method_analysis. "
         "Missing material or unsupported risk assessment is unavailable, never approval."
     )
 
@@ -1233,77 +1343,66 @@ class MultiTaskRunner:
 # --------------------------------------------------------------------------------------
 # The gate (per claim) — cross-model derive -> adjudicate -> diversity-first tie-break to converge.
 # --------------------------------------------------------------------------------------
-def _aggregate_judges(verdicts: list, n_derivations: int, derivations: Optional[list[dict]] = None) -> tuple:
-    """Meta-judge aggregation of a cross-family comparator PANEL into one verdict (SOTA: multiple judges
-    surface single-judge anchoring/bias). Returns (cmp, n_ok). MUST be EQUAL-or-STRICTER than a single
-    judge — never converge what no judge endorsed.
+def _aggregate_judges(verdicts: list, n_derivations: int, derivations: Optional[list[dict]] = None,
+                      decimal_semantics=None, *, declared_risk=None) -> tuple:
+    """Require a majority of the entire panel for one cluster, assessed subset and answer.
 
-    Votes on the whole NORMALIZED CLUSTER SET (not marginal per-index): a claim's agreeing cluster is the
-    index-set a STRICT MAJORITY of judges proposed *as a set*, and the veto must be JOINTLY attached to
-    THAT cluster by a majority of its backers. (Per-index + per-veto marginal tallies were unsound — two
-    independent reviewers showed they could synthesize a (cluster, veto) pair no judge ever jointly
-    affirmed, making convergence EASIER than one judge; cross-model review caught this.) Single judge ->
-    exact identity. Empty / no-majority-cluster -> SAFE_CMP (unconverged)."""
-    from collections import Counter
+    The reply count is descriptive only. Unavailable seats remain in the denominator.
+    A single reply retains its assessments for diagnostics even on a veto.
+    """
     ok = [v for v in verdicts if v]
-    if not ok:
-        return dict(SAFE_CMP), 0
-    if len(ok) == 1:
-        return dict(ok[0]), 1  # exact single-judge identity (default behaviour unchanged)
-    need = len(ok) // 2 + 1  # strict majority
+    if len(verdicts) == 1 and ok:
+        result = dict(ok[0])
+        result["adjudicated_matches_majority"] = _supports_answer(result, decimal_semantics)
+        return result, 1
+    need = len(verdicts) // 2 + 1
+    ballots = []
+    clusters = {}
+    for v in ok:
+        raw = v.get("majority_indices")
+        if (not isinstance(raw, list) or type(v.get("majority_size")) is not int
+                or len(raw) != v["majority_size"] or len(raw) < 2
+                or any(type(i) is not int or not 0 <= i < n_derivations for i in raw)
+                or len(set(raw)) != len(raw)):
+            continue
+        cluster = tuple(sorted(raw))
+        clusters[cluster] = clusters.get(cluster, 0) + 1
+        if not _supports_answer(v, decimal_semantics):
+            continue
+        lanes = cluster
+        if derivations is not None:
+            eligible = _eligible_indices(derivations, v.get("independence_assessments", []))
+            lanes = tuple(i for i in eligible if i in cluster)
+            if len(lanes) < 2 or not _cluster_answer(v["majority_answer"], derivations, lanes, decimal_semantics):
+                continue
+        ballots.append((cluster, lanes, v))
 
-    def norm(v):
-        return tuple(sorted({i for i in (v.get("majority_indices") or [])
-                             if isinstance(i, int) and 0 <= i < n_derivations}))
-
-    cluster_votes = Counter(n for n in (norm(v) for v in ok) if n)  # ignore empty clusters
-    cluster, votes = cluster_votes.most_common(1)[0] if cluster_votes else ((), 0)
-    if votes < need:  # no cluster a strict majority of judges endorsed AS A SET -> do not converge
-        return ({**dict(SAFE_CMP),
-                 "majority_answer": Counter(v.get("majority_answer", "") for v in ok).most_common(1)[0][0],
-                 "outliers": f"no strict-majority cluster across {len(ok)} judges",
-                 "correct_answer_adjudicated": ok[0].get("correct_answer_adjudicated", "")}, len(ok))
-    backers = [v for v in ok if norm(v) == cluster]
-    # Vote on complete source-validated lane sets jointly with this cluster and
-    # adjudication. Free-text reasons need not match; individual axes cannot be
-    # assembled from different judges into an approval nobody gave.
-    assessments, risk_assessments, joint_adjudication = [], [], ""
-    if derivations is not None:
-        complete_votes = []
-        for v in backers:
-            if v.get("adjudicated_matches_majority") is True:
-                lanes = tuple(i for i in assessed_indices(derivations, v.get("independence_assessments", [])) if i in cluster)
-                if len(lanes) >= 2:
-                    complete_votes.append((lanes, v))
-        counts = Counter(lanes for lanes, _ in complete_votes)
-        lanes, approvals = counts.most_common(1)[0] if counts else ((), 0)
-        if approvals >= need:
-            lane_backers = [v for actual, v in complete_votes if actual == lanes]
-            assessments = [a for a in lane_backers[0].get("independence_assessments", []) if a.get("index") in lanes]
-            joint_adjudication = lane_backers[0].get("correct_answer_adjudicated", "")
+    for cluster, lanes, candidate in ballots:
+        backers = [v for other, assessed, v in ballots if other == cluster and assessed == lanes
+                   and _same_answer(candidate["majority_answer"], v["majority_answer"], decimal_semantics)]
+        if len(backers) < need:
+            continue
+        # Keep one complete winning ballot. A risk pair also needs a majority
+        # of the original panel among these same backers, once per judge.
+        result = dict(candidate)
+        if derivations is not None:
             pair_votes = {}
-            for v in lane_backers:
-                seen_pairs = set()
-                for r in v.get("method_risk_assessments", []) if isinstance(v.get("method_risk_assessments"), list) else []:
-                    if method_risk_passes(derivations, list(lanes), [r]):
-                        pair = tuple(sorted(r["indices"]))
-                        if pair not in seen_pairs:
-                            pair_votes.setdefault(pair, []).append(r)
-                            seen_pairs.add(pair)
-            risk_assessments = [records[0] for records in pair_votes.values() if len(records) >= need]
-    cmp = {
-        "majority_answer": Counter(v.get("majority_answer", "") for v in backers).most_common(1)[0][0],
-        "majority_size": len(cluster),
-        "independence_assessments": assessments,
-        "method_risk_assessments": risk_assessments,
-        "majority_indices": list(cluster),
-        "all_equivalent": sum(1 for v in backers if v.get("all_equivalent")) >= need,
-        # veto JOINTLY attached to THIS cluster by a strict majority (of all judges, not just backers)
-        "adjudicated_matches_majority": sum(1 for v in backers if v.get("adjudicated_matches_majority")) >= need,
-        "outliers": " || ".join(f"judge{j}: {v.get('outliers', '')}" for j, v in enumerate(ok)),
-        "correct_answer_adjudicated": joint_adjudication,
-    }
-    return cmp, len(ok)
+            for v in backers:
+                risks = v.get("method_risk_assessments", [])
+                for r in valid_method_risks(derivations, list(lanes), risks, declared_risk=declared_risk):
+                    pair_votes.setdefault(tuple(sorted(r["indices"])), []).append((v, r))
+            winning = [votes for votes in pair_votes.values() if len(votes) >= need]
+            # The published answer, reason and pair evidence come from the same examiner.
+            witness = winning[0][0][0] if winning else candidate
+            result = dict(witness)
+            result["method_risk_assessments"] = [r for votes in winning for v, r in votes if v is witness]
+        result["all_equivalent"] = sum(v.get("all_equivalent") is True for v in backers) >= need
+        result["outliers"] = " || ".join(f"judge{j}: {v.get('outliers', '')}" for j, v in enumerate(ok))
+        return result, len(ok)
+    # Retain a proposed majority cluster for diagnostics even if its adjudication failed.
+    proposed = next((list(k) for k, count in clusters.items() if count >= need), [])
+    return {**SAFE_CMP, "majority_indices": proposed, "majority_size": len(proposed),
+            "outliers": f"no complete joint majority across {len(verdicts)} judges"}, len(ok)
 
 
 # Carriage only, never acceptance: material is read from frozen files only when its bytes exceed the token
@@ -1322,7 +1421,6 @@ def _plan_requests(c, ctx, derivations, families, budgets, material_root, single
     compaction; only material whose bytes exceed INLINE_BYTES_PER_TOKEN times the token window is frozen to
     read-only part files (bytes + sha256) in a directory of that request's own, holding only its lanes.
     Length decides only how material is carried, never whether it is assessed."""
-    from itertools import combinations
     combined = _combined_prompt(ctx, c, derivations, families)
     try:
         validate_request_bytes(_COMBINED_SYSTEM, combined, budgets)
@@ -1373,7 +1471,7 @@ def _compare(c, ctx, derivations, families, comparators: list, run: RunFn, *, ta
     (plus one per lane pair for an explicit method risk), each holding the complete material it assesses; a
     lane assessment then counts only with span-backed answer support. A judge's verdict is assembled from its
     own requests only, then aggregated exactly as before. A judge counts in n_ok once its joint request gave a
-    verdict, even when none of its lane requests did; that can only raise the panel's majority need."""
+    verdict. The denominator always includes every requested judge."""
     if not derivations:
         return dict(SAFE_CMP), 0
     owner = getattr(run, "__self__", None)
@@ -1393,7 +1491,6 @@ def _compare(c, ctx, derivations, families, comparators: list, run: RunFn, *, ta
     if material_root is not None and not any(p["mode"] == "files" for p in plans):
         material_root.rmdir()
     evidence = [{"tag": f"{tag}_j{j}_{roster_family_of(spec)}", "model": spec, "requests": []} for j, spec in enumerate(comparators)]
-    keys = {"combined": {"majority_size", "majority_answer"}, "joint": {"majority_size", "majority_answer"}, "lane": {"independence_assessments"}, "pair": {"method_risk_assessments"}}
 
     def _unreadable(spec, plan):
         """Why this judge cannot be shown a request's material completely, decided before dispatch."""
@@ -1449,7 +1546,8 @@ def _compare(c, ctx, derivations, families, comparators: list, run: RunFn, *, ta
                 record["read_coverage"] = {k: v for k, v in coverage.items() if k != "final_text"}
                 if not coverage["complete"]:
                     raise ValueError(coverage["reason"])
-                if extract_json(coverage["final_text"], prefer_keys=keys[plan["kind"]]) != extract_json(raw, prefer_keys=keys[plan["kind"]]):
+                final = comparison_object(coverage["final_text"])
+                if final is None or json.dumps(final, sort_keys=True) != json.dumps(comparison_object(raw), sort_keys=True):
                     raise ValueError(NOT_READ + ": the verdict was not given in a final message after the last read")
             elif plan["mode"] == "inline_observed":
                 raw = run(spec, system, prompt, call_tag)
@@ -1489,13 +1587,31 @@ def _compare(c, ctx, derivations, families, comparators: list, run: RunFn, *, ta
                     capacity = {**budgets, "conservative_input_bound": bound,
                         "conservative_output_bound": emitted_bound, "capacity_evidence": "conservative_host_bound",
                         "observed_usage": [], "compaction_witness": "unavailable", "capture_observation": "unavailable"}
+            record["raw_response"] = raw
             if plan["kind"] in ("joint", "combined"):
                 parsed = parse_comparison(raw, len(derivations))
+                if parsed and plan["kind"] == "combined":
+                    reported = [a.get("index") for a in parsed["independence_assessments"]
+                                if isinstance(a, dict) and type(a.get("index")) is int]
+                    duplicates = [i for i in plan["lanes"] if reported.count(i) > 1]
+                    if duplicates:
+                        record.update(assessment_rejection="duplicate_target", duplicate_indices=duplicates)
             elif plan["kind"] == "lane":
-                parsed = [a for a in parse_lane_assessment(raw, plan["lanes"][0]) or []
-                          if answer_supported(derivations[plan["lanes"][0]], a)] or None
+                index = plan["lanes"][0]
+                parsed = parse_lane_assessment(raw, index)
+                if not parsed or len(parsed) != 1:
+                    record["assessment_rejection"] = "duplicate_target" if parsed else "missing_target"
+                    parsed = None
+                elif not answer_supported(derivations[index], parsed[0]):
+                    record["assessment_rejection"] = "unsupported_answer"
+                    parsed = None
             else:
                 parsed = parse_pair_risk(raw, plan["lanes"])
+                if not parsed or len(parsed) != 1:
+                    record["assessment_rejection"] = "duplicate_target" if parsed else "missing_target"
+                    parsed = None
+            if parsed is None and "assessment_rejection" not in record:
+                record["assessment_rejection"] = "invalid_or_ambiguous_verdict"
             record.update(status="completed", capacity=capacity)
             return j, k, parsed
         except Exception as exc:
@@ -1535,6 +1651,10 @@ def _compare(c, ctx, derivations, families, comparators: list, run: RunFn, *, ta
         if plans[0]["kind"] == "combined":
             verdicts.append(joint)  # one request held every lane's complete material: its verdict as returned
             continue
+        # A split comparison can have usable evidence despite an unavailable
+        # lane. Keep each refusal and failure visible on the request it affects.
+        if (unavailable or refused) and any(plan["kind"] == "lane" and own.get(k) for k, plan in enumerate(plans)):
+            judge["status"] = "partial"
         # The joint request holds no lane material: any assessment it volunteers is discarded, never merged.
         verdicts.append({**joint,
             "independence_assessments": [a for k, plan in enumerate(plans) if plan["kind"] == "lane" for a in (own.get(k) or [])],
@@ -1546,7 +1666,8 @@ def _compare(c, ctx, derivations, families, comparators: list, run: RunFn, *, ta
         cmp, n_ok = _compare(c, ctx, derivations, families, comparators, run, tag=tag + "_split", allow_single_observed=False)
         cmp["request_capacity"]["single_request_attempt"] = evidence
         return cmp, n_ok
-    cmp, n_ok = _aggregate_judges(verdicts, len(derivations), derivations)
+    cmp, n_ok = _aggregate_judges(verdicts, len(derivations), derivations, c.get("decimal_semantics"),
+        declared_risk=c.get("method_diversity_risk", "") if c.get("requires_method_diversity") is True else None)
     cmp["assessment_input_sha256"] = hashlib.sha256(json.dumps(derivations, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
     # comparison_form says whether one request held every lane, or lanes were assessed one per request; in
     # the latter no request reads two lanes' bodies except pair requests for an explicit method risk.
@@ -1604,21 +1725,41 @@ def _execute_derivation(run, spec, system, prompt, tag, refusals: Optional[list]
 
 def _method_risk_satisfied(c, derivations, cmp):
     return c.get("requires_method_diversity") is not True or method_risk_passes(
-        derivations, cmp.get("accepted_indices", []), cmp.get("method_risk_assessments", []))
+        derivations, cmp.get("accepted_indices", []), cmp.get("method_risk_assessments", []),
+        declared_risk=c.get("method_diversity_risk", ""))
+
+
+def _native_entries(c):
+    entries = c.get("native_derivations")
+    return entries if isinstance(entries, list) else []
 
 
 def verify_claim(c: dict, *, ctx: str, pool: list[str], comparators: list, max_iter: int, run: RunFn,
-                 unavailable: Optional[Callable[[str], bool]] = None) -> dict:
-    invalid = [key for key, expected in (("requires_method_diversity", bool), ("method_diversity_risk", str))
-               if key in c and type(c[key]) is not expected]
+                 unavailable: Optional[Callable[[str], bool]] = None, duplicate_id: bool = False) -> dict:
+    if not isinstance(c, dict):
+        c = {}
+    required = ["id", "statement", "report_format"]
+    if c.get("requires_method_diversity") is True:
+        required.append("method_diversity_risk")
+    invalid = [k for k in required if not isinstance(c.get(k), str) or not c[k].strip()]
+    for key, expected in (("requires_method_diversity", bool), ("method_diversity_risk", str), ("native_derivations", list)):
+        if key in c and type(c[key]) is not expected and key not in invalid:
+            invalid.append(key)
+    if duplicate_id:
+        invalid.append("duplicate id")
+    if "decimal_semantics" in c and c["decimal_semantics"] not in ("exact", "approximate"):
+        invalid.append("decimal_semantics")
     if invalid:
         return {"claim": c.get("id"), "status": "unavailable", "verification": "invalid_claim_controls",
                 "converged": False, "independent_confirmations": 0, "cross_family_confirmations": 0,
                 "judges": 0, "native_seeded": 0, "native_dropped": [], "families": [],
                 "total_derivations": 0, "derivation_records": [], "provider_refusals": [], "iterate_rounds": 0,
-                "agreed_answer": None, "adjudicated_correct": None, "adjudicated_matches_majority": False,
+                "agreed_answer": None, "adjudicated_correct": None, "adjudication_reason": None, "adjudicated_matches_majority": False,
                 "independence_evidence": {"accepted_evidence_indices": []},
-                "failure_reason": "Invalid claim control types: " + ", ".join(invalid), "outliers": None}
+                "failure_reason": "Invalid claim controls: " + ", ".join(invalid), "outliers": None}
+    semantics = c.get("decimal_semantics")
+    if semantics:
+        ctx += f"\nDecimal literals in this claim are {semantics}."
     methods = [c.get("method0", ""), c.get("method1", "")]
     derivations: list[dict] = []
     families: list[str] = []
@@ -1638,7 +1779,7 @@ def verify_claim(c: dict, *, ctx: str, pool: list[str], comparators: list, max_i
     native_dropped: list = []
     native_unavailable: list = []
     roster_families = (_AGENTS_ROSTER.get("families") or {}) if _AGENTS_ROSTER is not None else None
-    for raw in (c.get("native_derivations") or []):
+    for raw in _native_entries(c):
         nat = parse_native_derivation(raw)
         if not nat:
             continue
@@ -1698,7 +1839,7 @@ def verify_claim(c: dict, *, ctx: str, pool: list[str], comparators: list, max_i
                 families.append(roster_family_of(spec))
 
     cmp, n_judges = _compare(c, ctx, derivations, families, judges, run, tag=f"{c['id']}/compare0")
-    converged, verification, cas_xfam = claim_status(cmp, derivations, families, native_seeded)
+    converged, verification, _ = claim_status(cmp, derivations, families, native_seeded, semantics)
     converged = converged and _method_risk_satisfied(c, derivations, cmp)
     rounds = 0
     while not converged and rounds < max_iter:
@@ -1720,7 +1861,7 @@ def verify_claim(c: dict, *, ctx: str, pool: list[str], comparators: list, max_i
             derivations.append(d)
             families.append(roster_family_of(spec))
         cmp, n_judges = _compare(c, ctx, derivations, families, judges, run, tag=f"{c['id']}/compare{rounds}")
-        converged, verification, cas_xfam = claim_status(cmp, derivations, families, native_seeded)
+        converged, verification, _ = claim_status(cmp, derivations, families, native_seeded, semantics)
         converged = converged and _method_risk_satisfied(c, derivations, cmp)
 
     risk_satisfied = _method_risk_satisfied(c, derivations, cmp)
@@ -1728,12 +1869,10 @@ def verify_claim(c: dict, *, ctx: str, pool: list[str], comparators: list, max_i
         cmp["accepted_indices"] = []
     # Published confirmations count accepted evidence only; rejected candidate
     # observations remain separately visible in independence_evidence.
-    xfam = cas_xfam if verification == "cas" else cross_family_confirmations(cmp, families)
-    if not converged:
-        xfam = 0
-    # Honest cluster size: indices the comparator enumerated (never exceeds derivations that ran).
-    idx = cmp.get("majority_indices") or []
+    xfam = cross_family_confirmations(cmp, families)
     independent_confirmations = len(cmp.get("accepted_indices", []))
+    observed = [a for a in cmp.get("independence_assessments", []) if isinstance(a, dict)
+                and type(a.get("index")) is int and 0 <= a["index"] < len(derivations)]
     return {
         "claim": c["id"],
         "converged": converged,
@@ -1741,12 +1880,13 @@ def verify_claim(c: dict, *, ctx: str, pool: list[str], comparators: list, max_i
         # requires source eligibility, adjudication and declared method risks.
         "verification": verification,
         "independent_confirmations": independent_confirmations,
-        "independence_evidence": independence_record(derivations, families, cmp.get("accepted_indices", []), cmp.get("independence_assessments", [])),
-        "source_eligible_indices": [i for i in assessed_indices(derivations, cmp.get("independence_assessments", [])) if valid_derivation_transport(derivations[i])],
+        "independence_evidence": independence_record(derivations, families, cmp.get("accepted_indices", []), observed),
+        "source_eligible_indices": _eligible_indices(derivations, cmp.get("independence_assessments", [])),
         "method_risk_satisfied": risk_satisfied,
         "method_risk_assessments": cmp.get("method_risk_assessments", []),
         "cross_family_confirmations": xfam,
-        "judges": n_judges,  # comparator-panel size that returned a usable verdict (>=2 = de-biased)
+        "judges": n_judges,  # parseable replies, including vetoes
+        "requested_judges": len(judges),
         "native_seeded": native_seeded,  # host-provided derivations injected (no CLI hop)
         # native tags dropped because the agents file declares no such family (visible, never silent)
         "native_dropped": native_dropped,
@@ -1761,7 +1901,10 @@ def verify_claim(c: dict, *, ctx: str, pool: list[str], comparators: list, max_i
         "iterate_rounds": rounds,
         "agreed_answer": cmp["majority_answer"] if converged else None,
         "adjudicated_correct": cmp["correct_answer_adjudicated"] if converged else None,
+        "adjudication_reason": cmp["adjudication_reason"] if converged else None,
+        "decimal_semantics": semantics,
         "comparator_diagnostics": {"majority_answer": cmp["majority_answer"],
+                                   "adjudication_reason": cmp.get("adjudication_reason"),
                                    "correct_answer_adjudicated": cmp["correct_answer_adjudicated"],
                                    "request_capacity": cmp.get("request_capacity")},
         "adjudicated_matches_majority": cmp["adjudicated_matches_majority"],
@@ -1852,11 +1995,13 @@ def run_gate(spec: dict, *, pool: list[str], comparators: list, run: RunFn,
         return fail_streak.get(model_spec, 0) >= _BACKEND_DISABLE_AFTER
 
     rows: list[dict] = []
+    ids = Counter(c["id"].strip() for c in claims if isinstance(c, dict) and isinstance(c.get("id"), str))
     for c in claims:
-        if not isinstance(c, dict) or not c.get("id") or not c.get("statement"):
-            continue
+        if not isinstance(c, dict):
+            c = {}
+        duplicate = isinstance(c.get("id"), str) and ids[c["id"].strip()] > 1
         try:
-            rows.append(verify_claim(c, ctx=ctx, pool=pool, comparators=comparators, max_iter=max_iter,
+            rows.append(verify_claim(c, duplicate_id=duplicate, ctx=ctx, pool=pool, comparators=comparators, max_iter=max_iter,
                                      run=tracked_run, unavailable=unavailable))
         except Exception as exc:  # never let one claim crash the whole matrix
             rows.append({
@@ -1865,7 +2010,7 @@ def run_gate(spec: dict, *, pool: list[str], comparators: list, run: RunFn,
                 "cross_family_confirmations": 0, "judges": 0, "native_seeded": 0,
                 "native_dropped": [], "families": [], "provider_refusals": [],
                 "total_derivations": 0,
-                "iterate_rounds": 0, "agreed_answer": None, "adjudicated_correct": None,
+                "iterate_rounds": 0, "agreed_answer": None, "adjudicated_correct": None, "adjudication_reason": None,
                 "failure_reason": str(exc),
                 "adjudicated_matches_majority": False, "outliers": f"claim crashed: {exc}",
             })
@@ -1879,7 +2024,7 @@ def run_gate(spec: dict, *, pool: list[str], comparators: list, run: RunFn,
 
     native_fams = {nat["family"]
                    for c in claims if isinstance(c, dict)
-                   for nat in (parse_native_derivation(d) for d in (c.get("native_derivations") or []))
+                   for nat in (parse_native_derivation(d) for d in _native_entries(c))
                    if nat and valid_derivation_transport(nat) and _native_admitted(nat["family"])}
     family_pool = sorted({roster_family_of(s) for s in pool} | native_fams)
     downed = sorted(
@@ -1933,10 +2078,16 @@ def main(argv=None) -> int:
         print(f"agents file error: {exc}", file=sys.stderr)
         return 2
     set_agents_roster(roster, source=roster_source, path=roster_path)
-    spec = json.loads(args.claims.read_text(encoding="utf-8"))
+    try:
+        spec = json.loads(args.claims.read_text(encoding="utf-8"), object_pairs_hook=_unique_keys)
+        if not isinstance(spec, dict) or not isinstance(spec.get("claims"), list):
+            raise ValueError("expected a claims array")
+    except (OSError, ValueError, RecursionError) as exc:
+        print(f"invalid claims file: {exc}", file=sys.stderr)
+        return 2
     has_natives = any(nat and valid_derivation_transport(nat)
                       for c in (spec.get("claims") or []) if isinstance(c, dict)
-                      for nat in (parse_native_derivation(d) for d in (c.get("native_derivations") or [])))
+                      for nat in (parse_native_derivation(d) for d in _native_entries(c)))
 
     def _resolve_specs(raw: str, *, flag: str) -> Optional[list[str]]:
         out = []
@@ -1998,8 +2149,7 @@ def main(argv=None) -> int:
     text = json.dumps(result, indent=2, sort_keys=True) + "\n"
     if args.out:
         args.out.write_text(text, encoding="utf-8")
-        print(f"[ok] {result['converged']}/{result['total_claims']} converged "
-              f"(cross-family); wrote {args.out}", file=sys.stderr)
+        print(f"[ok] {result['converged']}/{result['total_claims']} converged, wrote {args.out}", file=sys.stderr)
     else:
         sys.stdout.write(text)
     return 0

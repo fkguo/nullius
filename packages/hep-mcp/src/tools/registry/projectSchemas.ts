@@ -79,7 +79,16 @@ export const HepImportFromZoteroToolSchema = z.object({
 
 export const SearchExportFormatSchema = z.enum(['jsonl', 'json']);
 
+export const SearchCacheOptions = {
+  refresh: z.boolean().optional().describe('Bypass the project memory and disk caches, including author resolution. Cannot be combined with replay.'),
+  replay: z.object({
+    index_path: z.string().min(1),
+    index_sha256: z.string().regex(/^[a-f0-9]{64}$/),
+  }).strict().optional().describe('File export only. Repeat an earlier export with its returned replay object, unchanged parameters and a fresh output_dir. No network fallback.'),
+};
+
 export const HepInspireSearchExportToolSchema = z.object({
+  ...SearchCacheOptions,
   output_dir: OutputDirSchema,
   query: z.string().min(1),
   sort: SortSchema.optional(),

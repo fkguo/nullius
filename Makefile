@@ -1,4 +1,4 @@
-.PHONY: install build test lint clean codegen codegen-check smoke code-health-check contract-test release
+.PHONY: install build test test-workspace test-paper test-skills lint clean codegen codegen-check smoke code-health-check contract-test release
 
 install:
 	pnpm install
@@ -7,9 +7,26 @@ build:
 	pnpm -r build
 
 test:
-	pnpm -r test
-	@echo "--- Python tests ---"
+	$(MAKE) test-workspace
+	@echo "--- Node checks ---"
+	node --test --test-concurrency=1 scripts/tests/*.test.mjs
+	@echo "--- Python project contracts and selected offline skill suites (see CI for other suites) ---"
 	python3 -m pytest packages/project-contracts/tests -q
+	$(MAKE) test-skills
+
+test-workspace:
+	@echo "--- Vitest (includes HEP cross-component contract); SKIP @nullius/agent-arxiv: reserved, no suite ---"
+	pnpm -r test
+
+test-paper:
+	python3 -m pytest -q -rs skills/paper-reviser/scripts/tests/test_paper_reviser_edit.py
+
+test-skills:
+	$(MAKE) test-paper
+	python3 -m pytest -q -rs skills/claude-cli-runner/tests/test_progress_supervision.py skills/dsh-cli-runner/tests/test_run_dsh.py skills/kimi-cli-runner/tests/test_run_kimi.py
+	python3 -m pytest -q -rs skills/idea-pairwise-match/tests
+	python3 -m pytest -q -rs skills/idea-allocation/tests
+	UV_OFFLINE=1 UV_PYTHON_DOWNLOADS=never python3 -m pytest -q -rs skills/idea-posterior/tests
 
 lint:
 	pnpm -r lint
@@ -31,9 +48,7 @@ codegen-check:
 
 smoke:
 	@echo "--- Smoke test: MCP server starts and lists tools ---"
-	cd packages/hep-mcp && node --input-type=module -e \
-		"import('./dist/tools/index.js').then(({getTools})=>console.log('standard',getTools('standard').length,'full',getTools('full').length))" \
-		|| echo "FAIL: MCP server smoke test"
+	cd packages/hep-mcp && node scripts/smoke.mjs
 
 code-health-check:
 	@echo "--- CODE-01.1: file size context for source review ---"
@@ -43,7 +58,7 @@ code-health-check:
 
 contract-test:
 	@echo "--- H-16b: cross-component tool subset contract ---"
-	cd packages/hep-mcp && npx vitest run tests/contracts/crossComponentToolSubset.test.ts
+	pnpm --filter @nullius/hep-mcp exec vitest run tests/contracts/crossComponentToolSubset.test.ts
 
 # REL-01: every check a release tag must pass, in one target.
 release:
@@ -53,7 +68,7 @@ release:
 	$(MAKE) codegen-check
 	@echo "--- REL-01 (3/5): versions in lockstep ---"
 	bash meta/scripts/check_version_sync.sh
-	node scripts/check-version-consistency.mjs
+	node scripts/check-version-consistency.mjs --tag
 	@echo "--- REL-01 (4/5): SYNC-02 tool catalog matches the runtime registry ---"
 	pnpm --filter @nullius/hep-mcp catalog
 	git diff --exit-code packages/hep-mcp/tool_catalog.standard.json packages/hep-mcp/tool_catalog.full.json

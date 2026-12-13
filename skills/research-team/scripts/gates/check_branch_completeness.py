@@ -28,6 +28,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
 
+from capsule_fields import section as _extract_section, field as _parse_key_line
+from capsule_fields import extract_capsule as _extract_capsule
 from team_config import load_team_config  # type: ignore
 
 START = "<!-- REPRO_CAPSULE_START -->"
@@ -45,33 +47,6 @@ class BranchContract:
     label_stability_invariant: tuple[str, float] | None  # (switch_rate_col, max_fraction)
     scan_coordinate: str | None
     diagnostic_artifacts: list[str]
-
-
-def _extract_capsule(text: str) -> str | None:
-    if START not in text or END not in text:
-        return None
-    a = text.index(START) + len(START)
-    b = text.index(END)
-    capsule = text[a:b].strip()
-    return capsule if capsule else ""
-
-
-def _extract_section(capsule: str, heading_pattern: str) -> str:
-    m = re.search(rf"^###\s+{heading_pattern}.*?$", capsule, flags=re.MULTILINE)
-    if not m:
-        return ""
-    start = m.end()
-    m2 = re.search(r"^###\s+", capsule[start:], flags=re.MULTILINE)
-    end = start + (m2.start() if m2 else len(capsule[start:]))
-    return capsule[start:end].strip()
-
-
-def _parse_key_line(sec: str, key: str) -> str | None:
-    for ln in sec.splitlines():
-        m = re.match(rf"^\s*(?:-\s*)?{re.escape(key)}\s*:\s*(.+?)\s*$", ln, flags=re.IGNORECASE)
-        if m:
-            return m.group(1).strip()
-    return None
 
 
 def _parse_boolish(s: str) -> bool | None:

@@ -610,6 +610,39 @@ def test_gate_rejects_unbound_or_swapped_canonical_provenance(tmp_path: Path) ->
     assert "title does not match canonical candidate metadata" in result.stdout
 
 
+def test_original_title_notation_binds_archive_and_bibliography(tmp_path: Path) -> None:
+    _write_project(tmp_path)
+    _write_trace(tmp_path)
+    doc = _saturated_doc()
+    identity = doc["candidate_pool"]["candidates"][1]["canonical_identity"]
+    identity["title"] = "A study of X⁺"
+    saturation = tmp_path / "knowledge_base/methodology_traces/literature_saturation.json"
+    for target in ("archive", "bibliography"):
+        for shown, accepted in [(r"A Study of $X^{+}$", True), ("A study of X⁻", False),
+                                (r"A study of \unknown{X}", False), (None, False)]:
+            _write_saturation(tmp_path, doc)
+            if target == "archive":
+                record = tmp_path / "artifacts/identity/candidate-1.json"
+                metadata = json.loads(record.read_text())
+                metadata["providers"][0]["title"] = shown
+                record.write_text(json.dumps(metadata))
+                digest = hashlib.sha256(record.read_bytes()).hexdigest()
+                identity["provenance"]["record_ref"] = f"project://artifacts/identity/candidate-1.json#sha256:{digest}"
+                identity["provenance"]["record_sha256"] = f"sha256:{digest}"
+                saturation.write_text(json.dumps(doc))
+            else:
+                source = doc["bibliography_reconciliation"]["core_sources"][0]
+                record = _raw_bibliography_path(tmp_path, source)
+                metadata = json.loads(record.read_text())
+                metadata["references"][0]["identity"]["title"] = shown
+                record.write_text(json.dumps(metadata))
+                _repin_raw_bibliography(tmp_path, source)
+            result = _run_gate(tmp_path)
+            assert result.returncode == int(not accepted), (target, shown, result.stdout)
+            if not accepted:
+                assert "title" in result.stdout
+
+
 def test_gate_normalizes_doi_url_case_and_preprint_version_aliases_before_collision_check(tmp_path: Path) -> None:
     _write_project(tmp_path)
     _write_trace(tmp_path)
@@ -979,7 +1012,9 @@ def test_literature_fetch_saturation_helpers_preserve_explicit_reconciliation_se
             "--status",
             "queried",
             "--query",
-            "q1,q2",
+            "q1",
+            "--query",
+            "q2",
             "--returned-count",
             "50",
             "--total-count-unknown",

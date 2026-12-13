@@ -40,16 +40,16 @@ cd /path/to/project
 
 SKILL_DIR="${SKILL_DIR:-$(for r in "${CLAUDE_CONFIG_DIR:-$HOME/.claude}" "${CODEX_HOME:-$HOME/.codex}" "$HOME/.config/opencode" "$HOME/.kimi-code"; do [ -d "$r/skills/research-team" ] && echo "$r/skills/research-team" && break; done || true)}"
 bash "${SKILL_DIR}/scripts/bin/run_team_cycle.sh" \
-  --tag 20260502T023000Z-m0-topic \
+  --tag 20260502-m0-r001-topic-r1 \
   --notes research_contract.md \
   --out-dir artifacts \
   --member-a-system prompts/_system_member_a.txt \
   --member-b-system prompts/_system_member_b.txt \
-  --auto-tag \
   --preflight-only
 ```
 
-The resolved `<base>-rN` tag is the parent project-local `run_id`. New team
+Use the same tag for preflight and review. If you use `--auto-tag`, keep its
+resolved `<base>-rN` tag as the parent project-local `run_id`. New team
 and draft payloads use `artifacts/runs/<tag>/research_team/`; origin stamps
 belong to `artifacts/runs/<tag>/`. `--out-dir` is the project artifacts
 folder. Executor evidence and navigation pointers do not grant scientific acceptance.

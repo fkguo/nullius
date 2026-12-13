@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 vi.mock('../../src/api/rateLimiter.js', () => ({
+  recordInspireCacheHit: vi.fn(),
   inspireFetch: vi.fn(),
 }));
 
@@ -46,13 +47,14 @@ describe('API Client: searchAll', () => {
 
       const hits = Array.from({ length: count }, (_, i) => makeHit(startIdx + i + 1));
       const hasMore = startIdx + count < total;
+      u.searchParams.set('page', String(page + 1));
 
       return {
         ok: true,
         status: 200,
         json: async () => ({
           hits: { total, hits },
-          links: hasMore ? { next: 'next' } : {},
+          links: hasMore ? { next: u.href } : {},
         }),
       } as any;
     });
@@ -77,13 +79,14 @@ describe('API Client: searchAll', () => {
 
       const hits = Array.from({ length: count }, (_, i) => makeHit(startIdx + i + 1));
       const hasMore = startIdx + count < total;
+      u.searchParams.set('page', String(page + 1));
 
       return {
         ok: true,
         status: 200,
         json: async () => ({
           hits: { total, hits },
-          links: hasMore ? { next: 'next' } : {},
+          links: hasMore ? { next: u.href } : {},
         }),
       } as any;
     });

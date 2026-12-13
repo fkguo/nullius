@@ -66,7 +66,10 @@ jobs:
 
       - name: Check version consistency (lockstep package versions)
         if: ${{ matrix.node-version == 22 }}
-        run: node scripts/check-version-consistency.mjs
+        run: |
+          bash meta/scripts/check_version_sync.sh
+          node scripts/check-version-consistency.mjs
+          node --test scripts/tests/check-version-consistency.test.mjs
 
       - name: Check source privacy and portable paths anti-drift
         if: ${{ matrix.node-version == 22 }}
@@ -176,17 +179,25 @@ jobs:
 
       - name: Check codegen drift (meta/schemas ↔ generated)
         if: ${{ matrix.node-version == 22 }}
-        run: pnpm codegen:check
+        run: make codegen-check
 
       - run: pnpm -r build
+
+      - name: Check MCP startup and tool inventories over stdio
+        run: |
+          node --test scripts/tests/hep-smoke.test.mjs
+          make smoke
+          HEP_ENABLE_ZOTERO=false make smoke
 
       - run: pnpm --filter @nullius/hep-mcp docs:tool-counts:check
 
       - run: pnpm -r lint
 
-      - run: pnpm -r test
+      - name: Check local CLI links and test scripts
+        run: node --test scripts/tests/workspace-commands.test.mjs
 
-      - run: make contract-test
+      - name: Vitest suites including cross-component contracts
+        run: make test-workspace
 
   python-contracts-test:
     runs-on: ubuntu-latest
@@ -217,12 +228,15 @@ jobs:
       - name: Python tests (code-health diagnostics and real failure gates)
         run: python -m pytest meta/tests/code-health -q
 
-      - name: Python tests (close-prior bound-ledger write gate behavior)
-        run: |
-          python -m pytest \
-            skills/idea-posterior/tests/test_close_prior_gate.py \
-            skills/idea-posterior/tests/test_writeback.py \
-            -q
+      - name: Build the idea engine for offline skill tests
+        run: pnpm --filter "@nullius/idea-engine..." build
+
+      - name: Paper edits, supervised runners, pairwise matches, allocation and posterior
+        env:
+          PIP_NO_INDEX: "1"
+          UV_OFFLINE: "1"
+          UV_PYTHON_DOWNLOADS: never
+        run: make test-skills
 
       - name: Python tests (literature-to-package phase gates)
         run: python -m pytest skills/literature-to-package/tests/test_phase_gates.py -q
@@ -230,29 +244,14 @@ jobs:
       - name: Python tests (citation-triangulation comparator)
         run: python -m pytest skills/citation-triangulation/tests -q
 
-      - name: Python tests (review-swarm runners signal a CLI's process group only before reaping it)
-        run: python -m pytest skills/review-swarm/tests/test_runner_group_signals.py -q
-
-      - name: Python tests (review contract characterization lock)
-        run: python -m pytest skills/review-swarm/tests/test_review_contract.py -q
-
-      - name: Review baseline-binding tests
-        run: python -m pytest skills/review-swarm/tests/test_baseline_binding.py -q
-
       - name: Python tests (figure display-acceptance gate behavior)
         run: python -m pytest skills/figure-hygiene/tests/test_display_acceptance_gate.py -q
 
       - name: Python tests (reliability-matrix checker, required accuracy and error budget)
         run: python -m pytest skills/numerical-reliability-gate/tests -q
 
-      - name: Python tests (interactive argument-graph reader surface)
-        run: python -m pytest skills/idea-posterior/tests/test_reader_surface_interactions.py -q
-
       - name: Run idea-generation pack-builder tests (engine-mirror anti-drift locks)
         run: python -m pytest skills/idea-generation/tests -q
-
-      - name: Run idea-posterior scaffold prose locks
-        run: python -m pytest skills/idea-posterior/tests/test_scaffold.py -q
 
       - name: Build the literature-workflows resolver the research-team suite invokes
         run: pnpm --filter "@nullius/literature-workflows..." build

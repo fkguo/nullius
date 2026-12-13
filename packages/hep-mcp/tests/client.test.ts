@@ -89,7 +89,7 @@ describe('API Client', () => {
     it('should handle pagination options', async () => {
       mockFetch.mockResolvedValueOnce({
         ok: true,
-        json: () => Promise.resolve({ hits: { total: 100, hits: [] }, links: { next: 'http://next' } }),
+        json: () => Promise.resolve({ hits: { total: 100, hits: [{ metadata: { control_number: 21 } }] }, links: { next: 'https://inspirehep.net/api/literature?q=test&sort=mostcited&page=3&size=20' } }),
       });
 
       const result = await clientModule.search('test', { size: 20, page: 2, sort: 'mostcited' });
@@ -203,6 +203,7 @@ describe('API Client', () => {
   describe('getReferences', () => {
     it('should return references list', async () => {
       const mockResponse = {
+        id: '12345',
         metadata: {
           references: [
             {
@@ -239,6 +240,7 @@ describe('API Client', () => {
 
     it('should handle size limit', async () => {
       const mockResponse = {
+        id: '12345',
         metadata: {
           references: Array(10).fill({
             record: { '$ref': 'https://inspirehep.net/api/literature/11111' },
@@ -629,6 +631,7 @@ describe('API Client', () => {
         ok: true,
         json: () => Promise.resolve({
           hits: {
+            total: 1,
             hits: [
               {
                 metadata: {
@@ -663,11 +666,20 @@ describe('API Client', () => {
       expect(result).not.toHaveProperty('stats');
     });
 
+    it.each([{ ids: [] }, { ids: [{ schema: 'ORCID', value: '0000-7777-6665-5557' }] }])('does not query an author with an unverified ORCID (%j)', async ({ ids }) => {
+      mockFetch.mockResolvedValueOnce(Response.json({
+        metadata: { control_number: 123, name: { preferred_name: 'Test' },
+          ids: [...ids, { schema: 'INSPIRE BAI', value: 'Wrong.Person.1' }], positions: [] },
+      }));
+      await expect(clientModule.getAuthorPapers('0000-7777-6665-5549')).rejects.toMatchObject({ code: 'UPSTREAM_ERROR' });
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+    });
+
     it('should get author by ORCID', async () => {
       mockFetch.mockResolvedValueOnce({
         ok: true,
         json: () => Promise.resolve({
-          metadata: { name: { preferred_name: 'Test Author' }, ids: [], positions: [] },
+          metadata: { name: { preferred_name: 'Test Author' }, ids: [{ schema: 'ORCID', value: '0000-0001-2345-6789' }], positions: [] },
         }),
       });
 
@@ -2000,7 +2012,7 @@ describe('API Client', () => {
 
     it('lists the literature signed with the resolved BAI', async () => {
       mockFetch
-        .mockResolvedValueOnce(ok({ hits: { hits: [{ metadata: authorRecord }] } }))
+        .mockResolvedValueOnce(ok({ hits: { total: 1, hits: [{ metadata: authorRecord }] } }))
         .mockResolvedValueOnce(ok(feed));
 
       const result = await clientModule.getAuthorPapers('Ann.Example.1', { size: 5, sort: 'mostrecent' });
@@ -2475,7 +2487,7 @@ describe('API Client', () => {
       const result = await clientModule.search('a:123456 or t:QCD', { size: 5 });
 
       expect(result.warning).toBe(
-        'Results exceed INSPIRE API limit (10000). Consider narrowing your search. The author record id(s) 123456 were not resolved to a BAI; INSPIRE searches literature by BAI, not by author record id.',
+        'Incomplete INSPIRE page. Check record IDs and continuation before claiming coverage. Results exceed INSPIRE API limit (10000). Consider narrowing your search. The author record id(s) 123456 were not resolved to a BAI; INSPIRE searches literature by BAI, not by author record id.',
       );
     });
 

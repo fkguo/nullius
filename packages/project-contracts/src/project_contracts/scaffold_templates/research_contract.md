@@ -63,7 +63,7 @@ current entry point and supersession registry in
   new version and supersede the old one instead of re-hashing in place.
 - Milestone-executor review cycles write payloads to `artifacts/runs/<run_id>/research_team/` within the canonical run directory. Cite the actual payload file; `run_origin.json` belongs to the parent run. Navigation pointers in `team/LATEST*.md` and `artifacts/LATEST.md` do not duplicate evidence.
 - Choose `run_id` as a project-local research identity, not as an opaque machine
-  identity. Prefer `<YYYYMMDDTHHMMSSZ>-<milestone>-<short-topic>-rN`.
+  identity. Prefer `<YYYYMMDD>-<milestone>-r<NNN>-<short-topic>[-rK]`.
 - A valid human-facing `run_id` uses only letters, digits, `.`, `_`, and `-`;
   it must not contain path separators, `..`, whitespace, bare UUIDs,
   `run_<uuid>`, or other low-information generated names.

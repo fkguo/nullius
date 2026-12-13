@@ -41,6 +41,15 @@ describe('discoveryNextActions (NEW-CONN-01)', () => {
     expect(args.inspire_recid).toBe(12345);
   });
 
+  it('never rounds an INSPIRE identifier to suggest an unrelated HEPData record', () => {
+    const papers = [
+      { recid: '9007199254740993' }, { id: Number.MAX_SAFE_INTEGER + 1 },
+      { identifiers: { recid: '9007199254740992' } }, { recid: 0 }, { recid: -1 }, { recid: '1.1' },
+      null, { recid: ' 00042 ' }, { identifiers: { recid: String(Number.MAX_SAFE_INTEGER) } },
+    ];
+    expect(discoveryNextActions(papers).map(a => a.args.inspire_recid)).toEqual([42, Number.MAX_SAFE_INTEGER]);
+  });
+
   it('handles id instead of recid', () => {
     const papers = [{ id: '99999' }];
     const actions = discoveryNextActions(papers);

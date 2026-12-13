@@ -585,7 +585,7 @@ def load_team_config(seed_path: Path) -> TeamConfig:
     return build_team_config(path, raw)
 
 
-def load_strict_team_config(seed_path: Path) -> TeamConfig:
+def load_strict_team_config(seed_path: Path, *, project_root: Path | None = None) -> TeamConfig:
     """Read one validated control snapshot; invalid controls never grant defaults."""
     broken = find_broken_config_path(seed_path)
     if broken is not None:
@@ -593,6 +593,10 @@ def load_strict_team_config(seed_path: Path) -> TeamConfig:
     path = find_config_path(seed_path)
     if path is None and os.environ.get("RESEARCH_TEAM_CONFIG", "").strip():
         raise ValueError("explicit configuration is missing")
+    # Match the cycle's notes-first discovery. A supplied storage root can
+    # supply a missing project default but cannot override a nearer selection.
+    if path is None and project_root is not None and seed_path.resolve() != project_root.resolve():
+        return load_strict_team_config(project_root)
     raw = load_config_object(path) if path is not None else None
     if raw is not None:
         mode = raw.get("review_access_mode", "packet_only")
@@ -613,6 +617,8 @@ def load_strict_team_config(seed_path: Path) -> TeamConfig:
             raise ValueError("independent_reproduction.requires_method_diversity must be a boolean")
         if "method_diversity_risk" in reproduction and not isinstance(reproduction["method_diversity_risk"], str):
             raise ValueError("independent_reproduction.method_diversity_risk must be a string")
+        if reproduction.get("requires_method_diversity") and not reproduction.get("method_diversity_risk", "").strip():
+            raise ValueError("requires_method_diversity needs a nonempty method_diversity_risk")
         isolation = raw.get("logic_isolation", {})
         if not isinstance(isolation, dict):
             raise ValueError("logic_isolation must be an object")

@@ -53,9 +53,9 @@ export const OPENALEX_TOOL_HINTS: ToolBehaviourHintTable = {
   [OPENALEX_BATCH]: { openWorld: true, reason: 'Queries api.openalex.org; writes nothing.' },
   [OPENALEX_AUTOCOMPLETE]: { openWorld: true, reason: 'Queries api.openalex.org; writes nothing.' },
   [OPENALEX_CONTENT]: {
-    idempotent: true,
+    idempotent: false,
     openWorld: true,
-    reason: 'Downloads from content.openalex.org to a file named by work id and type inside its data dir, replacing a previous download there; a repeat rewrites the same file.',
+    reason: 'Downloads content. New project revisions use distinct paths. Standalone files can be replaced.',
   },
   [OPENALEX_RATE_LIMIT]: {
     openWorld: true,

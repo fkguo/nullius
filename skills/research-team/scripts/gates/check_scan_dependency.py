@@ -36,6 +36,9 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
 
+from capsule_fields import field as capsule_field, outputs as _parse_capsule_outputs, section as _extract_section
+from md_utils import field_parts
+from capsule_fields import extract_capsule as _extract_capsule
 from team_config import load_team_config  # type: ignore
 
 CAPSULE_START = "<!-- REPRO_CAPSULE_START -->"
@@ -57,50 +60,14 @@ class ScanArtifacts:
     capsule_g_section: str
 
 
-def _extract_capsule(text: str) -> str | None:
-    if CAPSULE_START not in text or CAPSULE_END not in text:
-        return None
-    a = text.index(CAPSULE_START) + len(CAPSULE_START)
-    b = text.index(CAPSULE_END)
-    capsule = text[a:b].strip()
-    return capsule if capsule else ""
-
-
-def _extract_section(markdown: str, heading_pattern: str) -> str:
-    m = re.search(rf"^###\s+{heading_pattern}.*?$", markdown, flags=re.MULTILINE)
-    if not m:
-        return ""
-    start = m.end()
-    m2 = re.search(r"^###\s+", markdown[start:], flags=re.MULTILINE)
-    end = start + (m2.start() if m2 else len(markdown[start:]))
-    return markdown[start:end].strip()
-
-
-def _parse_capsule_outputs(capsule: str) -> list[str]:
-    sec = _extract_section(capsule, r"D\)\s+Expected outputs")
-    if not sec:
-        return []
-    outs: list[str] = []
-    for ln in sec.splitlines():
-        m = re.match(r"^\s*-\s*(\S+)\s*$", ln)
-        if m:
-            outs.append(m.group(1))
-    return outs
-
-
 def _parse_rules_file_from_g_section(g_sec: str) -> str | None:
     """
     Optional convention (not mandatory):
       - Rules file: scan_dependency_rules.json
     """
-    for ln in g_sec.splitlines():
-        s = ln.strip()
-        m = re.match(r"^(?:-\s*)?Rules file\s*\(?.*?\)?:\s*(\S+)\s*$", s, flags=re.IGNORECASE)
-        if m:
-            return m.group(1).strip()
-        m2 = re.match(r"^(?:-\s*)?Rules file:\s*(\S+)\s*$", s, flags=re.IGNORECASE)
-        if m2:
-            return m2.group(1).strip()
+    for name, value in map(field_parts, g_sec.splitlines()):
+        if re.fullmatch(r"rules file(?:\s*\(.*\))?", name):
+            return value.strip(" `") or None
     return None
 
 
@@ -120,15 +87,7 @@ def _parse_scanned_vars_from_g_section(g_sec: str) -> list[str]:
       Scanned variables: a in [..], b ...
     We only need variable *identifiers* to map to rule triggers.
     """
-    line = ""
-    for ln in g_sec.splitlines():
-        if re.search(r"\bScanned variables\s*:", ln, flags=re.IGNORECASE):
-            line = ln
-            break
-    if not line:
-        return []
-    # Extract after ':' and parse identifiers.
-    after = line.split(":", 1)[1]
+    after = capsule_field(g_sec, "Scanned variables") or ""
     toks = re.findall(r"[A-Za-z_][A-Za-z0-9_]*", after)
     # Deduplicate while preserving order.
     out: list[str] = []

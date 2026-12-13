@@ -46,6 +46,11 @@ The consumer records its current checks and build in `build_trace.jsonl` and
 or the build fails; an old PDF is not current build evidence. Scientific review
 remains an explicit agent step.
 
+For PDFs with result figures, use the [recorded figure check](RUNBOOK.md#build-and-inspect).
+The direct `--compile main.tex` route builds an ordinary manuscript. The
+`--build-receipt` route reuses a current external-manifest build. Static
+traceability alone leaves compiled figures pending.
+
 ## Deliver the result
 
 Read the current export manifest and use the existing `research-team` export

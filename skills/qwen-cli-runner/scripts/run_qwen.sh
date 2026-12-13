@@ -302,10 +302,8 @@ try:
 except Exception:
     salvaged, activity = salvage_stream_lines(raw)
     emit_partial(salvaged, activity)
-    err_path.write_text(
-        "Qwen stdout is not a single JSON document. First 240 chars: " + raw[:240] + "\n",
-        encoding="utf-8",
-    )
+    # A truncated batch may quote arbitrary model errors in the user's text.
+    err_path.write_text("Qwen stdout is not a single JSON document.\n", encoding="utf-8")
     raise SystemExit(13)
 
 if isinstance(payload, dict):
@@ -383,8 +381,13 @@ if not results:
     emit_partial(assistant_body, tool_activity)
     raise SystemExit(13)
 
-result = results[-1]
-if result.get("is_error") is True or result.get("subtype") not in (None, "success"):
+if len(results) != 1 or results[0] is not messages[-1]:
+    err_path.write_text("Expected exactly one terminal Qwen result.\n", encoding="utf-8")
+    emit_partial(assistant_body, tool_activity)
+    raise SystemExit(13)
+
+result = results[0]
+if result.get("is_error") is not False or result.get("subtype") != "success" or result.get("error"):
     err_path.write_text(error_text(result) + "\n", encoding="utf-8")
     result_text = result.get("result") if isinstance(result.get("result"), str) else ""
     emit_partial(result_text or assistant_body, tool_activity)
@@ -840,7 +843,6 @@ tmp_stdout="$(mktemp)"
 tmp_stderr="$(mktemp)"
 tmp_text="$(mktemp)"
 tmp_parse_err="$(mktemp)"
-tmp_stdout_tail="$(mktemp)"
 tmp_salvage="$(mktemp)"
 mkdir -p "${TRACE_DIR:-${OUT}.attempts}"
 TRACE_RUN_DIR="$(mktemp -d "${TRACE_DIR:-${OUT}.attempts}/run.XXXXXX")"
@@ -867,7 +869,7 @@ cleanup() {
     ACTIVE_PID=""
   fi
   python3 "${PROCESS_BUDGET}" finish --state "${BUDGET_STATE}" --exit-code "${result}" || true
-  rm -f "${tmp_stdout}" "${tmp_stderr}" "${tmp_text}" "${tmp_parse_err}" "${tmp_stdout_tail}" "${tmp_salvage}"
+  rm -f "${tmp_stdout}" "${tmp_stderr}" "${tmp_text}" "${tmp_parse_err}" "${tmp_salvage}"
   if [[ -n "${TEMP_WORK_DIR}" ]]; then
     rm -rf "${TEMP_WORK_DIR}"
   fi
@@ -992,15 +994,9 @@ run_mode() {
       return "${code}"
     fi
 
-    # Deterministic failures reproduce identically on every retry: fail
-    # immediately with the diagnostic instead of burning the backoff budget.
-    # stderr and the parser's extracted error text are grepped in full; raw
-    # stdout only by its TAIL, because the JSON transcript can carry
-    # prompt/assistant text that merely QUOTES an error string, while a fatal
-    # diagnostic lands at the end. Model-not-found strings are not in the
-    # classifier's pattern list, so the default-model fallback keeps working.
-    tail -n 40 "${tmp_stdout}" >"${tmp_stdout_tail}" 2>/dev/null || true
-    if det_reason="$(classify_deterministic_failure "${code}" "${tmp_stderr}" "${tmp_parse_err}" "${tmp_stdout_tail}")"; then
+    # Diagnostics only. Prompt and assistant text can quote failures even
+    # at the very end of a truncated response.
+    if det_reason="$(classify_deterministic_failure "${code}" "${tmp_stderr}" "${tmp_parse_err}")"; then
       echo "Qwen failed with a deterministic error (${det_reason}) in ${label} mode; not retrying." >&2
       if [[ -s "${tmp_stderr}" ]]; then
         echo "stderr tail:" >&2

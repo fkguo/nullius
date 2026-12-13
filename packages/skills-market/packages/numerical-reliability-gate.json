@@ -4,7 +4,7 @@
   "repo": "nullius/skills-market",
   "channel": "dev",
   "version": "0.1.0",
-  "summary": "Numerical reliability workflow with use-based accuracy, total-error budgets, convergence, independently constructed and executed confirmation, and applicable scientific diagnostics. The matrix checker validates G0 arithmetic and bookkeeping; the host and reviewers assess the scientific evidence.",
+  "summary": "Numerical reliability workflow with use-based accuracy, total-error budgets, convergence, independently constructed and executed confirmation, and applicable scientific diagnostics. The matrix checker checks budgets, reported diagnostics and reproduction claims for consistency; the host and reviewers assess the scientific evidence.",
   "platforms": [
     "claude_code",
     "codex",

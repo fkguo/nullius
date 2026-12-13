@@ -1,11 +1,11 @@
 /**
  * resolveArxivId — INSPIRE-aware identifier resolution for hep-mcp
  *
- * Wraps arxiv-mcp's normalizeArxivId with INSPIRE API fallback
+ * Wraps arxiv-mcp's normalizeArxivRevision with INSPIRE API fallback
  * for DOIs, recids, and generic identifiers.
  */
 
-import { normalizeArxivId } from '@nullius/arxiv-mcp/tooling';
+import { normalizeArxivRevision } from '@nullius/arxiv-mcp/tooling';
 import * as api from '../api/client.js';
 
 export interface ResolveResult {
@@ -16,7 +16,7 @@ export interface ResolveResult {
 
 function extractIdentifiers(paper: { arxiv_id?: string; recid?: string; doi?: string } | null | undefined): ResolveResult {
   return {
-    arxivId: paper?.arxiv_id ?? null,
+    arxivId: normalizeArxivRevision(paper?.arxiv_id ?? ''),
     recid: paper?.recid,
     doi: paper?.doi,
   };
@@ -24,28 +24,19 @@ function extractIdentifiers(paper: { arxiv_id?: string; recid?: string; doi?: st
 
 /** Resolve any identifier (arXiv ID, DOI, INSPIRE recid) to arXiv ID. */
 export async function resolveArxivId(identifier: string): Promise<string | null> {
-  const normalized = normalizeArxivId(identifier);
-  if (normalized) return normalized;
-
-  const recidMatch = identifier.match(/^(?:inspire:)?(\d+)$/);
-  if (recidMatch) {
-    const paper = await api.getPaper(recidMatch[1]);
-    return paper.arxiv_id ?? null;
-  }
-  if (identifier.startsWith('10.')) {
-    const paper = await api.getByDoi(identifier);
-    return paper.arxiv_id ?? null;
-  }
-
-  const query = identifier;
-  const result = await api.search(query, { size: 1 });
-  return result.papers[0]?.arxiv_id ?? null;
+  return (await resolveArxivIdRich(identifier)).arxivId;
 }
 
 /** Rich resolve — returns all discovered identifiers for URL supplementation. */
 export async function resolveArxivIdRich(identifier: string): Promise<ResolveResult> {
-  const normalized = normalizeArxivId(identifier);
+  identifier = identifier.trim();
+  if (!identifier) return { arxivId: null };
+  const normalized = normalizeArxivRevision(identifier);
   if (normalized) return { arxivId: normalized };
+  // A malformed direct identifier must not quietly become an unrelated search hit.
+  if (/^(?:https?:\/\/|arxiv:|\d{4}\.\d+|[a-z-]+(?:\.[a-z]+)?\/\d+)/i.test(identifier)) {
+    return { arxivId: null };
+  }
 
   const recidMatch = identifier.match(/^(?:inspire:)?(\d+)$/);
   if (recidMatch) {
@@ -60,6 +51,7 @@ export async function resolveArxivIdRich(identifier: string): Promise<ResolveRes
 
   const query = identifier;
   const result = await api.search(query, { size: 1 });
+  if (result.total !== 1 || result.papers.length !== 1 || result.has_more) return { arxivId: null };
   const paper = result.papers[0];
   return extractIdentifiers(paper);
 }

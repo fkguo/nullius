@@ -114,3 +114,28 @@ def resolve_dependency_order(
             seen.add(package_id)
             deduped.append(package_id)
     return deduped, non_skill_deps
+
+
+def report_optional_runners(
+    package_id: str,
+    source_dir: pathlib.Path,
+    files: list[pathlib.Path],
+    target_root: pathlib.Path,
+    order: list[str],
+) -> None:
+    """Report optional routes from the selected payload without executing it or changing the closure."""
+    path = source_dir / "scripts" / "runner_requirements.json"
+    if path not in files:
+        return
+    info = load_json(path)
+    runners = info.get("runners") if isinstance(info, dict) else None
+    if not isinstance(runners, dict) or not runners:
+        raise RuntimeError(f"{package_id}: invalid optional runner requirements in {path.name}")
+    for runner, dependencies in runners.items():
+        if (not RE_PACKAGE_ID.fullmatch(runner) or not isinstance(dependencies, list) or not dependencies
+                or not all(isinstance(dep, str) and RE_PACKAGE_ID.fullmatch(dep) for dep in dependencies)):
+            raise RuntimeError(f"{package_id}: invalid optional runner declaration in {path.name}")
+        missing = [dep for dep in dependencies if dep not in order]
+        status = "not selected: " + ", ".join(missing) if missing else "packages selected"
+        print(f"[dry-run] {package_id}: optional {runner} requires {', '.join(dependencies)} ({status})")
+    print(f"[dry-run] verify installed files and CLI availability as described in {target_root / package_id / 'SKILL.md'}")

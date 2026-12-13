@@ -23,6 +23,12 @@ def save(path: Path, state: dict) -> None:
     os.replace(temporary, path)
 
 
+def aliases(path: Path, other: Path) -> bool:
+    return path.resolve() == other.resolve() or (
+        path.exists() and other.exists() and path.samefile(other)
+    )
+
+
 def remaining(state: dict) -> float | None:
     deadline = state['deadline_monotonic']
     return None if deadline is None else max(0, deadline-time.monotonic())
@@ -183,6 +189,8 @@ class Capture:
                 self.state["capture_health"] = "degraded"
                 continue
             typ = obj.get("type")
+            if typ is not None and not isinstance(typ, str):
+                raise CompleteTextError("invalid stream event type")
             kind = typ if typ in {"system", "assistant", "result", "stream_event", "user", "error", "rate_limit_event"} else "unknown"
             if kind == "unknown":
                 self.state["capture_health"] = "degraded"
@@ -273,10 +281,26 @@ def main() -> int:
     if args.action == 'init':
         inputs = [p for p in (args.prompt_file,args.system_file) if p]
         artifacts = [args.out, Path(str(args.out)+'.partial')] if args.out else []
-        for artifact in artifacts:
-            for source in inputs:
-                if artifact.resolve() == source.resolve() or (artifact.exists() and source.exists() and artifact.samefile(source)):
-                    ap.error('output/partial path must differ from prompt inputs')
+        rejected = [Path(str(args.out)+suffix) for suffix in ('.not-hermetic', '.not-hermetic.partial')] if args.out else []
+        # Validate every destination before archiving or removing any previous output.
+        destinations = artifacts + rejected
+        if args.session_id_file:
+            destinations.append(args.session_id_file)
+        reserved = list(inputs)
+        for artifact in destinations:
+            if any(aliases(artifact, other) for other in reserved):
+                ap.error('output paths must be distinct and differ from prompt inputs')
+            reserved.append(artifact)
+        # Buffered copies are made between retries, before stdin is reopened.
+        log_dir = os.environ.get('RESEARCH_TEAM_ATTEMPT_LOG_DIR')
+        if log_dir and not args.capture:
+            prefix = os.environ.get('RESEARCH_TEAM_ATTEMPT_LOG_PREFIX', '')
+            for index in range(1, args.max_attempts + 1):
+                base = f'{log_dir}/{prefix}attempt_{index:02d}'
+                for suffix in ('.stdout.log', '.stderr.log', '.meta.json'):
+                    log = Path(base + suffix)
+                    if any(aliases(log, other) for other in reserved):
+                        ap.error('attempt logs must differ from prompt inputs and output paths')
         for label,artifact in zip(('previous-output.txt','previous-partial.txt'),artifacts):
             if artifact.exists():
                 (args.state.parent/label).write_bytes(artifact.read_bytes())
@@ -313,14 +337,13 @@ def main() -> int:
         print('Runner total call budget exhausted.', file=sys.stderr)
         return 125
     if not command: ap.error('command is required')
-    entry = None
+    started = time.monotonic()
     state['attempts_used'] += 1
     index = state['attempts_used']
     entry = {'index':index, 'status':'running', 'actual_model':None,
              'requested_model':command[command.index('--model')+1] if '--model' in command else None}
     state['attempts'].append(entry)
     save(args.state, state)  # consume before spawning; no reset at fallback/continuation
-    started = time.monotonic()
     cancelled = 0
     proc = None
 
@@ -339,18 +362,30 @@ def main() -> int:
         stdin = stack.enter_context(args.stdin.open('rb')) if args.stdin else subprocess.DEVNULL
         stdout = stack.enter_context(args.stdout.open('wb'))
         stderr = stack.enter_context(args.stderr.open('wb'))
+        group = stack.enter_context(contextlib.ExitStack())
+        reaped_elsewhere = False
+        progress_path = args.stdout.with_suffix('.progress.json')
         try:
-            if cancelled: return 128+cancelled
+            # Reserving the attempt and opening its files can exhaust the
+            # budget. Keep the reservation but never start a late CLI.
+            if cancelled or remaining(state) == 0:
+                code = 128+cancelled if cancelled else 124
+                entry.update(launched=False, exit_code=code, elapsed_secs=time.monotonic()-started,
+                             status='cancelled' if cancelled else 'timed_out',
+                             termination_reason='user_cancelled' if cancelled else 'hard_budget_exhausted')
+                save(args.state, state)
+                return code
             proc = subprocess.Popen(command, stdin=stdin, stdout=stdout,
                                     stderr=stderr, start_new_session=True)
+            # Always stop and reap, including on capture initialization, decoding
+            # and storage failures. Closing the stack consumes the callback once.
+            group.callback(lambda: stop_group(proc, reaped_elsewhere))
             exited = False  # the CLI ended by itself; its status is read after the reap
             if args.capture:
                 capture = Capture(args.stdout, Path(str(args.out)+'.partial'), args.stdout.with_suffix('.progress'))
-            progress_path = args.stdout.with_suffix('.progress.json')
             progress = capture.state if capture else {"capture_health":"unknown", "last_advancing_monotonic":None}
             diagnostic_since = None
             diagnostics = []
-            reaped_elsewhere = False
             while True:
                 now = time.monotonic()
                 if capture: capture.read()
@@ -376,21 +411,26 @@ def main() -> int:
                     code = 128+cancelled
                     termination_reason = 'user_cancelled'
                     break
-                if ended:
-                    exited = True
-                    break
+                # A terminal event or an exit first observed at the deadline
+                # cannot turn an exhausted attempt into a completed answer.
                 left = remaining(state)
-                if left is not None and left <= 0:
+                if not reaped_elsewhere and left is not None and left <= 0:
                     termination_reason = 'hard_budget_exhausted'
                     code = 124
+                    break
+                if ended:
+                    exited = True
                     break
                 if (diagnostic_since is not None and now-diagnostic_since >= args.inactivity_grace_secs
                         and progress['capture_health'] == 'observable'):
                     termination_reason = 'confirmed_inactivity'
                     code = 69
                     break
-                with contextlib.suppress(ChildReapingError):  # the check above records it
-                    child_exited(proc.pid, 0.05)
+                try:
+                    child_exited(proc.pid, 0.05 if left is None else min(0.05, left))
+                except ChildReapingError:
+                    exited = reaped_elsewhere = True
+                    break
             if reaped_elsewhere:
                 termination_reason = 'reaped_outside_supervisor'
                 stderr.write(b'Runner subprocess was reaped outside the supervisor (SIGCHLD ignored); its process group was not signalled and its exit status is unknown.\n')
@@ -398,7 +438,7 @@ def main() -> int:
             # never permits inactivity termination, even with explicit policy.
             progress['termination_reason'] = termination_reason
             save(progress_path, progress)
-            stop_group(proc, reaped_elsewhere)
+            group.close()
             if exited:
                 code = 70 if reaped_elsewhere else proc.returncode
             if capture:
@@ -415,22 +455,39 @@ def main() -> int:
                         termination_reason = 'incomplete_or_error_result'
                     else:
                         try:
-                            args.out.write_text(capture.complete_text.success_text(code))
+                            answer = capture.complete_text.success_text(code)
                         except CompleteTextError as exc:
                             with capture.error_path.open('a') as error_log:
                                 error_log.write(str(exc)+'\n')
                             code = 65
                             termination_reason = 'incomplete_or_error_result'
-                        if code == 0 and args.session_id_file and isinstance(terminal.get('session_id'), str):
-                            args.session_id_file.write_text(terminal['session_id']+'\n')
-                progress.update(termination_reason=termination_reason, process_status='exited', exit_code=code)
-                save(progress_path, progress)
+            # Group cleanup and the final read may have crossed the deadline.
+            # No success may be passed on to either delivery mode in that case.
             if cancelled:
                 code = 128+cancelled
                 termination_reason = 'user_cancelled'
-        except OSError as exc:
-            stderr.write((str(exc)+'\n').encode())
-            code = 127
+            elif code == 0 and remaining(state) == 0:
+                code = 124
+                termination_reason = 'hard_budget_exhausted'
+            progress.update(termination_reason=termination_reason, process_status='exited', exit_code=code)
+            save(progress_path, progress)
+            if capture and code == 0:
+                if args.session_id_file and isinstance(terminal.get('session_id'), str):
+                    args.session_id_file.write_text(terminal['session_id']+'\n')
+                args.out.write_text(answer)
+        except (OSError, ValueError, TypeError, RecursionError) as exc:
+            if proc is None:
+                stderr.write((str(exc)+'\n').encode())
+                code = 127
+            else:
+                group.close()
+                termination_reason = 'supervision_error'
+                code = 70
+                stderr.write(f'Local CLI supervision failed ({type(exc).__name__}).\n'.encode())
+                if capture:
+                    capture.state.update(termination_reason=termination_reason, process_status='exited', exit_code=code)
+                    with contextlib.suppress(OSError):
+                        save(progress_path, capture.state)
     if entry is not None:
         # The raw files were opened in the durable attempt directory before
         # spawning. Retain their identity; no redundant post-exit raw copy.
@@ -438,7 +495,8 @@ def main() -> int:
         entry['stderr'] = args.stderr.name
         if capture: entry['reported_model'] = capture.state.get('reported_model')
         entry['termination_reason'] = termination_reason
-        entry['progress'] = args.stdout.with_suffix('.progress.json').name
+        if progress_path.is_file():
+            entry['progress'] = progress_path.name
         entry.update(status='cancelled' if cancelled else 'timed_out' if code == 124 else 'exited',
                      exit_code=code, elapsed_secs=time.monotonic()-started)
         save(args.state, state)
@@ -446,4 +504,9 @@ def main() -> int:
 
 
 if __name__ == '__main__':
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except Exception as exc:
+        # Never turn an internal supervisor failure into a retryable CLI exit.
+        print(f'Local CLI supervision failed ({type(exc).__name__}).', file=sys.stderr)
+        raise SystemExit(70) from None

@@ -72,11 +72,13 @@ const PaginationSchema = z.object({
   start: optionalBudgetInt({ min: 0 }).default(0),
 });
 
+const InspireRecidSchema = z.string().trim().regex(/^0*[1-9][0-9]*$/, 'Expected a positive decimal INSPIRE record number');
+
 const ZoteroFindItemsIdentifiersSchema = z
   .object({
-    doi: z.string().trim().min(1).max(256).optional(),
-    arxiv_id: z.string().trim().min(1).max(64).optional(),
-    inspire_recid: z.string().trim().min(1).max(32).optional(),
+    doi: z.string().trim().min(1).optional(),
+    arxiv_id: z.string().trim().min(1).optional(),
+    inspire_recid: InspireRecidSchema.optional(),
     title: z.string().trim().min(1).max(512).optional(),
     item_key: SafePathSegmentSchema.optional(),
   })
@@ -168,13 +170,6 @@ const ZoteroFindItemsToolSchema = z
         });
       }
     }
-    if (v.identifiers.inspire_recid && !/^\d+$/.test(v.identifiers.inspire_recid)) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        message: 'inspire_recid must be numeric',
-        path: ['identifiers', 'inspire_recid'],
-      });
-    }
   })
   .transform(v => {
     if (v.match !== 'exact') return v;
@@ -238,7 +233,7 @@ const ZoteroTagsSchema = z
 
 const ZoteroAddSourceSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('item'), item: z.record(z.string(), z.unknown()) }),
-  z.object({ type: z.literal('inspire'), recid: z.string().trim().min(1) }),
+  z.object({ type: z.literal('inspire'), recid: InspireRecidSchema }),
   z.object({ type: z.literal('doi'), doi: z.string().trim().min(1) }),
   z.object({ type: z.literal('arxiv'), arxiv_id: z.string().trim().min(1) }),
 ]);
@@ -509,7 +504,7 @@ export const TOOL_SPECS: ToolSpec[] = [
     title: 'Preview Zotero add',
     exposure: 'standard',
     description:
-      'Preview a Zotero add/update operation and return a confirm_token; execute via zotero_confirm (local-only write). ' +
+      'Preview a Zotero add/update. Only an unambiguous plan returns a single-use confirm_token for zotero_confirm. Existing items are returned unchanged by default. ' +
       'Sources: `item` (no network), or `inspire`/`doi`/`arxiv` (fetches metadata from INSPIRE, with CrossRef fallback for non-HEP DOIs; network). ' +
       'If collection_keys is empty/missing, writes into the currently selected Zotero collection (requires Zotero Connector mapping); library root is rejected unless allow_library_root=true.',
     zodSchema: ZoteroAddToolSchema,
@@ -529,7 +524,7 @@ export const TOOL_SPECS: ToolSpec[] = [
     title: 'Confirm Zotero change',
     exposure: 'standard',
     description:
-      'Confirm and execute a previewed Zotero write operation (local-only). Use the confirm_token returned by tools like zotero_add.',
+      'Confirm and execute a previewed Zotero write operation (local-only). Use a single-use confirm_token. If the previewed add/update target changes, preview again.',
     zodSchema: ZoteroConfirmToolSchema,
     handler: async params => {
       const stored = consumeConfirmAction(params.confirm_token);

@@ -192,7 +192,7 @@
             },
             "trace_inputs": {
               "type": "object",
-              "description": "Becomes operator_trace.inputs. Seven keys are engine-owned and rejected as trace_key_reserved when supplied: trigger, pack_artifact, parent_revisions, target_admission_route, dedup, and novelty_delta are added at import; provenance_rewrites is appended by later provenance corrections. Per-family semantic requirements (anchor for LiteratureMining; failed_approach_refs for FailureRouting; trigger_artifact_ref — non-blank after trimming, receipted when URI-shaped — plus parent_delta_statement (>= 20 chars trimmed, restated verbatim inside a claim typed llm_inference/assumption) for Mutation; retrieval_receipts covering every evidence URI) are enforced by the import executor."
+              "description": "Becomes operator_trace.inputs. Seven keys are engine-owned and rejected as trace_key_reserved when supplied: trigger, pack_artifact, parent_revisions, target_admission_route, dedup, and novelty_delta are added at import; provenance_rewrites is appended by later provenance corrections. Per-family semantic requirements (anchor for LiteratureMining; failed_approach_refs for FailureRouting; trigger_artifact_ref — non-blank after trimming, receipted when URI-shaped — plus parent_delta_statement (nonblank, restated with whitespace folded inside a claim typed llm_inference/assumption) for Mutation; retrieval_receipts covering every evidence URI) are enforced by the import executor."
             },
             "trace_params": {
               "type": "object",
@@ -221,9 +221,21 @@
           "description": "Mechanical dedup record against ALL campaign nodes (every lifecycle state, archived included). decision=flagged requires an explicit human override_reason or the import refuses.",
           "required": [
             "method",
-            "decision"
+            "decision",
+            "candidate_hash",
+            "nodes_hash"
           ],
           "properties": {
+            "candidate_hash": {
+              "type": "string",
+              "pattern": "^sha256:[a-f0-9]{64}$",
+              "description": "SHA-256 of the canonical JSON (JCS) candidate excluding dedup, with prompt_snapshot_hash filled from origin.prompt_hash if omitted."
+            },
+            "nodes_hash": {
+              "type": "string",
+              "pattern": "^sha256:[a-f0-9]{64}$",
+              "description": "SHA-256 of the JCS node-id-to-node mapping read for this comparison, including all lifecycle states. Verified under the campaign lock before a fresh import."
+            },
             "method": {
               "type": "string",
               "minLength": 1
@@ -241,7 +253,7 @@
             "intra_burst_neighbor_index": {
               "type": "integer",
               "minimum": 0,
-              "description": "When the nearest neighbor is another candidate of the SAME burst (intra-burst near-duplicate), its index in candidates[]. Dedup must compare within the burst as well as against the store."
+              "description": "When the nearest neighbor is another candidate of the SAME burst (intra-burst near-duplicate), its index in the original input burst before any drops. Dedup must compare within the burst as well as against the store."
             },
             "nearest_similarity": {
               "type": "number",
@@ -250,7 +262,8 @@
             },
             "override_reason": {
               "type": "string",
-              "minLength": 1
+              "minLength": 1,
+              "pattern": "\\S"
             }
           },
           "additionalProperties": false,
@@ -299,7 +312,7 @@
           "properties": {
             "closest_prior": {
               "type": "string",
-              "minLength": 1,
+              "pattern": "\\S",
               "not": {
                 "pattern": "\\): "
               },
@@ -307,7 +320,7 @@
             },
             "overlap_summary": {
               "type": "string",
-              "minLength": 1
+              "pattern": "\\S"
             },
             "delta_type": {
               "enum": [
@@ -323,7 +336,7 @@
             },
             "falsifiable_delta_statement": {
               "type": "string",
-              "minLength": 20
+              "pattern": "\\S"
             }
           },
           "additionalProperties": false

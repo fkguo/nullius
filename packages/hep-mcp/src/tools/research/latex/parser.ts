@@ -8,11 +8,16 @@ import type * as LU from 'latex-utensils';
 import * as fs from 'fs';
 import * as path from 'path';
 import {
-  mergeProjectContent,
+  mergeProjectContentWithSourceMap,
+  maskInactiveTex,
+  blankTex,
+  type IncludeIssue,
   analyzeProjectStructure,
   type ProjectStructure,
   type ResolveOptions,
 } from './projectResolver.js';
+
+import type { SourceMap } from './locator.js';
 
 // Re-export parserHarness utilities
 export {
@@ -73,6 +78,11 @@ export interface ParsedDocument {
   content: string;
   /** Source file path */
   filePath: string;
+  /** Expanded input with inactive text blanked, preserving UTF-16 offsets. */
+  activeContent?: string;
+  sourceMap?: SourceMap;
+  sourceFiles?: ReadonlyMap<string, string>;
+  unresolvedIncludes?: IncludeIssue[];
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -93,13 +103,13 @@ function preprocessLatex(content: string): string {
   // Remove picture environments (often contain special syntax)
   processed = processed.replace(
     /\\begin\{(picture|tikzpicture|pgfpicture)\}[\s\S]*?\\end\{\1\}/g,
-    '% [removed $1 environment]'
+    blankTex
   );
 
   // Remove filecontents environments (may contain arbitrary content)
   processed = processed.replace(
     /\\begin\{filecontents\*?\}[\s\S]*?\\end\{filecontents\*?\}/g,
-    '% [removed filecontents environment]'
+    blankTex
   );
 
   return processed;
@@ -191,11 +201,8 @@ function balanceBraces(content: string): string {
 export function parseLatex(content: string, options?: { skipPreprocess?: boolean }): LatexAst {
   const { skipPreprocess = false } = options || {};
 
-  // Truncate content after \end{document} - anything after is not part of the document
-  const endDocMatch = content.match(/\\end\s*\{\s*document\s*\}/);
-  if (endDocMatch && endDocMatch.index !== undefined) {
-    content = content.slice(0, endDocMatch.index + endDocMatch[0].length);
-  }
+  // Inactive text cannot end the document or shift later source offsets.
+  content = maskInactiveTex(content, true);
 
   // First attempt: parse as-is
   try {
@@ -250,81 +257,38 @@ export function readFileWithEncoding(filePath: string): string {
 /**
  * Read and parse a .tex file
  */
-export function parseTexFile(filePath: string): ParsedDocument {
-  if (!fs.existsSync(filePath)) {
-    throw new Error(`File not found: ${filePath}`);
-  }
-  const content = readFileWithEncoding(filePath);
-  const ast = parseLatex(content);
-  return { ast, content, filePath };
-}
-
-/**
- * Resolve \input and \include commands
- */
-export function resolveIncludes(
-  doc: ParsedDocument,
-  maxDepth = 5
+export function parseTexFile(
+  filePath: string, sourceFiles?: ReadonlyMap<string, string>
 ): ParsedDocument {
-  if (maxDepth <= 0) return doc;
-
-  const baseDir = path.dirname(doc.filePath);
-  let newContent = doc.content;
-
-  // Find \input{} and \include{} commands
-  const includeRegex = /\\(input|include)\{([^}]+)\}/g;
-  let match;
-
-  while ((match = includeRegex.exec(doc.content)) !== null) {
-    const [fullMatch, , includePath] = match;
-    let resolvedPath = path.resolve(baseDir, includePath);
-
-    // Add .tex extension if missing
-    if (!resolvedPath.endsWith('.tex')) {
-      resolvedPath += '.tex';
-    }
-
-    if (fs.existsSync(resolvedPath)) {
-      const includedContent = readFileWithEncoding(resolvedPath);
-      newContent = newContent.replace(fullMatch, includedContent);
-    }
-  }
-
-  if (newContent !== doc.content) {
-    const newAst = parseLatex(newContent);
-    return resolveIncludes(
-      { ast: newAst, content: newContent, filePath: doc.filePath },
-      maxDepth - 1
-    );
-  }
-
-  return doc;
+  filePath = path.resolve(filePath);
+  const content = sourceFiles ? sourceFiles.get(filePath) : readFileWithEncoding(filePath);
+  if (content === undefined) throw new Error('Main file missing from selected sources: ' + filePath);
+  return { ast: parseLatex(content), content, filePath, sourceFiles };
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Enhanced Multi-File Support (P2)
-// ─────────────────────────────────────────────────────────────────────────────
+/** Use the same lexical rules, containment and limits for basic includes. */
+export function resolveIncludes(doc: ParsedDocument, maxDepth = 5): ParsedDocument {
+  return resolveAllIncludes(doc, {
+    maxDepth, resolveSubfiles: false, resolveStandalone: false, resolveImport: false,
+  });
+}
 
-/**
- * Resolve all includes including subfiles, standalone, and import packages.
- * This is an enhanced version that handles complex multi-file projects.
- */
 export function resolveAllIncludes(
   doc: ParsedDocument,
-  options?: ResolveOptions
+  options: ResolveOptions = {}
 ): ParsedDocument {
-  const mergedContent = mergeProjectContent(doc.filePath, options);
-
-  if (mergedContent !== doc.content) {
-    const newAst = parseLatex(mergedContent);
-    return {
-      ast: newAst,
-      content: mergedContent,
-      filePath: doc.filePath,
-    };
-  }
-
-  return doc;
+  const resolved = mergeProjectContentWithSourceMap(doc.filePath, {
+    ...options, sourceFiles: doc.sourceFiles ?? options.sourceFiles,
+  });
+  return {
+    ast: parseLatex(resolved.activeContent),
+    content: resolved.merged,
+    filePath: doc.filePath,
+    activeContent: resolved.activeContent,
+    sourceFiles: resolved.sourceFiles,
+    sourceMap: resolved.sourceMap,
+    unresolvedIncludes: resolved.unresolvedIncludes,
+  };
 }
 
 /**

@@ -1,3 +1,4 @@
+import { payloadHash } from '../hash/payload-hash.js';
 import type { IdeaEngineContractCatalog } from '../contracts/catalog.js';
 import type { IdeaEngineStore } from '../store/engine-store.js';
 import { budgetSnapshot } from './budget-snapshot.js';
@@ -14,7 +15,7 @@ import {
   nodePosterior,
   type NodeLifecycleState,
 } from './node-shared.js';
-import { ensureCampaignNotCompleted, loadCampaignOrError } from './campaign-state.js';
+import { ensureCampaignNotCompleted, loadCampaignWithNodes } from './campaign-state.js';
 
 /**
  * node.set_lifecycle: move a node through the enforced lifecycle state
@@ -95,10 +96,9 @@ export function executeNodeSetLifecycle(options: {
       throw new RpcError(-32002, 'schema_validation_failed', data);
     }
 
-    const campaign = loadCampaignOrError(options.store, campaignId);
+    const { campaign, nodes } = loadCampaignWithNodes(options.store, campaignId);
     ensureCampaignNotCompleted(campaign);
 
-    const nodes = options.store.loadNodes<Record<string, unknown>>(campaignId);
     const node = ensureNodeInCampaign({
       campaignId,
       contracts: options.contracts,
@@ -106,6 +106,15 @@ export function executeNodeSetLifecycle(options: {
       nodes,
     });
 
+    const expected = options.params.expected_revision;
+    if (expected !== undefined && node.revision !== expected) {
+      const data = {
+        reason: 'stale_revision', campaign_id: campaignId, node_id: nodeId,
+        details: { expected_revision: expected, current_revision: node.revision, message: 'recheck the current activation condition' },
+      };
+      options.contracts.validateErrorData(data);
+      throw new RpcError(-32019, 'revision_conflict', data);
+    }
     const currentState = nodeLifecycleState(node);
     const allowedNext = LIFECYCLE_TRANSITIONS[currentState];
     if (!allowedNext.includes(targetState)) {
@@ -187,7 +196,13 @@ export function executeNodeSetLifecycle(options: {
     };
     options.contracts.validateResult('node.set_lifecycle', result);
 
+    const extra = {
+      operation_id: payloadHash(['node.set_lifecycle', idempotencyKeyValue]),
+      ...(reason === null ? {} : { reason }),
+      ...(posteriorMarkedStale ? { posterior_marked_stale: true } : {}),
+    };
     storeIdempotency({
+      nodeChange: { before: payloadHash(node), after: payloadHash(updatedNode), extra },
       campaignId,
       createdAt: now,
       idempotencyKeyValue,
@@ -200,10 +215,7 @@ export function executeNodeSetLifecycle(options: {
     });
 
     options.store.saveNodes(campaignId, nodes);
-    options.store.appendNodeLog(campaignId, updatedNode, 'set_lifecycle', {
-      ...(reason === null ? {} : { reason }),
-      ...(posteriorMarkedStale ? { posterior_marked_stale: true } : {}),
-    });
+    options.store.appendNodeLog(campaignId, updatedNode, 'set_lifecycle', extra);
 
     storeIdempotency({
       campaignId,

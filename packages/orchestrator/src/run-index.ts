@@ -1,8 +1,8 @@
 import * as path from 'node:path';
 import { createHash } from 'node:crypto';
 import { canonicalJson, readValidityLedger, stripRunRootPrefix, type ValidityLedgerView } from './validity-ledger.js';
-import { checkChains, currentRowLedgerDefective, parseResultRegistry, type ResultRegistryRow } from './result-registry.js';
-import { readRunDirectoryInventory, slugFamilyOf, type RunDirectoryIssue } from './run-directories.js';
+import { checkChains, currentRowLedgerDefective, parseResultRegistry, resultSourceIssue, type ResultRegistryRow } from './result-registry.js';
+import { readRunDirectoryInventory, slugFamilyOf, splitRunRound, type RunDirectoryIssue } from './run-directories.js';
 import {
   advanceMarkdownFence,
   checkManagedBlock,
@@ -65,7 +65,26 @@ export type RunIndexFamilyLatest = {
   stamped: boolean;
   /** 1 = single attempt; >1 = the run was retried. */
   latest_ordinal: number;
+  order_by: 'capture_time' | 'name';
 };
+
+type RunCandidate = { run: Omit<RunIndexFamilyLatest, 'order_by'>; captured: number };
+
+function latestInFamily(candidates: RunCandidate[]): RunIndexFamilyLatest {
+  // Compare the entire family on one basis. Pairwise fallback from time to
+  // name is not transitive when some runs are missing a capture.
+  const complete = candidates.every(candidate => Number.isFinite(candidate.captured));
+  const latest = candidates.reduce((best, next) => {
+    if (complete && best.captured !== next.captured) return best.captured > next.captured ? best : next;
+    const a = splitRunRound(best.run.run_id);
+    const b = splitRunRound(next.run.run_id);
+    if (a.base !== b.base) return a.base > b.base ? best : next;
+    if (a.round !== b.round) return (a.round ?? -1n) > (b.round ?? -1n) ? best : next;
+    return best.run.run_id >= next.run.run_id ? best : next;
+  });
+  const tied = candidates.some(other => other !== latest && other.captured === latest.captured);
+  return { ...latest.run, order_by: complete && !tied ? 'capture_time' : 'name' };
+}
 
 export type RunIndexFamily = {
   family: string;
@@ -82,7 +101,7 @@ export type RunIndexFamily = {
    *  plus table-level duplicate ids — never the validator's artifact
    *  re-hash. `untracked` marks a head_plus_untracked binding so the star
    *  renders qualified, matching every other current-result surface. */
-  current_results: Array<{ result_id: string; defective: boolean; untracked?: true }>;
+  current_results: Array<{ result_id: string; defective: boolean; untracked?: true; no_git?: true }>;
 };
 
 /** One misaddressed RULING: a void/supersede/reinstate event whose subject
@@ -168,20 +187,15 @@ export function computeRunIndexProjection(
     superseded: number;
     void: number;
     unclassified: number;
-    latest: RunIndexFamilyLatest;
-    /** Sort key for "latest": the run id itself (date-prefixed by
-     *  convention, so lexicographic order IS launch order). Capture time
-     *  deliberately does not participate: in a family mixing stamped and
-     *  unstamped runs an unstamped run has no capture time, and any
-     *  time-first key would make a September hand-made directory lose to
-     *  an August stamped run — the exact directory a browsing researcher
-     *  is looking for. (D3 revised accordingly; ids without a date prefix
-     *  order lexicographically, an honest stated limit.) */
-    latestKey: string;
-    current_results: Array<{ result_id: string; defective: boolean; untracked?: true }>;
+    candidates: RunCandidate[];
+    current_results: Array<{ result_id: string; defective: boolean; untracked?: true; no_git?: true }>;
   };
   const families = new Map<string, FamilyAccumulator>();
   const totals = { active: 0, superseded: 0, void: 0, unclassified: 0, stamped: 0 };
+  // Even an unbound stamp can record a real capture. Backfill instead
+  // records when alignment was attempted, possibly years after the run.
+  const backfilled = new Set(ledger.events.filter(event => event.event === 'stamp' && event.actor === 'backfill')
+    .map(event => event.event_id));
 
   for (const entry of directories) {
     const known = entry.ambiguous ? undefined : ledger.runs.get(entry.run_id);
@@ -189,7 +203,7 @@ export function computeRunIndexProjection(
     totals[validity] += 1;
     const stamped = known?.stamped === true;
     if (stamped) totals.stamped += 1;
-    const latest: RunIndexFamilyLatest = {
+    const run = {
       run_id: entry.run_id,
       root: entry.root.split(path.sep).join('/'),
       validity,
@@ -197,16 +211,17 @@ export function computeRunIndexProjection(
       latest_ordinal: known?.attempts.latest_ordinal ?? 1,
     };
     const family = slugFamilyOf(entry.run_id);
-    const accumulator = families.get(family) ?? {
+    const accumulator: FamilyAccumulator = families.get(family) ?? {
       family, runs: 0, active: 0, superseded: 0, void: 0, unclassified: 0,
-      latest, latestKey: entry.run_id, current_results: [],
+      candidates: [], current_results: [],
     };
     accumulator.runs += 1;
     accumulator[validity] += 1;
-    if (entry.run_id > accumulator.latestKey || accumulator.runs === 1) {
-      accumulator.latest = latest;
-      accumulator.latestKey = entry.run_id;
-    }
+    const captured = known?.origin && !known.no_authoritative_identity && !known.conflicting_stamps
+      && !known.attempts.chain_defect && !known.attempts.conflicting_attempts
+      && known.origin.binding_quality !== 'aligned_heuristic' && !backfilled.has(known.origin.event_id)
+      ? Date.parse(known.origin.captured_at_utc) : NaN;
+    accumulator.candidates.push({ run, captured });
     const currents = currentByRun.get(entry.run_id);
     if (currents) {
       // ONE shared no-IO defect rule (result-registry owns it): run-level
@@ -217,12 +232,14 @@ export function computeRunIndexProjection(
       accumulator.current_results.push(...currents.map(row => ({
         result_id: row.result_id,
         defective: entry.ambiguous || currentRowLedgerDefective(row, known)
+          || resultSourceIssue(row, ledger, inventory) !== null
           || registry.duplicate_ids.has(row.result_id)
           || chainDefective.has(row.result_id)
           || relationBroken(row),
         // The one binding grade every other surface qualifies must not
         // render here as an unqualified star.
         ...(untracked ? { untracked: true as const } : {}),
+        ...(row.origin_event_id ? { no_git: true as const } : {}),
       })));
     }
     families.set(family, accumulator);
@@ -345,8 +362,9 @@ export function computeRunIndexProjection(
     totals,
     families: [...families.values()]
       .sort((a, b) => b.runs - a.runs || (a.family < b.family ? -1 : a.family > b.family ? 1 : 0))
-      .map(({ latestKey: _latestKey, ...family }) => ({
+      .map(({ candidates, ...family }) => ({
         ...family,
+        latest: latestInFamily(candidates),
         // Total order by code point: the rendered bytes are the freshness
         // truth, so ties must not fall back to a locale-sensitive input
         // sequence that differs across machines.
@@ -407,11 +425,11 @@ export function renderRunIndexBlock(projection: RunIndexProjection): string {
       + `${totals.active} active · ${totals.superseded} superseded · ${totals.void} void · `
       + `${totals.unclassified} unclassified · ${totals.stamped} stamped.`);
     lines.push('');
-    lines.push('| Family | Runs | Active | Sup. | Void | Uncl. | Latest run | Current results |');
+    lines.push('| Family | Runs | Active | Sup. | Void | Uncl. | Last by capture time or name | Current results |');
     lines.push('| --- | --- | --- | --- | --- | --- | --- | --- |');
     for (const family of projection.families) {
       const latest = family.latest;
-      const notes: string[] = [];
+      const notes: string[] = family.runs > 1 ? [latest.order_by === 'capture_time' ? 'capture time' : 'name order'] : [];
       if (latest.validity !== 'active') notes.push(latest.validity);
       if (latest.latest_ordinal > 1) notes.push(`attempt ${latest.latest_ordinal}`);
       const latestCell = `[${escapeMarkdownCell(latest.run_id)}](${encodeLinkTarget(`${latest.root}/${latest.run_id}/`)})`
@@ -419,6 +437,7 @@ export function renderRunIndexBlock(projection: RunIndexProjection): string {
       const currentCell = family.current_results.length > 0
         ? family.current_results
           .map(entry => `★${escapeMarkdownCell(entry.result_id)}`
+            + (entry.no_git && !entry.defective ? ' (no Git revision)' : '')
             + `${entry.untracked && !entry.defective ? ' (+untracked)' : ''}`
             + `${entry.defective ? ' (DEFECTIVE)' : ''}`)
           .join(', ')

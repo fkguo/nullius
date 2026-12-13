@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { z } from 'zod';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -8,6 +9,7 @@ import { assertEvalSnapshot } from './evalSnapshots.js';
 import { readEvalSetFixture } from './evalSnapshots.js';
 
 vi.mock('../../src/api/rateLimiter.js', () => ({
+  recordInspireCacheHit: vi.fn(),
   inspireFetch: vi.fn(),
 }));
 
@@ -109,7 +111,6 @@ describe('eval: dataset export stability (mocked INSPIRE)', () => {
 
   it('writes deterministic meta + export artifacts', async () => {
     const evalSet = readEvalSetFixture('query_exotic_hadrons.json');
-    const fixtureInput = evalSet.cases[0]?.input as DatasetInput;
 
     inspireFetch.mockImplementation(async (url: string) => {
       const u = new URL(url);
@@ -123,9 +124,8 @@ describe('eval: dataset export stability (mocked INSPIRE)', () => {
 
       const hits = Array.from({ length: count }, (_, i) => makeHit(100 + startIdx + i + 1));
       const hasMore = startIdx + count < total;
-      const next = hasMore
-        ? `https://inspirehep.net/api/literature?q=${encodeURIComponent(fixtureInput.query)}&page=${page + 1}&size=${size}`
-        : undefined;
+      u.searchParams.set('page', String(page + 1));
+      const next = hasMore ? u.href : undefined;
 
       return new Response(
         JSON.stringify({
@@ -139,6 +139,17 @@ describe('eval: dataset export stability (mocked INSPIRE)', () => {
     const projectRoot = makeProjectRoot(dataDir);
 
     const report = await runEvalSet<DatasetInput, DatasetActual>(evalSet, {
+      protocol: {
+        scope: 'development',
+        judgeRevision: 'export summary and dataset_export_exotic_hadrons snapshot',
+        environment: 'mocked INSPIRE',
+        budget: 'one export per case',
+        metrics: {
+          total: { direction: 'descriptive', unit: 'records' },
+          exported: { direction: 'descriptive', unit: 'records' },
+        },
+      },
+      inputSchema: z.object({ query: z.string(), sort: z.string(), size: z.number(), max_results: z.number() }),
       run: async (input: DatasetInput) => {
         const exportRes = await handleToolCall('hep_inspire_search_export', {
           project_root: projectRoot,

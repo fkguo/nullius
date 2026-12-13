@@ -86,6 +86,7 @@ describe('orchestrator package freshness gate', () => {
             import: './dist/index.js',
             types: './dist/index.d.ts',
           },
+          './package.json': './package.json',
           './cli': {
             import: './dist/cli.js',
             types: './dist/cli.d.ts',
@@ -119,6 +120,7 @@ describe('orchestrator package freshness gate', () => {
       const sourceTime = new Date('2026-03-21T09:05:00.000Z');
       writePackageJson(root, {
         name: '@tmp/stale-package',
+        bin: { tmp: 'bin/launcher.js' },
         type: 'module',
         main: './dist/index.js',
         types: './dist/index.d.ts',

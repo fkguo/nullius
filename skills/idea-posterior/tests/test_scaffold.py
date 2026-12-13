@@ -12,10 +12,11 @@ SKILL_ROOT = Path(__file__).resolve().parent.parent
 
 SUB_CRITERIA = (
     "tension_resolution",
-    "downstream_reach",
+    "generality",
     "mechanism_insight",
-    "testability_timing",
-    "verification_cost",
+    "testability",
+    "novelty",
+    "new_applications",
 )
 
 # Wording that must never appear in this skill's prose or templates: neither
@@ -90,9 +91,13 @@ def test_template_separates_tension_existence_from_resolution_evidence() -> None
     assert "open-tension source proves relevance or admission" in text
     assert "resolution_evidence: mechanism" in text
     assert "resolution_evidence:\n  discriminating_test" in text
-    assert "A plan alone belongs under" in text
+    assert "A plan alone does not establish" in text
     assert "Do not copy one observed fact into several evidence nodes" in text
     assert "evidence_family: <token>" in text
+    assert "anchor: claim_grounding <source_link>" in text
+    assert "anchor: artifact <reference>" in text
+    assert "three distinct names" in text
+    assert "or run benchmarks for scoring" in text
     assert "routing correlated" in text
     assert "one composite observation" in text
 

@@ -63,7 +63,7 @@ describe('node.revise_card validation', () => {
       -32002,
       'schema_invalid',
     );
-    const invalid = replacementCard(node, 'too short');
+    const invalid = replacementCard(node, '                     ');
     expectRpcError(
       () =>
         service.handle('node.revise_card', {
@@ -73,5 +73,11 @@ describe('node.revise_card validation', () => {
       -32002,
       'schema_invalid',
     );
+    const concise = '仅正值时成立';
+    service.handle('node.revise_card', {
+      ...reviseParams(campaignId, nodeId, node, 'short-thesis'),
+      replacement_idea_card: replacementCard(node, concise),
+    });
+    expect(currentNode(service, campaignId, nodeId)).toMatchObject({ idea_card: { thesis_statement: concise } });
   });
 });

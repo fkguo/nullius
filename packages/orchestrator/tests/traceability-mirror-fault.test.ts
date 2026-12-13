@@ -4,27 +4,27 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-// Post-rename durability-failure injection (codex stage-3 r4 blocking
-// finding): writeBytesAtomicDurable renames the temp file BEFORE its final
-// parent-directory fsync, so a failure there throws to the caller while the
-// destination already holds the new bytes. The mock below reproduces exactly
-// that observable contract — bytes landed, error thrown — for the FIRST
-// write to a run_origin.json mirror; every other write (including the
-// restoration write) behaves normally. Both mirror writers must restore the
-// pre-existing legacy mirror in that commit-uncertain case rather than
-// leaving it clobbered with no ledger event behind it.
-
-const faultState = { armed: false, fired: false };
+// Fail the parent-directory fsync after the new mirror became visible.
+// Cleanup must never unlink a file that belongs to another writer.
+const faultState = { armed: false, fired: false, before: undefined as (() => void) | undefined };
 
 vi.mock('@nullius/shared', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@nullius/shared')>();
   return {
     ...actual,
     writeBytesAtomicDurable: (filePath: string, bytes: string): void => {
+      if (faultState.before && filePath.endsWith('run_origin.json')) {
+        const callback = faultState.before;
+        faultState.before = undefined;
+        callback();
+      }
       actual.writeBytesAtomicDurable(filePath, bytes);
+    },
+    fsyncParentDirectoryDurable: (filePath: string): void => {
+      actual.fsyncParentDirectoryDurable(filePath);
       if (faultState.armed && !faultState.fired && filePath.endsWith('run_origin.json')) {
         faultState.fired = true;
-        throw new Error('injected post-rename durability failure');
+        throw new Error('injected post-link durability failure');
       }
     },
   };
@@ -39,6 +39,7 @@ let projectRoot: string;
 
 beforeEach(() => {
   projectRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'trace-fault-'));
+  faultState.before = undefined;
   faultState.armed = false;
   faultState.fired = false;
 });
@@ -60,15 +61,14 @@ function commitAt(dir: string, isoDate: string, fileName: string): string {
   return execFileSync('git', ['-C', dir, 'rev-parse', 'HEAD'], { encoding: 'utf-8' }).trim();
 }
 
-describe('mirror write failing AFTER the rename landed (commit-uncertain)', () => {
-  it('stamp restores the legacy mirror and records run_dir_unwritable', () => {
+describe('mirror write failing AFTER the link landed (commit-uncertain)', () => {
+  it('stamp removes its new mirror and records run_dir_unwritable', () => {
     initRepo(projectRoot);
     fs.writeFileSync(path.join(projectRoot, '.gitignore'), 'artifacts/\n');
     commitAt(projectRoot, '2026-08-01T10:00:00Z', 'a.txt');
     const runDir = path.join(projectRoot, 'artifacts', 'runs', 'the-run');
     fs.mkdirSync(runDir, { recursive: true });
     const mirrorPath = path.join(runDir, 'run_origin.json');
-    fs.writeFileSync(mirrorPath, '{"legacy":"mirror"}');
     faultState.armed = true;
     const out: string[] = [];
     runTraceCommand(projectRoot, {
@@ -76,9 +76,7 @@ describe('mirror write failing AFTER the rename landed (commit-uncertain)', () =
       by: null, reason: null, scope: null, actor: 'test', deps: {},
     }, { cwd: projectRoot, stdout: (t: string) => { out.push(t); }, stderr: () => {} });
     expect(faultState.fired).toBe(true);
-    // The clobbered destination was restored to the legacy bytes even though
-    // the writer reported failure — the rename had already replaced them.
-    expect(fs.readFileSync(mirrorPath, 'utf-8')).toBe('{"legacy":"mirror"}');
+    expect(fs.existsSync(mirrorPath)).toBe(false);
     // The ledger event honestly records the mirror as unwritable.
     const view = readValidityLedger(projectRoot);
     const run = view.runs.get('the-run');
@@ -86,18 +84,33 @@ describe('mirror write failing AFTER the rename landed (commit-uncertain)', () =
     expect((run?.origin as unknown as Record<string, unknown>).run_dir_unwritable).toBe(true);
   });
 
-  it('backfill restores the legacy mirror and records run_dir_unwritable', () => {
+  it('backfill preserves a direct stamp written after the initial inventory', () => {
+    const runDir = path.join(projectRoot, 'artifacts', 'runs', 'work');
+    fs.mkdirSync(runDir, { recursive: true });
+    faultState.before = () => {
+      runTraceCommand(projectRoot, {
+        action: 'stamp', target: runDir, eventId: null, by: null, reason: null, scope: null, actor: 'direct', deps: {},
+      }, { cwd: projectRoot, stdout() {}, stderr() {} });
+    };
+    const result = backfillRunOrigins(projectRoot);
+    expect(result.skipped).toBe(1);
+    const ledger = readValidityLedger(projectRoot);
+    expect(ledger.events.map(event => event.actor)).toEqual(['direct']);
+    const origin = JSON.parse(fs.readFileSync(path.join(runDir, 'run_origin.json'), 'utf8'));
+    expect(origin).toEqual(ledger.runs.get('work')?.origin);
+  });
+
+  it('backfill removes its new mirror and records run_dir_unwritable', () => {
     initRepo(projectRoot);
     commitAt(projectRoot, '2026-08-01T10:00:00Z', 'a.txt');
     const runDir = path.join(projectRoot, 'artifacts', 'runs', '20260802T121530Z-m1-alpha-r1');
     fs.mkdirSync(runDir, { recursive: true });
     const mirrorPath = path.join(runDir, 'run_origin.json');
-    fs.writeFileSync(mirrorPath, '{"legacy":"hand-made"}');
     faultState.armed = true;
     const result = backfillRunOrigins(projectRoot);
     expect(faultState.fired).toBe(true);
     expect(result.aligned).toBe(1);
-    expect(fs.readFileSync(mirrorPath, 'utf-8')).toBe('{"legacy":"hand-made"}');
+    expect(fs.existsSync(mirrorPath)).toBe(false);
     const view = readValidityLedger(projectRoot);
     const run = view.runs.get('20260802T121530Z-m1-alpha-r1');
     expect(run?.stamped).toBe(true);

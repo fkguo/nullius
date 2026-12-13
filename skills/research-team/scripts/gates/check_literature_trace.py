@@ -482,7 +482,7 @@ def _validate_method_screening(
     candidates_by_id: dict[str, dict],
     source_candidate_ids: set[str],
     errors: list[str],
-) -> tuple[str, str]:
+) -> tuple[str, str, bool]:
     item = _as_dict(raw_item, label, errors)
     candidate_id = str(item.get("candidate_id") or "").strip()
     if not candidate_id:
@@ -500,10 +500,11 @@ def _validate_method_screening(
         errors.append(f"{label}.evidence_basis is required")
     if not _nonempty_string(item.get("rationale")):
         errors.append(f"{label}.rationale is required")
+    method_unresolved = False
     if disposition == "method_bearing":
         method_item = dict(item)
         method_item["disposition"] = item.get("method_disposition")
-        _validate_method_description(
+        inner = _validate_method_description(
             method_item,
             label=label,
             families=families,
@@ -512,6 +513,7 @@ def _validate_method_screening(
             cited=True,
             errors=errors,
         )
+        method_unresolved = inner == "coverage_debt"
     elif disposition == "not_method_bearing" and str(item.get("evidence_basis") or "").strip() != "source_text":
         errors.append(
             f"{label}.evidence_basis must be 'source_text' for not_method_bearing; "
@@ -522,7 +524,7 @@ def _validate_method_screening(
         for field in ("description", "method_features", "family_ids", "method_disposition")
     ):
         errors.append(f"{label}: only disposition='method_bearing' may carry method classification fields")
-    return candidate_id, disposition
+    return candidate_id, disposition, method_unresolved
 
 
 def _validate_method_family_audit(
@@ -559,7 +561,7 @@ def _validate_method_family_audit(
 
     source_audits = _as_list(audit.get("source_audits"), "method_family_audit.source_audits", errors)
     audited_ids: set[str] = set()
-    unresolved = status != "audited"
+    gaps = ["method_family_audit.status"] if status != "audited" else []
     for i, raw_source in enumerate(source_audits):
         label = f"method_family_audit.source_audits[{i}]"
         source = _as_dict(raw_source, label, errors)
@@ -584,7 +586,8 @@ def _validate_method_family_audit(
                 cited=False,
                 errors=errors,
             )
-            unresolved = unresolved or disposition == "coverage_debt"
+            if disposition == "coverage_debt":
+                gaps.append(f"{label}.paper_method_descriptions[{j}]")
         if "cited_method_descriptions" in source:
             errors.append(
                 f"{label}.cited_method_descriptions is not a complete screening ledger; "
@@ -602,7 +605,7 @@ def _validate_method_family_audit(
         )
         screened_ids: set[str] = set()
         for j, item in enumerate(screenings):
-            candidate_id, disposition = _validate_method_screening(
+            candidate_id, disposition, method_unresolved = _validate_method_screening(
                 item,
                 label=f"{label}.bibliography_candidate_screening[{j}]",
                 families=families,
@@ -616,7 +619,9 @@ def _validate_method_family_audit(
                 )
             elif candidate_id:
                 screened_ids.add(candidate_id)
-            unresolved = unresolved or disposition == "coverage_debt"
+            if disposition == "coverage_debt" or method_unresolved:
+                field = "method_disposition" if method_unresolved else "disposition"
+                gaps.append(f"{label}.bibliography_candidate_screening[{j}].{field} ({candidate_id})")
         expected_screened = bibliography_candidates.get(source_id, set())
         if screened_ids != expected_screened:
             missing_screening = sorted(expected_screened - screened_ids)
@@ -631,7 +636,7 @@ def _validate_method_family_audit(
                     f"{label}.bibliography_candidate_screening contains non-reconciled candidate(s): "
                     + ", ".join(extra_screening)
                 )
-            unresolved = True
+            gaps.append(f"{label}.bibliography_candidate_screening")
 
     if audited_ids != set(selected_core_ids):
         missing = sorted(set(selected_core_ids) - audited_ids)
@@ -640,8 +645,9 @@ def _validate_method_family_audit(
             errors.append("method_family_audit missing selected core source(s): " + ", ".join(missing))
         if extra:
             errors.append("method_family_audit contains non-core source(s): " + ", ".join(extra))
-    if final_status == "saturated" and unresolved:
-        errors.append("final_status=saturated requires an audited method taxonomy with no unresolved method-family gaps")
+    if final_status == "saturated" and gaps:
+        errors.append("final_status=saturated requires an audited method taxonomy with no unresolved method-family gaps: "
+                      + ", ".join(gaps))
 
 
 def _validate_saturation(

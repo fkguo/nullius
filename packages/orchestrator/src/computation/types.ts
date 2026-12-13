@@ -117,9 +117,9 @@ export interface ApprovalRequiredExecutionResult {
  *  front door. Semantics documented at the producer (launch-stamp.ts). */
 export type ExecutionOriginStampOutcome =
   | { status: 'stamped'; event_id: string; binding_quality: string; baseline_commit: string | null }
-  | { status: 'already_stamped'; binding_quality: string; detail: string }
+  | { status: 'already_stamped'; event_id?: string; binding_quality: string; detail: string }
   | { status: 'stale_stamp'; detail: string }
-  /** A retriable crashed run relaunched under a changed tree: the retry
+  /** A retriable crashed run relaunched: the retry
    *  entrance closed the failed attempt and opened the next one with a
    *  fresh capture — zero operator commands, results bind to the new
    *  ordinal's exact tree. */
@@ -131,7 +131,7 @@ export type ExecutionOriginStampOutcome =
     previous_outcome: string;
     binding_quality: string;
   }
-  /** A COMPLETED run relaunched under a different tree: refused BEFORE
+  /** A COMPLETED run relaunched under any tree: refused BEFORE
    *  execution (the one deliberate exception to never-blocks — running
    *  would overwrite a completed result's provenance; "completed but
    *  wrong" is content territory: supersede/void + fresh id). */
@@ -139,7 +139,15 @@ export type ExecutionOriginStampOutcome =
   | { status: 'skipped'; reason: string }
   | { status: 'failed'; error: string };
 
+export interface DerivationWarning {
+  stage: 'feedback' | 'memory_graph' | 'skill' | 'opportunities';
+  reason: string;
+  result_committed: true;
+  ledger_error?: string;
+}
+
 export interface CompletedExecutionResult {
+  derivation_warnings?: DerivationWarning[];
   status: 'completed';
   ok: true;
   run_id: string;
@@ -157,6 +165,7 @@ export interface CompletedExecutionResult {
 }
 
 export interface FailedExecutionResult {
+  derivation_warnings?: DerivationWarning[];
   status: 'failed';
   ok: false;
   run_id: string;
@@ -171,6 +180,18 @@ export interface FailedExecutionResult {
   /** Outcome of the automatic launch-time origin stamp (absent only on
    *  results produced before the stamp wiring existed). */
   origin_stamp?: ExecutionOriginStampOutcome;
+}
+
+/** No production outcome or result artifact exists when preflight stops. */
+export interface PreflightFailureResult {
+  status: 'failed';
+  phase: 'preflight';
+  ok: false;
+  run_id: string;
+  manifest_path: string;
+  manifest_sha256: string;
+  artifact_paths: Pick<ExecutionArtifactPaths, 'execution_status' | 'logs_dir'>;
+  errors: string[];
 }
 
 export interface PausedExecutionResult {
@@ -188,17 +209,35 @@ export type ExecuteComputationManifestResult =
   | ApprovalRequiredExecutionResult
   | PausedExecutionResult
   | CompletedExecutionResult
-  | FailedExecutionResult;
+  | FailedExecutionResult
+  | PreflightFailureResult;
 
 export interface ExecutionStatusFile {
   schema_version: 1;
   run_id: string;
+  /** The stamp or retry event which bound this attempt at dispatch. */
+  origin_event_id?: string;
+  approval?: ComputationResultV1['executor_provenance']['approval'];
   manifest_path: string;
   manifest_sha256: string;
   status: 'running' | 'paused' | 'awaiting_approval' | 'completed' | 'failed';
   deadline_at: string | null;
   execution_binding_sha256: string;
+  /** Local file operands resolved at dispatch, before aliases can disappear.
+   * File bytes are bound separately by the adjacent step snapshots. */
+  workspace_inputs?: {
+    aliases: Record<string, string>;
+    preflight: string[];
+    preflight_runtime_sha256?: string;
+  };
   active_child: { kind: 'preflight' | 'step'; id: string } | null;
+  preflight_failure?: {
+    source_sha256: string;
+    exit_code: number | null;
+    signal: string | null;
+    error: string | null;
+    log_dir: string | null;
+  };
   continuation_supported?: false;
   started_at: string;
   completed_at: string | null;

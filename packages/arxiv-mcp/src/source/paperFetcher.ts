@@ -4,7 +4,8 @@
 
 import { pipeline } from 'stream/promises';
 import { Readable, Transform } from 'stream';
-import { writeChunksAtomicDurable } from '@nullius/shared';
+import { rateLimit, upstreamError, writeChunksAtomicDurable } from '@nullius/shared';
+import { normalizeArxivId, normalizeArxivRevision } from './arxivId.js';
 import { arxivFetch } from '../api/rateLimiter.js';
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -37,11 +38,39 @@ function getMaxDownloadBytes(): number {
 // Types
 // ─────────────────────────────────────────────────────────────────────────────
 
-export type SourceFileType = 'tar.gz' | 'gz' | 'pdf' | 'unknown';
+export type SourceFileType = 'tar.gz' | 'gz' | 'pdf' | 'unknown' | 'unavailable';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Download
 // ─────────────────────────────────────────────────────────────────────────────
+
+/** An echoed request URL alone does not certify which revision was served. */
+function responseRevision(url: string, response: Response): string | null {
+  const requested = normalizeArxivRevision(url);
+  if (!requested) throw new Error('Invalid arXiv download URL');
+  const pinned = /v\d+$/.test(requested);
+  const location = response.headers.get('content-location');
+  const filename = response.headers.get('content-disposition')?.match(/filename\s*=\s*"?([^";]+)/i)?.[1];
+  const evidence = [
+    ...(response.url && response.url !== url ? [response.url] : []),
+    ...(location ? [new URL(location, url).href] : []),
+  ];
+  const named = filename && normalizeArxivRevision(filename.replace(/\.(?:pdf|(?:tar\.)?gz)$/i, ''));
+  if (named && normalizeArxivId(named) !== normalizeArxivId(requested)) {
+    throw upstreamError('arXiv download filename conflicts with the requested paper');
+  }
+  if (named && /v\d+$/.test(named)) evidence.push(named);
+  let resolved: string | null = null;
+  for (const value of evidence) {
+    const id = normalizeArxivRevision(value);
+    if (!id || normalizeArxivId(id) !== normalizeArxivId(requested)
+      || (pinned && id !== requested) || (resolved && /v\d+$/.test(id) && id !== resolved)) {
+      throw upstreamError('arXiv download response conflicts with the requested revision: ' + requested);
+    }
+    if (/v\d+$/.test(id)) resolved = id;
+  }
+  return resolved;
+}
 
 /**
  * Download file from URL to local path using streaming.
@@ -51,7 +80,8 @@ export type SourceFileType = 'tar.gz' | 'gz' | 'pdf' | 'unknown';
  * stream-side enforcement counts bytes and aborts mid-download if the cap
  * is exceeded (handles chunked transfer or missing Content-Length).
  */
-export async function downloadFile(url: string, destPath: string): Promise<void> {
+export async function downloadFile(url: string, destPath: string, guard?: () => void): Promise<string | null> {
+  guard?.();
   const response = await arxivFetch(url);
   if (!response.ok) {
     throw new Error(`Download failed: ${response.status} ${response.statusText}`);
@@ -60,6 +90,7 @@ export async function downloadFile(url: string, destPath: string): Promise<void>
     throw new Error('No response body');
   }
 
+  const resolved = responseRevision(url, response);
   const maxBytes = getMaxDownloadBytes();
 
   // Pre-check Content-Length when present (cheap, blocks before any bytes
@@ -100,8 +131,14 @@ export async function downloadFile(url: string, destPath: string): Promise<void>
   // the staged partial file is removed and destPath is left as it was.
   const readable = Readable.fromWeb(response.body as Parameters<typeof Readable.fromWeb>[0]);
   await pipeline(readable, capLimiter, async (source: AsyncIterable<Buffer>) => {
-    await writeChunksAtomicDurable(destPath, source);
+    guard?.();
+    async function* checkedBody() {
+      yield* source;
+      guard?.();
+    }
+    await writeChunksAtomicDurable(destPath, checkedBody());
   });
+  return resolved;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -113,11 +150,14 @@ export async function downloadFile(url: string, destPath: string): Promise<void>
  */
 export async function detectSourceType(arxivId: string): Promise<SourceFileType> {
   const url = `${ARXIV_DOWNLOAD_BASE}/e-print/${arxivId}`;
-  const response = await arxivFetch(url, { method: 'HEAD' });
-
-  if (!response.ok) return 'unknown';
-
-  const contentType = response.headers.get('content-type') || '';
+  const response = await arxivFetch(url, { method: 'HEAD' }, { retryOnRateLimit: false });
+  if (response.status === 404 || response.status === 410) return 'unavailable';
+  if (response.status === 429) throw rateLimit('arXiv source probe throttled');
+  const contentType = (response.headers.get('content-type') || '').toLowerCase();
+  if (response.status !== 200 || contentType.includes('html')) {
+    throw upstreamError('Inconclusive arXiv source probe', { status: response.status, content_type: contentType });
+  }
+  responseRevision(url, response);
 
   if (contentType.includes('x-eprint-tar') || contentType.includes('x-tar')) {
     return 'tar.gz';

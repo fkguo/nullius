@@ -45,7 +45,9 @@ def validate_stream_content(stream: list, content: list) -> None:
 
 
 def check_events(events: list[dict], provider: str, model: str, cap: int | None, effort: str | None, expected_cwd: str | None = None) -> tuple[str, dict]:
-    if not events or events[0].get("type") != "session" or events[0].get("version") != 4:
+    if not events or any(not isinstance(event, dict) for event in events):
+        raise RunError("malformed session event")
+    if events[0].get("type") != "session" or events[0].get("version") != 4:
         raise RunError("missing or unsupported session log header")
     header = events[0]
     if type(header.get("createdAt")) is not int or header["createdAt"] < 0:
@@ -86,7 +88,7 @@ def check_events(events: list[dict], provider: str, model: str, cap: int | None,
         if not turns[0]["seq"] < event["seq"] < ends[0]["seq"]:
             raise RunError("assistant message occurs outside the completed turn")
         message = event["data"]["message"]
-        if message.get("role") != "assistant":
+        if not isinstance(message, dict) or message.get("role") != "assistant":
             raise RunError("model message role is not assistant")
         source = message.get("source", {})
         if source.get("kind") != "model" or (source.get("provider"), source.get("model")) != (provider, model):

@@ -1,3 +1,4 @@
+import { readExecutionHistory, matchingExecutions } from '../computation/execution-history.js';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -8,12 +9,11 @@ import type {
   ValidationCheckerRequestV1,
   ValidationCheckerVerdictV1,
   VerificationCoverageV1,
-  VerificationSubjectV1,
   VerificationSubjectVerdictV1,
 } from '@nullius/shared';
-import { invalidParams, writeBytesAtomicDurable } from '@nullius/shared';
+import { fsyncParentDirectoryDurable, invalidParams, mintUlid, withLedgerLock, writeBytesAtomicDurable } from '@nullius/shared';
 import { z } from 'zod';
-import { createRunArtifactRef } from '../computation/artifact-refs.js';
+import { createRunArtifactRef, makeRunArtifactUri } from '../computation/artifact-refs.js';
 import { writeJsonAtomic } from '../computation/io.js';
 import { assertNoSymlinkComponents, escapesBase, resolveUnderRoot } from '../computation/path-safety.js';
 import { assertNativeRuntimeIdentityLive } from '../computation/runtime-identity.js';
@@ -23,13 +23,17 @@ import { assertComputationResultValid } from '../computation/result-schema.js';
 import { createStateManager, requireState } from './common.js';
 import { OrchRunRecordVerificationSchema } from './schemas.js';
 import {
+  assertCurrentVerification, inspectVerificationArtifacts, verificationDigest,
   assertCheckerObservedRequiredSurface,
+  assertRunReferenceProvenance,
   assertValidationCheckerVerdictValid,
-  buildLiveProductionBinding,
+  assertReplacementSurface,
+  readVerificationIndex,
+  resolveVerifiedRunArtifact,
   prepareDirectCheckerExecution,
   type BoundVerificationCheckRunV1,
   sha256Bytes,
-  validateValidationChainBinding,
+  type VerificationSupersession,
 } from './validation-chain-binding.js';
 
 type VerificationStatus = z.output<typeof OrchRunRecordVerificationSchema>['status'];
@@ -61,9 +65,9 @@ function resolveWithinRunDir(runDir: string, candidatePath: string, field: strin
   return resolved;
 }
 
-function loadRequiredJson<T>(filePath: string, label: string): T {
+function readResultBytes(filePath: string): Buffer {
   if (!fs.existsSync(filePath)) {
-    throw invalidParams(`${label} is required before recording decisive verification.`, {
+    throw invalidParams('computation_result_v1.json is required before recording decisive verification.', {
       missing_path: filePath,
       next_actions: [{
         tool: 'orch_run_execute_manifest',
@@ -71,7 +75,18 @@ function loadRequiredJson<T>(filePath: string, label: string): T {
       }],
     });
   }
-  return JSON.parse(fs.readFileSync(filePath, 'utf-8')) as T;
+  return fs.readFileSync(filePath);
+}
+
+function createAttemptDirectory(runDir: string, attemptId: string): string {
+  const parent = path.join(runDir, 'artifacts', 'validation-chain');
+  assertNoSymlinkComponents(runDir, parent, 'verification attempts');
+  fs.mkdirSync(parent, { recursive: true });
+  fsyncParentDirectoryDurable(parent);
+  const dir = path.join(parent, attemptId);
+  fs.mkdirSync(dir); // Exclusive, including on an ID collision.
+  fsyncParentDirectoryDurable(dir);
+  return dir;
 }
 
 function updateCoverageSummary(status: VerificationStatus): VerificationCoverageV1['summary'] {
@@ -243,39 +258,41 @@ export async function handleOrchRunRecordVerification(
 
   const runDir = runDirFor(projectRoot, params.run_id);
   const computationResultPath = path.join(runDir, 'artifacts', 'computation_result_v1.json');
-  const subjectPath = path.join(runDir, 'artifacts', 'verification_subject_computation_result_v1.json');
-  const subjectVerdictPath = path.join(runDir, 'artifacts', 'verification_subject_verdict_computation_result_v1.json');
-  const coveragePath = path.join(runDir, 'artifacts', 'verification_coverage_v1.json');
-  const checkRunPath = path.join(runDir, 'artifacts', 'verification_check_run_computation_result_v1.json');
-  const chainDir = path.join(runDir, 'artifacts', 'validation-chain');
-  const requestPath = path.join(chainDir, 'checker_request_v1.json');
-  const checkerVerdictPath = path.join(chainDir, 'checker_verdict_v1.json');
-  const checkerStdoutPath = path.join(chainDir, 'checker_stdout.txt');
-  const checkerStderrPath = path.join(chainDir, 'checker_stderr.txt');
-  const receiptPath = path.join(runDir, 'artifacts', 'validation_chain_binding_v1.json');
-  fs.mkdirSync(chainDir, { recursive: true });
-
-  const computationResult = assertComputationResultValid(loadRequiredJson<unknown>(computationResultPath, 'computation_result_v1.json'));
-  const subject = loadRequiredJson<VerificationSubjectV1>(subjectPath, 'verification_subject_computation_result_v1.json');
-  const subjectVerdict = loadRequiredJson<VerificationSubjectVerdictV1>(subjectVerdictPath, 'verification_subject_verdict_computation_result_v1.json');
-  const coverage = loadRequiredJson<VerificationCoverageV1>(coveragePath, 'verification_coverage_v1.json');
-  if (
-    computationResult.run_id !== params.run_id
-    || subject.run_id !== params.run_id
-    || subjectVerdict.run_id !== params.run_id
-    || coverage.run_id !== params.run_id
-    || subjectVerdict.subject_id !== subject.subject_id
-  ) {
-    throw invalidParams('Verification artifacts do not match the requested run provenance.', { run_id: params.run_id });
-  }
-
-  const liveProduction = buildLiveProductionBinding({
-    computationResult,
-    projectRoot,
-    runDir,
-    runId: params.run_id,
-  });
+  assertNoSymlinkComponents(projectRoot, computationResultPath, 'computation result');
+  const originalBytes = readResultBytes(computationResultPath);
+  const computationResult = assertComputationResultValid(JSON.parse(originalBytes.toString('utf8')));
+  const scope = { projectRoot, runDir, runId: params.run_id };
+  const { subjectRef, subject, verdict: subjectVerdict, coverage, decisive, live: liveProduction } =
+    readVerificationIndex({ ...scope, computationResult });
+  const requireEligibleExecution = () => {
+    const history = readExecutionHistory(projectRoot, params.run_id);
+    if (!matchingExecutions(history, computationResult).length) {
+      const excluded = history.excluded.find(row => row.run_id === params.run_id)?.reason ?? 'missing or changed execution receipt';
+      throw invalidParams(`Verification requires the current valid, committed execution (${excluded}). Review the original evidence.`, {
+        run_id: params.run_id, excluded,
+      });
+    }
+  };
   const semanticContract = requireSemanticContract(params);
+  assertRunReferenceProvenance(runDir, params.run_id, semanticContract.reference_provenance);
+  const checkKind = params.check_kind ?? 'decisive_verification';
+  const attemptId = mintUlid();
+  const checkRunId = `check:${params.run_id}:computation_result:${attemptId}`;
+  let supersession: VerificationSupersession | undefined;
+  if (params.supersedes_check_run_uri !== undefined || params.supersession_reason !== undefined) {
+    const prior = decisive.find(item => item.ref.uri === params.supersedes_check_run_uri);
+    const reason = params.supersession_reason?.trim();
+    if (!prior || !reason) {
+      throw invalidParams('Supersession requires a current decisive check URI and a nonempty reason.', {});
+    }
+    assertReplacementSurface(prior, { ...semanticContract, check_kind: checkKind });
+    supersession = { replacement_check_run_id: checkRunId, supersedes: prior.ref, reason };
+  }
+  if ([...coverage.missing_decisive_checks, ...subjectVerdict.missing_decisive_checks].some(
+    item => item.check_kind !== 'decisive_verification_pending',
+  )) {
+    throw invalidParams('Cannot discard unresolved verification requirements.', {});
+  }
   const evidenceRefs: ArtifactRefV1[] = params.evidence_paths.map((evidencePath) => {
     const resolved = resolveWithinRunDir(runDir, evidencePath, 'evidence_paths');
     if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
@@ -328,7 +345,16 @@ export async function handleOrchRunRecordVerification(
     runDir,
     runId: params.run_id,
   });
-  const checkKind = params.check_kind ?? 'decisive_verification';
+  requireEligibleExecution();
+  const chainDir = createAttemptDirectory(runDir, attemptId);
+  const requestPath = path.join(chainDir, 'checker_request_v1.json');
+  const checkerVerdictPath = path.join(chainDir, 'checker_verdict_v1.json');
+  const checkerStdoutPath = path.join(chainDir, 'checker_stdout.txt');
+  const checkerStderrPath = path.join(chainDir, 'checker_stderr.txt');
+  const receiptPath = path.join(chainDir, 'validation_chain_binding_v1.json');
+  const checkRunPath = path.join(chainDir, 'verification_check_run_computation_result_v1.json');
+  const subjectVerdictPath = path.join(chainDir, 'verification_subject_verdict_computation_result_v1.json');
+  const coveragePath = path.join(chainDir, 'verification_coverage_v1.json');
   const checkerExecution = prepareDirectCheckerExecution({
     checkerRuntimeToken: params.checker_runtime,
     checkerPath,
@@ -354,21 +380,22 @@ export async function handleOrchRunRecordVerification(
     checker_environment: checkerExecution.environment,
   };
   writeJsonAtomic(requestPath, request);
-  if (fs.existsSync(checkerVerdictPath)) fs.unlinkSync(checkerVerdictPath);
+  const requestRef = createRunArtifactRef(params.run_id, runDir, requestPath, 'validation_checker_request');
   const command = checkerExecution.command;
   const checkerHashImmediatelyBefore = sha256Bytes(fs.readFileSync(checkerPath));
   if (checkerHashImmediatelyBefore !== checkerRef.sha256) {
     throw invalidParams('checker changed after its request was written and before spawn.', {});
   }
+  requireEligibleExecution();
   const startedAt = new Date().toISOString();
   const execution = spawnSync(command[0]!, command.slice(1), {
     cwd: runDir,
-    encoding: 'utf-8',
     env: checkerExecution.environment.variables,
     timeout: 30 * 60_000,
     shell: false,
   });
   const finishedAt = new Date().toISOString();
+  assertNoSymlinkComponents(projectRoot, chainDir, 'verification attempt');
   writeBytesAtomicDurable(checkerStdoutPath, execution.stdout ?? '');
   writeBytesAtomicDurable(checkerStderrPath, execution.stderr ?? '');
   if (sha256Bytes(fs.readFileSync(checkerPath)) !== checkerHashImmediatelyBefore) {
@@ -392,9 +419,13 @@ export async function handleOrchRunRecordVerification(
     });
   }
 
+  assertNoSymlinkComponents(runDir, checkerVerdictPath, 'checker verdict');
   const emittedVerdict = readCheckerVerdict(checkerVerdictPath);
-  const requestBytes = fs.readFileSync(requestPath);
-  if (emittedVerdict.request_sha256 !== sha256Bytes(requestBytes)) {
+  // The checker owns the verdict write. Flush it before publishing any reference.
+  const verdictFd = fs.openSync(checkerVerdictPath, 'r');
+  try { fs.fsyncSync(verdictFd); } finally { fs.closeSync(verdictFd); }
+  const emittedVerdictRef = createRunArtifactRef(params.run_id, runDir, checkerVerdictPath, 'validation_checker_verdict');
+  if (emittedVerdict.request_sha256 !== requestRef.sha256) {
     throw invalidParams('Checker verdict does not bind the exact Nullius-generated request hash.', {});
   }
   if (emittedVerdict.check_kind !== checkKind) {
@@ -409,12 +440,6 @@ export async function handleOrchRunRecordVerification(
     verdict: emittedVerdict,
   });
   const canonicalStatus = checkerStatus(emittedVerdict.status);
-  if (params.status !== canonicalStatus) {
-    throw invalidParams('Operator status cannot replace or upgrade the directly executed checker verdict.', {
-      operator_status: params.status,
-      checker_status: canonicalStatus,
-    });
-  }
   if (emittedVerdict.status === 'pass' ? execution.status !== 0 : execution.status === 0) {
     throw invalidParams('Checker process exit status conflicts with its structured verdict.', {
       exit_status: execution.status,
@@ -422,8 +447,16 @@ export async function handleOrchRunRecordVerification(
     });
   }
 
-  const requestRef = createRunArtifactRef(params.run_id, runDir, requestPath, 'validation_checker_request');
-  const emittedVerdictRef = createRunArtifactRef(params.run_id, runDir, checkerVerdictPath, 'validation_checker_verdict');
+  // An incorrect expectation cannot publish a pass or withdraw an
+  // existing check. A valid adverse observation must still count.
+  const mismatch = params.status !== canonicalStatus;
+  const expectationError = 'Operator status cannot replace or upgrade the directly executed checker verdict.';
+  const observed = {
+    operator_status: params.status, checker_status: canonicalStatus, checker_verdict_ref: emittedVerdictRef,
+  };
+  if (mismatch && canonicalStatus === 'passed') throw invalidParams(expectationError, { ...observed, recorded: false });
+  if (mismatch) supersession = undefined;
+
   const checkerStdoutRef = createRunArtifactRef(params.run_id, runDir, checkerStdoutPath, 'validation_checker_stdout');
   const checkerStderrRef = createRunArtifactRef(params.run_id, runDir, checkerStderrPath, 'validation_checker_stderr');
   const receipt: ValidationChainBindingV1 = {
@@ -450,14 +483,19 @@ export async function handleOrchRunRecordVerification(
   };
   writeJsonAtomic(receiptPath, receipt);
 
-  const subjectRef = createRunArtifactRef(params.run_id, runDir, subjectPath, 'verification_subject');
+  const checkInputs: ArtifactRefV1[] = [...liveProduction.input_refs];
+  if (supersession) {
+    const linkPath = path.join(chainDir, 'verification_supersession.json');
+    writeJsonAtomic(linkPath, supersession);
+    checkInputs.push(createRunArtifactRef(params.run_id, runDir, linkPath, 'verification_supersession'));
+  }
   const receiptRef = createRunArtifactRef(params.run_id, runDir, receiptPath, 'validation_chain_binding');
   const operatorNote = params.summary === emittedVerdict.summary
     ? params.notes
     : [params.notes, `Operator note (non-authoritative): ${params.summary}`].filter(Boolean).join('\n');
   const checkRun: BoundVerificationCheckRunV1 = {
     schema_version: 1,
-    check_run_id: `check:${params.run_id}:computation_result:${emittedVerdict.check_kind}`,
+    check_run_id: checkRunId,
     run_id: params.run_id,
     subject_id: subject.subject_id,
     subject_ref: subjectRef,
@@ -465,7 +503,7 @@ export async function handleOrchRunRecordVerification(
     check_role: 'decisive',
     status: canonicalStatus,
     summary: emittedVerdict.summary,
-    input_artifact_refs: liveProduction.input_refs,
+    input_artifact_refs: checkInputs,
     output_artifact_refs: [requestRef, emittedVerdictRef, checkerStdoutRef, checkerStderrRef],
     evidence_refs: liveProduction.input_refs as [ArtifactRefV1, ...ArtifactRefV1[]],
     executor_provenance: {
@@ -482,23 +520,25 @@ export async function handleOrchRunRecordVerification(
     started_at: startedAt,
     finished_at: finishedAt,
   };
-  validateValidationChainBinding({
-    bindingRef: receiptRef,
-    checkRun,
-    computationResult,
-    expectedSubjectId: subject.subject_id,
-    projectRoot,
-    runDir,
-    runId: params.run_id,
-  });
   writeJsonAtomic(checkRunPath, checkRun);
   const checkRunRef = createRunArtifactRef(params.run_id, runDir, checkRunPath, 'verification_check_run');
-
+  const retained = (ref: ArtifactRefV1) => ref.uri !== supersession?.supersedes.uri;
+  const checkRefs: [ArtifactRefV1, ...ArtifactRefV1[]] = [checkRunRef];
+  checkRefs.unshift(...subjectVerdict.check_run_refs.filter(retained));
+  const active = [...decisive.filter(item => retained(item.ref)), { ref: checkRunRef, check: checkRun }];
+  const governing = active.find(item => item.check.status === 'failed')
+    ?? active.find(item => item.check.status === 'blocked')
+    ?? { ref: checkRunRef, check: checkRun };
+  const aggregate = governing.check.status === 'failed' ? 'failed'
+    : governing.check.status === 'blocked' ? 'blocked' : 'passed';
+  const summary = active.length === 1 ? emittedVerdict.summary
+    : `${active.length} active decisive checks. ${active.filter(item => item.check.status === 'failed').length} failed, `
+      + `${active.filter(item => item.check.status === 'blocked').length} blocked.`;
   const nextSubjectVerdict: VerificationSubjectVerdictV1 = {
     ...subjectVerdict,
-    status: verdictStatus(canonicalStatus),
-    summary: emittedVerdict.summary,
-    check_run_refs: [checkRunRef],
+    status: verdictStatus(aggregate),
+    summary,
+    check_run_refs: checkRefs,
     missing_decisive_checks: [],
   };
   writeJsonAtomic(subjectVerdictPath, nextSubjectVerdict);
@@ -509,7 +549,7 @@ export async function handleOrchRunRecordVerification(
     generated_at: new Date().toISOString(),
     subject_refs: [subjectRef],
     subject_verdict_refs: [subjectVerdictRef],
-    summary: updateCoverageSummary(canonicalStatus),
+    summary: updateCoverageSummary(aggregate),
     missing_decisive_checks: [],
   };
   writeJsonAtomic(coveragePath, nextCoverage);
@@ -520,35 +560,89 @@ export async function handleOrchRunRecordVerification(
     verification_refs: {
       ...(computationResult.verification_refs ?? {}),
       subject_refs: [subjectRef],
-      check_run_refs: [checkRunRef],
+      check_run_refs: checkRefs,
       subject_verdict_refs: [subjectVerdictRef],
       coverage_refs: [coverageRef],
     },
   }, {
-    status: canonicalStatus,
-    summary: emittedVerdict.summary,
-    check_run_uri: checkRunRef.uri,
+    status: aggregate,
+    summary,
+    check_run_uri: governing.ref.uri,
     verdict_uri: subjectVerdictRef.uri,
     coverage_uri: coverageRef.uri,
   });
-  writeJsonAtomic(computationResultPath, assertComputationResultValid(nextComputationResult));
-  await recordVerificationToMemoryGraph({
-    projectRoot,
-    runId: params.run_id,
-    status: canonicalStatus,
-    summary: emittedVerdict.summary,
-    checkRunUri: checkRunRef.uri,
+  // This is the only mutable pointer. All earlier refs continue to name
+  // their exact bytes, even while the next generation is being assembled.
+  const serialized = JSON.stringify(assertComputationResultValid(nextComputationResult), null, 2) + '\n';
+  withLedgerLock(computationResultPath, 'Inspect verification writers and the current result before repairing its lock.', () => {
+    let published = false;
+    const guard = () => {
+      assertNoSymlinkComponents(projectRoot, computationResultPath, 'computation result');
+      const bytes = readResultBytes(computationResultPath);
+      if (!bytes.equals(published ? Buffer.from(serialized) : originalBytes)) {
+        throw invalidParams('The computation result changed during verification. Inspect both attempts.', {});
+      }
+    };
+    manager.saveStateWithLedger(state, 'verification_recorded', {
+      details: {
+        verification_index_sha256: verificationDigest(nextComputationResult),
+        check_run_uri: checkRunRef.uri, subject_status: nextSubjectVerdict.status,
+      },
+      commit_guard: guard,
+      before_commit: () => {
+        writeBytesAtomicDurable(computationResultPath, serialized, undefined, () => {
+          requireEligibleExecution();
+          assertCurrentVerification({ ...scope, computationResult });
+          inspectVerificationArtifacts({ ...scope, computationResult: nextComputationResult });
+          for (const ref of [...coverage.subject_verdict_refs, ...computationResult.verification_refs!.coverage_refs!]) {
+            resolveVerifiedRunArtifact(runDir, params.run_id, ref, 'previous verification aggregate');
+          }
+          if (runDirFor(projectRoot, params.run_id) !== runDir || requireState(projectRoot, manager).run_id !== params.run_id) {
+            throw invalidParams('The current run changed during verification. The attempt was not published.', {});
+          }
+          guard();
+        });
+        published = true;
+      },
+      on_commit_failure: () => {
+        // A failed fsync can follow the rename. Restore only our own bytes.
+        if (readResultBytes(computationResultPath).equals(Buffer.from(serialized))) {
+          published = true;
+          writeBytesAtomicDurable(computationResultPath, originalBytes, undefined, guard);
+        }
+      },
+    });
   });
+  let memoryWarning: string | undefined;
+  try {
+    await recordVerificationToMemoryGraph({
+      projectRoot,
+      runId: params.run_id,
+      status: aggregate,
+      summary,
+      checkRunUri: governing.ref.uri,
+    });
+  } catch (error) {
+    memoryWarning = `Verification was committed, but memory recording did not complete: ${error instanceof Error ? error.message : String(error)}`;
+  }
 
-  return {
+  const receiptForCaller = {
     recorded: true,
+    ...(memoryWarning ? { memory_graph_warning: memoryWarning } : {}),
     run_id: params.run_id,
     status: canonicalStatus,
     gate_summary: emittedVerdict.summary,
+    subject_status: nextSubjectVerdict.status,
+    subject_summary: nextSubjectVerdict.summary,
     check_run_uri: checkRunRef.uri,
     verdict_uri: subjectVerdictRef.uri,
     coverage_uri: coverageRef.uri,
     validation_chain_binding_uri: receiptRef.uri,
-    computation_result_uri: createRunArtifactRef(params.run_id, runDir, computationResultPath, 'computation_result').uri,
+    computation_result_uri: makeRunArtifactUri(params.run_id, 'artifacts/computation_result_v1.json'),
   };
+  if (mismatch) {
+    throw invalidParams(expectationError + ' The adverse check was recorded without replacing prior evidence. '
+      + checkRunRef.uri, { ...observed, ...receiptForCaller });
+  }
+  return receiptForCaller;
 }

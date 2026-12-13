@@ -22,14 +22,14 @@ function resolveTemplate(value: unknown, inputs: Record<string, unknown>): unkno
     const exact = value.match(/^<([A-Za-z0-9_.-]+)>$/);
     if (exact) {
       const resolved = inputs[exact[1]];
-      if (resolved === undefined) {
+      if (resolved == null || (typeof resolved === 'string' && !resolved.trim())) {
         throw new Error(`Missing workflow input: ${exact[1]}`);
       }
       return resolved;
     }
     return value.replace(/<([A-Za-z0-9_.-]+)>/g, (_, key: string) => {
       const resolved = inputs[key];
-      if (resolved === undefined) {
+      if (resolved == null || (typeof resolved === 'string' && !resolved.trim())) {
         throw new Error(`Missing workflow input: ${key}`);
       }
       return String(resolved);
@@ -106,29 +106,32 @@ export function resolveWorkflowRecipe(request: ResolveWorkflowRequest): Resolved
   const parsed = ResolveWorkflowRequestSchema.parse(request);
   const recipe = loadWorkflowRecipe(parsed.recipe_id);
   const availableTools = parsed.available_tools ? new Set(parsed.available_tools) : undefined;
-  const resolvedSteps = recipe.steps
-    .filter(step => stepMatchesPhase(step, parsed.phase))
-    .map(step => {
-      const { provider, tool, requiredCapabilities, parameterNames = {} } = chooseProvider(step, parsed, availableTools);
-      if (availableTools && !availableTools.has(tool)) {
-        throw new Error(`Workflow step ${step.id} resolved to unavailable tool ${tool}`);
-      }
-      return {
-        id: step.id,
-        task_kind: step.task_kind,
-        action: step.action,
-        tool,
-        provider,
-        purpose: step.purpose,
-        depends_on: [...step.depends_on],
-        params: Object.fromEntries(Object.entries(
-          resolveTemplate(step.params, parsed.inputs) as Record<string, unknown>,
-        ).map(([name, value]) => [parameterNames[name] ?? name, value])),
-        required_capabilities: requiredCapabilities,
-        degrade_mode: step.degrade_mode,
-        consumer_hints: step.consumer_hints,
-      };
-    });
+  const selected = recipe.steps.filter(step => stepMatchesPhase(step, parsed.phase));
+  if (!selected.length) throw new Error('No workflow steps match phase: ' + parsed.phase);
+  // A phase-only invocation receives its inputs from the caller. Preserve
+  // ordering within that phase, without waiting for excluded recipe steps.
+  const omitted = new Set(recipe.steps.filter(step => !selected.includes(step)).map(step => step.id));
+  const resolvedSteps = selected.map(step => {
+    const { provider, tool, requiredCapabilities, parameterNames = {} } = chooseProvider(step, parsed, availableTools);
+    if (availableTools && !availableTools.has(tool)) {
+      throw new Error(`Workflow step ${step.id} resolved to unavailable tool ${tool}`);
+    }
+    return {
+      id: step.id,
+      task_kind: step.task_kind,
+      action: step.action,
+      tool,
+      provider,
+      purpose: step.purpose,
+      depends_on: step.depends_on.filter(id => !omitted.has(id)),
+      params: Object.fromEntries(Object.entries(
+        resolveTemplate(step.params, parsed.inputs) as Record<string, unknown>,
+      ).map(([name, value]) => [parameterNames[name] ?? name, value])),
+      required_capabilities: requiredCapabilities,
+      degrade_mode: step.degrade_mode,
+      consumer_hints: step.consumer_hints,
+    };
+  });
 
   return ResolvedWorkflowPlanSchema.parse({
     recipe_id: recipe.recipe_id,

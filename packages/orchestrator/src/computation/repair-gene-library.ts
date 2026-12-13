@@ -1,10 +1,14 @@
+import { runDirFor } from '../run-paths.js';
 import { shortId } from '@nullius/shared';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import type { GeneV1, MutationProposalV1 } from '@nullius/shared';
+import { makeRunArtifactUri } from './artifact-refs.js';
+import { resolveEvidencePath } from '../run-directories.js';
 import { createMemoryGraph } from '@nullius/shared';
 import type { ComputationResultV1 } from '@nullius/shared';
-import { writeJsonAtomic } from './io.js';
+import { type proposalSupport, matchingExecutions, readExecutionHistory, type ExecutionHistory } from './execution-history.js';
+import { sha256Text, writeJsonAtomic } from './io.js';
 import { mutationProposalFingerprint, shouldSuppressProposal } from '../proposal-decisions.js';
 
 interface GeneLibraryV1 {
@@ -13,7 +17,7 @@ interface GeneLibraryV1 {
 }
 
 function geneLibraryPath(projectRoot: string): string {
-  return path.join(projectRoot, '.nullius', 'gene_library_v1.json');
+  return resolveEvidencePath(projectRoot, '.nullius/gene_library_v1.json');
 }
 
 function defaultGeneLibrary(): GeneLibraryV1 {
@@ -36,7 +40,7 @@ function writeGeneLibrary(projectRoot: string, payload: GeneLibraryV1): void {
 }
 
 function proposalArtifactPath(projectRoot: string, runId: string): string {
-  return path.join(projectRoot, 'artifacts', 'runs', runId, 'mutation_proposal_repair_v1.json');
+  return path.join(runDirFor(projectRoot, runId), 'mutation_proposal_repair_v1.json');
 }
 
 function repairStrategy(): MutationProposalV1['strategy'] {
@@ -53,6 +57,7 @@ function buildGene(params: {
   signalKey: string;
   signals: string[];
   summary: string;
+  sources: string[];
 }): GeneV1 {
   const createdAt = new Date().toISOString();
   const [firstSignal, ...restSignals] = params.signals;
@@ -67,11 +72,11 @@ function buildGene(params: {
     target_scope: 'run-local/computation/**',
     mutation_type: 'repair',
     validation: [
-      'npx vitest run packages/orchestrator/tests/compute-loop-feedback.test.ts packages/orchestrator/tests/compute-loop-execution.test.ts',
+      'Review the cited input and failed step. Identify a check that distinguishes the proposed cause from a competing explanation before any trial.',
+      ...params.sources,
     ],
     origin: 'auto_gene',
     max_files: 3,
-    confidence: 0.6,
     total_uses: 0,
     success_count: 0,
     last_used: null,
@@ -83,9 +88,9 @@ function buildGene(params: {
 export async function maybeGenerateRepairProposal(params: {
   projectRoot: string;
   runId: string;
-  signalKey: string;
   signals: string[];
   computationResult: ComputationResultV1;
+  history?: ExecutionHistory;
 }): Promise<{
   proposalPath: string;
   proposal: MutationProposalV1;
@@ -93,6 +98,7 @@ export async function maybeGenerateRepairProposal(params: {
 } | {
   suppressed: true;
   proposalFingerprint: string;
+  priorProposalId: string;
   decision: string;
 } | null> {
   if (params.computationResult.execution_status !== 'failed') {
@@ -100,24 +106,21 @@ export async function maybeGenerateRepairProposal(params: {
   }
 
   const graph = createMemoryGraph({ dbPath: path.join(params.projectRoot, '.nullius', 'memory-graph.sqlite') });
-  const recent = await graph.getRecentEvents(200);
-  const occurrenceCount = recent.filter(
-    (event) => event.event_type === 'signal'
-      && event.run_id
-      && (event.payload as Record<string, unknown>).signal_key === params.signalKey,
-  ).length;
-
-  if (occurrenceCount < 2) {
-    return null;
-  }
+  const matches = matchingExecutions(params.history ?? readExecutionHistory(params.projectRoot), params.computationResult)
+    .filter(row => row.computationResult.failure_reason === params.computationResult.failure_reason);
+  const current = matches.find(row => row.runId === params.runId);
+  if (matches.length < 2 || !current) return null;
+  const signals = [...params.signals, `workflow_signature:${current.workflowSignature}`];
 
   const geneLibrary = readGeneLibrary(params.projectRoot);
-  let gene = geneLibrary.genes.find((candidate) => candidate.signals_match.join('|') === params.signals.join('|'));
+  let gene = geneLibrary.genes.find((candidate) => JSON.stringify(candidate.signals_match) === JSON.stringify(signals));
   if (!gene) {
     gene = buildGene({
-      signalKey: params.signalKey,
-      signals: params.signals,
+      signalKey: sha256Text(JSON.stringify(signals)),
+      signals,
       summary: params.computationResult.failure_reason ?? params.computationResult.summary,
+      sources: matches.flatMap(row => [row.computationResult.manifest_ref.uri,
+        makeRunArtifactUri(row.runId, 'artifacts/computation_result_v1.json')]),
     });
     const nodeId = await graph.addNode({
       node_type: 'gene',
@@ -146,11 +149,10 @@ export async function maybeGenerateRepairProposal(params: {
     proposal_id: `mp_${shortId()}`,
     mutation_type: 'repair',
     gene_id: gene.gene_id,
-    signals: params.signals,
+    signals,
     strategy: repairStrategy(),
     gate_level: 'A1',
     status: 'proposed',
-    blast_severity: 'within_limit',
     run_id: params.runId,
     created_at: new Date().toISOString(),
   };
@@ -164,7 +166,8 @@ export async function maybeGenerateRepairProposal(params: {
     return {
       suppressed: true,
       proposalFingerprint,
-      decision: suppression.decision?.decision ?? 'dismissed',
+      priorProposalId: suppression.decision!.proposal_id,
+      decision: suppression.decision!.decision,
     };
   }
 
@@ -173,5 +176,25 @@ export async function maybeGenerateRepairProposal(params: {
   return {
     proposalPath: artifactPath,
     proposal,
+  };
+}
+
+// A recorded tally is not independent evidence of benefit. Without
+// trials, even a nonzero historical confidence is at most a prior.
+export function repairEvidence(projectRoot: string, proposal: MutationProposalV1, support: ReturnType<typeof proposalSupport>) {
+  const file = '.nullius/gene_library_v1.json';
+  const genes = readGeneLibrary(projectRoot).genes.filter(item => item.gene_id === proposal.gene_id);
+  const gene = genes.length === 1 ? genes[0] : null;
+  const trials = gene?.total_uses;
+  const successes = gene?.success_count;
+  const counts = typeof trials === 'number' && Number.isSafeInteger(trials) && trials >= 0
+    && typeof successes === 'number' && Number.isSafeInteger(successes) && successes >= 0 && successes <= trials
+    ? { successes, trials } : null;
+  return {
+    source: file, recorded_counts: counts,
+    recorded_success_rate: counts?.trials ? counts.successes / counts.trials : null,
+    benefit: 'unknown', check_status: 'project_specific_check_required',
+    evidence_refs: support?.observations.flatMap(row => [row.computationResult.manifest_ref.uri,
+      makeRunArtifactUri(row.runId, 'artifacts/computation_result_v1.json')]) ?? [],
   };
 }

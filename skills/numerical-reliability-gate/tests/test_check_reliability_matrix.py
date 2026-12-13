@@ -453,7 +453,9 @@ def test_oversized_integers_are_findings_not_crashes(overrides):
 
 @pytest.mark.parametrize("block", ["invariant_check", "method_precondition"])
 def test_diagnostic_threshold_needs_a_machine_readable_basis(block):
-    without = {"passed": True, "threshold": 1e-10}
+    without = {"passed": True, "residual": 0, "threshold": 1e-10}
+    if block == "method_precondition":
+        without.update(tested_setting="converged setting", production_setting="converged setting")
     assert "DIAGNOSTIC_WITHOUT_BASIS" in _codes(_matrix(_row(**{block: without})))
     assert "DIAGNOSTIC_WITHOUT_BASIS" in _codes(_matrix(_row(**{block: "passed"})))
     with_basis = dict(without, threshold_basis="a residual of that size moves the quantity by less than 1e-4")
@@ -647,7 +649,11 @@ def test_shared_truncation_is_invisible_to_two_evaluators(tmp_path):
                "evidence": "direct sum and closed finite sum", "error_source": "omitted tail"}
     budget = {"source": "omitted tail", "artificial_boundary": True, "dominant": True, "estimate": 0}
     row = _row(recorded_value=truncated(n), boundary_checks=[control], error_budget=[budget],
-               total_error={"rule": "linear_sum", "value": 0}, methods_agree=True)
+               total_error={"rule": "linear_sum", "value": 0}, methods_agree=True, tolerance="exact",
+               cross_method=[dict(method=m, value=truncated(n), raw_input_provenance="n=4", execution_independence=m,
+                                  input_independence="same raw index", applicability="finite sum",
+                                  known_defects="same cutoff", diagnostic_limits="cannot detect tail")
+                             for m in ("direct", "closed form")])
     run = _run(tmp_path, _matrix(row), "--json")
     assert run.returncode == 1
     assert "UNTESTED_BOUNDARY" in {f["code"] for f in json.loads(run.stdout)["findings"]}
@@ -660,6 +666,8 @@ def test_shared_truncation_is_invisible_to_two_evaluators(tmp_path):
 
     n = 8
     row["recorded_value"] = truncated(n)
+    for check in row["cross_method"]:
+        check.update(value=truncated(n), raw_input_provenance="n=8")
     control.update(production="n=8", residual_estimate=1 - truncated(n))
     budget["estimate"] = row["total_error"]["value"] = control["residual_estimate"]
     assert not _codes(_matrix(row))
@@ -900,3 +908,286 @@ def test_contract_example_with_g0_removed_fails():
     broken = copy.deepcopy(_contract_example())
     del broken["matrix"][0]["required_accuracy"]
     assert "MISSING_REQUIRED_ACCURACY" in _codes(broken)
+
+
+def _validation_gate(*controls):
+    return dict(negative_controls=list(controls), reference_independent=True, disputed_dof_retained=True,
+                production_path=True, reference_provenance="separate reference calculation", covers="production value")
+
+
+def _acceleration(**change):
+    return dict(guarantee_scoped=True, auto_selected_when_cheap=True, unconditional_path="direct",
+                fast_path="iteration", precondition="nonzero overlap", failure_mode="zero overlap",
+                precondition_validated=_diagnostic(structural_argument="unique solution",
+                                                   cross_check="largest affordable case, gap reported separately", **change))
+
+
+def _diagnostic(**change):
+    return dict({"passed": True, "threshold_basis": "larger defects invalidate the transformation",
+                 "residual": 0, "threshold": 1e-5, "tested_setting": "converged setting",
+                 "production_setting": "converged setting"}, **change)
+
+
+@pytest.mark.parametrize(("change", "code"), [
+    ({"converged": False}, "NOT_CONVERGED"),
+    ({"methods_agree": False}, "METHOD_DISAGREEMENT"),
+    ({"methods_agree": False, "cross_method": [{"value": 2}, {"value": 3}]}, "METHOD_DISAGREEMENT"),
+    ({"invariant_check": _diagnostic(passed=False)}, "DIAGNOSTIC_NOT_PASSED"),
+    ({"invariant_check": _diagnostic(integer_residual=0.1, integer_residual_threshold=0.09)}, "DIAGNOSTIC_OUTSIDE_THRESHOLD"),
+    ({"regression_anchor": {"reproduced": False}}, "ANCHOR_NOT_REPRODUCED"),
+    ({"method_precondition": _diagnostic(residual=1)}, "DIAGNOSTIC_OUTSIDE_THRESHOLD"),
+    ({"method_precondition": _diagnostic(tested_setting="coarser")}, "PRODUCTION_SETTING_UNCONFIRMED"),
+    ({"method_precondition": _diagnostic(tested_setting="other", production_setting="other")}, "PRODUCTION_SETTING_UNCONFIRMED"),
+    ({"heuristic_scoping": _acceleration(passed=False)}, "DIAGNOSTIC_NOT_PASSED"),
+    ({"heuristic_scoping": _acceleration(residual=-1)}, "DIAGNOSTIC_OUTSIDE_THRESHOLD"),
+    ({"gate_validity": _validation_gate({"variant": "wrong sign", "rejected": False, "margin": 0})}, "NO_REJECTED_CONTROL"),
+])
+def test_reliability_conflicts_invalidate_only_the_affected_member(tmp_path, change, code):
+    first = _row(recorded_value=2, reference_match=_comparison())
+    second = dict(first, id="q2", **change)
+    data = _matrix(first, second)
+    data["reproduced_together"] = ["q1", "q2"]
+    result = _run(tmp_path, data, "--json")
+    assert result.returncode == 1
+    row_error, scope = json.loads(result.stdout)["findings"]
+    assert (row_error["id"], row_error["code"]) == ("q2", code)
+    assert scope["code"] == "INCOMPLETE_REPRODUCTION_SCOPE"
+    assert "q2" in scope["message"] and "q1" not in scope["message"]
+    assert not crm.check(data, budget_only=True)[0]
+    candidate = _candidate(id="q2", **change)
+    assert not _codes(_matrix(first, candidate))
+
+
+def test_new_calculations_and_internal_baselines():
+    prediction = _contract_example()["matrix"][0]
+    prediction.update(regression_anchor=None, notes="Extra digits varied in an exploratory test")
+    variation = _row(id="q2", regression_anchor={"expected": "2.0", "observed": 2, "reproduced": True})
+    data = _matrix(prediction, variation)
+    del data["reproduced_together"]
+    assert crm.check(data) == ([], [])
+    variation["regression_anchor"]["reproduced"] = False
+    assert _codes(data) == ["ANCHOR_NOT_REPRODUCED"]
+
+
+def test_setting_identity_and_diagnostic_resolution(tmp_path):
+    setting = {"label": "run", "fingerprint": "c" * 64, "order": 12}
+    method = _diagnostic(production_setting=setting, tested_setting=dict(setting, label="verification"),
+                         residual="0.00001", threshold=1e-5)
+    data = _matrix(_row(recorded_setting=setting, method_precondition=method))
+    assert not _codes(data)
+    method["tested_setting"]["order"] = 6
+    assert _codes(data) == ["PRODUCTION_SETTING_UNCONFIRMED"]
+    method["tested_setting"]["order"] = 12
+    raw = json.dumps(data).replace('"0.00001"', '0.0000100000000000000000000000000000001')
+    assert "DIAGNOSTIC_OUTSIDE_THRESHOLD" in _run(tmp_path, data, raw=raw).stdout
+    method.update(passed=False, residual=1)
+    assert set(_codes(data)) == {"DIAGNOSTIC_NOT_PASSED", "DIAGNOSTIC_OUTSIDE_THRESHOLD"}
+
+
+def test_connected_configurations_are_checked_per_series():
+    def series(*digests, complete=True, homogeneous=True):
+        return dict(unique_fingerprints=list(digests), homogeneous=homogeneous, all_points_fingerprinted=complete)
+    a, b = "a" * 64, "sha256:" + "b" * 64
+    assert not _codes(_matrix(_row(configuration_provenance=series(a)),
+                              _row(id="q2", configuration_provenance=series(b))))
+    for record in [series(a, b), series(a, homogeneous=False), series(b, complete=False), series(""), series("bad")]:
+        assert _codes(_matrix(_row(configuration_provenance=record))) == ["INCONSISTENT_SERIES"]
+
+
+def test_known_wrong_variant_and_acceleration_checks_are_conditional():
+    control = {"variant": "missing term", "rejected": True, "margin": "2"}
+    fast = _acceleration()
+    assert not _codes(_matrix(_row(gate_validity=_validation_gate(control), heuristic_scoping=fast)))
+    for controls in [[], [dict(control, variant=" ")], [dict(control, rejected="true")], [dict(control, margin=0)]]:
+        assert _codes(_matrix(_row(gate_validity=_validation_gate(*controls)))) == ["NO_REJECTED_CONTROL"]
+    assert "DIAGNOSTIC_NOT_PASSED" in _codes(_matrix(_row(heuristic_scoping={"precondition_validated": False})))
+
+
+def test_transcription_review_is_distinct_from_a_numerical_match():
+    row = _row(recorded_value=2, reference_match=_comparison())
+    data = _matrix(row)
+    for text in (None, "  ", []):
+        row["notes"] = text
+        findings, warnings = crm.check(data)
+        assert not findings and [w["code"] for w in warnings] == ["TRANSCRIPTION_REVIEW_NEEDED"]
+    for text in ("Input mapping unchecked, no printed example", "Input mapping checked against Example 1"):
+        row["notes"] = text
+        assert crm.check(data) == ([], [])
+    row.pop("notes")
+    row["reference_match"]["comparison_kind"] = "observable_comparison"
+    assert crm.check(data) == ([], [])
+
+
+@pytest.mark.parametrize(("limit", "resolved"), [(0.01, False), (0.05, True)])
+def test_comparison_resolution_is_separate_from_the_use_budget(limit, resolved):
+    row = _row(recorded_value=2, error_budget=[dict(source="integration", estimate=0.016, dominant=True)],
+               total_error={"rule": "linear_sum", "value": 0.016},
+               reference_match=_comparison(tolerance_or_rule={"kind": "absolute", "value": limit}))
+    data = _matrix(row)
+    assert not crm.check(data, budget_only=True)[0]
+    assert (not _codes(data)) == resolved
+
+
+@pytest.mark.parametrize(("field", "value", "code"), [
+    ("mirage", True, "REFINEMENT_MIRAGE"),
+    ("refinement", [dict(setting=1, value=2)], "NO_REFINEMENT_COMPARISON"),
+    ("refinement", [dict(setting="same", value=2)] * 2, "NO_REFINEMENT_COMPARISON"),
+    ("cross_method", [], "NO_METHOD_COMPARISON"),
+    ("heuristic_scoping", dict(_acceleration(), unconditional_path=""), "UNSUPPORTED_FAST_PATH"),
+    ("gate_validity", dict(_validation_gate(dict(variant="sign", rejected=True, margin=3)),
+                           production_path=False), "INVALID_VALIDATION_GATE"),
+])
+def test_declared_checks_must_contain_the_comparison(field, value, code):
+    row = _contract_example()["matrix"][0]
+    row[field] = value
+    assert code in _codes(_matrix(row))
+
+
+def test_repeated_method_name_is_not_a_repeated_record():
+    row = _contract_example()["matrix"][0]
+    left, right = row["cross_method"]
+    right["method"] = left["method"]
+    data = _matrix(row)
+    assert not _codes(data)
+    right["raw_input_provenance"] = " "
+    assert "NO_METHOD_COMPARISON" in _codes(data)
+    row["cross_method"] = [left, left.copy()]
+    assert "NO_METHOD_COMPARISON" in _codes(data)
+
+
+@pytest.mark.parametrize("field", ["refinement", "converged", "cross_method", "methods_agree", "tolerance", "recorded_value", "recorded_setting"])
+def test_missing_declared_evidence(field):
+    row = _contract_example()["matrix"][0]
+    row[field] = ""
+    assert _codes(_matrix(row))
+    del row[field]
+    assert _codes(_matrix(row))
+
+
+def test_coverage_and_acceptance_have_different_scopes(tmp_path):
+    rejected = _candidate(id="alternate")
+    only_candidates = _matrix(_candidate(id="primary"), rejected)
+    run = _run(tmp_path, only_candidates, "--json")
+    assert run.returncode == 0
+    result = json.loads(run.stdout)
+    assert result["scope"] == "matrix_contract"
+    assert result["coverage"] == {
+        "total": 2, "declared_reliable": 0, "required_ids": None,
+        "not_reliable": [{"id": name, "verdict": "unconverged"} for name in ("primary", "alternate")],
+    }
+    out = _run(tmp_path, only_candidates).stdout
+    assert "0/2" in out and "alternate" in out and "unconverged" in out
+    primary = dict(_contract_example()["matrix"][0], id="primary")
+    mixed = _matrix(primary, rejected)
+    for names, rc in [(("primary",), 0), (("primary", "alternate"), 1), (("absent",), 1)]:
+        run = _run(tmp_path, mixed, "--json", "--require-reliable", *names)
+        assert run.returncode == rc, run.stdout
+        result = json.loads(run.stdout)
+        assert result["scope"] == "required_results" and result["coverage"]["required_ids"] == list(names)
+        assert result["coverage"]["declared_reliable"] == 1
+        if rc:
+            assert result["findings"][0]["id"] == names[-1]
+    assert _run(tmp_path, mixed, "--budget-only", "--require-reliable", "primary").returncode == 2
+    for first, last in [("primary", "alternate"), ("alternate", "primary")]:
+        run = _run(tmp_path, mixed, "--require-reliable", first, "--require-reliable", last)
+        assert run.returncode == 1 and "REQUIRED_RESULT_UNAVAILABLE [alternate]" in run.stdout
+    assert _run(tmp_path, only_candidates, "--require-reliable", "primary").returncode == 1
+    assert _run(tmp_path, _matrix(_row()), "--require-reliable", "q1").returncode == 1
+    assert _run(tmp_path, _matrix(primary, primary), "--require-reliable", "primary").returncode == 1
+
+
+def test_a_display_label_cannot_supply_an_execution_or_mask_disagreement():
+    row = _contract_example()["matrix"][0]
+    left, right = row["cross_method"]
+    row["cross_method"] = [left, dict(left, display="alternate")]
+    assert "NO_METHOD_COMPARISON" in _codes(_matrix(row))
+    row["cross_method"] = [left, right]
+    row["recorded_value"] = "1"
+    left["value"], right["value"] = "1", "3"
+    assert "METHOD_DISAGREEMENT" in _codes(_matrix(row))
+    right["value"] = "1.02"
+    assert "METHOD_DISAGREEMENT" in _codes(_matrix(row))
+    row["tolerance"] = "abs ≤ 0.02"
+    assert not _codes(_matrix(row))
+    row["recorded_value"] = "3"
+    assert "METHOD_DISAGREEMENT" in _codes(_matrix(row))
+    row["recorded_value"] = "1"
+    for value in ("NaN", "-Inf", "Infinity", "1e-301", 1e301):
+        right["value"] = value
+        assert "INVALID_METHOD_COMPARISON" in _codes(_matrix(row))
+    right["value"] = "1"
+    row["tolerance"] = "abs < NaN"
+    assert "INVALID_METHOD_COMPARISON" in _codes(_matrix(row))
+
+
+def test_reconstruct_inputs_from_definition_before_relying_on_the_solver():
+    from decimal import Decimal, localcontext
+
+    # Three equally spaced samples on a closed unit interval, in percent.
+    expected = [(0, 0), (1, 50), (2, 100)]
+
+    def generate(divisor):
+        return [(i, Decimal(i) * 100 / divisor) for i in range(3)]
+
+    assert generate(2) == expected
+    wrong = generate(4)
+    with localcontext() as context:
+        context.prec *= 2
+        assert generate(4) == wrong  # Higher precision repeats the wrong endpoint.
+    cases = {"endpoint": wrong, "coverage": expected[::2], "index": [(i, 100 - x) for i, x in expected],
+             "units": [(i, x / 100) for i, x in expected]}
+    controls = [dict(variant=name, rejected=rows != expected, margin=int(rows != expected))
+                for name, rows in cases.items()]
+    assert not _codes(_matrix(_row(gate_validity=_validation_gate(*controls))))
+    # Endpoint and coverage checks alone miss a reversal of the assignment.
+    missed = dict(controls[2], rejected=False, margin=0)
+    for items in ([controls[0], missed], [missed, controls[0]]):
+        assert _codes(_matrix(_row(gate_validity=_validation_gate(*items)))) == ["NO_REJECTED_CONTROL"]
+
+
+def test_rank_and_symmetry_do_not_certify_elimination():
+    from fractions import Fraction
+
+    # Identical equations leave a null direction. A diagonal shift removes it
+    # by changing the equations. A constraint would need independent support.
+    shift = Fraction(1, 8)
+    assert (1 + shift) ** 2 - 1 > 0
+    x = 2 / (2 + shift)
+    assert (2 + shift) * x == 2 and 2 * x != 2
+    # In a symmetric, full-rank pair, eliminate with and without a row swap.
+    small = Fraction.from_float(sys.float_info.epsilon) / 8
+    equations = [(small, 1, small + 1), (1, 1, 2)]
+    assert small - 1 != 0
+
+    def original_residual(rows):
+        (a, b, c), (d, e, f) = [map(float, row) for row in rows]
+        y = (f - d / a * c) / (e - d / a * b)
+        x = (c - b * y) / a
+        return max(abs(u * Fraction(x) + v * Fraction(y) - w) for u, v, w in equations)
+
+    assert original_residual(equations[::-1]) == 0 < original_residual(equations)
+
+
+def test_a_local_replay_and_a_global_error_do_not_bound_an_individual_target():
+    from fractions import Fraction as F
+
+    # The same observed prefix admits tails of either sign.
+    prefix = sum(F(1, 2 ** k) for k in range(1, 4))
+    assert prefix == 1 - F(1, 8)
+    assert prefix - F(1, 8) < prefix < prefix + F(1, 8)
+    # Changing the equation or its output conversion can give the same error.
+    def errors(target, conversion, steps):
+        finite = target * prefix
+        evaluated = target * (1 - F(1, 2 ** steps))
+        terms = (target - 1, finite - target, evaluated - finite, (conversion - 1) * evaluated)
+        assert sum(terms) == conversion * evaluated - 1
+        return terms
+
+    assert errors(1, 1, 3) == (0, -F(1, 8), 0, 0)
+    assert errors(1, 1, 2)[2] != 0
+    a, b = errors(2, 1, 3), errors(1, 2, 3)
+    assert sum(a) == sum(b) and a != b
+    limit = F(1, 400)
+    deviation = F(1, 250)
+    assert round(1 + deviation, 2) == 1
+    assert deviation ** 2 / 4 < limit ** 2 < deviation ** 2  # One miss among four.

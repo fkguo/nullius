@@ -8,6 +8,7 @@ import signal
 import subprocess
 import sys
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -16,6 +17,7 @@ SCRIPT = Path(__file__).resolve().parents[1] / "scripts/run_dsh.py"
 SPEC = importlib.util.spec_from_file_location("dsh_runner", SCRIPT)
 runner = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(runner)
+processes = sys.modules["dsh_runtime"]
 
 
 def events(text="complete result"):
@@ -129,6 +131,13 @@ assert sys.argv[2].endswith("app.asar/dsh/node_modules/@deepseek-ai/dsh-desktop-
 assert os.environ["ELECTRON_RUN_AS_NODE"] == "1"
 args=sys.argv[3:]
 if args == ["--version"]:
+    if mode == "slow-preflight": time.sleep(.6)
+    if mode == "probe-child":
+        import subprocess
+        subprocess.Popen([sys.executable, "-c",
+            "import time; from pathlib import Path; time.sleep(1.8); Path("+repr(os.environ["FAKE_MARKER"])+").touch()"])
+        Path(os.environ["FAKE_PID_FILE"]).touch()
+        time.sleep(4)
     print(os.environ.get("FAKE_DSH_VERSION", "0.2.1-rc.2"))
     raise SystemExit(0)
 if "--dump-config-schema" in args:
@@ -199,6 +208,10 @@ if mode in ("mutate-launcher", "mutate-archive"):
     changed.write_text(changed.read_text()+"\nmutation")
 if mode == "mutate-provider-config":
     Path(os.environ["FAKE_PROVIDER_FILE"]).write_text(json.dumps({"apiKeyEnv":"CHANGED_CONFIG_KEY", "models":[{"id":"unselected-model"}]}))
+if mode == "lingering-child":
+    import subprocess
+    subprocess.Popen([sys.executable, "-c",
+        "import time; from pathlib import Path; time.sleep(4.1); Path("+repr(os.environ["FAKE_MARKER"])+").touch()"])
 print("wrong stdout" if mode == "mismatch" else "complete result")
 sys.exit(1 if mode == "exit-failure" else 0)
 ''')
@@ -240,7 +253,70 @@ def test_failed_dispatch_never_delivers(dispatch, mode):
     run = next(Path(str(out) + ".attempts").glob("run.*"))
     receipt = json.loads((run / "receipt.json").read_text())
     assert receipt["status"] in ("failed", "interrupted")
-    assert (run / "output.partial").exists()
+    if mode == "timeout":
+        assert receipt["timeout_secs"] == .4
+        assert "deadline" in receipt["error"]
+        # Preflight and CLI startup share the same local deadline. A timeout
+        # before the first byte must not manufacture a partial delivery.
+        raw = run / "stdout.txt"
+        if not raw.exists() or not raw.stat().st_size:
+            assert not (run / "output.partial").exists()
+            return
+        assert receipt["status"] == "interrupted"
+        assert (run / "output.partial").read_bytes() == raw.read_bytes() == b"usable partial output\n"
+    else:
+        assert (run / "output.partial").exists()
+
+
+def test_timeout_during_preflight_does_not_launch(dispatch):
+    cmd, env, out, _ = dispatch
+    env["FAKE_DSH_CASE"] = "slow-preflight"
+    cmd[-1] = "0.4"
+    result = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=8)
+    assert result.returncode == 1
+    run = next(Path(str(out) + ".attempts").glob("run.*"))
+    receipt = json.loads((run / "receipt.json").read_text())
+    assert receipt["status"] == "failed"
+    assert "deadline exhausted during DSH runtime preflight" in receipt["error"]
+    assert not (run / "stdout.txt").exists()
+    assert not (run / "output.partial").exists()
+    assert not out.exists()
+
+
+@pytest.mark.parametrize("launch_secs, expected_wait", [(.3, .1), (.35, .05), (.5, 0.)])
+def test_dispatch_wait_charges_launch_time_and_retains_partial(dispatch, monkeypatch, launch_secs, expected_wait):
+    cmd, env, out, _ = dispatch
+    cmd[-1] = "0.4"
+    monkeypatch.setenv("TEST_MODEL_KEY", env["TEST_MODEL_KEY"])
+    now = 0.
+    waits, stopped = [], []
+    def launch(*args, **kwargs):
+        nonlocal now
+        now += launch_secs
+        kwargs["stdout"].write(b"usable partial output\n")
+        kwargs["stdout"].flush()
+        return SimpleNamespace(pid=42)
+
+    def observe(_pid, timeout):
+        nonlocal now
+        waits.append(timeout)
+        now += timeout
+        return False
+
+    monkeypatch.setattr(runner, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(runner, "runtime", lambda *args: (["fake-cli"], [], {"tool_profile":"fake"}))
+    monkeypatch.setattr(runner, "overlay", lambda *args: [])
+    monkeypatch.setattr(processes, "time", runner.time)
+    monkeypatch.setattr(processes, "subprocess", SimpleNamespace(Popen=launch))
+    monkeypatch.setattr(processes, "child_exited", observe)
+    monkeypatch.setattr(processes, "terminate", lambda proc, exited: stopped.append(exited))
+    assert runner.main(cmd[2:]) == 1
+    assert waits == ([pytest.approx(expected_wait)] if expected_wait else [])
+    assert stopped == [False]
+    run = next(Path(str(out) + ".attempts").glob("run.*"))
+    assert json.loads((run / "receipt.json").read_text())["status"] == "interrupted"
+    assert (run / "output.partial").read_bytes() == b"usable partial output\n"
+    assert not out.exists()
 
 
 @pytest.mark.parametrize("second_signal", [signal.SIGTERM, signal.SIGINT])
@@ -510,3 +586,112 @@ def test_current_stream_and_timestamp_cannot_contradict_committed_message(mutati
             stream[2]["chunk"]["block"]["text"] = "contradictory stream"
     with pytest.raises(runner.RunError):
         check(rows)
+
+
+@pytest.mark.parametrize("reaped", [False, True])
+def test_terminate_signals_group_only_before_reaping(monkeypatch, reaped):
+    events_seen = []
+    def wait(timeout=None):
+        events_seen.append("wait")
+        proc.returncode = 0
+        return 0
+    proc = SimpleNamespace(pid=123, returncode=0 if reaped else None, wait=wait)
+    monkeypatch.setattr(runner.os, "killpg", lambda _, sig: events_seen.append(sig))
+    monkeypatch.setattr(processes, "time", SimpleNamespace(sleep=lambda _: None))
+    processes.terminate(proc)
+    assert events_seen == ([] if reaped else [signal.SIGTERM, signal.SIGKILL, "wait"])
+
+
+def test_normal_exit_stops_lingering_group_before_return(dispatch):
+    cmd, env, out, root = dispatch
+    marker = root/"after-deadline"
+    env.update(FAKE_DSH_CASE="lingering-child", FAKE_MARKER=str(marker))
+    result = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=8)
+    assert result.returncode == 0, result.stderr
+    assert out.read_text() == "complete result\n"
+    time.sleep(4.5)
+    assert not marker.exists()
+
+
+@pytest.mark.parametrize("bad", ["null-event", "null-message", "null-source"])
+def test_invalid_session_after_launch_is_recorded_as_failed(dispatch, bad):
+    cmd, env, out, _ = dispatch
+    rows = events()
+    if bad == "null-event":
+        rows[2] = None
+    elif bad == "null-message":
+        rows[3]["data"]["message"] = None
+    else:
+        rows[3]["data"]["message"]["source"] = None
+    env["FAKE_EVENTS"] = json.dumps(rows)
+    result = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=8)
+    assert result.returncode == 1
+    run = next(Path(str(out) + ".attempts").glob("run.*"))
+    receipt = json.loads((run / "receipt.json").read_text())
+    assert receipt["status"] == "failed", result.stderr
+    assert receipt["exit_code"] == 0
+    assert "Traceback" not in result.stderr
+    assert not out.exists()
+    assert (run / "output.partial").read_bytes() == b"complete result\n"
+
+
+@pytest.mark.parametrize("fail", [None, "link", "receipt"])
+def test_completion_follows_publication_or_rolls_back(dispatch, monkeypatch, fail):
+    cmd, env, out, _ = dispatch
+    for key in ("FAKE_DSH_IDS", "FAKE_EVENTS", "TEST_MODEL_KEY", "DSH_HOME", "DSH_TOOLS_MODE"):
+        monkeypatch.setenv(key, env[key])
+    original_link, original_write = runner.os.link, runner.write_json
+    observations = []
+
+    def observe_link(source, dest):
+        record = next(Path(str(out)+".attempts").glob("run.*/receipt.json"), None)
+        status = json.loads(record.read_text())["status"] if record else None
+        observations.append(("link", status == "completed", out.exists()))
+        if fail == "link":
+            raise OSError("publication failed")
+        original_link(source, dest)
+
+    def observe_write(path, data):
+        if isinstance(data, dict) and data.get("status") == "completed":
+            observations.append(("complete", out.is_file()))
+            if fail == "receipt":
+                raise OSError("receipt failed")
+        original_write(path, data)
+
+    monkeypatch.setattr(runner.os, "link", observe_link)
+    monkeypatch.setattr(runner, "write_json", observe_write)
+    rc = runner.main(cmd[2:])
+    assert observations == [("link", False, False)] + ([] if fail == "link" else [("complete", True)])
+    receipt = json.loads(next(Path(str(out)+".attempts").glob("run.*/receipt.json")).read_text())
+    if fail:
+        assert rc == 1 and receipt["status"] == "failed"
+        assert not out.exists()
+    else:
+        assert rc == 0 and receipt["status"] == "completed"
+        assert receipt["output_sha256"] == runner.digest(out.read_bytes())
+
+
+def test_version_probe_timeout_stops_its_entire_group(dispatch):
+    cmd, env, out, root = dispatch
+    marker, started = root/"probe-orphan", root/"probe-started"
+    env.update(FAKE_DSH_CASE="probe-child", FAKE_MARKER=str(marker), FAKE_PID_FILE=str(started))
+    cmd[-1] = "1.3"
+    result = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=8)
+    assert started.exists()
+    assert result.returncode == 1 and "deadline" in result.stderr
+    assert not out.exists()
+    time.sleep(2.2)
+    assert not marker.exists()
+
+
+def test_receipt_failure_cannot_erase_someone_elses_replacement(tmp_path, monkeypatch):
+    out = tmp_path/"result"
+    def replace_during_receipt(_path, _data):
+        out.unlink()
+        out.write_bytes(b"separate writer")
+        raise OSError("receipt failed")
+    monkeypatch.setattr(runner, "write_json", replace_during_receipt)
+    with pytest.raises(OSError, match="receipt failed"):
+        runner.publish_output(out, b"candidate", completion=(tmp_path/"receipt.json", {"status":"completed"}))
+    assert out.read_bytes() == b"separate writer"
+    assert list(tmp_path.iterdir()) == [out]

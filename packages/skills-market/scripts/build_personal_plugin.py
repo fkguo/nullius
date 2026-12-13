@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 from pathlib import Path
 import shutil
@@ -12,7 +11,8 @@ import tempfile
 
 from install_skill_runtime.market_index import load_packages, pick_packages
 from install_skill_runtime.package_contracts import ensure_skill_source
-from install_skill_runtime.source_payload import collect_payload_files, git_head
+from install_skill_runtime.replacement import identity, protect_sources, publish, recover
+from install_skill_runtime.source_payload import check_files, collect_payload_files, file_digest, git_head
 
 DEFAULT_SERVERS = ("project-mcp", "hep-mcp", "idea-mcp")
 
@@ -33,15 +33,17 @@ def build(*, source_root: Path, output: Path, force: bool = False) -> dict:
     for label, path in (("source root", source_root), ("output", output)):
         if not path.is_absolute():
             raise ValueError(f"{label} must be absolute")
-    source_root = source_root.resolve(strict=True)
+    source_root = source_root.resolve()
     if output.name != "nullius" or output.is_symlink():
         raise ValueError("output must be a non-symlink directory named nullius")
     output = output.resolve()
-    if output.is_relative_to(source_root) or source_root.is_relative_to(output):
-        raise ValueError("output must be outside the source checkout")
+    protect_sources([source_root], [output])
+    recover(output)
+    original_output = identity(output)
     if output.exists() and (not force or not output.is_dir()):
         raise ValueError("output already exists; use --force to replace a plugin directory")
-    if output.exists() and not (output / ".codex-plugin/plugin.json").is_file():
+    marker = output / ".codex-plugin/plugin.json"
+    if output.exists() and (marker.parent.is_symlink() or marker.is_symlink() or not marker.is_file()):
         raise ValueError("refuse to replace a directory that is not a plugin")
     if not (source_root / "pnpm-workspace.yaml").is_file():
         raise ValueError("source root must be a Nullius workspace")
@@ -59,7 +61,7 @@ def build(*, source_root: Path, output: Path, force: bool = False) -> dict:
     }
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".nullius-stage-", dir=output.parent) as temporary:
-        stage = Path(temporary) / "nullius"
+        stage = Path(temporary) / "payload"
         stage.mkdir()
         for skill_id in skill_ids:
             source = ensure_skill_source(skill_id, packages[skill_id])
@@ -71,17 +73,18 @@ def build(*, source_root: Path, output: Path, force: bool = False) -> dict:
                 relative = original.relative_to(source_dir)
                 target = stage / "skills" / skill_id / relative
                 target.parent.mkdir(parents=True, exist_ok=True)
+                digest = file_digest(original)
                 shutil.copy2(original, target, follow_symlinks=False)
                 manifest["files"][target.relative_to(stage).as_posix()] = {
                     "source": original.relative_to(source_root).as_posix(),
-                    "sha256": hashlib.sha256(target.read_bytes()).hexdigest(),
+                    "sha256": digest,
                 }
             write_json(stage / "skills" / skill_id / ".market_install.json", {
                 "package_id": skill_id, "install_mode": "personal-plugin",
                 "commit": manifest["source_commit"],
                 "source_dirty": manifest["source_dirty"], "file_count": len(files),
             })
-        common = {"name": "nullius", "version": "0.1.2", "description": "Research workflows using the configured Nullius runtime.",
+        common = {"name": "nullius", "version": "0.1.3", "description": "Research workflows using the configured Nullius runtime.",
                   "author": {"name": "Nullius"}, "skills": "./skills/", "mcpServers": "./.mcp.json"}
         write_json(stage / ".claude-plugin/plugin.json", common)
         write_json(stage / ".codex-plugin/plugin.json", {**common, "interface": {
@@ -114,15 +117,14 @@ def build(*, source_root: Path, output: Path, force: bool = False) -> dict:
             "separately. Skills are snapshots: rebuild and reload after source skill changes. SOURCE_MANIFEST.json "
             "records the source commit, dirty boolean, relative source paths and payload hashes; dirty source is not "
             "an immutable commit pin. No ChatGPT connection, tunnel or authentication is created.\n")
-        backup = Path(temporary) / "previous"
-        if output.exists():
-            output.rename(backup)
-        try:
-            stage.rename(output)
-        except BaseException:
-            if backup.exists():
-                backup.rename(output)
-            raise
+        expected = {name: record["sha256"] for name, record in manifest["files"].items()}
+        check_files(stage, expected)
+        for path in stage.rglob("*"):
+            if path.is_file():
+                name = path.relative_to(stage).as_posix()
+                if name not in expected:
+                    expected[name] = file_digest(path)
+        publish(stage, output, original_output, lambda: check_files(output, expected))
     return manifest
 
 

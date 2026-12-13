@@ -7,6 +7,7 @@
  * - 'collaboration': Analyze co-authorship patterns
  */
 
+import { invalidParams } from '@nullius/shared';
 import { buildCitationNetwork, type CitationNetworkResult } from './citationNetwork.js';
 import { buildCollaborationNetwork, type CollaborationNetworkResult } from './collaborationNetwork.js';
 
@@ -77,6 +78,9 @@ export async function analyzeNetwork(
     }
 
     case 'collaboration': {
+      if (options.max_api_calls !== undefined) {
+        throw invalidParams('max_api_calls is only supported in citation mode');
+      }
       result.collaboration = await buildCollaborationNetwork({
         seed,
         mode: options.network_mode,

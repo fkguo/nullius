@@ -7,7 +7,7 @@ import { mintUlid } from '@nullius/shared';
 import type { ValidityEventV1 } from '@nullius/shared';
 import { executeComputationManifest } from '../src/computation/index.js';
 import { runTraceCommand } from '../src/cli-trace.js';
-import { mirrorRollbackAction } from '../src/run-stamp.js';
+import { gradeExistingStamp, mirrorRollbackAction } from '../src/run-stamp.js';
 import { appendValidityEvent, buildValidityEvent, readValidityLedger } from '../src/validity-ledger.js';
 import {
   cleanupRegisteredDirs,
@@ -168,7 +168,7 @@ describe('computation front door launch stamp', () => {
     expect(ledgerStampEvents(projectRoot, runId)).toHaveLength(1);
   });
 
-  it('a same-tree relaunch does not append a second stamp event (no conflicting-stamps noise)', async () => {
+  it('a same-tree relaunch refuses a completed execution without a second stamp event', async () => {
     const projectRoot = makeTmpDir();
     registerCleanup(projectRoot);
     initRepo(projectRoot);
@@ -179,9 +179,8 @@ describe('computation front door launch stamp', () => {
     const first = await executeComputationManifest({ manifestPath, projectRoot, runDir, runId });
     expect((first as { origin_stamp?: { status: string } }).origin_stamp?.status).toBe('stamped');
 
-    const second = await executeComputationManifest({ manifestPath, projectRoot, runDir, runId });
-    const stamp = (second as { origin_stamp?: { status: string } }).origin_stamp;
-    expect(stamp?.status).toBe('already_stamped');
+    expect(first.status).toBe('completed');
+    await expect(executeComputationManifest({ manifestPath, projectRoot, runDir, runId })).rejects.toThrow(/COMPLETED/);
     expect(ledgerStampEvents(projectRoot, runId)).toHaveLength(1);
     const view = readValidityLedger(projectRoot);
     expect(view.runs.get(runId)?.conflicting_stamps).toBe(false);
@@ -368,16 +367,17 @@ describe('re-entry untracked-delta grading (review r1 of the version batch)', ()
     initRepo(projectRoot);
     const runId = 'run-delta-guard';
     const { runDir, manifestPath } = setupStampableRun(projectRoot, runId);
+    createPythonStep(runDir, 'scripts/write_ok.py', OK_SCRIPT + 'raise SystemExit(7)\n');
     commitAll(projectRoot);
 
     const first = await executeComputationManifest({ manifestPath, projectRoot, runDir, runId });
     expect((first as { origin_stamp?: { status: string } }).origin_stamp?.status).toBe('stamped');
 
-    // Execution metabolism alone (outputs, status files, logs written by
-    // the first run) must NOT trip the delta guard: same tree relaunch
-    // stays a benign no-op.
-    const second = await executeComputationManifest({ manifestPath, projectRoot, runDir, runId });
-    expect((second as { origin_stamp?: { status: string } }).origin_stamp?.status).toBe('already_stamped');
+    // Check the delta without dispatching again. A physical retry would
+    // already archive the failed attempt and advance its ordinal.
+    expect(first.status).toBe('failed');
+    const origin = readValidityLedger(projectRoot).runs.get(runId)!.origin;
+    expect(gradeExistingStamp(projectRoot, runId, origin).grade).toBe('same_tree');
 
     // A new UNTRACKED project-level script is a code-bearing delta: the
     // recorded exact grade no longer describes what a relaunch executes.
@@ -420,7 +420,7 @@ describe('re-entry signal derives from the manifest (review r2)', () => {
     createPythonStep(
       runDir,
       'scripts/write_ok.py',
-      "from pathlib import Path\nPath('outputs').mkdir(parents=True, exist_ok=True)\nPath('outputs/ok.json').write_text('{}', encoding='utf-8')\nPath('scripts/diagnostics.json').write_text('{}', encoding='utf-8')\n",
+      "from pathlib import Path\nPath('outputs').mkdir(parents=True, exist_ok=True)\nPath('outputs/ok.json').write_text('{}', encoding='utf-8')\nPath('scripts/diagnostics.json').write_text('{}', encoding='utf-8')\nraise SystemExit(7)\n",
     );
     const manifestPath = createManifest(runDir, {
       schema_version: 1,
@@ -445,11 +445,10 @@ describe('re-entry signal derives from the manifest (review r2)', () => {
     const first = await executeComputationManifest({ manifestPath, projectRoot, runDir, runId });
     expect((first as { origin_stamp?: { status: string } }).origin_stamp?.status).toBe('stamped');
 
-    // The declared scripts/-located output landed during execution; the
-    // relaunch must stay a benign no-op (no false alarm on a declared
-    // output, wherever it was declared).
-    const second = await executeComputationManifest({ manifestPath, projectRoot, runDir, runId });
-    expect((second as { origin_stamp?: { status: string } }).origin_stamp?.status).toBe('already_stamped');
+    // The declared scripts/-located output must not count as a code change.
+    expect(first.status).toBe('failed');
+    const origin = readValidityLedger(projectRoot).runs.get(runId)!.origin;
+    expect(gradeExistingStamp(projectRoot, runId, origin).grade).toBe('same_tree');
 
     // A new UNDECLARED module inside computation/ — a helper the manifest
     // could reference from anywhere — is a code-bearing delta (no location
@@ -459,6 +458,7 @@ describe('re-entry signal derives from the manifest (review r2)', () => {
     // refusal test above).
     fs.mkdirSync(path.join(runDir, 'computation', 'helpers'), { recursive: true });
     fs.writeFileSync(path.join(runDir, 'computation', 'helpers', 'plugin.py'), 'p = 1\n');
+    expect(gradeExistingStamp(projectRoot, runId, origin).grade).toBe('untracked_delta');
     const third = await executeComputationManifest({ manifestPath, projectRoot, runDir, runId });
     const stamp = (third as { origin_stamp?: { status: string; opened_ordinal?: number } }).origin_stamp;
     expect(stamp?.status).toBe('retried');

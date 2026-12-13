@@ -4,11 +4,25 @@ import { createHash } from 'crypto';
 import { pathToFileURL } from 'url';
 import { invalidParams, McpError, unsafeFs, upstreamError, writeBytesAtomicDurable } from '@nullius/shared';
 
-import { ensureDir, getCacheDir } from '../../data/dataDir.js';
+import { ensureDir, getCacheDir, getDataDir } from '../../data/dataDir.js';
+import { resolvePathWithinParent } from '../../data/pathGuard.js';
 import { assertSafePathSegment } from '../paths.js';
 import { EXTERNAL_API_SUBDIR, outputArtifactRef, type OutputArtifactRef, type OutputBatch } from '../outputDir.js';
 
-type ExternalApiCacheEntryV1 = {
+type ResponseDigest = {
+  representation: 'client_projection';
+  fetched_at: string | null;
+  request_url?: string;
+  provider_json_sha256?: string;
+  response_sha256: string;
+};
+
+export type ResponseReceipt = ResponseDigest & {
+  source: 'network' | 'memory' | 'disk' | 'replay' | 'unknown';
+  response_file_sha256: string;
+};
+
+type ExternalApiCacheEntryV1 = ResponseDigest & {
   version: 1;
   created_at: string;
   namespace: string;
@@ -97,10 +111,10 @@ function externalApiCacheEntryPath(params: { namespace: string; operation: strin
   }
 
   const cacheRoot = getCacheDir();
-  ensureDir(cacheRoot);
   const dir = externalApiCacheDir(cacheRoot, namespace, operation, hash);
+  const file = resolvePathWithinParent(getDataDir(), path.join(dir, `${hash}.json`), 'external API cache');
   ensureDir(dir);
-  return path.join(dir, `${hash}.json`);
+  return file;
 }
 
 function externalApiCacheDir(cacheRoot: string, namespace: string, operation: string, hash: string): string {
@@ -151,23 +165,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
-/**
- * One external API call through the shared response cache. The request and
- * the response INSPIRE (or the cache) returned are recorded in the caller's
- * output batch under `external_api/`; the response record keeps the raw
- * response, not the caller's reading of it. A request repeated within one
- * call, concurrently or not, is made, validated and recorded once, and
- * every repeat shares the outcome.
- *
- * `validate` checks the response for the fields the caller uses and returns
- * what the caller needs from it. A fresh response is validated before it
- * enters the cache, so a malformed one is never cached; a cached response
- * that fails validation, or a cache entry that is not a well-formed entry for
- * exactly this request, aborts the call with an error naming the cache entry
- * to remove. Both record names are checked before the cache is read or the
- * provider is asked.
- */
-export async function cachedExternalApiJsonCall<T>(params: {
+interface CachedCall<T> {
   batch: OutputBatch;
   namespace: string;
   operation: string;
@@ -175,13 +173,25 @@ export async function cachedExternalApiJsonCall<T>(params: {
   fetch: () => Promise<unknown>;
   validate: (response: unknown) => T;
   tool?: { name: string; args: Record<string, unknown> };
-}): Promise<{
+  refresh?: boolean;
+  replay?: { path: string; sha256: string };
+}
+
+interface CachedResult<T> {
   request_hash: string;
   cache_hit: boolean;
   cached_response_uri: string;
+  receipt: ResponseReceipt;
   artifacts: OutputArtifactRef[];
   response: T;
-}> {
+}
+
+/**
+ * Memoize a validated client projection, not the original HTTP response.
+ * The provider JSON, the recorded projection and the output file have
+ * separate digests. A pinned replay never consults or changes the live cache.
+ */
+export async function cachedExternalApiJsonCall<T>(params: CachedCall<T>): Promise<CachedResult<T>> {
   const described = describeExternalApiRequest(params);
   return params.batch.once(
     `external_api:${described.namespace}:${described.operation}:${described.request_hash}`,
@@ -190,21 +200,9 @@ export async function cachedExternalApiJsonCall<T>(params: {
 }
 
 async function performCachedCall<T>(
-  params: {
-    batch: OutputBatch;
-    request: unknown;
-    fetch: () => Promise<unknown>;
-    validate: (response: unknown) => T;
-    tool?: { name: string; args: Record<string, unknown> };
-  },
+  params: CachedCall<T>,
   described: ReturnType<typeof describeExternalApiRequest>,
-): Promise<{
-  request_hash: string;
-  cache_hit: boolean;
-  cached_response_uri: string;
-  artifacts: OutputArtifactRef[];
-  response: T;
-}> {
+): Promise<CachedResult<T>> {
   const batch = params.batch;
   const output = batch.out;
   const { namespace, operation, request_hash: requestHash, request_name: requestArtifactName, response_name: responseArtifactName } = described;
@@ -218,6 +216,10 @@ async function performCachedCall<T>(
 
   const cachePath = (() => {
     try {
+      if (params.replay) {
+        if (params.refresh) throw invalidParams('refresh and replay are mutually exclusive');
+        return resolvePathWithinParent(output.projectRoot, params.replay.path, 'replay response');
+      }
       return externalApiCacheEntryPath({ namespace, operation, request_hash: requestHash });
     } catch (err) {
       // A refusal keeps its own code; a file-system failure is the environment's.
@@ -267,34 +269,38 @@ async function performCachedCall<T>(
   });
   const requestRef = outputArtifactRef(output, requestArtifactName, 'application/json');
 
-  let cacheHit = false;
+  let source: ResponseReceipt['source'] = 'unknown';
+  let digest: ResponseDigest;
   let raw: unknown;
   let response: T;
 
-  if (fs.existsSync(cachePath)) {
-    let text: string;
+  if (params.replay || (!params.refresh && fs.existsSync(cachePath))) {
+    let bytes: Buffer;
     try {
-      text = await fs.promises.readFile(cachePath, 'utf-8');
+      bytes = await fs.promises.readFile(cachePath);
     } catch (err) {
       throw corrupted('Failed to read external API cache entry (fail-fast)', err);
     }
+    if (params.replay && createHash('sha256').update(bytes).digest('hex') !== params.replay.sha256) {
+      throw corrupted('Replay response file digest mismatch');
+    }
     let cached: unknown;
     try {
-      cached = JSON.parse(text);
+      cached = JSON.parse(bytes.toString('utf8'));
     } catch (err) {
       throw corrupted('External API cache entry is not valid JSON (fail-fast)', err);
     }
 
-    // The entry must be for exactly this request: its recorded request is
-    // compared, not only the hash field it carries.
+    // Live cache entries also bind the stored request. For replay the index
+    // pins the whole response file, which includes the request hash.
     if (
       !isRecord(cached)
       || cached.version !== 1
       || cached.request_hash !== requestHash
       || cached.namespace !== namespace
       || cached.operation !== operation
-      || !Object.prototype.hasOwnProperty.call(cached, 'request')
-      || stableStringify(cached.request) !== stableStringify(request)
+      || (!params.replay && (!Object.prototype.hasOwnProperty.call(cached, 'request')
+        || stableStringify(cached.request) !== stableStringify(request)))
       || !Object.prototype.hasOwnProperty.call(cached, 'response')
     ) {
       throw corrupted('External API cache entry is not an entry for this request (fail-fast)');
@@ -306,7 +312,18 @@ async function performCachedCall<T>(
     } catch (err) {
       throw corrupted('Cached external API response is malformed (fail-fast)', err);
     }
-    cacheHit = true;
+    source = params.replay ? 'replay' : 'disk';
+    digest = {
+      representation: 'client_projection',
+      response_sha256: sha256Hex(JSON.stringify(raw)),
+      fetched_at: typeof cached.fetched_at === 'string' ? cached.fetched_at : null,
+      request_url: typeof cached.request_url === 'string' ? cached.request_url : undefined,
+      provider_json_sha256: typeof cached.provider_json_sha256 === 'string' ? cached.provider_json_sha256 : undefined,
+    };
+    if ((cached.response_sha256 !== undefined || params.replay || operation === 'search' || operation === 'searchByUrl')
+        && cached.response_sha256 !== digest.response_sha256) {
+      throw corrupted('Cached external API response digest mismatch');
+    }
   } else {
     try {
       raw = await params.fetch();
@@ -323,12 +340,27 @@ async function performCachedCall<T>(
       });
     }
 
-    // A malformed response aborts the call before it is cached.
+    // Keep acquisition separate: using memory to serve the same projection
+    // must not change the projection digest or its acquisition time.
+    const origin = isRecord(raw) && isRecord(raw.acquisition) ? raw.acquisition : undefined;
+    if (origin && isRecord(raw)) {
+      const { acquisition, ...projection } = raw;
+      raw = projection;
+      if (origin.source === 'memory' || origin.source === 'network') source = origin.source;
+    }
     response = params.validate(raw);
+    digest = {
+      representation: 'client_projection',
+      response_sha256: sha256Hex(JSON.stringify(raw ?? null)),
+      fetched_at: typeof origin?.fetched_at === 'string' ? origin.fetched_at : null,
+      request_url: typeof origin?.url === 'string' ? origin.url : undefined,
+      provider_json_sha256: typeof origin?.provider_json_sha256 === 'string' ? origin.provider_json_sha256 : undefined,
+    };
 
     const entry: ExternalApiCacheEntryV1 = {
       version: 1,
       created_at: nowIso(),
+      ...digest,
       namespace,
       operation,
       request_hash: requestHash,
@@ -355,7 +387,10 @@ async function performCachedCall<T>(
     }
   }
 
-  batch.json(responseArtifactName, {
+  const cacheHit = source === 'disk' || source === 'memory' || source === 'replay';
+  const record = {
+    ...digest,
+    source,
     version: 1,
     generated_at: nowIso(),
     namespace,
@@ -365,13 +400,14 @@ async function performCachedCall<T>(
     cache_hit: cacheHit,
     cached_response_uri: cachedResponseUri,
     response: raw ?? null,
-  });
-  const responseRef = outputArtifactRef(output, responseArtifactName, 'application/json');
+  };
+  const responseRef = batch.json(responseArtifactName, record);
 
   return {
     request_hash: requestHash,
     cache_hit: cacheHit,
     cached_response_uri: cachedResponseUri,
+    receipt: { ...digest, source, response_file_sha256: sha256Hex(JSON.stringify(record, null, 2)) },
     artifacts: [requestRef, responseRef],
     response,
   };

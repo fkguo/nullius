@@ -356,12 +356,13 @@ describe('structuredContent', () => {
     expect(papers[0]!.authors).toEqual(['A', 'B', 'C']);
   });
 
-  it('is kept between the soft and hard byte caps and left out once the text is truncated', async () => {
+  it('retains complete medium-size results and refuses oversized JSON', async () => {
     const between = await callWith('hep_health', {}, { blob: 'x'.repeat(50_000) });
     expect(between.structuredContent).toEqual(JSON.parse(between.content[0]!.text));
 
     const truncated = await callWith('hep_health', {}, { blob: 'x'.repeat(100_000) });
-    expect(truncated.content[0]!.text).toContain('[TRUNCATED');
+    expect(truncated.isError).toBe(true);
+    expect(JSON.parse(truncated.content[0]!.text).error.data.reason).toBe('result_too_large');
     expect(truncated.structuredContent).toBeUndefined();
   });
 

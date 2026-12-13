@@ -1,5 +1,6 @@
 import type { ExecutionPlanV1 } from '@nullius/shared';
-import { compileExecutionPlan, type StagedIdeaSurface } from '../src/computation/execution-plan.js';
+import { compileExecutionPlan } from '../src/computation/execution-plan.js';
+import { parseIdeaHandoffRecord } from '../src/computation/staged-idea-artifacts.js';
 
 function controlledArtifactWriterContent(lastTaskId?: string, feedbackSignal?: 'success' | 'weak_signal' | 'failure'): string {
   return [
@@ -81,20 +82,12 @@ export function explicitArtifactWriterMethod(plan: ExecutionPlanV1, feedbackSign
   };
 }
 
-export function withExplicitSurfaceMethod<T extends StagedIdeaSurface>(surface: T): T & { hints: NonNullable<T['hints']> & { method_spec: Record<string, unknown> } } {
-  const plan = compileExecutionPlan('controlled-test-plan', surface);
-  return { ...surface, hints: { ...surface.hints, method_spec: explicitArtifactWriterMethod(plan) } } as T & { hints: NonNullable<T['hints']> & { method_spec: Record<string, unknown> } };
-}
-
-export function withExplicitHandoffMethod(handoff: Record<string, unknown>): Record<string, unknown> {
-  const card = handoff.idea_card as Record<string, unknown>;
-  const surface: StagedIdeaSurface = {
-    outline_seed_path: 'artifacts/outline_seed_v1.json',
-    outline: {
-      thesis: String(card.thesis_statement), claims: card.claims as unknown[],
-      hypotheses: card.testable_hypotheses as string[], source_handoff_uri: 'fixture://controlled-test-input',
-    },
-    hints: { minimal_compute_plan: card.minimal_compute_plan as NonNullable<StagedIdeaSurface['hints']>['minimal_compute_plan'] },
-  };
-  return { ...handoff, idea_card: { ...card, method_spec: explicitArtifactWriterMethod(compileExecutionPlan('controlled-test-plan', surface)) } };
+export function explicitHandoffMethod(handoff: Record<string, unknown>): Record<string, unknown> {
+  const { outlineSeed, hintsSnapshot } = parseIdeaHandoffRecord({
+    handoffRecord: handoff, handoffUri: 'fixture://controlled-test-input',
+  });
+  const plan = compileExecutionPlan('controlled-test-plan', {
+    outline_seed_path: 'artifacts/outline_seed_v1.json', outline: outlineSeed, hints: hintsSnapshot.hints,
+  });
+  return explicitArtifactWriterMethod(plan);
 }

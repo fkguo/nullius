@@ -1,5 +1,45 @@
 # 功能测试指南（front-door 当前真相）
 
+## 工作区测试范围
+
+在冻结依赖安装和 `pnpm -r build` 之后分项检查。构建通过只说明能生成产物。
+
+| 入口 | 范围 |
+| --- | --- |
+| `make lint` | TypeScript 包的 `tsc --noEmit`，包括 idea-mcp、orchestrator 和 project-mcp |
+| `make test-workspace` | 各实现包的 Vitest，预留的 agent-arxiv 无测试，明确跳过 |
+| `make contract-test` | 单独重放 HEP 跨包工具契约，已在上一行收录，不重复计数 |
+| `node --test --test-concurrency=1 scripts/tests/*.test.mjs` | Node 脚本、两处包内命令及引用版本。用包内路径测试，不能用全局同名命令替代 |
+| `make test-skills` | Python 论文修订、运行器监督、选题比较、分配和后验。缺可选依赖的跳过项另列 |
+
+`make test` 依次运行工作区、Node、Python 项目契约及上述技能测试。其余 Python 套件、生成文件检查、隔离安装与服务握手详见 CI。检查引用时执行 `bash meta/scripts/check_version_sync.sh`（Python 3.11 及以上）及 `node scripts/check-version-consistency.mjs`。普通检查不确认归档或发行授权。
+
+## 选题比较
+
+在 `make test-skills` 中分别检查原文位置、逐项理由、重算偏好、历史记录只读，以及硬件与机时改变后评分输入和分配是否保持一致。运行 `pnpm --filter @nullius/idea-engine exec vitest run tests/contract-catalog.test.ts tests/import-generated.test.ts` 核对契约与重复准入。原始材料变更后不得继续使用旧评议。
+
+## 文献检索与覆盖
+
+先构建各包，再从 `packages/hep-mcp` 运行 `pnpm exec vitest run tests/contracts/providerRoutes.test.ts tests/contracts/connectionRecovery.test.ts tests/contracts/resultTruncation.test.ts`。离线测试覆盖独立及组合服务、配方首步、缺失引用补查和大页缩取。命令行收据与上游重试另见 `packages/orchestrator/tests/workflow-connection-recovery.test.ts`。合成查询只能说明接口行为。
+
+## 同一来源的不同修订
+
+在断网样例中同时打开两个项目，刷新其中一份原文后重读原清单。比较主文件、被引子文件及书目摘要。对照受控编译的文末条目和有效公式，核查未声明采样能力的连接没有收到请求。Atom 解析需要 Python 3，PDF 检查需要 Poppler 的 `pdfinfo` 与 `pdftoppm`。
+
+```bash
+pnpm --filter @nullius/arxiv-mcp exec vitest run tests/atom.test.ts tests/snapshots.test.ts
+pnpm --filter @nullius/hep-mcp exec vitest run tests/contracts/arxivProjectSource.test.ts tests/contracts/mcpServerCapabilityContract.test.ts tests/research/latex tests/research/bibliographyMatch.test.ts
+```
+
+## 运行切换与审批
+
+在仓外测试项目核对 `nullius status --json` 和 MCP 导出。以同一创建键重放，核对返回的原运行号。改用同一投递号发送不同参数应拒绝。切换任务后，旧产物只可从历史读取。分别测试无审批、有效审批、换包和到期。待批暂停再恢复只能返回原请求。原生暂停应等待子进程返回，再用本地 `nullius abandon --run-id <run_id>` 结束占用，核对旧目录字节不变。新号独立执行审批策略。
+
+```bash
+pnpm --filter @nullius/orchestrator exec vitest run tests/native-admission.test.ts tests/approval-boundaries.test.ts tests/execution-invariants.test.ts tests/memory-graph-hookup.test.ts
+pnpm --filter @nullius/project-mcp exec vitest run tests/research-loop.test.ts tests/delivery.test.ts
+```
+
 ## Research writing and file continuity regressions
 
 ```bash
@@ -61,6 +101,18 @@ pnpm --filter @nullius/orchestrator exec vitest run tests/computation-feedback-b
 
 ## 0. 一次性准备
 
+### 执行历史、验证和开发评测
+
+`pnpm --filter @nullius/orchestrator exec vitest run tests/memory-graph-hookup.test.ts tests/verification-attempts.test.ts tests/compute-loop-feedback.test.ts`
+检查复制件、失效样本、旧验证索引、决定归属、状态和导出。两次独立执行即便输出相同也应计两次。替换旧索引不能抹去后来的失败。
+
+`pnpm --filter @nullius/rep-sdk exec vitest run tests/verification-projection.test.ts tests/rdi-gate.test.ts tests/signals-extract.test.ts tests/select-strategy.test.ts`
+检查运行、产物和使用资格的关联及跨周期信号。SDK 需要调用者提供当前有效性信息。
+
+HEP 包的[本地开发评测](../packages/hep-mcp/tests/eval/RESEARCH_QUALITY_PROOF.md)使用公开样例。候选异常仍计入总题数。裁判故障或任务未跑完时不能比较优劣。同进程回调无法提供盲评隔离。
+
+### Julia 包的验证范围
+
 Julia 包的接口与生命周期规范见 [`julia-package`](../skills/julia-package/SKILL.md)，
 性能测量见 [`julia-perf`](../skills/julia-perf/SKILL.md)。包测试、数值结果验收和
 性能声明分别核验；benchmark 执行成功或阈值通过不单独构成速度声明的完整证据。
@@ -106,8 +158,13 @@ julia --startup-file=no --project=skills/julia-perf/scripts skills/julia-perf/te
 pnpm install
 pnpm -r build
 pnpm --filter @nullius/hep-mcp docs:tool-counts:check
+node --test scripts/tests/hep-smoke.test.mjs
+make smoke
+HEP_ENABLE_ZOTERO=false make smoke
 pnpm --filter @nullius/orchestrator exec vitest run tests/run-manifest.test.ts tests/agent-runner.test.ts tests/agent-runner-manifest.test.ts tests/agent-runner-ops-b8-regression.test.ts tests/tool-execution-policy.test.ts tests/tool-dispatch-boundary.test.ts tests/mcp-client-process.test.ts tests/workflow-runtime.test.ts
 ```
+
+构建后，`make smoke` 分别启动 standard、full 两个隔离的 stdio 服务进程，完成初始化，逐名比较 `tools/list` 和同配置的本地清单。此检查不调用领域工具。Node 缺失、导入失败、握手失败或清单不符都会使 Make 非零退出。
 
 每次 vitest 运行把 `TMPDIR` 指向一个专属临时根 `<系统临时目录>/ntest-<uid>/<标签>-<进程号>-XXXXXX/`（标签取包目录名中的字母数字与 `._`，截取前 6 个字符；为空时用 `tests`）（`ntest-<uid>` 必须是本用户所有、权限 0700 的真实目录，被预先放置的符号链接或他人目录会被拒绝）（名字刻意短：测试工具会在 `TMPDIR` 下建本地套接字，macOS 上套接字路径超过约 104 字节就无法建立）：每个测试都跑完（通过、跳过或待办）、没有失败、运行没有被中断（如监视模式下按 Ctrl-C）、命令的退出状态仍为成功（如覆盖率门槛未达标会使其失败）、且监视模式下此前各次重跑都干净时才删除；失败或中断则保留供检查（空目录也保留；唯一的例外是未被中断、退出状态干净、一个测试都没跑且临时根也是空的命令，如 `vitest list`，静默删除），其中 7 天无任何改动、创建它的进程已结束、且带有创建时写入的来源标记文件 `.nullius-test-root`（内容与格式完全吻合的普通文件）的，由之后的运行清除，没有标记或标记不符的目录一律保留；设 `NULLIUS_KEEP_TEST_TMP=1` 时一律保留。各包 `vitest.config.ts` 的 `globalSetup` 接入 `scripts/lib/vitest-test-temp-root.mjs`；`scripts/tests/vitest-test-temp-root.test.mjs` 锁定接线，并用真实的 vitest 3 与 4 各跑一次通过、失败与只列不跑。
 
@@ -339,6 +396,8 @@ EOF
 
 ## 3. 文献 / 数据工作流
 
+批量取数时，交替使用两个临时项目根，检查各自的 HEPData 文件和 OpenAlex JSONL 仍能读出原摘要。比较表格多列时，连同各列的限定条件、单位及误差一起核查。验证 Zotero 的更新预览时使用模拟写入端，目标条目变更后应要求重新预览。
+
 ### 3.1 `inspire_search`
 
 **调用**
@@ -419,7 +478,7 @@ EOF
 nullius workflow-plan \
   --recipe literature_landscape \
   --phase prework \
-  --run-id 20260502T023000Z-m0-bootstrap-prework-r1 \
+  --run-id 20260502-m0-r001-bootstrap-prework-r1 \
   --query "bootstrap amplitudes" \
   --topic "bootstrap amplitudes"
 ```
@@ -430,7 +489,7 @@ nullius workflow-plan \
 ```bash
 nullius workflow-plan \
   --recipe research_brainstorm \
-  --run-id 20260502T023000Z-m0-bootstrap-r1 \
+  --run-id 20260502-m0-r001-bootstrap-r1 \
   --topic "bootstrap amplitudes"
 ```
 
@@ -702,3 +761,32 @@ of applicable constraints/original-source requirements. The brief helper help
 requires an absolute project root. Copy-installed skills
 must include referenced documents, the optional brief template and the standalone helper; symlink checks alone
 do not verify this distribution surface.
+
+### 阅读主报告和登记结果
+
+从渲染后的报告打开验证证据、图表和根索引中的登记章节。当前指针和登记行须指向同一报告。
+将结果路径分别换成带空格、字面百分号和井号的名称。在根索引点击相应结果，按路径分量解码一次，核对打开文件的 SHA-256。
+把链接藏入代码示例、调换证据位置、给登记行添加第二个目标，应能区分不可用的记录。保留原件与历史版次，避免为了通过检查重写旧表。
+
+## Idea selection and computation
+
+After the workspace build, use `pnpm --filter @nullius/idea-engine test` for ranking, promotion and interruption recovery, then `pnpm --filter @nullius/orchestrator exec vitest run tests/idea-computation-contract.test.ts` and `pnpm --filter @nullius/project-mcp exec vitest run tests/research-loop.test.ts` for reviewed method execution. The latter includes a deliberately wrong result. These fixtures check admission and computation behavior. They cannot establish whether a scoring rule predicts research value.
+
+## Run origin and archive regression
+
+From `packages/orchestrator` run
+`pnpm exec vitest run tests/result-origin.test.ts tests/export-evidence.test.ts tests/run-retry-preservation.test.ts tests/run-index.test.ts tests/traceability-stage3.test.ts`.
+Check a directly recorded run without Git and an incomplete historical record,
+changed and unrelated inputs, incomplete archives, and preservation of earlier
+attempts. For transfer checks use a new destination and an empty extraction
+directory as described in [Run storage](RUN_STORAGE.md).
+
+For [A5 review](RUN_STORAGE.md#requesting-a5-review), run
+`pnpm exec vitest run tests/final-conclusions.test.ts tests/a5-lifecycle.test.ts`
+from the same package. Check that a complete sentence with linked evidence
+can request review and that a missing original, an uncovered quantity or a
+log from another check prevents approval. Rejecting a request must leave the
+computation completed. A later failed check must preserve the decision and
+remove its current support. Compare the exported `conclusion_events` and
+matching integrity receipt with the recorded decision. A successful offline
+check alone gives no evidence about later changes in the project.

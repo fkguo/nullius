@@ -1,10 +1,4 @@
-/**
- * OpenAlex identifier detection and normalization.
- *
- * Supports: OpenAlex ID (W/A/S/I/T/P/F/C prefix), DOI, ORCID, ROR, ISSN, PMID,
- * and full OpenAlex URLs (https://openalex.org/...).
- */
-
+/** Identifier values are bare. The filter builder alone adds field prefixes. */
 export type OpenAlexEntity =
   | 'works'
   | 'authors'
@@ -17,7 +11,6 @@ export type OpenAlexEntity =
 export interface IdentifierResult {
   type: 'openalex' | 'doi' | 'orcid' | 'ror' | 'issn' | 'pmid' | 'openalex_url';
   entity: OpenAlexEntity;
-  /** API-ready normalized form */
   normalized: string;
 }
 
@@ -31,94 +24,94 @@ const PREFIX_TO_ENTITY: Record<string, OpenAlexEntity> = {
   F: 'funders',
 };
 
-// Regex patterns
-const OPENALEX_ID_RE = /^([WAISITPF])(\d+)$/i;
-const OPENALEX_URL_RE = /^https?:\/\/openalex\.org\/([WAISITPF]\d+)(?:\/.*)?$/i;
-const DOI_RE = /^(?:https?:\/\/(?:dx\.)?doi\.org\/)?(?:doi:)?(10\.\d{4,}\/\S+)$/i;
-const ORCID_URL_RE = /^https?:\/\/orcid\.org\/([\dX]{4}-[\dX]{4}-[\dX]{4}-[\dX]{4})$/i;
-const ORCID_BARE_RE = /^(?:orcid:)?([\dX]{4}-[\dX]{4}-[\dX]{4}-[\dX]{4})$/i;
-const ROR_URL_RE = /^https?:\/\/ror\.org\/(0\w+)$/i;
-const ROR_BARE_RE = /^(?:ror:)?(0\w+)$/i;
-const ISSN_RE = /^(?:issn:)?(\d{4}-[\dX]{4})$/i;
+const OPENALEX_ID_RE = /^([WAISTPF]\d+)$/i;
+const OPENALEX_URL_RE = /^https?:\/\/openalex\.org\/([WAISTPF]\d+)\/?$/i;
+const DOI_URL_RE = /^https?:\/\/(?:dx\.)?doi\.org\/([^?#]*)/i;
+const DOI_RE = /^(10\.\d{4,}\/\S+)$/i;
+const ORCID_RE = /^(?:https?:\/\/orcid\.org\/|orcid:)?(\d{4}-\d{4}-\d{4}-\d{3}[\dX])$/i;
+const ROR_RE = /^(?:https?:\/\/ror\.org\/|ror:)?(0[a-z\d]{6}\d{2})$/i;
+const ISSN_RE = /^(?:issn:)?(\d{4}-\d{3}[\dX])$/i;
 const PMID_RE = /^(?:pmid:|pubmed:)?(\d{7,})$/i;
+const PMID_URL_RE = /^https?:\/\/(?:pubmed\.ncbi\.nlm\.nih\.gov|www\.ncbi\.nlm\.nih\.gov\/pubmed)\/(\d+)\/?$/i;
 
-/**
- * Detect and normalize an identifier string.
- * Returns null if the format is unrecognized or ambiguous.
- */
-export function detectIdentifier(raw: string): IdentifierResult | null {
-  const trimmed = raw.trim();
-  if (!trimmed) return null;
-
-  // Full OpenAlex URL: https://openalex.org/W1234567
-  const openalexUrlMatch = OPENALEX_URL_RE.exec(trimmed);
-  if (openalexUrlMatch) {
-    const id = openalexUrlMatch[1].toUpperCase();
-    const prefix = id[0] as string;
-    const entity = PREFIX_TO_ENTITY[prefix];
-    if (!entity) return null;
-    return { type: 'openalex_url', entity, normalized: trimmed };
+export function detectIdentifier(raw: unknown): IdentifierResult | null {
+  if (typeof raw !== 'string') return null;
+  const input = raw.trim();
+  const url = OPENALEX_URL_RE.exec(input);
+  const id = (url ?? OPENALEX_ID_RE.exec(input))?.[1].toUpperCase();
+  if (id) {
+    return { type: url ? 'openalex_url' : 'openalex', entity: PREFIX_TO_ENTITY[id[0]], normalized: id };
   }
-
-  // Bare OpenAlex ID: W1234567
-  const openalexIdMatch = OPENALEX_ID_RE.exec(trimmed);
-  if (openalexIdMatch) {
-    const prefix = openalexIdMatch[1].toUpperCase();
-    const entity = PREFIX_TO_ENTITY[prefix];
-    if (!entity) return null;
-    return { type: 'openalex', entity, normalized: `${prefix}${openalexIdMatch[2]}` };
+  // URL delimiters belong to the resolver. Decode its path only once,
+  // preserving literal ?, # and % in bare or doi:-prefixed identifiers.
+  const resolver = DOI_URL_RE.exec(input);
+  let candidate = input.replace(/^doi:/i, '');
+  if (resolver) {
+    try {
+      candidate = decodeURIComponent(resolver[1]);
+    } catch {
+      return null;
+    }
   }
-
-  // DOI (with or without https://doi.org/ or doi: prefix)
-  const doiMatch = DOI_RE.exec(trimmed);
-  if (doiMatch) {
-    const doiPath = doiMatch[1].toLowerCase();
-    return { type: 'doi', entity: 'works', normalized: `doi:${doiPath}` };
-  }
-
-  // ORCID URL
-  const orcidUrlMatch = ORCID_URL_RE.exec(trimmed);
-  if (orcidUrlMatch) {
-    return { type: 'orcid', entity: 'authors', normalized: `orcid:${orcidUrlMatch[1]}` };
-  }
-
-  // ORCID bare or with prefix
-  const orcidBareMatch = ORCID_BARE_RE.exec(trimmed);
-  if (orcidBareMatch) {
-    return { type: 'orcid', entity: 'authors', normalized: `orcid:${orcidBareMatch[1]}` };
-  }
-
-  // ROR URL
-  const rorUrlMatch = ROR_URL_RE.exec(trimmed);
-  if (rorUrlMatch) {
-    return { type: 'ror', entity: 'institutions', normalized: `ror:${rorUrlMatch[1]}` };
-  }
-
-  // ROR bare or with prefix (must start with 0, not a PMID)
-  const rorBareMatch = ROR_BARE_RE.exec(trimmed);
-  if (rorBareMatch && !PMID_RE.test(trimmed)) {
-    return { type: 'ror', entity: 'institutions', normalized: `ror:${rorBareMatch[1]}` };
-  }
-
-  // ISSN
-  const issnMatch = ISSN_RE.exec(trimmed);
-  if (issnMatch) {
-    return { type: 'issn', entity: 'sources', normalized: `issn:${issnMatch[1]}` };
-  }
-
-  // PMID (with prefix or 7+ digit bare number)
-  const pmidMatch = PMID_RE.exec(trimmed);
-  if (pmidMatch) {
-    return { type: 'pmid', entity: 'works', normalized: `pmid:${pmidMatch[1]}` };
-  }
-
+  const doi = DOI_RE.exec(candidate);
+  if (doi) return { type: 'doi', entity: 'works', normalized: doi[1].toLowerCase() };
+  const orcid = ORCID_RE.exec(input);
+  if (orcid) return { type: 'orcid', entity: 'authors', normalized: orcid[1].toUpperCase() };
+  const pmid = PMID_RE.exec(input);
+  if (pmid) return { type: 'pmid', entity: 'works', normalized: pmid[1] };
+  const ror = ROR_RE.exec(input);
+  if (ror) return { type: 'ror', entity: 'institutions', normalized: ror[1].toLowerCase() };
+  const issn = ISSN_RE.exec(input);
+  if (issn) return { type: 'issn', entity: 'sources', normalized: issn[1].toUpperCase() };
   return null;
 }
 
-/**
- * Infer entity type from a raw identifier string.
- * Returns the entity type, or null if detection fails.
- */
 export function inferEntity(raw: string): OpenAlexEntity | null {
   return detectIdentifier(raw)?.entity ?? null;
+}
+
+/** A foreign URL with the right last segment is not an OpenAlex identity. */
+export function shortId(raw: unknown, entity: OpenAlexEntity): string | undefined {
+  const id = detectIdentifier(raw);
+  if (id?.entity !== entity || (id.type !== 'openalex' && id.type !== 'openalex_url')) return;
+  return id.normalized;
+}
+
+export function identifierFilter({ type, normalized }: IdentifierResult): string | undefined {
+  switch (type) {
+    case 'openalex':
+    case 'openalex_url': return undefined;
+    case 'doi': return `doi:https://doi.org/${normalized}`;
+    case 'pmid': return `ids.pmid:${normalized}`;
+    default: return `${type}:${normalized}`;
+  }
+}
+
+export function entityId(row: Record<string, unknown> | undefined, entity: OpenAlexEntity): string | undefined {
+  const id = shortId(row?.id, entity);
+  const ids = row?.ids as Record<string, unknown> | undefined;
+  if (ids?.openalex != null && shortId(ids.openalex, entity) !== id) return;
+  return id;
+}
+
+export function matchesIdentifier(target: IdentifierResult, row: Record<string, unknown>): boolean {
+  const id = entityId(row, target.entity);
+  if (!id) return false;
+  const { type, normalized } = target;
+  if (type === 'openalex' || type === 'openalex_url') return id === normalized;
+
+  const ids = row.ids as Record<string, unknown> | undefined;
+  const matches = (raw: unknown): boolean => {
+    if (typeof raw !== 'string') return false;
+    if (type === 'pmid') return (PMID_URL_RE.exec(raw)?.[1] ?? PMID_RE.exec(raw)?.[1]) === normalized;
+    const detected = detectIdentifier(raw);
+    return detected?.type === type && detected.normalized === normalized;
+  };
+  if (type === 'issn') {
+    const field = row.issn ?? ids?.issn;
+    return (Array.isArray(field) ? field.some(matches) : matches(field)) || matches(row.issn_l);
+  }
+  if (type === 'pmid') return matches(ids?.pmid);
+  const fields = [row[type], ids?.[type]].filter(field => field != null);
+  return fields.length > 0 && fields.every(matches);
 }

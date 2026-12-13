@@ -29,6 +29,8 @@ export async function getMemoryAdvice(
   const evidenceScores = new Map<string, number>();
   const totals = new Map<string, number>();
   for (const row of stats) {
+    // Old lifecycle tallies are observations, never trials of a method.
+    if (row.gene_id.startsWith('boundary:')) continue;
     const similarity = jaccardSimilarity(currentSet, new Set(JSON.parse(row.normalized_signals) as string[]));
     if (similarity < JACCARD_THRESHOLD) continue;
     const { value } = edgeExpectedSuccess(row, now, halfLifeDays);

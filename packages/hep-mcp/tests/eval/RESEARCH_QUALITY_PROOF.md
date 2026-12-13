@@ -1,43 +1,62 @@
-# Research-Quality Proof Harness
+# Retired research-quality proof and current development tests
 
-This harness is a minimal validity note for two fixed cases on cleaned HEP research surfaces. It is not a benchmark, a scorecard, or a general eval platform.
+The last revision containing the [two-case proof](https://github.com/fkguo/nullius/blob/3d0aec071a8daf1a5aa2ef30aeacfd119623d04e/packages/hep-mcp/tests/eval/evalResearchQualityProofHarness.test.ts)
+was `3d0aec07` (`@nullius/hep-mcp` 0.6.1).
+[Commit 810d5fb6](https://github.com/fkguo/nullius/commit/810d5fb683b7e7932135f7d409d1ed5a32462229)
+retired the test, schema, fixtures, baseline and trace snapshot. The package version alone
+does not distinguish these revisions. The [historical rubric and limits](https://github.com/fkguo/nullius/blob/3d0aec071a8daf1a5aa2ef30aeacfd119623d04e/packages/hep-mcp/tests/eval/RESEARCH_QUALITY_PROOF.md)
+concerned abstention under weak evidence and missing semantic authority on fixed examples.
 
-What this harness proves:
+## Current offline checks
 
-- on these fixed fixtures, weak evidence can force abstention (theoretical-conflict surface)
-- on these fixed fixtures, missing semantic authority fails closed under strong claim-word temptation (critical-questions surface)
-- the single-run canonical trace for those bounded cases is locked
-- the rubric wiring rejects a trace that keeps a fail-closed status but breaks a case invariant, a keyword-driven classification made without semantic sampling, and a relation claimed from weak evidence
+From the repository root, run
 
-What this harness does not prove:
+```sh
+pnpm --filter @nullius/hep-mcp exec vitest run --maxWorkers=1 --no-file-parallelism \
+  tests/eval/evalFramework.test.ts tests/eval/evalDataset.test.ts \
+  tests/eval/evalSem11KeyEquationImportance.test.ts
+```
 
-- retrieval coverage
-- provenance (same-work) matching: the cases that covered it exercised a sampling-based same-work matcher that was removed on 2026-10-12; same-work identification is now done by the agent with the citation-triangulation and deep-literature-review skills
-- taxonomy quality
-- coverage-style scoring
-- benchmark breadth
-- end-to-end research quality across tasks
-- robustness under model drift or broader stochasticity
-- variance bounds
-- open-ended semantic correctness beyond these bounded sampled-contract cases
+- [Evaluation framework](evalFramework.test.ts) checks input selection, task counts, metrics and baseline compatibility.
+- [Dataset export](evalDataset.test.ts) checks a mocked response against a reviewed snapshot.
+- [Equation selection](evalSem11KeyEquationImportance.test.ts) checks fixed parsing and selection examples with simulated responses.
 
-Why the selected cases are not local capability proxies:
+These checks run inside the test process. The package exposes no evaluation tool through MCP.
+Public fixtures, including files named `holdout`, are development examples. In-process
+callbacks share filesystem access and may capture external state. Use only trusted callbacks
+and public fixtures. The runner accepts only `scope: 'development'` and provides no blind evaluation.
 
-- each case passes only by refusing to overclaim
-- local convenience signals do not pass on their own: claim-word strength or weak title-only evidence
-- the harness is intentionally about bounded judgment validity, not about how broadly the system can retrieve, classify, or cover a domain
+## Interpreting a report
 
-Minimal contamination boundary:
+Declare candidate input fields with a stripping or strict schema, and register the protocol
+before the first call. Each candidate receives a copy of only its projected input.
+Reports keep the source value in `sourceInput` and the delivered value in `input`. The
+fingerprint preserves key order and signed zero in both the fixture and the projected input.
 
-- contamination posture is intentionally narrow: fixed in-repo fixtures, low-risk interpretation, and no benchmark-superiority claim
-- contamination is only a boundary note here; this lane does not introduce a contamination-audit subsystem
-- low contamination risk does not upgrade this harness into evidence about general capability or product readiness
-- proof-bearing baseline authority lives in the fixed aggregate proof metrics; `timestamp` and `aggregateOutcome.resource_overhead` are retained only as incidental runtime bookkeeping and are not authoritative evidence
+The judge supplies the binary correctness decision. If task success uses a distinct
+criterion, specify it in `judgeRevision` and return a boolean `outcome.task_success`.
+A judge error or invalid judgment stops scoring and retains the candidate output and
+completed cases in `EvalJudgeError`. A candidate exception, timeout, refusal or absent
+answer earns no credit. Shared memory outputs are rejected because their contents
+can change after scoring. Accuracy and event rates use all registered tasks.
+The conditional accuracy uses only judged answers and reports its own count. Additional metrics specify a direction,
+unit and any applicable task IDs in advance. Missing measurements yield an unavailable
+aggregate, with observed counts and conditional means reported separately.
 
-This lane must not be used to justify:
+Only the candidate implementation and display name may vary for a comparison.
+Keep the module, task version, ordered cases, projected inputs, judge, scoring rules,
+budget and environment fixed. Include captured rubric values and helper revisions in
+`judgeRevision`, and record external dependencies in `environment`. The runner also
+fingerprints the judge source and records the Node runtime. It cannot discover closure
+contents or enforce a declared external budget. Duration includes input and output copying
+and excludes the judge. Token counts must be nonnegative safe integers. Cost must be
+nonnegative. Invalid counts and negative costs are unavailable for comparison.
 
-- broader eval platform or productization work
-- front-door expansion
-- retrieval, taxonomy, or coverage metrics
-- fixture growth for "completeness"
-- trace-schema work, contamination-audit expansion, variance analysis, or naming cleanup under this harness
+A timeout cannot terminate an in-process callback. The runner stops dispatching and
+marks the remaining tasks `not_run`. A report with unstarted tasks is incomplete and
+cannot serve as a baseline or comparison. Discard the affected process before resuming.
+A delta describes the aggregate only. Equal means can conceal different per-task outcomes.
+
+Select the reference explicitly when renaming a set. Save new references in an unused
+location after review. Existing baselines and snapshots are never refreshed by the tests.
+Older baselines without a matching protocol remain readable for historical reference.

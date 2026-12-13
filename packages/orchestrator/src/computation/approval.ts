@@ -1,11 +1,13 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { invalidParams, type ApprovalPacketV1 } from '@nullius/shared';
+import { invalidParams, type ApprovalPacketV1, type ComputationResultV1 } from '@nullius/shared';
 import { StateManager } from '../state-manager.js';
 import { utcNowIso } from '../util.js';
 import { executionBinding } from './execution-binding.js';
 import { assertExecutionPlanValid } from './execution-plan.js';
-import { ensureDir, sha256Text, toPosixRelative, writeJsonAtomic, writeTextAtomic } from './io.js';
+import { prepareApprovalFiles } from '../approval-packet.js';
+import { assertNoSymlinkComponents } from './path-safety.js';
+import { sha256Text, toPosixRelative } from './io.js';
 import type { ApprovalRequiredExecutionResult, PreparedManifest } from './types.js';
 
 function previewApprovalId(current: number): string {
@@ -22,9 +24,25 @@ function approvalArtifacts(projectRoot: string, runId: string, approvalId: strin
   };
 }
 
+// An enabled A3 gate must be able to publish a fresh packet without
+// following a directory link or replacing a past decision.
+export function assertA3Destination(projectRoot: string, runId: string): void {
+  const manager = new StateManager(projectRoot);
+  const state = manager.readState();
+  if (!manager.readPolicy().require_approval_for?.compute_runs
+    && !(state.run_id === runId && (state.pending_approval?.category === 'A3'
+      || state.approval_history.some(entry => entry.category === 'A3')))) return;
+  const id = previewApprovalId(state.approval_seq.A3 ?? 0);
+  const target = approvalArtifacts(projectRoot, runId, id);
+  for (const file of [target.packetPath, target.packetFullPath, target.packetJsonPath]) {
+    assertNoSymlinkComponents(projectRoot, file, 'approval artifact');
+    if (fs.existsSync(file)) throw invalidParams('A prior packet occupies the next approval id. Preserve it and use a fresh run id.');
+  }
+}
+
 function bridgeDetails(prepared: PreparedManifest): string {
   const planPath = path.join(prepared.workspaceDir, 'execution_plan_v1.json');
-  if (!fs.existsSync(planPath)) {
+  if (!prepared.manifest.reviewed_method || !fs.existsSync(planPath)) {
     return `Workspace: ${prepared.workspaceDir}\n\nContainment: validated within current run directory.`;
   }
   const executionPlan = assertExecutionPlanValid(
@@ -45,6 +63,9 @@ function bridgeDetails(prepared: PreparedManifest): string {
     '',
     `Bridge objective: ${executionPlan.objective}`,
     `Source handoff: ${executionPlan.source.source_handoff_uri}`,
+    executionPlan.source.source_handoff_uri.startsWith('project://')
+      ? 'Committed promotion snapshot. Check whether subsequent evidence supersedes it.'
+      : 'External input. Its audit is supplied by the author and is not verified against a campaign.',
     `Required observables: ${observables}`,
     executionSurfaceNote,
     '',
@@ -53,20 +74,23 @@ function bridgeDetails(prepared: PreparedManifest): string {
   ].join('\n');
 }
 
-function buildApprovalPacket(projectRoot: string, prepared: PreparedManifest, requestedAt: string, approvalId: string): ApprovalPacketV1 {
+function buildApprovalPacket(
+  prepared: PreparedManifest, requestedAt: string, approvalId: string, binding: ReturnType<typeof executionBinding>,
+): ApprovalPacketV1 {
   // The manifest preflight executes between approval and the first step, so
   // the packet must list it — an approved run must never execute a command
   // the approver did not see.
-  const preflight = (prepared.manifest as { preflight?: string[] }).preflight;
+  const preflight = binding.content.preflight;
   const commands = [
-    ...(preflight && preflight.length > 0
-      ? [`[preflight] ${preflight.map(part => part.split('{entry}').join(prepared.entryPointScriptPath)).join(' ')}`]
+    ...(preflight
+      ? [`[preflight] ${preflight.argv.join(' ')}`]
       : []),
     ...prepared.steps.map(step => step.argv.join(' ')),
   ];
-  const outputs = prepared.topLevelOutputs.length > 0
-    ? prepared.topLevelOutputs
-    : prepared.steps.flatMap(step => step.expectedOutputs.map(output => `computation/${output}`));
+  const outputs = [...new Set([
+    ...prepared.topLevelOutputs,
+    ...prepared.steps.flatMap(step => step.expectedOutputPaths.map(file => toPosixRelative(prepared.runDir, file))),
+  ])];
   return {
     schema_version: 1,
     approval_id: approvalId,
@@ -81,8 +105,8 @@ function buildApprovalPacket(projectRoot: string, prepared: PreparedManifest, re
     risks: [
       'Project-local scripts will be executed within the run workspace.',
       'Declared outputs are enforced fail-closed; missing outputs mark the run failed.',
-      prepared.manifest.description?.includes('Provider-backed execution materialized from staged method_spec.run_card')
-        ? 'Execution authority comes from the staged method bundle; review the materialized provider-backed manifest rather than inferring missing runtime steps.'
+      prepared.manifest.reviewed_method
+        ? `Check method SHA-256 ${prepared.manifest.reviewed_method.method_sha256} and handoff ${prepared.manifest.reviewed_method.handoff_sha256} against the reviewed sources.`
         : 'Execution authority comes from the explicit run-local manifest; review its commands and supplied scripts before approving.',
     ],
     budgets: {
@@ -102,44 +126,42 @@ function buildApprovalPacket(projectRoot: string, prepared: PreparedManifest, re
     requested_at: requestedAt,
     run_card_path: prepared.manifestRelativePath,
     run_card_sha256: prepared.manifestSha256,
-    execution_binding: executionBinding(projectRoot, prepared),
+    execution_binding: binding,
     plan_step_ids: prepared.stepOrder,
     details_md: bridgeDetails(prepared),
   };
 }
 
-function writeApprovalPacketArtifacts(projectRoot: string, prepared: PreparedManifest, approvalId: string): {
+function writeApprovalPacketArtifacts(
+  projectRoot: string, prepared: PreparedManifest, approvalId: string, binding: ReturnType<typeof executionBinding>,
+): {
   packetPath: string;
   packetJsonPath: string;
   packetSha256: string;
-  commit: () => void;
+  files: ReturnType<typeof prepareApprovalFiles>;
 } {
   const requestedAt = utcNowIso();
-  const packet = buildApprovalPacket(projectRoot, prepared, requestedAt, approvalId);
+  const packet = buildApprovalPacket(prepared, requestedAt, approvalId, binding);
   const artifacts = approvalArtifacts(projectRoot, prepared.runId, approvalId);
   const packetJsonText = JSON.stringify(packet, null, 2) + '\n';
   return {
     packetPath: toPosixRelative(projectRoot, artifacts.packetPath),
     packetJsonPath: toPosixRelative(projectRoot, artifacts.packetJsonPath),
     packetSha256: sha256Text(packetJsonText),
-    commit: () => {
-      ensureDir(artifacts.approvalDir);
-  writeTextAtomic(
-    artifacts.packetPath,
-    `# Approval: ${approvalId} (A3)\n\nRun: ${prepared.runId}\nManifest: ${prepared.manifestRelativePath}\nRequested: ${requestedAt}\n`,
-  );
-  writeTextAtomic(
-    artifacts.packetFullPath,
-    `# Approval packet — ${approvalId} (A3)\n\n${packet.purpose}\n\n## Commands\n${packet.commands.map(command => `- ${command}`).join('\n')}\n`,
-  );
-  writeJsonAtomic(artifacts.packetJsonPath, packet);
-    },
+    files: prepareApprovalFiles(projectRoot, [
+      { file: artifacts.packetPath, before: null,
+        after: `# Approval: ${approvalId} (A3)\n\nRun: ${prepared.runId}\nManifest: ${prepared.manifestRelativePath}\nRequested: ${requestedAt}\n` },
+      { file: artifacts.packetFullPath, before: null,
+        after: `# Approval packet — ${approvalId} (A3)\n\n${packet.purpose}\n\n## Commands\n${packet.commands.map(command => `- ${command}`).join('\n')}\n` },
+      { file: artifacts.packetJsonPath, before: null, after: packetJsonText },
+    ]),
   };
 }
 
 export function ensureA3Approval(
   projectRoot: string,
   prepared: PreparedManifest,
+  onDecision?: (decision: NonNullable<ComputationResultV1['executor_provenance']['approval']>) => void,
 ): ApprovalRequiredExecutionResult | null {
   const stateManager = new StateManager(projectRoot);
   const state = stateManager.readState();
@@ -155,6 +177,8 @@ export function ensureA3Approval(
   if (state.pending_approval && state.pending_approval.category !== 'A3') throw invalidParams('another root approval is pending; resolve it before computing');
   const previousA3Authority = state.approval_history.some(entry => entry.category === 'A3' && entry.decision === 'approved');
   if (stateManager.readPolicy().require_approval_for?.compute_runs !== true && !previousA3Authority && state.pending_approval?.category !== 'A3') {
+    const required = prepared.steps.some(step => step.gates.includes('A3'));
+    onDecision?.({ required, decision: required ? 'not_granted' : 'not_required' });
     return null;
   }
   const binding = executionBinding(projectRoot, prepared);
@@ -163,12 +187,16 @@ export function ensureA3Approval(
       const bytes = fs.readFileSync(approvalArtifacts(projectRoot, prepared.runId, approvalId).packetJsonPath, 'utf-8');
       const packet = JSON.parse(bytes);
       return Boolean(expectedHash && sha256Text(bytes) === expectedHash && packet.run_id === prepared.runId
+        && packet.approval_id === approvalId && packet.gate_id === 'A3' && packet.workflow_id === 'computation'
         && packet.execution_binding?.sha256 === binding.sha256);
     } catch { return false; }
   };
   const satisfiedA3 = typeof state.gate_satisfied.A3 === 'string' ? state.gate_satisfied.A3 : null;
   const approved = [...state.approval_history].reverse().find(entry => entry.category === 'A3' && entry.approval_id === satisfiedA3 && entry.decision === 'approved');
-  if (satisfiedA3 && matchesPacket(satisfiedA3, approved?.packet_sha256)) return null;
+  if (satisfiedA3 && approved?.packet_sha256 && matchesPacket(satisfiedA3, approved.packet_sha256)) {
+    onDecision?.({ required: true, decision: 'approved', approval_id: satisfiedA3, packet_sha256: approved.packet_sha256 });
+    return null;
+  }
   const pending = state.pending_approval;
   if (pending?.category === 'A3' && matchesPacket(pending.approval_id, pending.packet_sha256)) {
     const artifacts = approvalArtifacts(projectRoot, prepared.runId, pending.approval_id);
@@ -179,9 +207,13 @@ export function ensureA3Approval(
   if (pending && pending.category !== 'A3') throw invalidParams('another root approval is pending; resolve it before computing');
   delete state.gate_satisfied.A3;
   const approvalId = previewApprovalId(state.approval_seq.A3 ?? 0);
-  const packet = writeApprovalPacketArtifacts(projectRoot, prepared, approvalId);
+  const packet = writeApprovalPacketArtifacts(projectRoot, prepared, approvalId, binding);
   const packetPath = packet.packetPath;
-  const returnedApprovalId = stateManager.requestApproval(state, 'A3', { packet_path: packetPath, packet_sha256: packet.packetSha256, replace_pending: pending?.category === 'A3', before_commit: packet.commit });
+  const returnedApprovalId = stateManager.requestApproval(state, 'A3', {
+    packet_path: packetPath, packet_sha256: packet.packetSha256, replace_pending: pending?.category === 'A3',
+    before_commit: () => packet.files.publish(packet.files.check),
+    commit_guard: packet.files.check, on_commit_failure: packet.files.cleanup,
+  });
   if (returnedApprovalId !== approvalId) {
     throw invalidParams('approval_id drifted while creating A3 request', {
       expected: approvalId,
@@ -210,6 +242,7 @@ export function hasBoundA3Approval(projectRoot: string, prepared: PreparedManife
     const bytes = fs.readFileSync(approvalArtifacts(projectRoot,prepared.runId,id).packetJsonPath,'utf-8');
     const packet = JSON.parse(bytes);
     return sha256Text(bytes) === approved.packet_sha256 && packet.run_id === prepared.runId
+      && packet.approval_id === id && packet.gate_id === 'A3' && packet.workflow_id === 'computation'
       && packet.execution_binding?.sha256 === executionBinding(projectRoot,prepared).sha256;
   } catch {return false;}
 }

@@ -2,6 +2,8 @@
 set -euo pipefail
 
 TAG=""
+MILESTONE=""
+LOCAL_RUNNER=""
 PACKET=""
 REPRODUCTION_PACKET=""
 OUT_DIR="" # default set later
@@ -153,18 +155,24 @@ member_report_healthy() {
   if [[ -z "${path}" || ! -f "${path}" || ! -s "${path}" ]]; then
     return 1
   fi
-  if ! grep -qiE '^##[[:space:]]+Verdict[[:space:]]*$' "${path}" 2>/dev/null; then
-    return 1
-  fi
-  if ! grep -qiE '^##[[:space:]]+Sweep Semantics / Parameter Dependence[[:space:]]*$' "${path}" 2>/dev/null; then
-    return 1
-  fi
-  return 0
+  python3 - "${SCRIPT_DIR}/../lib" "${path}" "${REQUIRE_SWEEP}" <<'PYTHON'
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from md_utils import VERDICT_HEADINGS, report_sections, reviewer_text
+try:
+    text = reviewer_text(Path(sys.argv[2]).read_text(encoding="utf-8"))
+except (OSError, UnicodeError):
+    sys.exit(1)
+verdicts = report_sections(text, *VERDICT_HEADINGS)
+sweep = report_sections(text, "Sweep Semantics / Parameter Dependence")
+sys.exit(0 if any(x.strip() for x in verdicts) and (sys.argv[3] == "0" or any(x.strip() for x in sweep)) else 1)
+PYTHON
 }
 
 guard_unreadable_report() {
   # An unreadable report is INDETERMINATE, not unhealthy: the health check
-  # greps the content, so a permission lock surviving an ungraceful kill
+  # reads the content, so a permission lock surviving an ungraceful kill
   # (SIGKILL / OOM skips the EXIT trap that restores clean-room chmod locks)
   # would otherwise make a completed healthy report look verdict-less and
   # get moved aside. Never judge — and never move — a report the check
@@ -662,8 +670,11 @@ Options:
   --out-dir DIR               Optional. Output directory (default: project artifacts).
   --auto-tag                  Optional. Auto-pick the next clean round tag (<base>-rN) by scanning --out-dir.
                               Also auto-enabled when TAG is malformed like M3-r1-r1-r1 (prevents tag explosion).
-                              Use a meaningful base such as 20260502T023000Z-m3-branch-scan.
-                              The resolved <base>-rN may be used as the project-local run_id.
+                              Use a meaningful base such as 20260502-m2-r007-grid-check.
+                              The resolved <base>-rN is the project-local run_id.
+  --milestone ID              Optional. Explicit milestone for the DoD gate (e.g. M2). Overrides tag inference.
+  --local-runner PATH         Optional Bash script to produce capsule outputs. Receives the resolved run id
+                              after path and origin checks. Incompatible with --preflight-only.
   --notes PATH                Optional. Primary notebook path. If provided and --packet is omitted, the script
                               auto-builds a team packet (and enforces all preflight gates).
   --reproduction-packet PATH   Neutral question and complete raw inputs for full-access reproduction members.
@@ -706,6 +717,8 @@ EOF
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --tag) TAG="${2:-}"; shift 2 ;;
+    --milestone) MILESTONE="${2:-}"; shift 2 ;;
+    --local-runner) LOCAL_RUNNER="${2:-}"; shift 2 ;;
     --packet) PACKET="${2:-}"; shift 2 ;;
     --reproduction-packet) REPRODUCTION_PACKET="${2:-}"; shift 2 ;;
     --notes) NOTES="${2:-}"; shift 2 ;;
@@ -780,6 +793,14 @@ fi
 if [[ -z "${TAG}" || -z "${MEMBER_A_SYSTEM}" || -z "${MEMBER_B_SYSTEM}" ]]; then
   echo "ERROR: --tag, --member-a-system, --member-b-system are required" >&2
   usage
+  exit 2
+fi
+if [[ -n "${MILESTONE}" && ! "${MILESTONE}" =~ ^[Mm][0-9]+[a-zA-Z]?$ ]]; then
+  echo "ERROR: --milestone must be a milestone id such as M2 or M2a" >&2
+  exit 2
+fi
+if [[ -n "${LOCAL_RUNNER}" && ( "${PREFLIGHT_ONLY}" -eq 1 || ! -f "${LOCAL_RUNNER}" ) ]]; then
+  echo "ERROR: --local-runner requires a Bash script and cannot be used with --preflight-only" >&2
   exit 2
 fi
 if [[ -n "${MEMBER_B_RUNNER_KIND}" ]]; then
@@ -970,7 +991,7 @@ if [[ -z "${PACKET}" ]]; then
   fi
 fi
 
-# Preflight: require a complete Reproducibility Capsule before running any external tools.
+# Locate the project and admit the output directory before resolving a tag.
 if [[ -f "${CAPSULE_CHECK_SCRIPT}" ]]; then
   if [[ -n "${NOTES}" ]]; then
     NOTEBOOK_PATH="${NOTES}"
@@ -1009,19 +1030,22 @@ ROOT
     --project-policy "${PROJECT_POLICY}" \
     --resolve-from "$(pwd)" >/dev/null
 
-  set +e
-  python3 "${CAPSULE_CHECK_SCRIPT}" --notes "${NOTEBOOK_PATH}"
-  cap_code=$?
-  set -e
-  if [[ ${cap_code} -ne 0 ]]; then
-    echo "" >&2
-    echo "[gate] Fail-fast: Reproducibility Capsule incomplete. Fix the capsule in ${NOTEBOOK_PATH} before running the team cycle." >&2
-    exit ${cap_code}
-  fi
 else
   echo "ERROR: missing capsule check script: ${CAPSULE_CHECK_SCRIPT}" >&2
   exit 2
 fi
+
+check_cycle_capsule() {
+  python3 "${CAPSULE_CHECK_SCRIPT}" --notes "${NOTEBOOK_PATH}" || {
+    local cap_code=$?
+    echo "[gate] Fail-fast: Reproducibility Capsule incomplete. Fix the capsule in ${NOTEBOOK_PATH} before running the team cycle." >&2
+    exit "${cap_code}"
+  }
+}
+
+# When a local producer was explicitly selected, check its outputs after it
+# runs. Otherwise retain the early capsule check before creating a run.
+if [[ -z "${LOCAL_RUNNER}" ]]; then check_cycle_capsule; fi
 
 # Resolve tag early so all downstream gates/logs use a single consistent tag.
 # (Also avoids generating both TAG and RESOLVED_TAG packet files.)
@@ -1043,7 +1067,7 @@ if [[ ! "${RESOLVED_TAG}" =~ ^[A-Za-z0-9._-]+$ || "${RESOLVED_TAG}" == "." || "$
   exit 2
 fi
 if [[ "${RESOLVED_TAG}" =~ ^run_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ || "${RESOLVED_TAG}" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]]; then
-  echo "ERROR: resolved tag looks like a machine-generated UUID. Use a meaningful project-local run_id such as <YYYYMMDDTHHMMSSZ>-<milestone>-<short-topic>-rN." >&2
+  echo "ERROR: resolved tag looks like a machine-generated UUID. Use a meaningful project-local run_id such as 20260502-m2-r007-grid-check-r1." >&2
   exit 2
 fi
 
@@ -1238,6 +1262,18 @@ if [[ "${MEMBER_B_RUNNER_KIND_RESOLVED}" == "auto" ]]; then
   MEMBER_B_RUNNER_KIND_RESOLVED="host_native"
 fi
 
+if [[ "${PREFLIGHT_ONLY}" -ne 1 && "${MEMBER_A_RUNNER_KIND_RESOLVED}" == "host_native" ]]; then
+  fail_host_native_shell_runner "member-a"
+fi
+if [[ "${PREFLIGHT_ONLY}" -ne 1 && "${MEMBER_B_RUNNER_KIND_RESOLVED}" == "host_native" ]]; then
+  fail_host_native_shell_runner "member-b"
+fi
+
+if [[ -n "${LOCAL_RUNNER}" ]]; then
+  bash -- "${LOCAL_RUNNER}" "${RESOLVED_TAG}"
+  check_cycle_capsule
+fi
+
 if [[ "${PROJECT_STAGE}" != "exploration" && -f "${DEBT_GATE_SCRIPT}" ]]; then
   set +e
   python3 "${DEBT_GATE_SCRIPT}" --team-dir "${TEAM_DIR}"
@@ -1403,8 +1439,10 @@ fi
 
 # Preflight: milestone DoD gate (prevents purely ceremonial acceptance criteria).
 if [[ -f "${MILESTONE_DOD_GATE_SCRIPT}" ]]; then
+  dod_args=(--notes "${NOTEBOOK_PATH}" --tag "${RESOLVED_TAG}")
+  if [[ -n "${MILESTONE}" ]]; then dod_args+=(--milestone "${MILESTONE}"); fi
   set +e
-  python3 "${MILESTONE_DOD_GATE_SCRIPT}" --notes "${NOTEBOOK_PATH}" --tag "${TAG}"
+  python3 "${MILESTONE_DOD_GATE_SCRIPT}" "${dod_args[@]}"
   dod_code=$?
   set -e
   if [[ ${dod_code} -ne 0 ]]; then
@@ -1555,7 +1593,7 @@ if [[ -f "${PROBLEM_FRAMING_GATE_SCRIPT}" ]]; then
         echo "[warn] (exploration) Problem Framing Snapshot check failed; continuing. Fill research_preflight.md before switching to development." >&2
         record_exploration_debt "problem_framing_snapshot_gate" "${problem_framing_code}" "Problem Framing Snapshot check failed (research_preflight.md incomplete/template)"
       else
-        echo "[gate] Fail-fast: Problem Framing Snapshot check failed. Fill research_preflight.md (or run auto-fill) before running the team cycle." >&2
+        echo "[gate] Fail-fast: Problem Framing Snapshot check failed. Review the question, sources and reasoning in research_preflight.md before running the team cycle." >&2
         exit ${problem_framing_code}
       fi
     fi
@@ -1856,13 +1894,6 @@ elif [[ "${MEMBER_B_RUNNER_KIND_RESOLVED}" == "gemini" ]]; then
   fi
 else
   MEMBER_B_RUNNER="${MEMBER_B_RUNNER_PATH:-}"
-fi
-
-if [[ "${PREFLIGHT_ONLY}" -ne 1 && "${MEMBER_A_RUNNER_KIND_RESOLVED}" == "host_native" ]]; then
-  fail_host_native_shell_runner "member-a"
-fi
-if [[ "${PREFLIGHT_ONLY}" -ne 1 && "${MEMBER_B_RUNNER_KIND_RESOLVED}" == "host_native" ]]; then
-  fail_host_native_shell_runner "member-b"
 fi
 
 if [[ "${PREFLIGHT_ONLY}" -ne 1 && ! -f "${MEMBER_A_RUNNER}" ]]; then
@@ -3448,9 +3479,10 @@ fi
 # records converged, but the automatic plan/claim updates are withheld and
 # a pending marker names the required steps.
 dispositions_ok=1
+fold_adjudication_path="${run_dir}/${RESOLVED_TAG}_adjudication.md"
 ADJUDICATION_COMPLETENESS_GATE="${GATES_DIR}/check_adjudication_completeness.py"
 if [[ -f "${ADJUDICATION_COMPLETENESS_GATE}" && -f "${gate_json}" ]]; then
-  if ! python3 "${ADJUDICATION_COMPLETENESS_GATE}" --convergence-json "${gate_json}" --member-report "${member_a_out}" --member-report "${member_b_out}" > "${run_dir}/${RESOLVED_TAG}_dispositions_gate.json"; then
+  if ! python3 "${ADJUDICATION_COMPLETENESS_GATE}" --convergence-json "${gate_json}" --adjudication "${fold_adjudication_path}" --member-report "${member_a_out}" --member-report "${member_b_out}" > "${run_dir}/${RESOLVED_TAG}_dispositions_gate.json"; then
     dispositions_ok=0
   fi
 else
@@ -3470,7 +3502,6 @@ fi
 # deliverable, not a later chore.
 registration_ok=1
 CONVERGENCE_REGISTRATION_GATE="${GATES_DIR}/check_convergence_registration.py"
-fold_adjudication_path="${run_dir}/${RESOLVED_TAG}_adjudication.md"
 if [[ -f "${CONVERGENCE_REGISTRATION_GATE}" && -f "${gate_json}" ]]; then
   if ! python3 "${CONVERGENCE_REGISTRATION_GATE}" --convergence-json "${gate_json}" --adjudication "${fold_adjudication_path}" --project-root "${PROJECT_ROOT}" > "${run_dir}/${RESOLVED_TAG}_registration_gate.json"; then
     registration_ok=0

@@ -58,7 +58,7 @@ export interface ToolSpec<TSchema extends z.ZodType<any, any> = z.ZodType<any, a
   description: string;
   exposure: ToolExposure;
   zodSchema: TSchema;
-  handler: (args: z.infer<TSchema>) => Promise<unknown>;
+  handler: (args: z.infer<TSchema>, context?: { dataDir: () => string }) => Promise<unknown>;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -76,7 +76,7 @@ Supports:
 - Free-text search across 240M+ scholarly works
 - Filter by year, OA status, type, institution, etc. via filter param
 - Cursor-based pagination (returns cursor for next page)
-- Bulk mode: set max_results > per_page to auto-paginate and write JSONL file
+- Bulk mode: set max_results > per_page to auto-paginate and write a JSONL file (results_file, results_sha256)
 - Random sampling via sample + seed params
 
 Examples:
@@ -84,7 +84,7 @@ Examples:
   { query: "topological phases of matter", sort: "cited_by_count:desc", per_page: 50 }
   { query: "homological mirror symmetry", max_results: 1000 } → writes results_file JSONL`,
     zodSchema: OpenAlexSearchSchema,
-    handler: async args => handleSearch(args),
+    handler: (args, context) => handleSearch(args, context?.dataDir),
   },
 
   {
@@ -114,7 +114,8 @@ Supported ID types (auto-detected):
 - ISSN: 1234-5678 or issn:1234-5678
 - PMID: pmid:12345678
 
-Returns the full entity object (all fields) unless select is specified.`,
+The ID must match the requested entity. External IDs require a unique exact match.
+A narrow select also returns fields used to verify identity.`,
     zodSchema: OpenAlexGetSchema,
     handler: async args => handleGet(args),
   },
@@ -139,7 +140,7 @@ Examples:
 
 Supports cursor pagination and bulk JSONL output via max_results.`,
     zodSchema: OpenAlexFilterSchema,
-    handler: async args => handleFilter(args),
+    handler: (args, context) => handleFilter(args, context?.dataDir),
   },
 
   {
@@ -165,7 +166,8 @@ Examples:
     exposure: 'standard',
     description: `Get outgoing references (bibliography) of a work (network).
 
-Returns the list of works cited by the given paper, with metadata.
+Returns matching works in reference order. Check complete, unresolved_ids and unexpected_ids for coverage.
+has_more indicates whether batches remain.
 work_id accepts: OpenAlex W-ID, DOI, or full OpenAlex URL.`,
     zodSchema: OpenAlexReferencesSchema,
     handler: async args => handleReferences(args),
@@ -182,7 +184,7 @@ Supports cursor pagination and bulk JSONL output via max_results.
 
 work_id accepts: OpenAlex W-ID, DOI, or full OpenAlex URL.`,
     zodSchema: OpenAlexCitationsSchema,
-    handler: async args => handleCitations(args),
+    handler: (args, context) => handleCitations(args, context?.dataDir),
   },
 
   {
@@ -221,11 +223,11 @@ Useful for resolving partial author/institution/venue names to OpenAlex IDs.`,
     description: `Download full-text PDF or TEI-XML from content.openalex.org (network, writes files, requires _confirm: true).
 
 Downloads open-access full text for a work. Requires OpenAlex content API access.
-File is written atomically to OPENALEX_DATA_DIR/content/ (or out_dir if specified).
+Default directory: OPENALEX_DATA_DIR/content/ standalone, artifacts/hep-mcp/openalex/content/ with a project_root through HEP. An explicit out_dir must be inside the active data directory.
 
-Returns: file_path, file_size, mime_type, uri.`,
+Returns: file_path, file_size, sha256, mime_type, uri.`,
     zodSchema: OpenAlexContentSchema,
-    handler: async args => handleContent(args),
+    handler: (args, context) => handleContent(args, context?.dataDir),
   },
 
   {

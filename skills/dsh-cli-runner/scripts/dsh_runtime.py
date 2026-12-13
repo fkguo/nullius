@@ -1,11 +1,14 @@
 """Current desktop CLI discovery and explicit tool-free profile composition."""
 from __future__ import annotations
+from contextlib import closing
 import hashlib
 import json
 import os
 import re
 from pathlib import Path
+import select
 import shutil
+import signal
 import subprocess
 import time
 
@@ -108,6 +111,77 @@ def check_runtime_identity(identity: dict) -> None:
         if hash_file(Path(item['path'])) != item['sha256']:
             raise RunError('DSH runtime changed during the bounded call')
 
+class ProcessInterrupted(RunError):
+    pass
+
+
+def child_exited(pid: int, timeout: float) -> bool:
+    """Observe exit without reaping. The leader reserves the process group ID."""
+    if hasattr(select, "kqueue"):  # macOS Python does not expose waitid.
+        with closing(select.kqueue()) as queue:
+            try:
+                queue.control([select.kevent(pid, select.KQ_FILTER_PROC,
+                               select.KQ_EV_ADD | select.KQ_EV_ONESHOT, select.KQ_NOTE_EXIT)], 0, 0)
+                return bool(queue.control(None, 1, timeout))
+            except ProcessLookupError:
+                return True  # The kernel refuses to watch a zombie.
+    if os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT | os.WNOHANG) is not None:
+        return True
+    time.sleep(min(timeout, .01))
+    return False
+
+
+def terminate(proc: subprocess.Popen, *, exited: bool = False) -> None:
+    """Signal before reaping, including descendants left by a successful CLI."""
+    if proc.returncode is not None:
+        return
+    try:
+        if not exited:
+            os.killpg(proc.pid, signal.SIGTERM)
+            time.sleep(1)  # preserve the TERM grace without consuming the PID
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        # macOS also returns EPERM for a group with only a zombie leader.
+        pass
+    finally:
+        proc.wait()
+
+
+def run_bounded(cmd, cwd, env, stdout, stderr, deadline: float) -> int:
+    """Run one local probe or dispatch within the common absolute deadline."""
+    cancelled = False
+
+    def cancel(_signum, _frame):
+        nonlocal cancelled
+        cancelled = True  # repeated cancellation cannot interrupt cleanup
+
+    handlers = {sig: signal.signal(sig, cancel) for sig in (signal.SIGTERM, signal.SIGINT)}
+    # An inherited SIG_IGN would let the kernel reap the group leader.
+    handlers[signal.SIGCHLD] = signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+    try:
+        if cancelled or time.monotonic() >= deadline:
+            raise ProcessInterrupted("deadline exhausted or cancelled before launch")
+        proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=stdout, stderr=stderr, start_new_session=True)
+        exited = reaped_elsewhere = False
+        try:
+            while not cancelled and (left := deadline - time.monotonic()) > 0:
+                if child_exited(proc.pid, min(.1, left)):
+                    exited = True
+                    break
+        except ChildProcessError as exc:
+            reaped_elsewhere = True
+            raise RunError("local CLI reaped outside the supervisor") from exc
+        finally:
+            if not reaped_elsewhere:
+                terminate(proc, exited=exited)
+    finally:
+        for sig, handler in handlers.items():
+            signal.signal(sig, handler)
+    if cancelled or not exited or time.monotonic() >= deadline:
+        raise ProcessInterrupted("deadline or cancellation interrupted the local process group")
+    return proc.returncode
+
+
 def runtime(entry: str | None, run: Path, env: dict, deadline: float) -> tuple[list[str], list[dict], dict]:
     binary = entry or shutil.which('dsh')
     if not binary:
@@ -124,19 +198,16 @@ def runtime(entry: str | None, run: Path, env: dict, deadline: float) -> tuple[l
                 'files': [{'path': str(p), 'sha256': hash_file(p)} for p in files]}
     command = [str(launcher)]
     def probe(arguments: list[str], name: str) -> str:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise RunError('deadline exhausted during DSH runtime preflight')
+        stdout = run / f'{name}.txt'
+        stderr = run / f'{name}.stderr'
         try:
-            result = subprocess.run(command + arguments, cwd=run / 'workspace', env=env,
-                                    capture_output=True, timeout=remaining)
-        except subprocess.TimeoutExpired as exc:
-            raise RunError('deadline exhausted during DSH runtime preflight') from exc
-        (run / f'{name}.stderr').write_bytes(result.stderr)
-        if result.returncode or len(result.stdout) > 8_000_000:
+            with stdout.open("wb") as sout, stderr.open("wb") as serr:
+                code = run_bounded(command + arguments, run / 'workspace', env, sout, serr, deadline)
+        except ProcessInterrupted as exc:
+            raise RunError('deadline exhausted during DSH runtime preflight or probe cancelled') from exc
+        if code or stdout.stat().st_size > 8_000_000:
             raise RunError('DSH runtime metadata probe failed; inspect retained probe diagnostics')
-        (run / f'{name}.txt').write_bytes(result.stdout)
-        return result.stdout.decode('utf-8')
+        return stdout.read_bytes().decode('utf-8')
     version = probe(['--version'], 'runtime-version').strip()
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:[-+][a-zA-Z0-9.+-]+)?", version):
         raise incompatible(repr(version)[:100], "unrecognized client version output")

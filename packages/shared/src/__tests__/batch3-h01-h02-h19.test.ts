@@ -19,6 +19,12 @@ import type { RetryPolicy } from '../retry-policy.js';
 // ── H-01: McpError retryable ────────────────────────────────────────────────
 
 describe('McpError retryable (H-01)', () => {
+  it('does not advertise retries for uncertain writes, without promoting other errors', () => {
+    expect(upstreamError('read failed').retryable).toBe(true);
+    expect(upstreamError('write uncertain', { retry_safe: false }).toJSON().retryable).toBe(false);
+    expect(invalidParams('bad input', { retry_safe: true }).retryable).toBe(false);
+  });
+
   it('RATE_LIMIT is retryable', () => {
     const err = new McpError('RATE_LIMIT', 'too fast');
     expect(err.retryable).toBe(true);

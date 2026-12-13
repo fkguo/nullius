@@ -50,7 +50,7 @@
     },
     "grounding_audit_reset": {
       "type": "boolean",
-      "description": "True only when the retained reserved claim was rewritten and the node carried a grounding_audit, which was reset to null because it certified the prior claim text. False when no active claim changed or no grounding_audit existed."
+      "description": "True only when the retained reserved claim was rewritten and the node carried a grounding_audit, which was reset to null because it certified the prior claim text. False when no active claim changed, when the new identifier is an unambiguous alias for the same receipted survey entry, or when no grounding_audit existed."
     },
     "revision": {
       "type": "integer",

@@ -15,8 +15,12 @@ from __future__ import annotations
 import argparse
 import datetime as _dt
 import re
+import sys
 from dataclasses import dataclass
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
+from md_utils import finding_items, report_sections, reviewer_text
 
 
 @dataclass(frozen=True)
@@ -29,17 +33,7 @@ class Extracted:
 
 
 def _extract_section(text: str, heading: str) -> str:
-    # Same tolerance as the convergence gate's section parser: up to three
-    # leading spaces and case-insensitive, so the two tools agree on which
-    # sections exist.
-    pat = re.compile(rf"^\s{{0,3}}##\s+{re.escape(heading)}\s*$", re.MULTILINE | re.IGNORECASE)
-    m = pat.search(text)
-    if not m:
-        return ""
-    start = m.end()
-    m2 = re.compile(r"^\s{0,3}##\s+", re.MULTILINE).search(text, start)
-    end = m2.start() if m2 else len(text)
-    return text[start:end].strip()
+    return "\n".join(report_sections(reviewer_text(text), heading)).strip()
 
 
 def _extract_list_like_lines(section: str) -> list[str]:
@@ -52,12 +46,12 @@ def _extract_list_like_lines(section: str) -> list[str]:
             continue
         # Keep list items: bullet marker + whitespace, or numbered entries
         # (a bold line like "**Note:**" is not a bullet).
-        if re.match(r"^[-*+]\s", s) or re.match(r"^\d+\.", s):
+        if re.match(r"^[-*+]\s", s) or re.match(r"^\d+[.)]\s", s):
             items.append(ln.rstrip())
-    # If we didn't detect list lines, fall back to the first few non-empty lines.
+    # If we didn't detect list lines, fall back to the non-empty lines.
     if not items:
         lines = [ln.rstrip() for ln in section.splitlines() if ln.strip()]
-        return lines[:12]
+        return lines
     return items
 
 
@@ -66,13 +60,12 @@ def _parse_report(path: Path) -> Extracted:
     minimal_fix = _extract_section(text, "Minimal Fix List")
     novelty = _extract_section(text, "Novelty & Breakthrough Leads")
     major = _extract_section(text, "Major Gaps")
-    minor = _extract_section(text, "Minor Issues")
     return Extracted(
         path=path,
         minimal_fix_items=_extract_list_like_lines(minimal_fix),
         novelty_leads=_extract_list_like_lines(novelty),
         major_gaps=_extract_list_like_lines(major),
-        minor_issues=_extract_list_like_lines(minor),
+        minor_issues=finding_items(text, "Minor Issues"),
     )
 
 
@@ -133,6 +126,7 @@ def main() -> int:
 
     lines.append("## 2) Non-blocking findings — every one gets an explicit disposition")
     lines.append("")
+    lines.append("Use the reporting member (A or B) as the source, with one row per finding and member.")
     lines.append("A non-blocking finding is never silently dropped: each row below must end")
     lines.append("with exactly one disposition — fix now / attach to a named acceptance")
     lines.append("point / discard with a stated reason. An empty disposition cell means the")
@@ -189,9 +183,9 @@ def main() -> int:
     lines.append("")
     lines.append("Line formats — `Headline result:` takes `<result-id> @ <run_id>` (the row")
     lines.append("`nullius result set-current` just registered) or `none — <reason>`;")
-    lines.append("`Supersedes:` takes `<old_run_id> -> <new_run_id>` (one line per replaced")
+    lines.append("The `Supersedes:` field takes `<old_run_id> -> <new_run_id>` (one line per replaced")
     lines.append("run, already recorded via `nullius trace supersede`) or `none`;")
-    lines.append("`Rewritten sections:` takes notebook headings separated by `;`, each")
+    lines.append("The `Rewritten sections:` field takes notebook headings separated by `;`, each")
     lines.append("wrapped in double quotes or backticks (use backticks for a heading that")
     lines.append("itself contains a double quote). Or `none`.")
     lines.append("")

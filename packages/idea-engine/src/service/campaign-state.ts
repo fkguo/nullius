@@ -10,12 +10,27 @@ export interface CampaignRecord extends Record<string, unknown> {
   usage: Record<string, number>;
 }
 
-export function loadCampaignOrError(store: IdeaEngineStore, campaignId: string): CampaignRecord {
+// Import publishes nodes before the manifest. Charge those nodes as soon as
+// they are visible, even before the original request completes its recovery.
+// Never refund missing nodes or reopen a paused or completed campaign.
+export function accountForPublishedNodes(campaign: CampaignRecord, nodeCount: number): boolean {
+  if (campaign.usage.nodes_used >= nodeCount) return false;
+  campaign.usage.nodes_used = nodeCount;
+  if (campaign.status === 'running') setCampaignRunningIfBudgetAvailable(campaign);
+  return true;
+}
+
+/** Hold the campaign lock for budget decisions. This projection never writes to disk. */
+export function loadCampaignWithNodes<T extends Record<string, unknown> = Record<string, unknown>>(
+  store: IdeaEngineStore, campaignId: string,
+) {
   const campaign = store.loadCampaign<CampaignRecord>(campaignId);
   if (!campaign || campaign.campaign_id !== campaignId) {
     throw new RpcError(-32003, 'campaign_not_found', { reason: 'campaign_not_found', campaign_id: campaignId });
   }
-  return campaign;
+  const nodes = store.loadNodes<T>(campaignId);
+  accountForPublishedNodes(campaign, Object.keys(nodes).length);
+  return { campaign, nodes };
 }
 
 export function ensureCampaignRunning(campaign: CampaignRecord): void {

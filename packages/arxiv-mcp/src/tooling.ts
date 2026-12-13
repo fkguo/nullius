@@ -14,12 +14,13 @@ export {
 export { ARXIV_TOOL_HINTS, ARXIV_TOOL_RISK_LEVELS } from './tools/annotations.js';
 
 // Source layer
-export { normalizeArxivId, ARXIV_ID_REGEX, checkSourceAvailability, getArxivSource } from './source/arxivSource.js';
+export { normalizeArxivId, normalizeArxivRevision, ARXIV_ID_REGEX, checkSourceAvailability, getArxivSource } from './source/arxivSource.js';
 export type { ArxivMetadata, ArxivSourceResult } from './source/arxivSource.js';
 
 export { getDownloadUrls } from './source/downloadUrls.js';
 export type { GetDownloadUrlsParams, GetDownloadUrlsResult, SourceAvailability } from './source/downloadUrls.js';
 
+export { readVerifiedSourceFiles } from './source/snapshot.js';
 export { getPaperContent } from './source/paperContent.js';
 export type { GetPaperContentParams, GetPaperContentResult } from './source/paperContent.js';
 

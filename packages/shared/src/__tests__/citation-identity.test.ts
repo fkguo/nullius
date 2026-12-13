@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import {
   canonicalizeCitationLocator,
@@ -6,6 +7,7 @@ import {
   normalizeCitationTitle,
   safeParseCitationIdentityCheck,
   type CitationIdentityInput,
+  type CitationIdentityVerdict,
 } from '../citation-identity.js';
 
 const RECORD_SHA = `sha256:${'12'.repeat(32)}`;
@@ -56,9 +58,57 @@ describe('citation metadata normalization', () => {
     expect(canonicalizeCitationLocator('https://metadata.example/works/record-3?edition=1'))
       .not.toBe(canonicalizeCitationLocator('https://metadata.example/works/record-3?edition=2'));
   });
+
+  it.each([
+    ['#/record/21', '#/record/22'],
+    ['#%2Frecord%2F21', '#%2Frecord%2F22'],
+    ['#edition=1', '#edition=2'],
+    ['#rev1', '#rev2'],
+    ['#sha256:' + '1'.repeat(64), '#sha256:' + '2'.repeat(64)],
+    ['#' + 'a'.repeat(64), '#' + 'b'.repeat(64)],
+  ])('retains record selectors in URL fragments %s and %s', (left, right) => {
+    const record = input();
+    const root = record.canonical!.url;
+    record.canonical!.url = record.evidence_uri = root + left;
+    record.displayed.url = root + right;
+    expect(evaluateCitationIdentity(record).verdict).toBe('mismatch');
+    record.displayed.url = root + left;
+    expect(evaluateCitationIdentity(record).verdict).toBe('matched');
+  });
 });
 
 describe('evaluateCitationIdentity', () => {
+  const pairs: [string, string, string, CitationIdentityVerdict][] = JSON.parse(readFileSync(
+    new URL('../../../../skills/citation-triangulation/tests/title-identity.json', import.meta.url), 'utf8',
+  ));
+  it.each(pairs)('compares original title notation on evaluation and reread: %s', (_, original, shown, verdict) => {
+    const record = input();
+    record.canonical!.title = original;
+    record.displayed.title = shown;
+    const result = evaluateCitationIdentity(record);
+    expect(result.verdict).toBe(verdict);
+    expect(safeParseCitationIdentityCheck(JSON.parse(JSON.stringify(result))).ok).toBe(true);
+    expect(result.input.displayed.title).toBe(shown);
+    expect(result.input.canonical!.title).toBe(original);
+    if (verdict !== 'matched') {
+      expect(safeParseCitationIdentityCheck({ ...result, verdict: 'matched', diagnostics: [] }).ok).toBe(false);
+    }
+  });
+
+  it('retains a contradictory identifier even when capitalization needs the original', () => {
+    const record = input();
+    record.canonical!.title = 'An Example';
+    record.displayed.title = 'an example';
+    record.displayed.identifier = 'work:different';
+    const check = evaluateCitationIdentity(record);
+    expect(check.verdict).toBe('mismatch');
+    expect(check.diagnostics.map(item => item.code)).toEqual(['displayed_identifier_mismatch', 'title_unresolved']);
+  });
+
+  it('keeps search folding loose without giving it identity authority', () => {
+    expect(normalizeCitationTitle('Results at x < 2')).toEqual(normalizeCitationTitle('Results at x > 2'));
+  });
+
   it('derives matched from canonical metadata rather than trusting a supplied verdict', () => {
     const check = evaluateCitationIdentity(input());
     expect(check.verdict).toBe('matched');

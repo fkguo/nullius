@@ -1,6 +1,6 @@
 {
   "name": "@nullius/project-mcp",
-  "version": "0.6.1",
+  "version": "0.7.0",
   "private": true,
   "description": "Project-bound MCP transport for the existing Nullius control plane",
   "type": "module",
@@ -12,6 +12,7 @@
     "build": "tsc",
     "pretest": "pnpm build",
     "test": "vitest run",
+    "lint": "tsc --noEmit",
     "clean": "rm -rf dist"
   },
   "dependencies": {

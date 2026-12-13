@@ -1,9 +1,10 @@
+import { registryLinks, visibleRegistryMarkers } from './registry-links.js';
 import { execFileSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { readValidityLedger, validityLedgerPath, type ValidityLedgerView, type RunValidity } from './validity-ledger.js';
-import { isTraceabilityArtifactPath, listSubmodulePaths } from './run-origin.js';
-import { findComputationWorkspaces, readTerminalResultWitness } from './run-stamp.js';
+import { isTraceabilityArtifactPath, listSubmodulePaths, projectGitScope } from './run-origin.js';
+import { findComputationWorkspaces, hasStoredRunOutputs, readTerminalResultWitness } from './run-stamp.js';
 import { validateResultRegistry } from './result-registry.js';
 import { checkNotebookStaleness, type NotebookStalenessReport } from './notebook-staleness.js';
 import { analyzeNotebookRunLinks, type NotebookRunLinksReport } from './notebook-run-links.js';
@@ -27,8 +28,8 @@ import { checkNotebookContentReview, type NotebookContentReview } from './notebo
  */
 
 export const BINDING_CAVEAT =
-  'exact refers to the snapshot object captured at stamp time; runs launched while the same '
-  + 'worktree was being edited concurrently are outside this guarantee (one-worktree-per-lane norm)';
+  'Git describes tracked files only. It cannot establish which files ran. Concurrent edits to the same '
+  + 'worktree are outside the capture guarantee.';
 
 export type RunDirEntry = SharedRunDirEntry;
 
@@ -74,6 +75,7 @@ export type TraceabilityView = {
     superseded: Array<{ run_id: string; by: string | null; reason: string | null; directory_missing?: true }>;
     voided: Array<{ run_id: string; reason: string | null; directory_missing?: true }>;
     no_authoritative_identity: string[];
+    supersession_cycles?: string[][];
     /** Runs whose attempt chain advanced past the initial stamp (crash
      *  retries and missing-source self-heals), with the crash-budget
      *  counter the delegation caps consume. */
@@ -161,6 +163,8 @@ export type TraceabilityView = {
       result_id: string;
       run_id: string;
       effective_commit: string | null;
+      origin_event_id?: string;
+      checked_workspace_inputs: boolean;
       /** True when the identity is a dirty-tree snapshot commit — rendered
        *  with the +snapshot qualifier so it is never mistaken for plain
        *  HEAD (design D4/D5 snapshot qualification). */
@@ -170,6 +174,7 @@ export type TraceabilityView = {
        *  presented as fully exact. */
       has_untracked: boolean;
       artifact: string | null;
+      source?: { run_id: string; origin_event_id: string };
       /** True when validation raised issues touching this row — renderers
        *  must mark it, never present it as a clean current result. */
       defective: boolean;
@@ -250,20 +255,24 @@ export function readManuscriptPointer(projectRoot: string): TraceabilityView['ma
   const end = text.indexOf(REGISTRY_END);
   if (start < 0 || end < 0 || end <= start) return result;
   result.registry_block_found = true;
-  const block = text.slice(start, end);
-  const idMatch = block.match(/^- Current report ID:\s*`?([^`\n]+?)`?\s*$/m);
-  const reportMatch = block.match(/^- Current report:\s*(.+?)\s*$/m);
-  if (!idMatch || !reportMatch) return result;
+  if (start !== text.lastIndexOf(REGISTRY_START) || end !== text.lastIndexOf(REGISTRY_END)
+    || !visibleRegistryMarkers(text, REGISTRY_START, REGISTRY_END)) return result;
+  const block = text.slice(start + REGISTRY_START.length, end);
+  const ids = [...block.matchAll(/^- Current report ID:[ \t]*`?([^`\r\n]+?)`?[ \t]*$/gm)];
+  const pointers = [...block.matchAll(/^- Current report:[ \t]*(.+?)[ \t]*$/gm)];
+  if (ids.length !== 1 || pointers.length !== 1 || ids[0]!.index! >= pointers[0]!.index!
+    || block.slice(0, ids[0]!.index).trim()
+    || block.slice(ids[0]!.index! + ids[0]![0].length, pointers[0]!.index).trim()) return result;
+  const id = ids[0]![1]!.trim();
+  const links = registryLinks(pointers[0]![1]!);
   result.pointer_parse_ok = true;
-  const id = idMatch[1]!.trim();
   result.current_report_id = id === '(none yet)' ? null : id;
-  const linkMatch = reportMatch[1]!.match(/\[[^\]]*\]\(([^)]+)\)/);
-  result.current_report_link = linkMatch ? linkMatch[1]! : null;
+  result.current_report_link = id !== '(none yet)' && links?.length === 1 ? links[0]!.href : null;
   return result;
 }
 
 export function buildTraceabilityView(projectRoot: string): TraceabilityView {
-  const insideWorkTree = git(projectRoot, ['rev-parse', '--is-inside-work-tree'])?.trim() === 'true';
+  const insideWorkTree = projectGitScope(projectRoot) === 'project';
   const head = insideWorkTree
     ? (git(projectRoot, ['rev-parse', '--verify', '--quiet', 'HEAD'])?.trim() || null)
     : null;
@@ -578,14 +587,14 @@ export function buildTraceabilityView(projectRoot: string): TraceabilityView {
   if (!insideWorkTree) {
     unanswerable.push({
       clause: 'exact code revision',
-      reason: 'project root is not a git repository — run `nullius init` to bootstrap one, or the clause stays unanswerable',
+      reason: 'project root is not a git repository. A recorded origin event and file hashes can identify results without Git',
     });
   } else if (!head) {
     // A repository with an unborn HEAD has no commit to bind anything to —
     // exactly as unanswerable as no repository, and stated the same way.
     unanswerable.push({
       clause: 'exact code revision',
-      reason: 'repository has no commit yet (unborn HEAD); commit once and the clause becomes answerable',
+      reason: 'repository has no commit yet (unborn HEAD). Results can still reference their recorded origin events',
     });
   } else if (trackedModified === null || untrackedCount === null) {
     unanswerable.push({
@@ -599,7 +608,7 @@ export function buildTraceabilityView(projectRoot: string): TraceabilityView {
     unanswerable.push({
       clause: 'exact code revision (per-run)',
       reason: `${aligned} run stamp(s) are retroactive timestamp alignments (heuristic, never exact) and `
-        + `${unbound} are unbound; only exact_clean / exact_tracked_snapshot stamps identify code exactly`,
+        + `${unbound} are unbound; Git stamps describe the tracked tree only. Check the actual scripts and inputs separately`,
     });
   }
   if (counts.unclassified > 0) {
@@ -703,6 +712,7 @@ export function buildTraceabilityView(projectRoot: string): TraceabilityView {
       superseded,
       voided,
       no_authoritative_identity: noIdentity,
+      ...(ledger.supersession_cycles ? { supersession_cycles: ledger.supersession_cycles } : {}),
       retried: [...ledger.runs.values()]
         .filter(entry => entry.attempts.latest_ordinal > 1 || entry.attempts.closures.length > 0)
         .map(entry => ({
@@ -731,7 +741,9 @@ export function buildTraceabilityView(projectRoot: string): TraceabilityView {
             if (!workspace.statusPath) continue;
             statusWorkspaces.push({ statusPath: workspace.statusPath, manifestPath: workspace.manifestPath });
             try {
-              const parsed = JSON.parse(fs.readFileSync(workspace.statusPath, 'utf-8')) as { status?: string };
+              const parsed = JSON.parse(fs.readFileSync(workspace.statusPath, 'utf-8'));
+              if ((parsed.run_id !== undefined && parsed.run_id !== entry.run_id)
+                || (parsed.origin_event_id !== undefined && parsed.origin_event_id !== ledger.runs.get(entry.run_id)?.origin?.event_id)) return false;
               if (typeof parsed.status === 'string') statuses.push(parsed.status);
             } catch {
               // unreadable status decides nothing
@@ -747,7 +759,7 @@ export function buildTraceabilityView(projectRoot: string): TraceabilityView {
           // Only the two REFUSING witness states exclude: 'other' is the
           // normal failed-run terminal artifact every front-door crash
           // carries, and the entrance admits it.
-          const witness = readTerminalResultWitness(runDirAbs);
+          const witness = readTerminalResultWitness(runDirAbs, entry.run_id, ledger.runs.get(entry.run_id)?.origin?.event_id);
           if (witness === 'completed' || witness === 'unreadable') return false;
           try {
             // SAME budget-manifest resolution rule as the retry entrance:
@@ -777,8 +789,8 @@ export function buildTraceabilityView(projectRoot: string): TraceabilityView {
           if (run.conflicting_stamps || run.no_authoritative_identity
             || run.attempts.chain_defect || run.attempts.conflicting_attempts) return false;
           const quality = (run.origin as { binding_quality?: string } | null)?.binding_quality ?? null;
-          if (quality === 'aligned_heuristic' || quality === 'unbound') return false;
-          if (resultRegistry.rows.some(row => row.run_id === entry.run_id)) return false;
+          if (run.backfilled || quality === 'aligned_heuristic' || hasStoredRunOutputs(runDirAbs)) return false;
+          if (resultRegistry.rows.some(row => row.run_id === entry.run_id || row.source?.run_id === entry.run_id)) return false;
           // Crashed AND the chain head carries no closure: nobody retried
           // or booked it. A retry quarantines the status file (drops out
           // above); a record-only closure sets latest_failed (drops here).
@@ -827,9 +839,12 @@ export function buildTraceabilityView(projectRoot: string): TraceabilityView {
         result_id: row.result_id,
         run_id: row.run_id,
         effective_commit: row.effective_commit,
+        checked_workspace_inputs: row.checked_workspace_inputs === true && !resultRegistry.defective_result_ids.has(row.result_id),
+        ...(row.origin_event_id ? { origin_event_id: row.origin_event_id } : {}),
         has_snapshot: row.has_snapshot,
         has_untracked: row.has_untracked,
         artifact: row.artifact_target,
+        ...(row.source ? { source: row.source } : {}),
         defective: resultRegistry.defective_result_ids.has(row.result_id),
       })),
       rows: resultRegistry.rows.length,
@@ -859,8 +874,11 @@ export function renderTraceabilityProse(view: TraceabilityView): string {
   // downstream classification is provisional, and burying that below the
   // sections it undermines would be its own dishonesty.
   if (view.ledger.integrity_defects > 0 || view.runs.conflicting_stamps.length > 0
-    || view.ledger.malformed_lines > 0) {
+    || view.ledger.malformed_lines > 0 || view.runs.supersession_cycles?.length) {
     lines.push('## LEDGER INTEGRITY CONDITION');
+    for (const cycle of view.runs.supersession_cycles ?? []) {
+      lines.push(`Supersession cycle (quarantined): ${[...cycle, cycle[0]].join(' → ')}.`);
+    }
     if (view.ledger.integrity_defects > 0) {
       lines.push(
         `${view.ledger.integrity_defects} event id(s) carry divergent payloads; affected runs are `
@@ -893,7 +911,10 @@ export function renderTraceabilityProse(view: TraceabilityView): string {
       // defect marker rides on the same line the reader would trust.
       lines.push(
         `- ${row.result_id}: run ${row.run_id}`
+        + (row.origin_event_id ? ` @ event:${row.origin_event_id} (no Git revision)` : '')
         + `${row.effective_commit ? ` @ ${row.effective_commit}${row.has_snapshot ? '+snapshot' : ''}${row.has_untracked ? '+untracked' : ''}` : ''}`
+        + (row.source ? ` (source ${row.source.run_id} @ ${row.source.origin_event_id})` : '')
+        + (row.checked_workspace_inputs ? ' (declared workspace inputs checked)' : ' (computation inputs not verified)')
         + `${row.artifact ? ` → ${row.artifact}` : ''}`
         + `${row.defective ? ' — DEFECTIVE (see registry defects below; do not trust until repaired)' : ''}`,
       );
@@ -906,9 +927,9 @@ export function renderTraceabilityProse(view: TraceabilityView): string {
 
   lines.push('## Code revision');
   if (!view.git.is_repo) {
-    lines.push('Unanswerable: this project is not a git repository, so no result can be bound to an exact code revision. `nullius init` bootstraps one.');
+    lines.push('This project is not a git repository. Use the recorded origin event and retained files to check a result.');
   } else if (!view.git.head) {
-    lines.push('Unanswerable: the repository has no commit yet (unborn HEAD); commit once and this clause becomes answerable.');
+    lines.push('The repository has no commit yet (unborn HEAD). Results can still reference their recorded origin events.');
   } else if (view.git.tracked_modified === null || view.git.untracked_count === null) {
     // A failed measurement must read as UNKNOWN, never as clean.
     lines.push(`HEAD is ${view.git.head_describe ?? view.git.head}; working-tree dirtiness could NOT be measured (git status/ls-files failed) — unknown, not clean.`);

@@ -1,9 +1,11 @@
+import { execFileSync } from 'child_process';
 import { createHash } from 'crypto';
 import {
   existsSync,
   lstatSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   readlinkSync,
   realpathSync,
   rmSync,
@@ -14,7 +16,7 @@ import {
 } from 'fs';
 import { tmpdir } from 'os';
 import { basename, join } from 'path';
-import { pathToFileURL } from 'url';
+import { fileURLToPath, pathToFileURL } from 'url';
 import { afterEach, describe, expect, it } from 'vitest';
 import { IdeaEngineRpcService } from '../src/service/rpc-service.js';
 import { RpcError } from '../src/service/errors.js';
@@ -176,6 +178,19 @@ function secondTensionCandidate(): Record<string, unknown> {
   return candidate;
 }
 
+/** Bind an unstamped fixture once, so an exact retry keeps the original comparison. */
+function bindPack(service: IdeaEngineRpcService, campaignId: string, pack: Record<string, unknown>) {
+  const nodesHash = payloadHash(service.node.store.loadNodes(campaignId));
+  for (const { dedup, ...content } of pack.candidates as Array<Record<string, unknown>>) {
+    const record = dedup as Record<string, unknown>;
+    if (!('candidate_hash' in record || 'nodes_hash' in record)) {
+      record.candidate_hash = payloadHash(content);
+      record.nodes_hash = nodesHash;
+    }
+  }
+  return pack;
+}
+
 function importPack(
   service: IdeaEngineRpcService,
   campaignId: string,
@@ -185,7 +200,7 @@ function importPack(
   return service.handle('node.import_generated', {
     campaign_id: campaignId,
     idempotency_key: key,
-    pack,
+    pack: bindPack(service, campaignId, pack),
   });
 }
 
@@ -377,7 +392,11 @@ describe('node.import_generated', () => {
       idempotency_key: 'posterior-1',
       literature_coverage: saturatedCoverage(nodeId),
       node_id: nodeId,
-      posterior: { evidence_count: 2, value: 0.7 },
+      posterior: {
+        assessment_scope: 'scientific_merit',
+        reviewed_revision: service.handle('node.get', { campaign_id: campaignId, node_id: nodeId }).revision,
+        evidence_count: 2, value: 0.7,
+      },
     });
 
     const promoted = service.handle('node.promote', {
@@ -391,13 +410,14 @@ describe('node.import_generated', () => {
   it('replays the identical import without re-importing and rejects key reuse with a different pack', () => {
     const service = freshService();
     const campaignId = initCampaign(service);
-    const first = importPack(service, campaignId, validPack(campaignId));
-    const again = importPack(service, campaignId, validPack(campaignId));
+    const original = validPack(campaignId);
+    const first = importPack(service, campaignId, original);
+    const again = importPack(service, campaignId, original);
     expect((again.idempotency as Record<string, unknown>).is_replay).toBe(true);
     expect(again.imported).toEqual(first.imported);
     expect(Object.keys(service.node.store.loadNodes(campaignId))).toHaveLength(2);
 
-    const conflicting = validPack(campaignId);
+    const conflicting = structuredClone(original);
     (conflicting.trigger as Record<string, unknown>).kind = 'manual';
     delete (conflicting.trigger as Record<string, unknown>).artifact_ref;
     expectRpcError(
@@ -407,7 +427,32 @@ describe('node.import_generated', () => {
     );
   });
 
-  it('migrates legacy file:// generation pack refs during idempotent replay', () => {
+  it('checks both the pack and assembled archive on a committed replay', () => {
+    const service = freshService();
+    const campaignId = initCampaign(service);
+    const pack = validPack(campaignId);
+    const first = importPack(service, campaignId, pack);
+    const path = artifactPathFromRef(service, String(first.pack_artifact_ref));
+    const original = readFileSync(path);
+    for (const field of ['pack', 'engine_assembled', 'missing']) {
+      if (field === 'missing') {
+        unlinkSync(path);
+      } else {
+        const archive = JSON.parse(original.toString());
+        archive[field].tampered = true;
+        writeFileSync(path, JSON.stringify(archive));
+      }
+      const before = campaignBytes(service, campaignId);
+      expectRpcError(() => importPack(service, campaignId, pack), -32603, 'import_recovery_conflict');
+      expect(campaignBytes(service, campaignId)).toEqual(before);
+      writeFileSync(path, original);
+    }
+    expect(importPack(service, campaignId, pack)).toMatchObject({
+      archive_hash: first.archive_hash, imported: first.imported, idempotency: { is_replay: true },
+    });
+  });
+
+  it('preserves historical file:// generation evidence during a replay attempt', () => {
     const service = freshService();
     const campaignId = initCampaign(service);
     const pack = validPack(campaignId);
@@ -428,7 +473,11 @@ describe('node.import_generated', () => {
       idempotency_key: 'posterior-before-legacy-migration',
       literature_coverage: saturatedCoverage(nodeId),
       node_id: nodeId,
-      posterior: { evidence_count: 1, value: 0.51 },
+      posterior: {
+        assessment_scope: 'scientific_merit',
+        reviewed_revision: service.handle('node.get', { campaign_id: campaignId, node_id: nodeId }).revision,
+        evidence_count: 1, value: 0.51,
+      },
     });
 
     const archive = JSON.parse(readFileSync(artifactFile, 'utf8')) as Record<string, unknown>;
@@ -453,28 +502,11 @@ describe('node.import_generated', () => {
     (record.response.payload.idempotency as Record<string, unknown>).is_replay = false;
     writeFileSync(idemPath(service, campaignId), `${JSON.stringify(idem, null, 2)}\n`, 'utf8');
 
-    const replay = importPack(service, campaignId, pack);
-
-    expect((replay.idempotency as Record<string, unknown>).is_replay).toBe(true);
-    expect(replay.pack_artifact_ref).toBe(portableRef);
-    expect(String(replay.archive_hash)).not.toBe(legacyArchiveHash);
-
-    const migratedNodes = service.node.store.loadNodes<Record<string, unknown>>(campaignId);
-    const migratedInputs = (migratedNodes[nodeId]!.operator_trace as Record<string, unknown>).inputs as Record<string, unknown>;
-    expect(migratedInputs.pack_artifact).toBe(portableRef);
-    expect(readFileSync(logPath, 'utf8')).toContain(portableRef);
-    expect(readFileSync(logPath, 'utf8')).not.toContain(legacyRef);
-
-    const migratedArchive = JSON.parse(readFileSync(artifactFile, 'utf8')) as Record<string, unknown>;
-    const migratedArchiveNode = (((migratedArchive.engine_assembled as Record<string, unknown>).nodes as Record<string, Record<string, unknown>>)[nodeId])!;
-    const migratedArchiveInputs = (migratedArchiveNode.operator_trace as Record<string, unknown>).inputs as Record<string, unknown>;
-    expect(migratedArchiveInputs.pack_artifact).toBe(portableRef);
-    expect(payloadHash(migratedArchive)).toBe(replay.archive_hash);
-
-    const migratedIdem = loadIdem(service, campaignId)['node.import_generated:import-key-1']!;
-    expect(migratedIdem.response.payload.pack_artifact_ref).toBe(portableRef);
-    expect(migratedIdem.response.payload.archive_hash).toBe(replay.archive_hash);
-    expect((migratedIdem.response.payload.idempotency as Record<string, unknown>).is_replay).toBe(false);
+    const snapshot = () => [artifactFile, service.node.store.nodesLatestPath(campaignId),
+      service.node.store.nodesLogPath(campaignId), idemPath(service, campaignId)].map(file => readFileSync(file));
+    const before = snapshot();
+    expect(() => importPack(service, campaignId, pack)).toThrow();
+    expect(snapshot()).toEqual(before);
   });
 
   it('does not write through a link left at the old fixed node-log staging name during legacy migration', () => {
@@ -514,17 +546,15 @@ describe('node.import_generated', () => {
     writeFileSync(victim, 'ORIGINAL', 'utf8');
     symlinkSync(victim, `${logPath}.tmp`);
 
-    const replay = importPack(service, campaignId, pack);
-
-    expect(replay.pack_artifact_ref).toBe(portableRef);
+    const snapshot = () => [artifactFile, service.node.store.nodesLatestPath(campaignId),
+      service.node.store.nodesLogPath(campaignId), idemPath(service, campaignId)].map(file => readFileSync(file));
+    const before = snapshot();
+    expect(() => importPack(service, campaignId, pack)).toThrow();
+    expect(snapshot()).toEqual(before);
     expect(readFileSync(victim, 'utf8')).toBe('ORIGINAL');
-    expect(lstatSync(logPath).isFile()).toBe(true);
-    expect(readFileSync(logPath, 'utf8')).toContain(portableRef);
-    expect(readFileSync(logPath, 'utf8')).not.toContain(legacyRef);
-    expect(readlinkSync(`${logPath}.tmp`)).toBe(victim);
   });
 
-  it('resumes legacy replay migration when the archive was rewritten before idempotency', () => {
+  it('does not rewrite a partially migrated historical store', () => {
     const service = freshService();
     const campaignId = initCampaign(service);
     const pack = validPack(campaignId);
@@ -557,17 +587,11 @@ describe('node.import_generated', () => {
     (record.response.payload.idempotency as Record<string, unknown>).is_replay = false;
     writeFileSync(idemPath(service, campaignId), `${JSON.stringify(idem, null, 2)}\n`, 'utf8');
 
-    const replay = importPack(service, campaignId, pack);
-
-    expect((replay.idempotency as Record<string, unknown>).is_replay).toBe(true);
-    expect(replay.pack_artifact_ref).toBe(portableRef);
-    const migratedNodes = service.node.store.loadNodes<Record<string, unknown>>(campaignId);
-    const migratedInputs = (migratedNodes[nodeId]!.operator_trace as Record<string, unknown>).inputs as Record<string, unknown>;
-    expect(migratedInputs.pack_artifact).toBe(portableRef);
-    expect(readFileSync(logPath, 'utf8')).not.toContain(legacyRef);
-    const migratedIdem = loadIdem(service, campaignId)['node.import_generated:import-key-1']!;
-    expect(migratedIdem.response.payload.pack_artifact_ref).toBe(portableRef);
-    expect(migratedIdem.response.payload.archive_hash).toBe(replay.archive_hash);
+    const snapshot = () => [artifactFile, service.node.store.nodesLatestPath(campaignId),
+      service.node.store.nodesLogPath(campaignId), idemPath(service, campaignId)].map(file => readFileSync(file));
+    const before = snapshot();
+    expect(() => importPack(service, campaignId, pack)).toThrow();
+    expect(snapshot()).toEqual(before);
   });
 
   it('rejects a pack whose campaign_id disagrees with the param', () => {
@@ -916,12 +940,235 @@ describe('node.import_generated', () => {
     });
     expectRpcError(() => importPack(service, campaignId, pack), -32002, 'evidence_snapshot_missing');
 
+    const ref = `project://survey.json#sha256:${'a'.repeat(64)}`;
+    const conflict = validPack(campaignId, {
+      evidence_snapshot: { survey_artifact_ref: ref, survey_content_hash: `sha256:${'b'.repeat(64)}` },
+    });
+    expectRpcError(() => importPack(service, campaignId, conflict), -32002, 'evidence_snapshot_missing');
+
     pack = mutateCandidate(validPack(campaignId), candidate => {
       const inputs = (candidate.provenance as Record<string, unknown>).trace_inputs as Record<string, unknown>;
       inputs.anchor = { kind: 'vibe', statement: 'not a recognized anchor kind' };
     });
     expectRpcError(() => importPack(service, campaignId, pack), -32002, 'anchor_missing');
   });
+
+  function campaignBytes(service: IdeaEngineRpcService, campaignId: string) {
+    const root = service.node.store.campaignDir(campaignId);
+    return readdirSync(root, { recursive: true, withFileTypes: true })
+      .filter(file => file.isFile()).map(file => {
+        const path = join(file.parentPath, file.name);
+        return [path, createHash('sha256').update(readFileSync(path)).digest('hex')];
+      }).sort();
+  }
+
+  it('requires the original candidate and current campaign for every row, without partial writes', () => {
+    const service = freshService();
+    const campaignId = initCampaign(service);
+    const initial = campaignBytes(service, campaignId);
+    const pack = validPack(campaignId, { candidates: [tensionCandidate(), secondTensionCandidate()] });
+    expectRpcError(() => service.handle('node.import_generated', {
+      campaign_id: campaignId, idempotency_key: 'missing', pack,
+    }), -32002, 'schema_invalid');
+    bindPack(service, campaignId, pack);
+    const rows = pack.candidates as Array<Record<string, unknown>>;
+    const first = rows[0]!;
+    const second = rows[1]!;
+    const original = structuredClone(second);
+    (second.card_fields as Record<string, unknown>).required_observables = ['changed'];
+    expectRpcError(() => importPack(service, campaignId, pack), -32002, 'dedup_candidate_mismatch');
+    rows[1] = original;
+    [first.dedup, original.dedup] = [original.dedup, first.dedup];
+    expectRpcError(() => importPack(service, campaignId, pack), -32002, 'dedup_candidate_mismatch');
+    expect(campaignBytes(service, campaignId)).toEqual(initial);
+
+    const firstPack = bindPack(service, campaignId, validPack(campaignId));
+    const concurrent = bindPack(service, campaignId, validPack(campaignId, { candidates: [secondTensionCandidate()] }));
+    const created = importPack(service, campaignId, firstPack);
+    const afterFirst = campaignBytes(service, campaignId);
+    const later = { ...firstPack, created_at: '2026-07-06T00:00:01Z' };
+    expectRpcError(() => importPack(service, campaignId, later, 'repacked'), -32002, 'dedup_snapshot_stale');
+    expectRpcError(() => importPack(service, campaignId, concurrent, 'second'), -32002, 'dedup_snapshot_stale');
+    expect(campaignBytes(service, campaignId)).toEqual(afterFirst);
+    const secondPack = validPack(campaignId, { candidates: [secondTensionCandidate()] });
+    expect(importPack(service, campaignId, secondPack, 'second').imported_count).toBe(1);
+    const afterSecond = campaignBytes(service, campaignId);
+    expect(importPack(service, campaignId, firstPack)).toMatchObject({
+      imported: created.imported, idempotency: { is_replay: true },
+    });
+    expect(campaignBytes(service, campaignId)).toEqual(afterSecond);
+  });
+
+  function computePlan(candidate: Record<string, unknown>) {
+    return (candidate.card_fields as Record<string, unknown>).minimal_compute_plan as Record<string, unknown>[];
+  }
+
+  it('preserves resource estimates without affecting rank, ties or fixed-seed allocation', () => {
+    function run(required_infrastructure: string, estimated_compute_hours_log10: number) {
+      const rootDir = mkdtempSync(join(tmpdir(), 'idea-resource-'));
+      tempDirs.push(rootDir);
+      const now = () => '2026-07-07T00:00:00Z';
+      const service = new IdeaEngineRpcService({ rootDir, projectRoot: rootDir, createId: makeIdSequence(), now });
+      const campaign_id = initCampaign(service);
+      const first = tensionCandidate();
+      const second = secondTensionCandidate();
+      const estimate = { required_infrastructure, estimated_compute_hours_log10 };
+      Object.assign(computePlan(first)[0]!, estimate);
+      Object.assign(computePlan(second)[0]!, { required_infrastructure: 'workstation', estimated_compute_hours_log10: 2 });
+      const result = importPack(service, campaign_id, validPack(campaign_id, { candidates: [first, second] }));
+      const ids = (result.imported as Array<{ node_id: string }>).map(row => row.node_id);
+      expect(service.handle('node.get', { campaign_id, node_id: ids[0] })).toMatchObject({
+        idea_card: { minimal_compute_plan: [estimate] }, posterior: null,
+      });
+      for (const node_id of ids) {
+        service.handle('node.set_lifecycle', {
+          campaign_id, node_id, idempotency_key: 'review-' + node_id, lifecycle_state: 'admission_review',
+        });
+        service.handle('node.set_posterior', {
+          campaign_id, node_id, idempotency_key: 'posterior-' + node_id,
+          literature_coverage: saturatedCoverage(node_id),
+          posterior: {
+            assessment_scope: 'scientific_merit',
+            reviewed_revision: service.handle('node.get', { campaign_id, node_id }).revision,
+            evidence_count: 8, value: 0.7,
+          },
+        });
+      }
+      const rank = service.handle('rank.compute', { campaign_id, method: 'posterior', idempotency_key: 'rank' });
+      expect(rank.ranked_nodes).toMatchObject(ids.map(node_id => ({ node_id, posterior_value: 0.7, evidence_count: 8 })));
+      expect(rank.tie_groups).toMatchObject([{ node_ids: ids, within_group_order_informative: false }]);
+
+      const allocation = fileURLToPath(new URL('../../../skills/idea-allocation/scripts/thompson_allocation.py', import.meta.url));
+      const out = join(rootDir, 'allocations');
+      execFileSync('python3', [
+        '-B', allocation, '--nodes', service.read.store.nodesLatestPath(campaign_id), '--artifact-dir', out,
+        '--seed', '7', '--deep-slots', '1', '--recon-slots', '0', '--generated-at', now(),
+      ], { timeout: 10_000 });
+      const files = readdirSync(out);
+      expect(files).toHaveLength(1);
+      const decision = JSON.parse(readFileSync(join(out, files[0]!), 'utf8'));
+      // The seed is a cold start. The two generated ideas compete for one slot.
+      expect(decision.candidates).toMatchObject([
+        { allocation: 'deep_investment', sampled_value: expect.any(Number) },
+        { allocation: 'hold', sampled_value: expect.any(Number) },
+        { allocation: 'reconnaissance', sampled_value: null },
+      ]);
+      return { rank, decision, packHash: result.pack_hash };
+    }
+
+    const small = run('laptop', 0);
+    const large = run('cluster', 6);
+    expect(large.packHash).not.toBe(small.packHash);
+    expect(large.decision.inputs.nodes_sha256).not.toBe(small.decision.inputs.nodes_sha256);
+    expect(large.rank).toEqual(small.rank);
+    expect(large.decision.candidates).toEqual(small.decision.candidates);
+  });
+
+  it('blocks another draw for the same idea with revised estimates while preserving independent methods', () => {
+    const service = freshService();
+    const campaignId = initCampaign(service);
+    const original = tensionCandidate();
+    computePlan(original).push({
+      step: 'check the sign', method: 'direct evaluation', estimated_difficulty: 'moderate',
+      required_infrastructure: 'laptop', estimated_compute_hours_log10: 0, estimate_confidence: 'high',
+    });
+    const revision = structuredClone(original);
+    const result = importPack(service, campaignId, validPack(campaignId, { candidates: [original] }));
+    const before = campaignBytes(service, campaignId);
+    const nodeId = (result.imported as Array<{ node_id: string }>)[0]!.node_id;
+    Object.assign(revision.dedup as Record<string, unknown>, {
+      decision: 'flagged', nearest_neighbor_node_id: nodeId, nearest_similarity: 0.91,
+      override_reason: 'Reassess the second step',
+    });
+    const stale = bindPack(service, campaignId, validPack(campaignId, { candidates: [structuredClone(revision)] }));
+    const estimates = {
+      required_infrastructure: 'cluster', estimated_compute_hours_log10: 6,
+      estimated_difficulty: 'challenging', estimate_confidence: 'low',
+    };
+    Object.assign(computePlan((stale.candidates as Record<string, unknown>[])[0]!)[1]!, estimates);
+    expectRpcError(() => importPack(service, campaignId, stale, 'stale'), -32002, 'dedup_candidate_mismatch');
+
+    Object.assign(computePlan(revision)[1]!, estimates);
+    const copy = validPack(campaignId, { candidates: [structuredClone(revision)] });
+    const error = expectRpcError(() => importPack(service, campaignId, copy, 'copy'), -32002, 'cross_pack_duplicate');
+    expect(error.data.details).toMatchObject({ duplicate_of: nodeId });
+    expect(campaignBytes(service, campaignId)).toEqual(before);
+
+    computePlan(revision)[1]!.method = 'independent limiting argument';
+    const distinct = validPack(campaignId, { candidates: [revision] });
+    expect(importPack(service, campaignId, distinct, 'distinct').imported_count).toBe(1);
+  });
+
+  it('blocks exact cards even with a fresh report but retains a human reason for a distinct near match', () => {
+    const service = freshService();
+    const campaignId = initCampaign(service);
+    const result = importPack(service, campaignId, validPack(campaignId));
+    const nodeId = String((result.imported as Array<Record<string, unknown>>)[0]!.node_id);
+    archiveNode(service, campaignId, nodeId);
+    const initial = campaignBytes(service, campaignId);
+    const same = tensionCandidate();
+    (same.provenance as Record<string, unknown>).operator_id = 'different.operator';
+    const mixed = validPack(campaignId, { candidates: [secondTensionCandidate(), same] });
+    const error = expectRpcError(() => importPack(service, campaignId, mixed, 'mixed'), -32002, 'cross_pack_duplicate');
+    expect(error.data.details).toMatchObject({ duplicate_of: nodeId, index: 1 });
+
+    const flagged = tensionCandidate();
+    const reason = 'The opposite observable distinguishes two mechanisms with a common anchor.';
+    Object.assign(flagged.dedup as Record<string, unknown>, {
+      decision: 'flagged', nearest_neighbor_node_id: nodeId, nearest_similarity: 0.91, override_reason: reason,
+    });
+    const flaggedPack = validPack(campaignId, { candidates: [flagged] });
+    expectRpcError(() => importPack(service, campaignId, flaggedPack, 'same'), -32002, 'cross_pack_duplicate');
+    const distinct = structuredClone(flagged);
+    (distinct.card_fields as Record<string, unknown>).required_observables = ['opposite response'];
+    (distinct.dedup as Record<string, unknown>).override_reason = '   ';
+    const distinctPack = validPack(campaignId, { candidates: [distinct] });
+    bindPack(service, campaignId, distinctPack);
+    const { dedup, ...content } = distinct;
+    Object.assign(dedup as Record<string, unknown>, { candidate_hash: payloadHash(content) });
+    expectRpcError(() => importPack(service, campaignId, distinctPack, 'near'), -32002, 'schema_invalid');
+    expect(campaignBytes(service, campaignId)).toEqual(initial);
+    (distinct.dedup as Record<string, unknown>).override_reason = reason;
+    const accepted = importPack(service, campaignId, distinctPack, 'near');
+    const id = String((accepted.imported as Array<Record<string, unknown>>)[0]!.node_id);
+    expect(service.node.store.loadNodes(campaignId)[id]).toMatchObject({
+      operator_trace: { inputs: { dedup: { decision: 'flagged', override_reason: reason } } },
+    });
+  });
+
+  it('compares assembled cards even when the split between title and rationale changes', () => {
+    const service = freshService();
+    const campaignId = initCampaign(service);
+    const first = tensionCandidate();
+    const second = tensionCandidate();
+    Object.assign(first.rationale_draft as object, { title: 'Check', rationale: 'Shift: R' });
+    Object.assign(second.rationale_draft as object, { title: 'Check: Shift', rationale: 'R' });
+    const pack = validPack(campaignId, { candidates: [first, second] });
+    expectRpcError(() => importPack(service, campaignId, pack), -32002, 'intra_pack_duplicate');
+  });
+
+  it('preserves distinct predictions from a reviewed pair with the same rationale', () => {
+    const service = freshService();
+    const campaignId = initCampaign(service);
+    const first = tensionCandidate();
+    const second = tensionCandidate();
+    (second.card_fields as Record<string, unknown>).testable_hypotheses = ['Opposite response under the same conditions'];
+    second.dedup = { decision: 'flagged', method: 'charngram-cosine-v1', nearest_similarity: 0.99,
+      intra_burst_neighbor_index: 0, override_reason: 'Distinct predictions for the same observation' };
+    const pack = validPack(campaignId, { candidates: [first, second] });
+    expect(importPack(service, campaignId, pack).imported_count).toBe(2);
+  });
+
+  it.each(['closest_prior', 'overlap_summary', 'falsifiable_delta_statement'])(
+    'rejects a blank novelty field %s', field => {
+      const service = freshService();
+      const campaignId = initCampaign(service);
+      const pack = mutateCandidate(validPack(campaignId), c => {
+        (c.novelty_delta as Record<string, unknown>)[field] = '   ';
+      });
+      expectRpcError(() => importPack(service, campaignId, pack), -32002, 'schema_invalid');
+    },
+  );
 
   it('refuses intra-pack duplicates and self-contradictory dedup records', () => {
     const service = freshService();
@@ -989,7 +1236,7 @@ describe('node.import_generated', () => {
     const second = collidingService.handle('node.import_generated', {
       campaign_id: campaignId,
       idempotency_key: 'import-collide',
-      pack: validPack(campaignId, { candidates: [secondTensionCandidate()] }),
+      pack: bindPack(collidingService, campaignId, validPack(campaignId, { candidates: [secondTensionCandidate()] })),
     });
     expect(second.pack_artifact_ref).not.toBe(first.pack_artifact_ref);
     expect(readFileSync(firstArtifact)).toEqual(firstBytes);
@@ -1066,7 +1313,8 @@ describe('node.import_generated', () => {
     it('re-executes freshly when nothing landed (prepared record only)', () => {
       const service = freshService();
       const campaignId = initCampaign(service);
-      const result = importPack(service, campaignId, validPack(campaignId));
+      const pack = validPack(campaignId);
+      const result = importPack(service, campaignId, pack);
       const nodeId = importedNodeId(result);
 
       // wind the store back to the crash point: prepared record, zero effects
@@ -1076,7 +1324,7 @@ describe('node.import_generated', () => {
       setNodesUsed(service, campaignId, 1);
       reopenPrepared(service, campaignId, 'import-key-1');
 
-      const retry = importPack(service, campaignId, validPack(campaignId));
+      const retry = importPack(service, campaignId, pack);
       expect((retry.idempotency as Record<string, unknown>).is_replay).toBe(false);
       const retryNodeId = importedNodeId(retry);
       expect(retryNodeId).not.toBe(nodeId); // fresh execution is allowed to re-mint: nothing had landed
@@ -1086,10 +1334,26 @@ describe('node.import_generated', () => {
       expect(Object.keys(nodes)).toHaveLength(2);
     });
 
+    it('refuses to publish an archive after campaign completion', () => {
+      const service = freshService();
+      const campaignId = initCampaign(service);
+      const pack = validPack(campaignId);
+      const nodeId = importedNodeId(importPack(service, campaignId, pack));
+      removeNodeFromStore(service, campaignId, nodeId);
+      stripCreateLogLines(service, campaignId, nodeId);
+      setNodesUsed(service, campaignId, 1);
+      reopenPrepared(service, campaignId, 'import-key-1');
+      service.handle('campaign.complete', { campaign_id: campaignId, idempotency_key: 'done' });
+      expect(() => importPack(service, campaignId, pack)).toThrow();
+      expect(service.node.store.loadNodes(campaignId)[nodeId]).toBeUndefined();
+      expect(service.node.store.loadCampaign(campaignId)).toMatchObject({ status: 'completed', usage: { nodes_used: 1 } });
+    });
+
     it('completes a partially landed import from the archived pack without re-minting', () => {
       const service = freshService();
       const campaignId = initCampaign(service);
-      const result = importPack(service, campaignId, validPack(campaignId));
+      const pack = validPack(campaignId);
+      const result = importPack(service, campaignId, pack);
       const nodeId = importedNodeId(result);
 
       // crash after the pack artifact write: nodes/log/usage missing
@@ -1098,7 +1362,7 @@ describe('node.import_generated', () => {
       setNodesUsed(service, campaignId, 1);
       reopenPrepared(service, campaignId, 'import-key-1');
 
-      const retry = importPack(service, campaignId, validPack(campaignId));
+      const retry = importPack(service, campaignId, pack);
       expect((retry.idempotency as Record<string, unknown>).is_replay).toBe(true);
       expect(importedNodeId(retry)).toBe(nodeId); // completion, not re-mint
       const nodes = service.node.store.loadNodes<Record<string, unknown>>(campaignId);
@@ -1113,7 +1377,30 @@ describe('node.import_generated', () => {
       expect((campaign.usage as Record<string, number>).nodes_used).toBe(2);
     });
 
-    it('recovers prepared legacy file:// pack refs after the project moved', () => {
+    it('does not publish a prepared archive after a competing pack changed the dedup snapshot', () => {
+      const service = freshService();
+      const campaignId = initCampaign(service, { max_nodes: 2 });
+      const pack = validPack(campaignId);
+      const store = service.node.store;
+      const saveNodes = store.saveNodes;
+      store.saveNodes = () => { throw new Error('interrupted before publishing nodes'); };
+      try {
+        expect(() => importPack(service, campaignId, pack)).toThrow();
+      } finally {
+        store.saveNodes = saveNodes;
+      }
+      expect(loadIdem(service, campaignId)['node.import_generated:import-key-1']!.state).toBe('prepared');
+      const competing = validPack(campaignId, { created_at: '2026-07-06T00:00:02Z' });
+      const published = importPack(service, campaignId, competing, 'other');
+      const before = campaignBytes(service, campaignId);
+      const error = expectRpcError(() => importPack(service, campaignId, pack), -32603, 'import_recovery_conflict');
+      expect(error.data.details).toMatchObject({ message: expect.stringContaining('campaign nodes changed') });
+      expect(campaignBytes(service, campaignId)).toEqual(before);
+      expect(Object.keys(store.loadNodes(campaignId))).toHaveLength(2);
+      expect(store.loadNodes(campaignId)[importedNodeId(published)]).toBeDefined();
+    });
+
+    it('never publishes a prepared historical file:// pack after a move', () => {
       const service = freshService();
       const campaignId = initCampaign(service);
       const pack = validPack(campaignId);
@@ -1144,45 +1431,25 @@ describe('node.import_generated', () => {
       (record.response.payload.idempotency as Record<string, unknown>).is_replay = false;
       writeFileSync(idemPath(service, campaignId), `${JSON.stringify(idem, null, 2)}\n`, 'utf8');
 
-      const retry = importPack(service, campaignId, pack);
-
-      expect((retry.idempotency as Record<string, unknown>).is_replay).toBe(true);
-      expect(importedNodeId(retry)).toBe(nodeId);
-      expect(retry.pack_artifact_ref).toBe(portableRef);
-      expect(String(retry.archive_hash)).not.toBe(legacyArchiveHash);
-
-      const nodes = service.node.store.loadNodes<Record<string, unknown>>(campaignId);
-      const nodeInputs = (nodes[nodeId]!.operator_trace as Record<string, unknown>).inputs as Record<string, unknown>;
-      expect(nodeInputs.pack_artifact).toBe(portableRef);
-      expect(Object.keys(nodes)).toHaveLength(2);
-
-      const logText = readFileSync(service.node.store.nodesLogPath(campaignId), 'utf8');
-      expect(logText).toContain(portableRef);
-      expect(logText).not.toContain(legacyRef);
-
-      const migratedArchive = JSON.parse(readFileSync(artifactFile, 'utf8')) as Record<string, unknown>;
-      const migratedNode = (((migratedArchive.engine_assembled as Record<string, unknown>).nodes as Record<string, Record<string, unknown>>)[nodeId])!;
-      const migratedInputs = (migratedNode.operator_trace as Record<string, unknown>).inputs as Record<string, unknown>;
-      expect(migratedInputs.pack_artifact).toBe(portableRef);
-      expect(payloadHash(migratedArchive)).toBe(retry.archive_hash);
-
-      const migratedIdem = loadIdem(service, campaignId)['node.import_generated:import-key-1']!;
-      expect(migratedIdem.state).toBe('committed');
-      expect(migratedIdem.response.payload.pack_artifact_ref).toBe(portableRef);
-      expect(migratedIdem.response.payload.archive_hash).toBe(retry.archive_hash);
+      const snapshot = () => [artifactFile, service.node.store.nodesLatestPath(campaignId),
+        service.node.store.nodesLogPath(campaignId), idemPath(service, campaignId)].map(file => readFileSync(file));
+      const before = snapshot();
+      expect(() => importPack(service, campaignId, pack)).toThrow();
+      expect(snapshot()).toEqual(before);
     });
 
     it('completes missing log entries and usage when only the node landed', () => {
       const service = freshService();
       const campaignId = initCampaign(service);
-      const result = importPack(service, campaignId, validPack(campaignId));
+      const pack = validPack(campaignId);
+      const result = importPack(service, campaignId, pack);
       const nodeId = importedNodeId(result);
 
       stripCreateLogLines(service, campaignId, nodeId);
       setNodesUsed(service, campaignId, 1);
       reopenPrepared(service, campaignId, 'import-key-1');
 
-      const retry = importPack(service, campaignId, validPack(campaignId));
+      const retry = importPack(service, campaignId, pack);
       expect((retry.idempotency as Record<string, unknown>).is_replay).toBe(true);
       expect(importedNodeId(retry)).toBe(nodeId);
       const logLines = readFileSync(service.node.store.nodesLogPath(campaignId), 'utf8')
@@ -1197,7 +1464,8 @@ describe('node.import_generated', () => {
     it('tolerates legitimate post-import mutations during recovery (immutable projection only)', () => {
       const service = freshService();
       const campaignId = initCampaign(service);
-      const result = importPack(service, campaignId, validPack(campaignId));
+      const pack = validPack(campaignId);
+      const result = importPack(service, campaignId, pack);
       const nodeId = importedNodeId(result);
 
       // evaluation moved the node between crash and retry: review declared,
@@ -1213,12 +1481,16 @@ describe('node.import_generated', () => {
         idempotency_key: 'posterior-mid-crash',
         literature_coverage: saturatedCoverage(nodeId),
         node_id: nodeId,
-        posterior: { evidence_count: 1, value: 0.4 },
+        posterior: {
+          assessment_scope: 'scientific_merit',
+          reviewed_revision: service.handle('node.get', { campaign_id: campaignId, node_id: nodeId }).revision,
+          evidence_count: 1, value: 0.4,
+        },
       });
       stripCreateLogLines(service, campaignId, nodeId);
       reopenPrepared(service, campaignId, 'import-key-1');
 
-      const retry = importPack(service, campaignId, validPack(campaignId));
+      const retry = importPack(service, campaignId, pack);
       expect((retry.idempotency as Record<string, unknown>).is_replay).toBe(true);
       const node = service.node.store.loadNodes<Record<string, unknown>>(campaignId)[nodeId]!;
       expect((node.posterior as Record<string, unknown>).value).toBe(0.4); // recovery must not clobber evaluation
@@ -1299,7 +1571,8 @@ describe('node.import_generated', () => {
     it('refuses recovery when a stored node disagrees on immutable fields', () => {
       const service = freshService();
       const campaignId = initCampaign(service);
-      const result = importPack(service, campaignId, validPack(campaignId));
+      const pack = validPack(campaignId);
+      const result = importPack(service, campaignId, pack);
       const nodeId = importedNodeId(result);
 
       const nodes = service.node.store.loadNodes<Record<string, unknown>>(campaignId);
@@ -1308,7 +1581,7 @@ describe('node.import_generated', () => {
       reopenPrepared(service, campaignId, 'import-key-1');
 
       const error = expectRpcError(
-        () => importPack(service, campaignId, validPack(campaignId)),
+        () => importPack(service, campaignId, pack),
         -32603,
         'import_recovery_conflict',
       );
@@ -1318,13 +1591,14 @@ describe('node.import_generated', () => {
     it('refuses recovery when the pack artifact vanished but nodes landed', () => {
       const service = freshService();
       const campaignId = initCampaign(service);
-      const result = importPack(service, campaignId, validPack(campaignId));
+      const pack = validPack(campaignId);
+      const result = importPack(service, campaignId, pack);
 
       unlinkSync(artifactPathFromRef(service, String(result.pack_artifact_ref)));
       reopenPrepared(service, campaignId, 'import-key-1');
 
       expectRpcError(
-        () => importPack(service, campaignId, validPack(campaignId)),
+        () => importPack(service, campaignId, pack),
         -32603,
         'import_recovery_conflict',
       );
@@ -1333,7 +1607,8 @@ describe('node.import_generated', () => {
     it('refuses recovery when the archived pack no longer matches the recorded pack_hash', () => {
       const service = freshService();
       const campaignId = initCampaign(service);
-      const result = importPack(service, campaignId, validPack(campaignId));
+      const pack = validPack(campaignId);
+      const result = importPack(service, campaignId, pack);
       const artifactFile = artifactPathFromRef(service, String(result.pack_artifact_ref));
       const archive = JSON.parse(readFileSync(artifactFile, 'utf8')) as Record<string, unknown>;
       ((archive.pack as Record<string, unknown>).trigger as Record<string, unknown>).kind = 'manual';
@@ -1341,7 +1616,7 @@ describe('node.import_generated', () => {
       reopenPrepared(service, campaignId, 'import-key-1');
 
       expectRpcError(
-        () => importPack(service, campaignId, validPack(campaignId)),
+        () => importPack(service, campaignId, pack),
         -32603,
         'import_recovery_conflict',
       );
@@ -1350,7 +1625,8 @@ describe('node.import_generated', () => {
     it('refuses recovery when the archived assembled node payload was tampered', () => {
       const service = freshService();
       const campaignId = initCampaign(service);
-      const result = importPack(service, campaignId, validPack(campaignId));
+      const pack = validPack(campaignId);
+      const result = importPack(service, campaignId, pack);
       const nodeId = importedNodeId(result);
       const artifactFile = artifactPathFromRef(service, String(result.pack_artifact_ref));
       const archive = JSON.parse(readFileSync(artifactFile, 'utf8')) as Record<string, unknown>;
@@ -1363,7 +1639,7 @@ describe('node.import_generated', () => {
       reopenPrepared(service, campaignId, 'import-key-1');
 
       expectRpcError(
-        () => importPack(service, campaignId, validPack(campaignId)),
+        () => importPack(service, campaignId, pack),
         -32603,
         'import_recovery_conflict',
       );
@@ -1374,7 +1650,8 @@ describe('node.import_generated', () => {
     it('refuses recovery when the archive lacks an assembled node the result recorded', () => {
       const service = freshService();
       const campaignId = initCampaign(service);
-      const result = importPack(service, campaignId, validPack(campaignId));
+      const pack = validPack(campaignId);
+      const result = importPack(service, campaignId, pack);
       const nodeId = importedNodeId(result);
       const artifactFile = artifactPathFromRef(service, String(result.pack_artifact_ref));
       const archive = JSON.parse(readFileSync(artifactFile, 'utf8')) as Record<string, unknown>;
@@ -1384,7 +1661,7 @@ describe('node.import_generated', () => {
       reopenPrepared(service, campaignId, 'import-key-1');
 
       expectRpcError(
-        () => importPack(service, campaignId, validPack(campaignId)),
+        () => importPack(service, campaignId, pack),
         -32603,
         'import_recovery_conflict',
       );
@@ -1428,7 +1705,8 @@ describe('node.import_generated', () => {
     it('flips a running campaign to exhausted when recovery completion reaches the nodes cap', () => {
       const service = freshService();
       const campaignId = initCampaign(service, { max_nodes: 2 });
-      const result = importPack(service, campaignId, validPack(campaignId));
+      const pack = validPack(campaignId);
+      const result = importPack(service, campaignId, pack);
       const nodeId = importedNodeId(result);
 
       // wind back: node missing, usage under cap, campaign forced back to running
@@ -1440,7 +1718,7 @@ describe('node.import_generated', () => {
       service.node.store.saveCampaign(campaign);
       reopenPrepared(service, campaignId, 'import-key-1');
 
-      const retry = importPack(service, campaignId, validPack(campaignId));
+      const retry = importPack(service, campaignId, pack);
       expect((retry.idempotency as Record<string, unknown>).is_replay).toBe(true);
       const after = service.node.store.loadCampaign<Record<string, unknown>>(campaignId)!;
       expect((after.usage as Record<string, number>).nodes_used).toBe(2);
@@ -1499,6 +1777,34 @@ describe('node.import_generated', () => {
       expect((inputs.parent_revisions as Record<string, unknown>)[parentId]).toBe(1);
     });
 
+    it('imports a short, explicitly bound change without adding text', () => {
+      const service = freshService();
+      const campaignId = initCampaign(service);
+      const { pack } = mutationPack(service, campaignId);
+      const candidate = (pack.candidates as Array<Record<string, any>>)[0]!;
+      candidate.provenance.trace_inputs.parent_delta_statement = '只保留正值';
+      candidate.card_fields.claims.find((c: any) => c.support_type === 'llm_inference').claim_text = '改动：只保留正值。';
+      candidate.novelty_delta.falsifiable_delta_statement = '负值消失';
+      Object.assign(candidate.rationale_draft, { title: '约束', rationale: '只保留正值' });
+      const result = importPack(service, campaignId, pack);
+      const id = String((result.imported as Array<Record<string, unknown>>)[0]!.node_id);
+      expect(service.node.store.loadNodes(campaignId)[id]).toMatchObject({
+        idea_card: { thesis_statement: '约束: 只保留正值' },
+      });
+    });
+
+    it.each([['x>0', 'x>0.5'], ['x', 'x!=0'], ['只保留正值', '只保留负值']])(
+      'does not bind %s to a different claim %s', (delta, other) => {
+        const service = freshService();
+        const campaignId = initCampaign(service);
+        const { pack } = mutationPack(service, campaignId);
+        const candidate = (pack.candidates as Array<Record<string, any>>)[0]!;
+        candidate.provenance.trace_inputs.parent_delta_statement = delta;
+        candidate.card_fields.claims.find((c: any) => c.support_type === 'llm_inference').claim_text = other;
+        expectRpcError(() => importPack(service, campaignId, pack), -32002, 'delta_claim_missing');
+      },
+    );
+
     it('refuses a mutation without the trigger artifact anchor', () => {
       const service = freshService();
       const campaignId = initCampaign(service);
@@ -1509,7 +1815,7 @@ describe('node.import_generated', () => {
       expectRpcError(() => importPack(service, campaignId, pack), -32002, 'anchor_missing');
     });
 
-    it('refuses a whitespace-only trigger anchor and a missing or short parent-delta statement', () => {
+    it('refuses a whitespace-only trigger anchor and a missing or blank parent-delta statement', () => {
       const service = freshService();
       const campaignId = initCampaign(service);
       const whitespace = mutationPack(service, campaignId);
@@ -1532,7 +1838,7 @@ describe('node.import_generated', () => {
       const shortDelta = mutationPack(service, campaignId);
       const sdCandidate = (shortDelta.pack.candidates as Array<Record<string, unknown>>)[0]!;
       const sdInputs = (sdCandidate.provenance as Record<string, unknown>).trace_inputs as Record<string, unknown>;
-      sdInputs.parent_delta_statement = '   too short      ';
+      sdInputs.parent_delta_statement = '      ';
       expectRpcError(() => importPack(service, campaignId, shortDelta.pack, 'import-short'), -32002, 'anchor_missing');
     });
 

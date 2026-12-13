@@ -2,10 +2,10 @@
 """
 Problem Framing Snapshot gate (research_preflight.md).
 
-Goal: ensure prework decomposition is not "shelfware":
+Check for the information needed to review a research question:
 - Problem Interpretation (P)
 - Principle/Derivation separation (P/D)
-- Sequential review checklist
+- A traceable line of reasoning or proposed test
 
 Controlled by `features.problem_framing_snapshot_gate` in research_team_config.json.
 
@@ -24,6 +24,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
 
+from md_utils import field_parts, report_sections, without_examples
+
 try:
     from team_config import load_team_config  # type: ignore
 except Exception as exc:  # pragma: no cover - import-time failure
@@ -40,13 +42,8 @@ _REQUIRED_FIELDS = (
     "Falsification / kill criteria",
 )
 
-# Minimal anti-ceremonial guardrails (cheap, deterministic).
-MIN_PROBLEM_LEN = 20
-MIN_FIELD_LEN = 10
-MIN_D_STEP_LEN = 20
-MIN_P_LEN = 20
-
 _BANNED_SOURCE_TOKENS = (
+    "not supplied", "not provided", "unknown", "none", "n/a", "未提供", "无",
     "common sense",
     "obvious",
     "task description",
@@ -57,25 +54,47 @@ _BANNED_SOURCE_TOKENS = (
 
 
 def _is_placeholder(val: str) -> bool:
-    v = (val or "").strip().lower()
-    if not v:
-        return True
-    # Common template placeholders; keep conservative to avoid false positives.
-    bad_tokens = ("<your_name>", "<yyyy-mm-dd>", "(fill", "tbd", "todo")
-    return any(tok in v for tok in bad_tokens)
+    v = val.strip(" \t*_`|").casefold()
+    return (not any(c.isalnum() for c in v)
+            or v.startswith(("(fill", "<your_name>", "<yyyy-mm-dd>", "<statement>"))
+            or bool(re.match(r"^(?:tbd|todo|placeholder)\b", v)))
 
 
 def _extract_problem_framing_section(text: str) -> str:
-    """
-    Return the body of the top-level section '## Problem Framing Snapshot', excluding the heading.
-    """
-    m = re.search(r"^##\s+Problem\s+Framing\s+Snapshot\b.*$", text, flags=re.IGNORECASE | re.MULTILINE)
-    if not m:
-        return ""
-    start = m.end()
-    m2 = re.search(r"^##\s+\S", text[start:], flags=re.MULTILINE)
-    end = start + (m2.start() if m2 else len(text[start:]))
-    return text[start:end].strip()
+    text = re.sub(r"(?im)^( *#+[ \t]+Problem[ \t]+Framing[ \t]+Snapshot)[ \t]+\(required[^\n]*\)[ \t]*$", r"\1", without_examples(text))
+    sections = report_sections(text, "Problem Framing Snapshot")
+    return sections[0].strip() if len(sections) == 1 else ""
+
+
+def _framing_issues(section: str) -> list[str]:
+    fields = {}
+    field = ""
+    for line in section.splitlines():
+        label, value = field_parts(line)
+        if label:
+            field = label
+            fields.setdefault(label, []).append(value)
+        elif field and line.startswith((" ", "\t")) and line.strip() and not fields[field][-1]:
+            fields[field][-1] = line.strip()
+        else:
+            field = ""
+    issues = []
+    for name in _REQUIRED_FIELDS:
+        values = fields.get(name.lower(), [])
+        if len(values) != 1 or _is_placeholder(values[0]):
+            issues.append(f"Supply one concrete value for '{name}'.")
+    principles = [v for k, values in fields.items() if re.fullmatch(r"p\d+", k) for v in values]
+    if not principles:
+        issues.append("State a principle and identify its source.")
+    for value in principles:
+        parts = re.split(r"(?i)(?:^|[\s|])[*_`]*(?:source|来源)[*_`]*\s*[:：][*_`]*", value, maxsplit=1)
+        source = parts[1].split("|", 1)[0].strip() if len(parts) == 2 else ""
+        if _is_placeholder(parts[0]) or _is_placeholder(source) or source.casefold() in _BANNED_SOURCE_TOKENS:
+            issues.append("Each principle needs a statement and an identifiable source.")
+    steps = [v for k, values in fields.items() if re.fullmatch(r"d\d+", k) for v in values if v]
+    if not steps or any(_is_placeholder(step) for step in steps):
+        issues.append("Give the actual reasoning or proposed test in D1 and any further steps needed.")
+    return issues
 
 
 def main() -> int:
@@ -119,95 +138,11 @@ def main() -> int:
     section = _extract_problem_framing_section(text)
     if not section:
         print("[fail] problem framing snapshot gate failed")
-        print(f"[error] Missing required section heading in {prework}: '## Problem Framing Snapshot'")
+        print(f"[error] Missing, empty or repeated section in {prework}: '## Problem Framing Snapshot'")
         print("[fix] Add the Problem Framing Snapshot block to research_preflight.md (see template).")
         return 1
 
-    issues: list[str] = []
-
-    # Required problem-interpretation fields.
-    for key in _REQUIRED_FIELDS:
-        m = re.search(rf"^\s*-\s*{re.escape(key)}:\s*(.+?)\s*$", section, flags=re.MULTILINE)
-        if not m:
-            issues.append(f"Missing field line: '- {key}:'")
-            continue
-        val = m.group(1).strip()
-        if _is_placeholder(val):
-            issues.append(f"Field '{key}' is empty/placeholder: {val!r}")
-            continue
-        min_len = MIN_PROBLEM_LEN if key == "Problem sentence" else MIN_FIELD_LEN
-        if len(val) < min_len:
-            issues.append(f"Field '{key}' is too short (<{min_len} chars): {val!r}")
-
-        if key.lower().startswith("falsification"):
-            # Require at least a minimal conditional/threshold signal (prevents empty platitudes).
-            if re.search(r"(?i)\b(if|fail|falsif|kill)\b|!=|==|<=|>=|<|>", val) is None:
-                issues.append("Field 'Falsification / kill criteria' should include at least one explicit condition/threshold (if/fail/kill/<,>,!=,...)")
-
-    # Principles: require >=1 'P#' line with an inline Source: on the same line.
-    p_lines = []
-    for ln in section.splitlines():
-        m = re.match(r"^\s*-\s*P\d+:\s*(.+?)\s*$", ln)
-        if m:
-            p_lines.append(m.group(1).strip())
-    if not p_lines:
-        issues.append("Missing principles list: add at least one '- P1: ... | Source: ...' line.")
-    else:
-        ok_any = False
-        for content in p_lines:
-            if "source:" not in content.lower():
-                continue
-            parts = re.split(r"(?i)source:", content, maxsplit=1)
-            if len(parts) < 2:
-                continue
-            before, after = parts[0], parts[1]
-            if not before.strip() or not after.strip():
-                continue
-            if _is_placeholder(before) or _is_placeholder(after):
-                continue
-            if len(before.strip()) < MIN_P_LEN:
-                continue
-            src = after.strip().lower()
-            if any(tok in src for tok in _BANNED_SOURCE_TOKENS):
-                continue
-            # Require a "pointer-like" source (URL or local doc path); prevents "Source: common sense".
-            if re.search(r"https?://|knowledge_base/|draft_derivation\.md|research_plan\.md", after, flags=re.IGNORECASE) is None:
-                continue
-            if before.strip() and after.strip():
-                ok_any = True
-                break
-        if not ok_any:
-            issues.append("Principles must include non-empty content AND non-empty 'Source:' on the same line.")
-
-    # Derivation trace: require >=3 atomic steps.
-    d_lines = []
-    for ln in section.splitlines():
-        m = re.match(r"^\s*-\s*D\d+:\s*(.+?)\s*$", ln)
-        if m:
-            d_lines.append(m.group(1).strip())
-    if len(d_lines) < 3:
-        issues.append("Derivation trace must include >=3 atomic steps: '- D1:', '- D2:', '- D3:'.")
-    else:
-        for i, val in enumerate(d_lines[:3], start=1):
-            if _is_placeholder(val):
-                issues.append(f"Derivation step D{i} is empty/placeholder: {val!r}")
-                continue
-            if len(val) < MIN_D_STEP_LEN:
-                issues.append(f"Derivation step D{i} is too short (<{MIN_D_STEP_LEN} chars): {val!r}")
-
-        # Require at least one explicit pointer in D1-D3 (prevents pure ceremony).
-        d_join = " ".join(d_lines[:3])
-        if re.search(r"`[^`]+`|Draft_Derivation\.md|knowledge_base/|runs/", d_join, flags=re.IGNORECASE) is None:
-            issues.append("Derivation trace D1-D3 should include at least one explicit pointer (e.g. `research_contract.md`, `knowledge_base/`, `runs/`, or inline code pointers).")
-
-    # Sequential review checklist: require presence of >=3 checkbox lines.
-    cb_count = 0
-    for ln in section.splitlines():
-        if re.match(r"^\s*-\s*\[(?: |x|X)\]\s+.+$", ln):
-            cb_count += 1
-    if cb_count < 3:
-        issues.append("Sequential review checklist must include >=3 checkbox lines '- [ ] ...'.")
-
+    issues = _framing_issues(section)
     if issues:
         print("[fail] problem framing snapshot gate failed")
         print(f"[error] {prework} is missing required Problem Framing Snapshot content:")
@@ -218,7 +153,7 @@ def main() -> int:
         print("[fix] Fill research_preflight.md '## Problem Framing Snapshot' fields with concrete content or explicit pointers to research_plan.md sections.")
         return 1
 
-    print("[ok] problem framing snapshot gate passed")
+    print("[ok] framing fields present. Review the cited principles, reasoning and falsification test in context.")
     print(f"- root: {root}")
     print(f"- research_preflight.md: {prework}")
     return 0

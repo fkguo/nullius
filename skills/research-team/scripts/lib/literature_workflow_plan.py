@@ -23,10 +23,10 @@ def _valid_workspace_root(path: Path) -> Path | None:
         return None
     if package.get("name") != "nullius" or orchestrator.get("name") != "@nullius/orchestrator":
         return None
-    if orchestrator.get("bin") != {"nullius": "dist/cli.js"}:
+    if orchestrator.get("bin") != {"nullius": "bin/nullius.js"}:
         return None
     required = (
-        "packages/orchestrator/src/cli.ts",
+        "packages/orchestrator/bin/nullius.js", "packages/orchestrator/src/cli.ts",
         "packages/literature-workflows/src/index.ts",
         "packages/project-contracts/src/project_contracts/research_contract.py",
     )

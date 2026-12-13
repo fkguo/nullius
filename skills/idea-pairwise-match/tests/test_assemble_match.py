@@ -2,6 +2,7 @@
 artifact validation, rematch guard."""
 
 import copy
+import hashlib
 import json
 import subprocess
 import sys
@@ -12,17 +13,10 @@ import pytest
 import assemble_match
 import commit_criteria
 import run_panel
+from test_run_panel_mock import CRITERIA, SOURCES, merit_fields
 
 SCRIPT = Path(assemble_match.__file__)
 
-CRITERIA = ["tension resolution", "verification cost"]
-# A well-formed but arbitrary placeholder: correct for tests that never pass
-# materials_dir to assemble() (the content-binding rebuild-and-compare in
-# read_panel_report only runs when materials_dir is given), so most fixtures
-# only need judge_prompt_sha256/word_cap to satisfy the required-field shape
-# check, not to actually match any real rendered prompt.
-PLACEHOLDER_JUDGE_PROMPT_SHA256 = "sha256:" + "0" * 64
-PLACEHOLDER_WORD_CAP = run_panel.DEFAULT_WORD_CAP
 # Engine short ids: 8 chars of lowercase Crockford base32 (idea_node_v1 /
 # pairwise_match_v1 convention).
 IDEA_A = "1f6c9d5e"
@@ -42,11 +36,12 @@ def make_vote(family, vote, commitment, collected_at=None, discarded=0):
         "reviewer_family": family,
         "model": "%s/test-model" % family,
         "vote": vote,
+        **merit_fields(vote),
         "anchored_arguments": [
             {
-                "argument": "decisive anchored point",
+                "argument": "decisive point by " + family,
                 "anchor_type": "literature",
-                "anchor_ref": "https://example.org/reference",
+                "anchor_ref": "https://example.invalid/cited-study",
             }
         ],
         "unanchored_arguments_discarded": discarded,
@@ -55,31 +50,62 @@ def make_vote(family, vote, commitment, collected_at=None, discarded=0):
     }
 
 
-def write_votes(votes_dir, votes, names=None, independent_runners=True,
-                families_present=None, absent=None,
-                judge_prompt_sha256=None, word_cap=None):
-    votes_dir.mkdir(parents=True, exist_ok=True)
+def digest(path):
+    return "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def write_votes(votes_dir, votes, names=None, independent_runners=True):
+    # Build the receipt independently of the collector so each negative
+    # case can isolate a single malformed field, including pre-commit votes.
+    root = votes_dir.parent
+    commitment = json.loads((root / "commitment.json").read_bytes())
+    write_materials(root, commitment)
+    for side, node in (("a", IDEA_A), ("b", IDEA_B)):
+        (root / ("card_summary_%s.md" % side)).write_text(
+            "node_id: %s\n1. A claim [support: literature; evidence: https://example.invalid/cited-study]\n"
+            % node, encoding="utf-8"
+        )
+    body = run_panel.render_judge_prompt(*run_panel.load_materials(root))
+    prompt_hash = run_panel.judge_prompt_sha256_of(body)
+    (root / "judge_prompt.md").write_text(
+        body + run_panel.PROMPT_BINDING_TEMPLATE % prompt_hash, encoding="utf-8"
+    )
+    (root / "judge_system.md").write_bytes((run_panel.PROMPTS_DIR / "judge_system.md").read_bytes())
     votes_collected = {}
+    bindings = {}
     for index, vote in enumerate(votes):
         name = (names or {}).get(index, "%s.json" % vote["reviewer_family"])
-        commit_criteria.write_json_atomic(votes_dir / name, vote)
-        votes_collected[name[: -len(".json")]] = "votes/" + name
-    # assemble() reads the panel composition record from the run report next
-    # to the votes; write one so the read path is exercised by default.
-    if families_present is None:
-        families_present = sorted({vote["reviewer_family"] for vote in votes})
+        key = Path(name).stem
+        raw = root / "raw" / key / "attempt1" / "vote_raw.txt"
+        commit_criteria.write_json_atomic(raw, {
+            **{k: vote[k] for k in (
+                "vote", "research", "scores", "anchored_arguments", "unanchored_arguments_discarded",
+            )},
+            "judge_prompt_sha256": prompt_hash,
+        })
+        detail = {"source": "runner" if independent_runners else "override",
+                  "attempts": [{"attempt": 1, "ok": True, "exit_code": 0}],
+                  "distinct_commands": True, "reply_sha256": digest(raw)}
+        record = dict(vote, judge_prompt_sha256=prompt_hash, collection=detail)
+        commit_criteria.write_json_atomic(votes_dir / name, record)
+        votes_collected[key] = "votes/" + name
+        bindings[key] = {"record_sha256": digest(votes_dir / name), "reply_sha256": digest(raw)}
     commit_criteria.write_json_atomic(
-        votes_dir.parent / "panel_run_report.json",
+        root / "panel_run_report.json",
         {
             "independent_runners": independent_runners,
             "independence": "cross_family",
-            "families_present": families_present,
-            "absent": absent if absent is not None else [],
+            "families_present": sorted({vote["reviewer_family"] for vote in votes}),
+            "absent": [],
             "min_families": 3,
             "panel_valid": True,
             "votes_collected": votes_collected,
-            "judge_prompt_sha256": judge_prompt_sha256 or PLACEHOLDER_JUDGE_PROMPT_SHA256,
-            "word_cap": word_cap or PLACEHOLDER_WORD_CAP,
+            "vote_bindings": bindings,
+            "matching_replies": [],
+            "materials_sha256": {k: digest(root / v) for k, v in run_panel.REQUIRED_MATERIALS.items()},
+            "commitment_hash": commitment["commitment_hash"],
+            "judge_prompt_sha256": prompt_hash,
+            "word_cap": run_panel.DEFAULT_WORD_CAP,
         },
     )
 
@@ -127,7 +153,7 @@ def test_tier_split_win():
     assert "split" in label
 
 
-def test_tier_win_with_tie_votes_but_no_opposition_is_unanimous():
+def test_tier_win_with_tie_votes_reports_ties_and_preserves_grade():
     # Pinned shared rule: individual tie votes count toward the valid-vote
     # total and are NOT votes for the losing idea, so zero opposing votes
     # still maps to tier 10.
@@ -135,10 +161,10 @@ def test_tier_win_with_tie_votes_but_no_opposition_is_unanimous():
         assemble_match.tally_votes(["a", "a", "tie"])
     )
     assert tier == 10
-    tier, _ = assemble_match.observation_tier(
+    tier, label = assemble_match.observation_tier(
         assemble_match.tally_votes(["a", "tie", "tie"])
     )
-    assert tier == 10
+    assert tier == 10 and "ties" in label and "unanimous" not in label
 
 
 def test_tier_split_with_four_votes():
@@ -235,7 +261,9 @@ def test_assemble_writes_valid_artifact(tmp_path):
     }
     assert artifact["observation_write"] == {"written": False}
     for entry in artifact["panel"]:
-        assert set(entry) == assemble_match.PANEL_ENTRY_KEYS
+        assert set(entry) == assemble_match.PANEL_ENTRY_KEYS | {"research", "scores"}
+        for key, value in merit_fields(entry["vote"]).items():
+            assert entry[key] == value
     on_disk = json.loads(artifact_path.read_text(encoding="utf-8"))
     assert on_disk == artifact
 
@@ -390,7 +418,7 @@ def test_rematch_requires_rationale(tmp_path):
         CAMPAIGN_ID,
         IDEA_A,
         IDEA_B,
-        rationale="new computation artifact changes the verification-cost picture",
+        rationale="new computation narrows the uncertainty on the main discrepancy",
     )
     assert artifact["rationale"].startswith("new computation")
     assert not assemble_match.validate_pairwise_match(artifact)
@@ -400,22 +428,11 @@ def test_rematch_requires_rationale(tmp_path):
 # Materials cross-check
 # ---------------------------------------------------------------------------
 
-def _write_statement(path, commitment, node_id):
-    path.write_text(
-        "criteria_commitment: %s\nidea_node_id: %s\n\nBody. [anchor: literature -> https://example.org/reference]\n"
-        % (commitment["commitment_hash"], node_id),
-        encoding="utf-8",
-    )
-
-
 def test_materials_cross_check(tmp_path):
     commitment_path, commitment, votes_dir, campaign = standard_setup(
         tmp_path, [("claude", "a"), ("gpt", "a"), ("kimi", "a")]
     )
-    materials, judge_prompt_sha256, word_cap = write_full_materials(
-        tmp_path / "materials", commitment
-    )
-    patch_report_judge_prompt_hash(votes_dir, judge_prompt_sha256, word_cap)
+    materials = tmp_path
     artifact_path, artifact, _, _ = assemble_match.assemble(
         commitment_path,
         votes_dir,
@@ -429,10 +446,11 @@ def test_materials_cross_check(tmp_path):
 
     campaign2 = tmp_path / "campaign2"
     campaign2.mkdir()
-    swapped = tmp_path / "materials_swapped"
-    swapped.mkdir()
-    _write_statement(swapped / "statement_a.md", commitment, IDEA_B)
-    _write_statement(swapped / "statement_b.md", commitment, IDEA_A)
+    swapped = write_materials(
+        tmp_path / "materials_swapped", commitment, nodes={"a": IDEA_B, "b": IDEA_A}
+    )
+    for name in ("commitment.json", "card_summary_a.md", "card_summary_b.md"):
+        (swapped / name).write_bytes((materials / name).read_bytes())
     with pytest.raises(assemble_match.MatchError, match="argues for node"):
         assemble_match.assemble(
             commitment_path,
@@ -456,10 +474,7 @@ def test_stale_panel_refused_when_materials_edited_after_the_panel_ran(tmp_path)
     commitment_path, commitment, votes_dir, campaign = standard_setup(
         tmp_path, [("claude", "a"), ("gpt", "a"), ("kimi", "a")]
     )
-    materials, judge_prompt_sha256, word_cap = write_full_materials(
-        tmp_path / "materials", commitment
-    )
-    patch_report_judge_prompt_hash(votes_dir, judge_prompt_sha256, word_cap)
+    materials = tmp_path
 
     statement_a = materials / "statement_a.md"
     edited = statement_a.read_text(encoding="utf-8").replace(
@@ -482,21 +497,14 @@ def test_stale_panel_refused_when_materials_edited_after_the_panel_ran(tmp_path)
 
 
 def test_placeholder_hash_is_refused_against_valid_unedited_materials(tmp_path):
-    # Complementary to the edited-materials case above: materials_dir is
-    # supplied and the materials on disk are entirely valid and unedited,
-    # but the report was never actually rebuilt against them (it still
-    # carries the placeholder judge_prompt_sha256 write_votes stamps by
-    # default). The rebuild-and-compare must still refuse: a hash that was
-    # never derived from these materials in the first place is exactly as
-    # stale as one that was but no longer matches.
-    commitment_path, commitment, votes_dir, campaign = standard_setup(
+    commitment_path, _, votes_dir, campaign = standard_setup(
         tmp_path, [("claude", "a"), ("gpt", "a"), ("kimi", "a")]
     )
-    materials, _judge_prompt_sha256, _word_cap = write_full_materials(
-        tmp_path / "materials", commitment
-    )
-    # Deliberately do NOT call patch_report_judge_prompt_hash: the report
-    # keeps write_votes' PLACEHOLDER_JUDGE_PROMPT_SHA256/PLACEHOLDER_WORD_CAP.
+    materials = tmp_path
+    path = tmp_path / "panel_run_report.json"
+    report = json.loads(path.read_bytes())
+    report["judge_prompt_sha256"] = "sha256:" + "0" * 64
+    commit_criteria.write_json_atomic(path, report)
     with pytest.raises(assemble_match.MatchError, match="no longer rebuild the judge prompt"):
         assemble_match.assemble(
             commitment_path,
@@ -584,6 +592,10 @@ def test_validator_accepts_the_assembled_artifact(valid_artifact):
         (lambda a: a.__setitem__("extra", 1), "unknown top-level keys"),
         (
             lambda a: a["criteria_commitment"].__setitem__("criteria", ["x", "y"]),
+            "does not match",
+        ),
+        (
+            lambda a: a["criteria_commitment"].__setitem__("criteria", ["novelty", "testability"]),
             "does not match",
         ),
         (lambda a: a.__setitem__("panel", []), "non-empty array"),
@@ -750,54 +762,21 @@ def write_materials(materials_dir, commitment, nodes=None):
     """
     nodes = nodes or {"a": IDEA_A, "b": IDEA_B}
     materials_dir.mkdir(parents=True, exist_ok=True)
+    commit_criteria.write_json_atomic(materials_dir / "sources.json", SOURCES)
     for side in ("a", "b"):
         text = (
             "criteria_commitment: %s\n"
             "idea_node_id: %s\n\n"
             "# Advocacy statement: Idea %s\n\n"
-            "## tension resolution\n\n"
-            "Resolves the standing tension. "
-            "[anchor: literature -> https://example.org/reference]\n"
+            "## problem significance\n\n"
+            "Resolves the standing tension. [anchor: literature -> https://example.invalid/cited-study]\n"
+            "## novelty\n\n"
+            "Adds a bound absent from the estimate. "
+            "[anchor: literature -> https://example.invalid/cited-study]\n"
             % (commitment["commitment_hash"], nodes[side], side.upper())
         )
         (materials_dir / ("statement_%s.md" % side)).write_text(text, encoding="utf-8")
     return materials_dir
-
-
-def write_full_materials(materials_dir, commitment, word_cap=None, nodes=None):
-    """Write a complete, load_materials-compatible materials directory (the
-    two statements plus commitment.json and both card summaries, matching
-    the same evidence reference the statements anchor to) and return
-    (materials_dir, judge_prompt_sha256, word_cap): the exact hash a
-    panel_run_report.json fixture must carry for read_panel_report's
-    content-binding rebuild-and-compare to accept these materials.
-    """
-    word_cap = word_cap or PLACEHOLDER_WORD_CAP
-    write_materials(materials_dir, commitment, nodes=nodes)
-    commit_criteria.write_json_atomic(materials_dir / "commitment.json", commitment)
-    for side in ("a", "b"):
-        (materials_dir / ("card_summary_%s.md" % side)).write_text(
-            "1. Placeholder card claim "
-            "[support: literature; evidence: https://example.org/reference]\n",
-            encoding="utf-8",
-        )
-    texts, loaded_commitment = run_panel.load_materials(materials_dir, word_cap=word_cap)
-    prompt = run_panel.render_judge_prompt(texts, loaded_commitment)
-    # The composite digest run_panel records (body + system prompt template
-    # + binding-block wording), via the one shared function.
-    judge_prompt_sha256 = run_panel.judge_prompt_sha256_of(prompt)
-    return materials_dir, judge_prompt_sha256, word_cap
-
-
-def patch_report_judge_prompt_hash(votes_dir, judge_prompt_sha256, word_cap):
-    """Overwrite judge_prompt_sha256/word_cap on an already-written
-    panel_run_report.json, for tests that build materials AFTER standard_setup
-    has already written a placeholder-hashed report."""
-    report_path = votes_dir.parent / "panel_run_report.json"
-    report = json.loads(report_path.read_text(encoding="utf-8"))
-    report["judge_prompt_sha256"] = judge_prompt_sha256
-    report["word_cap"] = word_cap
-    commit_criteria.write_json_atomic(report_path, report)
 
 
 def test_cli_smoke(tmp_path):
@@ -805,10 +784,7 @@ def test_cli_smoke(tmp_path):
         tmp_path,
         [("claude", "a"), ("gpt", "a"), ("glm", "b"), ("kimi", "tie")],
     )
-    materials, judge_prompt_sha256, word_cap = write_full_materials(
-        tmp_path / "materials", commitment
-    )
-    patch_report_judge_prompt_hash(votes_dir, judge_prompt_sha256, word_cap)
+    materials = tmp_path
     result = subprocess.run(
         [
             sys.executable,
@@ -833,7 +809,9 @@ def test_cli_smoke(tmp_path):
     )
     assert result.returncode == 0, result.stderr
     assert "winner: a" in result.stdout
-    assert "split win" in result.stdout
+    assert "A 2, B 1, ties 1 (posterior unchanged)" in result.stdout
+    assert "novelty (A/B in seat order)" in result.stdout
+    assert "tier" not in result.stdout
     matches = list((campaign / "artifacts" / "matches").glob("match-*.json"))
     assert len(matches) == 1
     artifact = json.loads(matches[0].read_text(encoding="utf-8"))
@@ -865,3 +843,143 @@ def test_cli_requires_materials_dir(tmp_path):
     # statement binding proof.
     assert result.returncode == 2
     assert "materials-dir" in result.stderr
+
+
+@pytest.mark.parametrize("file, reason", [
+    ("statement_a.md", "materials changed"),
+    ("commitment.json", "materials changed"),
+    ("sources.json", "materials changed"),
+    ("judge_prompt.md", "rendered prompt"),
+    ("judge_system.md", "rendered prompt"),
+    ("votes/gpt.json", "archived vote digest"),
+    ("raw/gpt/attempt1/vote_raw.txt", "raw reply digest"),
+])
+def test_each_archived_input_is_checked_as_bytes(tmp_path, file, reason):
+    args = standard_setup(tmp_path, [("gpt", "a"), ("glm", "b"), ("kimi", "tie")])
+    commitment_path, _, votes_dir, campaign = args
+    target = tmp_path / file
+    original = target.read_bytes()
+    target.write_bytes(original + b"\n")
+    with pytest.raises(assemble_match.MatchError, match=reason):
+        assemble_match.assemble(commitment_path, votes_dir, campaign, CAMPAIGN_ID, IDEA_A, IDEA_B)
+    assert not (campaign / "artifacts").exists()
+    target.write_bytes(original)
+    _, artifact, tier, _ = assemble_match.assemble(
+        commitment_path, votes_dir, campaign, CAMPAIGN_ID, IDEA_A, IDEA_B,
+    )
+    assert tier is None and artifact["outcome"]["winner"] == "tie"
+    assert not artifact["observation_write"]["written"]
+
+
+@pytest.mark.parametrize("change, reason", [
+    ("vote", "vote differs from raw reply"),
+    ("vote-only", "vote inconsistent with the committed scores"),
+    ("research", "vote differs from raw reply"),
+    ("score-reason", "vote differs from raw reply"),
+    ("bad-prompt", "different judge prompt"),
+    ("bad-anchor", "not an anchor"),
+    ("wrong-kind", "not an anchor"),
+    ("raw-anchor", "not an anchor"),
+    ("empty-argument", "non-tie vote requires"),
+    ("override", "cannot establish runner independence"),
+    ("missing-reply", "missing or redirected"),
+    ("missing-binding", "vote_bindings"),
+    ("swapped-paths", "does not identify seat"),
+])
+def test_assembly_rechecks_vote_content_even_if_receipt_digests_match(tmp_path, change, reason):
+    commitment_path, _, votes_dir, campaign = standard_setup(
+        tmp_path, [("gpt", "a"), ("glm", "a"), ("kimi", "b")]
+    )
+    report_path = tmp_path / "panel_run_report.json"
+    report = json.loads(report_path.read_bytes())
+    vote = votes_dir / "glm.json"
+    record = json.loads(vote.read_bytes())
+    raw = tmp_path / "raw/glm/attempt1/vote_raw.txt"
+    if change == "vote":
+        # Keep the edited record internally consistent to reach raw replay.
+        record["vote"] = "b"
+        record["scores"] = merit_fields("b")["scores"]
+    elif change == "vote-only":
+        record["vote"] = "b"
+    elif change == "research":
+        record["research"]["a"]["challenge"] = "The proposed uncertainty bound ignores bias."
+    elif change == "score-reason":
+        record["scores"]["novelty"]["b"]["reason"] = "A prior estimate included a weaker bound."
+    elif change == "bad-prompt":
+        record["judge_prompt_sha256"] = "sha256:" + "0" * 64
+    elif change == "bad-anchor":
+        record["anchored_arguments"][0]["anchor_ref"] = "https://example.invalid/not-seen"
+    elif change == "wrong-kind":
+        record["anchored_arguments"][0]["anchor_type"] = "computation"
+    elif change in ("raw-anchor", "empty-argument"):
+        payload = json.loads(raw.read_bytes())
+        if change == "empty-argument":
+            payload["anchored_arguments"] = []
+            record["anchored_arguments"] = []
+        else:
+            payload["anchored_arguments"][0]["anchor_type"] = "computation"
+        commit_criteria.write_json_atomic(raw, payload)
+        record["collection"]["reply_sha256"] = digest(raw)
+        report["vote_bindings"]["glm"]["reply_sha256"] = digest(raw)
+    elif change == "override":
+        record["collection"]["source"] = "override"
+    elif change == "missing-reply":
+        raw.unlink()
+    elif change == "missing-binding":
+        report["vote_bindings"].pop("gpt")
+    elif change == "swapped-paths":
+        paths = report["votes_collected"]
+        paths["gpt"], paths["glm"] = paths["glm"], paths["gpt"]
+    commit_criteria.write_json_atomic(vote, record)
+    report["vote_bindings"]["glm"]["record_sha256"] = digest(vote)
+    commit_criteria.write_json_atomic(report_path, report)
+    with pytest.raises(assemble_match.MatchError, match=reason):
+        assemble_match.assemble(commitment_path, votes_dir, campaign, CAMPAIGN_ID, IDEA_A, IDEA_B)
+    assert not (campaign / "artifacts").exists()
+
+
+def test_historical_match_with_empty_deciding_argument_remains_readable(tmp_path):
+    path, _, votes, campaign = standard_setup(
+        tmp_path, [("gpt", "a"), ("glm", "tie"), ("kimi", "tie")]
+    )
+    _, artifact, _, _ = assemble_match.assemble(path, votes, campaign, CAMPAIGN_ID, IDEA_A, IDEA_B)
+    # Historical commitments hashed only the sorted list of criterion names.
+    criteria = ["tension resolution", "verification cost"]
+    encoded = json.dumps(criteria, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    artifact["criteria_commitment"] = {
+        "committed_at": artifact["criteria_commitment"]["committed_at"],
+        "criteria": criteria,
+        "commitment_hash": "sha256:" + hashlib.sha256(encoded).hexdigest(),
+    }
+    for row in artifact["panel"]:
+        del row["research"], row["scores"]
+        row["anchored_arguments"] = []
+    assert assemble_match.validate_pairwise_match(artifact) == []
+
+
+def test_missing_historical_bindings_cannot_be_backfilled_or_readmitted(tmp_path):
+    commitment, _, votes_dir, campaign = standard_setup(
+        tmp_path, [("gpt", "a"), ("glm", "a"), ("kimi", "b")]
+    )
+    report_path = tmp_path / "panel_run_report.json"
+    report = json.loads(report_path.read_bytes())
+    for field in ("vote_bindings", "materials_sha256", "matching_replies"):
+        del report[field]
+    commit_criteria.write_json_atomic(report_path, report)
+    previous = {p: digest(p) for p in tmp_path.rglob("*") if p.is_file()}
+    with pytest.raises(assemble_match.MatchError, match="read-only"):
+        assemble_match.assemble(commitment, votes_dir, campaign, CAMPAIGN_ID, IDEA_A, IDEA_B)
+    assert previous == {p: digest(p) for p in tmp_path.rglob("*") if p.is_file()}
+
+
+def test_alternate_commitment_with_same_criteria_but_wrong_time(tmp_path):
+    _, commitment, votes_dir, campaign = standard_setup(
+        tmp_path, [("gpt", "a"), ("glm", "a"), ("kimi", "b")]
+    )
+    alternate = tmp_path / "other.json"
+    commit_criteria.write_json_atomic(alternate, dict(commitment, committed_at="2000-01-01T00:00:00Z"))
+    with pytest.raises(assemble_match.MatchError, match="commitment file differs"):
+        assemble_match.assemble(
+            alternate, votes_dir, campaign, CAMPAIGN_ID, IDEA_A, IDEA_B, materials_dir=tmp_path,
+        )
+    assert not (campaign / "artifacts").exists()

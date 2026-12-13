@@ -5,8 +5,8 @@ Inputs: a JSON array of candidates (each already carrying rationale_draft,
 card_fields, provenance, novelty_delta, target_admission_route — everything
 EXCEPT dedup), plus the dedup report produced by dedup_check.py. The script:
 
-1. folds dedup results in — auto_drop candidates move to rejected_candidates,
-   flagged candidates move to rejected_candidates UNLESS a human override
+1. folds dedup results in — auto_drop and flagged candidates move to
+   rejected_candidates UNLESS a human override
    (--override INDEX=REASON) records why they should import anyway;
 2. runs a fail-fast client-side validation that mirrors the engine's semantic
    rules (the ENGINE is the authority — these checks only save a round-trip);
@@ -22,9 +22,12 @@ import argparse
 import datetime as _dt
 import hashlib
 import json
+import re
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+
+from dedup_check import candidate_hash
 
 # --- Mirrors of engine-side constants -------------------------------------
 # The engine (packages/idea-engine) is the authority; tests lock the enum
@@ -249,8 +252,7 @@ def validate_candidate(candidate: Dict[str, Any], index: int) -> List[str]:
         # Mirrors the engine's Mutation discipline: the trigger artifact is
         # the mutation's anchor (non-blank after trimming, with a receipt
         # when URI-shaped), the what-changed-vs-parent content is recorded
-        # mechanically as trace_inputs.parent_delta_statement (>= 20 chars
-        # trimmed), and the delta over the parent must be stated as at least
+        # as trace_inputs.parent_delta_statement, and the delta over the parent must be stated as at least
         # one claim typed llm_inference/assumption — a mutation born fully
         # literature-supported is either not a mutation or mislabeling its
         # inference. Parent existence and revision pinning need the store,
@@ -261,22 +263,31 @@ def validate_candidate(candidate: Dict[str, Any], index: int) -> List[str]:
         elif "://" in trigger_ref and trigger_ref not in receipts:
             problems.append(f"{label}: Mutation trigger_artifact_ref has no retrieval receipt: {trigger_ref}")
         parent_delta = trace_inputs.get("parent_delta_statement")
-        if not (_is_nonempty_str(parent_delta) and len(parent_delta.strip()) >= 20):
-            problems.append(f"{label}: Mutation requires trace_inputs.parent_delta_statement (>= 20 chars after trimming: what changed relative to the parent)")
+        if not (_is_nonempty_str(parent_delta) and any(c.isalnum() for c in parent_delta)):
+            problems.append(f"{label}: Mutation requires trace_inputs.parent_delta_statement describing what changed relative to the parent")
         else:
             # The typed claim must BE the parent delta (whitespace-collapsed
             # containment), mirroring the engine: an unrelated inference
             # claim elsewhere on the card does not satisfy the discipline.
-            normalized_delta = " ".join(parent_delta.split())
+            normalized_delta = re.sub(r"[.。]$", "", " ".join(parent_delta.split()))
+
+            def bound(text: str) -> bool:
+                claim = re.sub(r"[.。]$", "", " ".join(text.split()))
+                if not claim.endswith(normalized_delta):
+                    return False
+                prefix = claim[:-len(normalized_delta)].strip()
+                return not prefix or prefix.endswith((":", "："))
+
             mutation_claims = card_fields.get("claims") if isinstance(card_fields, dict) else None
             bound_typed_delta = any(
                 isinstance(claim, dict)
                 and claim.get("support_type") in ("llm_inference", "assumption")
-                and normalized_delta in " ".join(str(claim.get("claim_text", "")).split())
+                and isinstance(claim.get("claim_text"), str)
+                and bound(claim["claim_text"])
                 for claim in (mutation_claims if isinstance(mutation_claims, list) else [])
             )
             if not bound_typed_delta:
-                problems.append(f"{label}: Mutation requires a claim typed llm_inference or assumption whose claim_text contains parent_delta_statement — the delta over the parent must be stated AS the typed claim")
+                problems.append(f"{label}: Mutation requires a claim typed llm_inference or assumption whose claim_text contains parent_delta_statement as the complete claim, optionally after a label")
 
     delta = candidate.get("novelty_delta")
     if isinstance(delta, dict):
@@ -286,10 +297,10 @@ def validate_candidate(candidate: Dict[str, Any], index: int) -> List[str]:
         elif delta_type in NON_NOVEL_DELTA_TYPES:
             problems.append(f"{label}: delta_type {delta_type!r} is non-novel by construction — not importable")
         statement = delta.get("falsifiable_delta_statement")
-        if not (_is_nonempty_str(statement) and len(statement) >= 20):
-            problems.append(f"{label}: falsifiable_delta_statement must be a statement (>= 20 chars)")
+        if not (_is_nonempty_str(statement) and statement.strip()):
+            problems.append(f"{label}: falsifiable_delta_statement must be a nonblank statement")
         for key in ("closest_prior", "overlap_summary"):
-            if not _is_nonempty_str(delta.get(key)):
+            if not (_is_nonempty_str(delta.get(key)) and delta[key].strip()):
                 problems.append(f"{label}: novelty_delta.{key} required")
     else:
         problems.append(f"{label}: novelty_delta is not an object")
@@ -349,6 +360,9 @@ def validate_pack_shape(pack: Dict[str, Any], parent_revisions: Dict[str, int]) 
         snapshot.get("survey_content_hash"),
     )
 
+    ref = snapshot.get("survey_artifact_ref")
+    if isinstance(ref, str) and "#sha256:" in ref and ref.partition("#")[2] != snapshot.get("survey_content_hash"):
+        problems.append("survey_artifact_ref hash disagrees with survey_content_hash")
     ledger_refs = snapshot.get("failed_approach_refs")
     ledger_refs = set(r for r in ledger_refs if _is_nonempty_str(r)) if isinstance(ledger_refs, list) else set()
     snapshot_hashes = set()
@@ -356,7 +370,7 @@ def validate_pack_shape(pack: Dict[str, Any], parent_revisions: Dict[str, int]) 
         if isinstance(entry, dict) and _is_nonempty_str(entry.get("hash")):
             snapshot_hashes.add(entry["hash"])
 
-    seen_draft_keys: Dict[str, int] = {}
+    seen_cards: Dict[str, int] = {}
     for index, candidate in enumerate(pack.get("candidates", [])):
         problems.extend(validate_candidate(candidate, index))
         if not isinstance(candidate, dict):
@@ -409,17 +423,21 @@ def validate_pack_shape(pack: Dict[str, Any], parent_revisions: Dict[str, int]) 
                 )
         draft = candidate.get("rationale_draft")
         if isinstance(draft, dict):
-            key = "|".join(
-                " ".join(str(draft.get(field, "")).lower().split()) for field in ("title", "rationale")
-            )
-            earlier = seen_draft_keys.get(key)
+            # Catch identical card inputs early. The engine compares the
+            # assembled cards as well, including resource-only differences.
+            thesis = ": ".join(" ".join(str(draft.get(k, "")).split()) for k in ("title", "rationale"))
+            delta = candidate.get("novelty_delta")
+            delta = delta if isinstance(delta, dict) else {}
+            key = json.dumps([thesis, candidate.get("card_fields"), delta.get("closest_prior"),
+                              delta.get("falsifiable_delta_statement")], sort_keys=True)
+            earlier = seen_cards.get(key)
             if earlier is not None:
                 problems.append(
-                    f"candidates[{index}]: duplicates candidates[{earlier}] (same normalized rationale draft) "
+                    f"candidates[{index}]: duplicates candidates[{earlier}] (same scientific card inputs) "
                     "— one burst must not import near-identical twins",
                 )
             else:
-                seen_draft_keys[key] = index
+                seen_cards[key] = index
     return problems
 
 
@@ -433,6 +451,8 @@ def _parse_overrides(pairs: List[str]) -> Dict[int, str]:
         index_text, _, reason = pair.partition("=")
         if not index_text.isdigit() or not reason.strip():
             raise ValueError(f"--override expects INDEX=REASON, got {pair!r}")
+        if int(index_text) in overrides:
+            raise ValueError(f"duplicate --override for candidate {index_text}")
         overrides[int(index_text)] = reason.strip()
     return overrides
 
@@ -453,7 +473,7 @@ def run(argv: Optional[List[str]] = None) -> int:
     )
     parser.add_argument(
         "--override", action="append", default=[],
-        help="INDEX=REASON — human override importing a dedup-flagged candidate, reason recorded in the pack",
+        help="INDEX=REASON — record why a human considers a flagged or auto_drop candidate distinct",
     )
     parser.add_argument(
         "--prompt-snapshot", action="append", default=[],
@@ -510,16 +530,33 @@ def run(argv: Optional[List[str]] = None) -> int:
         print("error: dedup report does not cover the candidate list (rerun dedup_check.py)", file=sys.stderr)
         return 2
 
+    # Reports can be sorted for display. Identify each decision by content
+    # and its occurrence in the original burst. The latter matters because
+    # near-neighbor checks also compare against preceding candidates.
+    by_input = {}
+    for entry in results:
+        if (not isinstance(entry, dict) or not isinstance(entry.get("candidate_hash"), str)
+                or type(entry.get("candidate_index")) is not int
+                or not isinstance(entry.get("nodes_hash"), str)
+                or not re.fullmatch(r"sha256:[a-f0-9]{64}", entry["nodes_hash"])):
+            print("error: unbound dedup record (rerun dedup_check.py)", file=sys.stderr)
+            return 2
+        by_input[entry["candidate_hash"], entry["candidate_index"]] = entry
+    if len({entry["nodes_hash"] for entry in results}) != 1:
+        print("error: mixed dedup snapshots (rerun dedup_check.py)", file=sys.stderr)
+        return 2
+
     snapshot_hashes = {snapshot["hash"] for snapshot in prompt_snapshots}
     kept: List[Dict[str, Any]] = []
     used_overrides: set = set()
-    for index, (candidate, dedup_entry) in enumerate(zip(candidates, results)):
-        if not isinstance(dedup_entry, dict) or dedup_entry.get("candidate_index") != index:
-            print(
-                f"error: dedup report results[{index}] does not carry candidate_index {index} — "
-                "the report must be positionally aligned with the candidate list (rerun dedup_check.py)",
-                file=sys.stderr,
-            )
+    for index, candidate in enumerate(candidates):
+        try:
+            dedup_entry = by_input.get((candidate_hash(candidate), index))
+        except (ValueError, OverflowError) as exc:
+            print(f"error: invalid candidate: {exc}", file=sys.stderr)
+            return 2
+        if dedup_entry is None:
+            print(f"error: candidates[{index}] changed or moved (rerun dedup_check.py)", file=sys.stderr)
             return 2
         if "dedup" in candidate:
             print(f"error: candidates[{index}] already carries a dedup record — dedup is this pipeline's job", file=sys.stderr)
@@ -532,20 +569,25 @@ def run(argv: Optional[List[str]] = None) -> int:
                 file=sys.stderr,
             )
             return 2
-        record: Dict[str, Any] = {"decision": "unique", "method": report.get("method", "unknown")}
+        record: Dict[str, Any] = {
+            "candidate_hash": dedup_entry["candidate_hash"],
+            "nodes_hash": dedup_entry["nodes_hash"],
+            "decision": "unique",
+            "method": report.get("method", "unknown"),
+        }
         for key in ("nearest_neighbor_node_id", "intra_burst_neighbor_index", "nearest_similarity"):
             if key in dedup_entry:
                 record[key] = dedup_entry[key]
         summary_source = candidate.get("rationale_draft", {})
         summary = summary_source.get("title") or summary_source.get("rationale") or f"candidate {index}"
-        if decision == "auto_drop":
+        if decision == "auto_drop" and index not in overrides:
             rejected.append({
                 "details": {k: v for k, v in record.items() if k != "decision"},
-                "reason": f"dedup auto-drop at similarity >= {report.get('drop_threshold')}",
+                "reason": "dedup auto-drop reported; review the comparison text before excluding the idea",
                 "summary": str(summary),
             })
             continue
-        if decision == "flagged":
+        if decision in ("flagged", "auto_drop"):
             if index not in overrides:
                 rejected.append({
                     "details": {k: v for k, v in record.items() if k != "decision"},

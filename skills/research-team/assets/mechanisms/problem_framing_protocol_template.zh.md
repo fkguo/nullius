@@ -51,7 +51,7 @@ Profile: `<PROFILE>`  （options: `theory_only | numerics_only | mixed | explora
 - D1: <statement>
   - inputs:
   - assumptions:
-  - steps (>=3):
+  - steps needed to reproduce the conclusion:
   - result:
   - checks (limits/sign/dimension):
 
@@ -71,7 +71,7 @@ Profile: `<PROFILE>`  （options: `theory_only | numerics_only | mixed | explora
 
 1. [ ] Problem Interpretation 完整且一致
 2. [ ] Principles 列全，且每条有 source
-3. [ ] 推导链无跳步（关键步骤 >=3）
+3. [ ] 推导链无跳步，关键推理均可复核
 4. [ ] 符号/记号映射完整（结果中出现的符号都能追溯到前文定义/映射；NR/LO 等极限需给出桥接步骤）
 5. [ ] 关键定义一致（同名同物）
 6. [ ] 外部一致性检查（已知极限/文献/基准）至少 1 条

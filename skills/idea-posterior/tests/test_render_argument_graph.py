@@ -342,6 +342,27 @@ def test_likelihoods_and_anchors_in_payload(tmp_path) -> None:
     assert lowering["factor"] == "÷3"
 
 
+def test_semicolon_in_doi_preserved_for_observation_and_update(tmp_path) -> None:
+    ir = base_ir()
+    url = "https://doi.org/10.1000/abc(12);34"
+    ref = f"claim_grounding {url}"
+    obs = next(item for item in ir["knowledges"] if item["id"] == EV_ANCHOR)
+    obs["metadata"]["supported_by"][0]["rationale"] = (
+        f"evidence_family: graph-demo; correlation_model: single; anchor: {ref}"
+    )
+    ir["strategies"][0]["steps"][0]["reasoning"] = (
+        f"reader_reasoning: The signs differ. resolution_evidence: mechanism. anchor: {ref}; notes/check.json"
+    )
+    package = write_package(tmp_path, ir, base_beliefs())
+    result = run_renderer(package)
+    assert result.returncode == 0, result.stderr
+    payload = payload_of((package / "argument-graph.html").read_text(encoding="utf-8"))
+    expected = {"text": url, "href": url}
+    assert payload["nodes"][EV_ANCHOR]["observation_anchors"] == [expected]
+    update = next(edge for edge in payload["edges"] if edge["source"] == EV_ANCHOR)
+    assert update["anchors"] == [expected, {"text": "notes/check.json", "href": None}]
+
+
 def test_helper_nodes_hidden(tmp_path) -> None:
     page = rendered(tmp_path)
     assert "_anon_000" not in page
@@ -984,9 +1005,10 @@ def test_stale_generation_reasoning_is_never_linked(tmp_path) -> None:
     assert '"doc_href":' not in page
 
     manifest_path.unlink()
-    result = run_renderer(package)
+    second = package / "without-manifest.html"
+    result = run_renderer(package, "--out", str(second))
     assert result.returncode == 0, result.stderr
-    page = (package / "argument-graph.html").read_text(encoding="utf-8")
+    page = second.read_text(encoding="utf-8")
     assert '"doc_href":' not in page
 
 

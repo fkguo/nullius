@@ -63,11 +63,9 @@ def test_not_applicable_with_dash_prefix_passes():
 
 @pytest.mark.parametrize(
     "reason",
-    ["n/a", "N/A", "tbd", "TODO", "none", "<reason>", "...", "----", "short"],
+    ["n/a", "N/A", "tbd", "TODO", "none", "<reason>", "...", "----", "<reason to be supplied>"],
 )
-def test_stub_or_too_short_not_applicable_reason_is_malformed(reason):
-    # A non-reason token, the verbatim template placeholder, or a <12-char reason
-    # must NOT be accepted as a conscious opt-out.
+def test_stub_not_applicable_reason_is_malformed(reason):
     assert crc._has_method_precondition(_capsule(f"not applicable: {reason}")) is False
 
 
@@ -118,3 +116,9 @@ def test_template_section_labels_match_the_gate():
     ):
         assert label in tmpl, f"template missing §J field label: {label!r}"
     assert "### J) Method-validity preconditions" in tmpl
+
+def test_brief_reason_and_conflicting_opt_out():
+    reason = "**Not applicable:** 仅有解析恒等式"
+    assert crc._has_method_precondition(_capsule(reason)) is True
+    assert crc._has_method_precondition(_capsule(reason + "\n" + FILLED)) is False
+    assert crc._has_method_precondition(_capsule(FILLED.replace("- Verdict:", "1. **Verdict**："))) is True

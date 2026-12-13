@@ -68,6 +68,7 @@ For an observed review or derivation, the launcher reads the CLI version from th
 - Kimi prompt mode is not a sandbox: it can run tools with automatic approval. Use this runner only with trusted prompts or in an external disposable environment.
 - To reduce accidental repo exposure, this runner defaults to `--tool-mode isolated`, which runs `kimi -p` from a temporary isolated working directory and passes no `--add-dir`.
 - By default, the runner also passes an empty temporary `--skills-dir`, which prevents Kimi from auto-discovering user/project skills during isolated runs.
+- For text-only review, `--tool-mode none` uses a fresh session with an empty tool allowlist via `--agent-file`. Tool events invalidate the response. This requires a CLI supporting Markdown agent profiles.
 - Use `--tool-mode workspace` only when Kimi should see a real project. That mode still runs from a temporary working directory but passes each workspace with Kimi's official `--add-dir DIR`.
 - `--tool-mode isolated` reduces accidental exposure; it is not an OS sandbox and does not prove Kimi cannot access absolute paths or run shell commands.
 - `--tool-mode workspace` is explicit workspace access, not a read-only guarantee. Use it only with prompts that are allowed to read or modify that workspace.
@@ -79,8 +80,9 @@ For an observed review or derivation, the launcher reads the CLI version from th
 - Kimi Code may spend a long time in thinking or tool-use before emitting final assistant text. `--timeout-secs` bounds the entire invocation, including retries, fallback and backoff (no hard deadline by default; an explicit positive value is a hard cap). Expiry and cancellation terminate locally created CLI process groups and their descendants. This does not attest cancellation of a remote provider job.
 - If a specific `--model` fails with a model-not-found style error, the runner retries with Kimi's configured default model unless `--no-fallback` is set.
 - `--max-attempts` caps all CLI calls in this invocation; fallback consumes the same remaining budget. `--sleep-secs` backoff consumes the same deadline. Quota exhaustion, the reported billing-cycle usage-limit wording and deterministic permission
-  refusals stop instead of repeating the blocked call. These phrases in successful assistant prose do
-  not turn a completed body into an error; classification runs on failed calls/error diagnostics.
+  refusals stop instead of repeating the blocked call. Retry and model fallback use CLI diagnostics and
+  typed errors. Quotations in the prompt or answer cannot change routes. If tool activity precedes
+  a failure, inspect the trace before resuming to avoid repeating side effects.
 - Exit 0 requires nonblank assistant text and successful execution without an error event. Interrupted text is retained as `OUT.partial`, without a completed `OUT`. Every call's raw events, diagnostics and budget receipt remain under `OUT.attempts/run.*` (or `--trace-dir DIR`). Requested model aliases are recorded; actual provider model identity remains unknown unless separately attested. A completed invocation is not scientific acceptance.
 - Deterministic failures (usage/auth/region-ineligibility errors, exit codes 2/126/127, and similar, detected from the exit code and diagnostics) fail immediately with the diagnostic instead of burning the retry backoff; model-not-found keeps its default-model fallback.
 - The merged prompt limit defaults to a conservative OS-argument-safe value. Override with `KIMI_MAX_PROMPT_BYTES` when you know your platform can accept larger prompt arguments.
@@ -113,7 +115,7 @@ establish live session recovery for a configured provider.
 | `--system-prompt-file FILE` | none | Optional system instructions, prepended to the user prompt |
 | `--prompt-file FILE` | required | User prompt file |
 | `--out PATH` | required | Parsed assistant text output file |
-| `--tool-mode MODE` | `isolated` | `isolated` or `workspace`; `none` is accepted as a legacy alias for `isolated` |
+| `--tool-mode MODE` | `isolated` | `none`, `isolated` or `workspace` |
 | `--workspace-dir DIR`, `--add-dir DIR` | current cwd in workspace mode | Repeatable directory exposed via Kimi `--add-dir`; requires `--tool-mode workspace` |
 | `--work-dir DIR` | temp dir | Session working directory for `kimi -p`; advanced |
 | `--skills-dir DIR` | empty temp dir | Repeatable Kimi Code skills directory |

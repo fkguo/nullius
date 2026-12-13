@@ -4,7 +4,7 @@
   "repo": "nullius/skills-market",
   "channel": "dev",
   "version": "0.1.1",
-  "summary": "Criteria-committed, roster-judged pairwise comparison between two idea nodes: commit the comparison criteria (sha256) before any advocacy, rebuild the judge input from validated anchored structure only (never verbatim author prose), collect a panel drawn from the third-party agent roster (at least three distinct model families; a roster that cannot field that floor degrades honestly to numbered native subagent seats stamped single_family), and write a pairwise_match_v1 artifact whose outcome enters the belief layer as one capped, non-eliminating observation.",
+  "summary": "Compare two ideas against committed criteria and collect evidence-anchored, prompt-bound votes for review. Native votes require only this skill. Optional external seats need the matching CLI and sibling runner packages listed in scripts/runner_requirements.json. Check them before dispatch with scripts/run_panel.py --materials-dir WORK --check-runners.",
   "platforms": [
     "claude_code",
     "codex",

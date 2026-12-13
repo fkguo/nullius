@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import type { Writable } from 'node:stream';
 
 export interface McpToolResult {
@@ -75,6 +76,18 @@ export function toMcpToolResult(response: Record<string, unknown>): McpToolResul
     json = JSON.parse(rawText);
   } catch {
     // Keep rawText when payload is not JSON.
+  }
+
+  const structured = result?.structuredContent;
+  if (structured !== undefined) {
+    if (!structured || typeof structured !== 'object' || Array.isArray(structured)
+        || (json !== null && !isDeepStrictEqual(json, structured))) {
+      return {
+        ok: false, isError: true, rawText: 'Invalid or conflicting MCP structured result',
+        json: null, errorCode: 'INVALID_STRUCTURED_RESULT',
+      };
+    }
+    json = structured;
   }
 
   return {

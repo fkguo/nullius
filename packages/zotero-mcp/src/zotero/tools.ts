@@ -3,7 +3,7 @@ import { createHash } from 'crypto';
 import * as os from 'os';
 import * as path from 'path';
 
-import { invalidParams, McpError, notFound, shortId, upstreamError, writeBytesAtomicDurable } from '@nullius/shared';
+import { buildArxivUrl, invalidParams, McpError, notFound, shortId, upstreamError, writeBytesAtomicDurable } from '@nullius/shared';
 
 import type { Paper } from '@nullius/shared';
 import * as inspireApi from './inspireClient.js';
@@ -22,6 +22,9 @@ import { zoteroInspireWrite, pingZoteroWriteEndpoint } from '../shared/zotero/wr
 import {
   createConfirmAction,
   type ZoteroAddConfirmPayloadV1,
+  type ZoteroStrongIdentifiers,
+  type ZoteroSelection,
+  type ZoteroUpdateTarget,
   type ZoteroDeleteConfirmPayloadV1,
 } from './confirm.js';
 import {
@@ -29,12 +32,13 @@ import {
   type ZoteroItemIdentifiers,
   normalizeZoteroArxivId,
   normalizeZoteroDoi,
-  parseZoteroExtraIdentifiers,
+  normalizeZoteroInspireRecid,
 } from './identifiers.js';
 import {
   isRecord,
   normalizeZoteroKey,
   parseAttachmentSummaries,
+  verifyZoteroChildren,
   isPdfAttachment,
 } from '../shared/zotero/helpers.js';
 
@@ -72,7 +76,13 @@ function buildZoteroSelectUri(itemKey: string): string {
   return `zotero://select/library/items/${encodeURIComponent(itemKey)}`;
 }
 
-function sha256FileHex(filePath: string): { sha256: string; bytes: number } {
+function checkPdfHeader(bytes: Uint8Array): void {
+  if (!Buffer.from(bytes.subarray(0, 1024)).includes('%PDF-')) {
+    throw upstreamError('Zotero attachment declared as PDF is missing its PDF header');
+  }
+}
+
+function sha256FileHex(filePath: string, expectPdf = false): { sha256: string; bytes: number } {
   const h = createHash('sha256');
   const fd = fs.openSync(filePath, 'r');
   let bytes = 0;
@@ -82,6 +92,7 @@ function sha256FileHex(filePath: string): { sha256: string; bytes: number } {
     while (true) {
       const n = fs.readSync(fd, buf, 0, buf.length, offset);
       if (n <= 0) break;
+      if (expectPdf && !offset) checkPdfHeader(buf.subarray(0, n));
       h.update(buf.subarray(0, n));
       offset += n;
       bytes += n;
@@ -112,24 +123,18 @@ function resolveZoteroFulltextCachePath(attachmentKey: string): string {
   return path.join(dataDir, 'storage', attachmentKey, '.zotero-ft-cache');
 }
 
-function toZoteroCreators(fullNames: string[]): Array<{ creatorType: string; firstName: string; lastName: string }> {
-  const out: Array<{ creatorType: string; firstName: string; lastName: string }> = [];
-  for (const name of fullNames) {
-    const s = name.trim();
-    if (!s) continue;
-    if (s.includes(',')) {
-      const [last, first] = s.split(',', 2).map(v => v.trim());
-      out.push({ creatorType: 'author', firstName: first || '', lastName: last || s });
-      continue;
-    }
-    const parts = s.split(/\s+/).filter(Boolean);
-    if (parts.length === 1) {
-      out.push({ creatorType: 'author', firstName: '', lastName: parts[0] });
-      continue;
-    }
-    out.push({ creatorType: 'author', firstName: parts.slice(0, -1).join(' '), lastName: parts[parts.length - 1] });
+function toZoteroCreators(paper: Paper): ZoteroCreatorSummary[] {
+  if (paper.author_details) {
+    return paper.author_details.map(author => author.last_name
+      ? { creatorType: 'author', firstName: author.first_name ?? '', lastName: author.last_name }
+      : { creatorType: 'author', name: author.full_name });
   }
-  return out;
+  // INSPIRE supplies family, given. Keep undelimited names intact.
+  return paper.authors.map(name => {
+    const comma = name.indexOf(',');
+    if (comma <= 0) return { creatorType: 'author', name };
+    return { creatorType: 'author', lastName: name.slice(0, comma).trim(), firstName: name.slice(comma + 1).trim() };
+  });
 }
 
 function buildExtraWithIdentifiers(paper: Paper): string {
@@ -144,15 +149,20 @@ function buildExtraWithIdentifiers(paper: Paper): string {
 
 function buildZoteroItemFromPaper(paper: Paper): Record<string, unknown> {
   const journal = paper.publication?.journal;
-  const itemType = journal ? 'journalArticle' : 'preprint';
+  // Both clients admit only journal records or identified preprints.
+  const itemType = paper.publication ? 'journalArticle' : 'preprint';
+  const year = paper.publication ? paper.publication.year : paper.year;
+  const doi = paper.doi && normalizeZoteroDoi(paper.doi);
+  if (paper.doi && !doi) throw invalidParams('Invalid DOI in source metadata');
+  const doiUrl = doi && 'https://doi.org/' + doi.split('/').map(encodeURIComponent).join('/');
 
   return {
     itemType,
     title: paper.title,
-    creators: toZoteroCreators(paper.authors),
-    date: paper.year ? String(paper.year) : undefined,
-    DOI: paper.doi,
-    url: paper.arxiv_url || paper.doi_url || paper.inspire_url,
+    creators: toZoteroCreators(paper),
+    date: year ? String(year) : undefined,
+    DOI: doi,
+    url: paper.arxiv_url || doiUrl || paper.inspire_url,
     publicationTitle: journal,
     volume: paper.publication?.volume,
     pages: paper.publication?.pages,
@@ -169,7 +179,13 @@ type ZoteroItemDataSummary = {
   itemType?: string;
   title?: string;
   creators?: ZoteroCreatorSummary[];
+  creator_count?: number;
+  author_count?: number;
+  creators_truncated?: boolean;
   date?: string;
+  volume?: string;
+  issue?: string;
+  pages?: string;
   DOI?: string;
   url?: string;
   publicationTitle?: string;
@@ -183,12 +199,12 @@ function summarizeZoteroItemData(data: Record<string, unknown>): ZoteroItemDataS
 
   const title = safeString(pick('title')) ?? safeString(pick('Title'));
   const itemType = safeString(pick('itemType')) ?? safeString(pick('item_type'));
-  const doi = safeString(pick('DOI')) ?? safeString(pick('doi'));
-  const url = safeString(pick('url')) ?? safeString(pick('URL'));
+  const doi = readStringField(data, ['DOI', 'doi']);
+  const url = readStringField(data, ['url', 'URL']);
   const date = safeString(pick('date'));
   const publicationTitle = safeString(pick('publicationTitle'));
   const archive = safeString(pick('archive'));
-  const archiveLocation = safeString(pick('archiveLocation')) ?? safeString(pick('archive_location'));
+  const archiveLocation = readStringField(data, ['archiveLocation', 'archive_location']);
 
   const creatorsRaw = pick('creators');
   const creators = Array.isArray(creatorsRaw)
@@ -209,7 +225,15 @@ function summarizeZoteroItemData(data: Record<string, unknown>): ZoteroItemDataS
     itemType,
     title,
     creators,
+    creator_count: Array.isArray(creatorsRaw) ? creatorsRaw.length : undefined,
+    author_count: Array.isArray(creatorsRaw)
+      ? creatorsRaw.filter(c => isRecord(c) && c.creatorType === 'author').length
+      : undefined,
+    creators_truncated: Array.isArray(creatorsRaw) ? creatorsRaw.length > (creators?.length ?? 0) : undefined,
     date,
+    volume: safeString(pick('volume')),
+    issue: safeString(pick('issue')),
+    pages: safeString(pick('pages')),
     DOI: doi,
     url,
     publicationTitle,
@@ -224,7 +248,12 @@ type ZoteroItemSummary = {
   title?: string;
   select_uri: string;
   identifiers: { doi?: string; arxiv_id?: string; inspire_recid?: string };
+  conflicts?: ZoteroItemIdentifiers['conflicts'];
+  warnings?: string[];
   creators?: ZoteroCreatorSummary[];
+  creator_count?: number;
+  author_count?: number;
+  creators_truncated?: boolean;
   date?: string;
   publication_title?: string;
 };
@@ -248,7 +277,12 @@ function buildZoteroItemSummary(item: unknown, extracted?: ZoteroItemIdentifiers
       arxiv_id: parsed.arxiv_id,
       inspire_recid: parsed.inspire_recid,
     },
+    conflicts: parsed.conflicts,
+    warnings: parsed.warnings.length ? parsed.warnings : undefined,
     creators: summary.creators,
+    creator_count: summary.creator_count,
+    author_count: summary.author_count,
+    creators_truncated: summary.creators_truncated,
     date: summary.date,
     publication_title: summary.publicationTitle,
   };
@@ -324,10 +358,8 @@ async function queryZoteroItems(params: {
     start: params.start,
   });
 
-  return {
-    meta: res.meta,
-    items: Array.isArray(res.data) ? res.data : [],
-  };
+  if (!Array.isArray(res.data)) throw upstreamError('Invalid Zotero item search response');
+  return { meta: res.meta, items: res.data };
 }
 
 export async function zoteroSearchItems(params: {
@@ -358,16 +390,7 @@ export async function zoteroSearchItems(params: {
     limit: number;
     start: number;
   };
-  items: Array<{
-    item_key: string;
-    item_type?: string;
-    title?: string;
-    select_uri: string;
-    identifiers: { doi?: string; arxiv_id?: string; inspire_recid?: string };
-    creators?: ZoteroCreatorSummary[];
-    date?: string;
-    publication_title?: string;
-  }>;
+  items: ZoteroItemSummary[];
   summary: { returned: number; total_results_header?: number };
 }> {
   const q = params.q?.trim() || undefined;
@@ -430,15 +453,34 @@ function sha256HexString(input: string): string {
   return createHash('sha256').update(input).digest('hex');
 }
 
+function verifiedItemData(item: unknown, key: string): Record<string, unknown> {
+  if (!isRecord(item) || item.key !== key || !isRecord(item.data) ||
+      (item.data.key !== undefined && item.data.key !== key)) {
+    throw upstreamError('Zotero returned a missing or mismatched item key', { item_key: key });
+  }
+  if (typeof item.data.itemType !== 'string' || !item.data.itemType.trim()) {
+    throw upstreamError('Zotero returned an item without an item type', { item_key: key });
+  }
+  return item.data;
+}
+
+async function readZoteroAttachments(itemKey: string) {
+  const res = await zoteroGetJson<unknown>(`/users/0/items/${encodeURIComponent(itemKey)}/children`);
+  verifyZoteroChildren(res.data, itemKey, res.meta.total_results);
+  return parseAttachmentSummaries(res.data);
+}
+
 export async function zoteroGetItem(params: { item_key: string }): Promise<{
   item_key: string;
   select_uri: string;
   identifiers: { doi?: string; arxiv_id?: string; inspire_recid?: string; title?: string };
   item: unknown;
+  conflicts?: ZoteroItemIdentifiers['conflicts'];
   warnings: string[];
 }> {
   const itemKey = normalizeZoteroKey(params.item_key, 'item_key');
   const res = await zoteroGetJson<unknown>(`/users/0/items/${encodeURIComponent(itemKey)}`);
+  verifiedItemData(res.data, itemKey);
   const extracted = extractZoteroItemIdentifiers(res.data);
   return {
     item_key: itemKey,
@@ -450,6 +492,7 @@ export async function zoteroGetItem(params: { item_key: string }): Promise<{
       title: extracted.title,
     },
     item: res.data,
+    conflicts: extracted.conflicts,
     warnings: extracted.warnings,
   };
 }
@@ -468,9 +511,7 @@ export async function zoteroGetItemAttachments(params: { item_key: string }): Pr
   summary: { attachments_total: number; pdf_attachments_total: number };
 }> {
   const itemKey = normalizeZoteroKey(params.item_key, 'item_key');
-  const res = await zoteroGetJson<unknown[]>(`/users/0/items/${encodeURIComponent(itemKey)}/children`);
-  const children = Array.isArray(res.data) ? res.data : [];
-  const attachments = parseAttachmentSummaries(children).map(att => ({
+  const attachments = (await readZoteroAttachments(itemKey)).map(att => ({
     ...att,
     select_uri: buildZoteroSelectUri(att.attachment_key),
     is_pdf: isPdfAttachment(att),
@@ -499,16 +540,16 @@ export async function zoteroDownloadAttachment(params: { attachment_key: string 
   const attachmentKey = normalizeZoteroKey(params.attachment_key, 'attachment_key');
 
   const itemRes = await zoteroGetJson<Record<string, unknown>>(`/users/0/items/${encodeURIComponent(attachmentKey)}`);
-  const item = itemRes.data;
-  if (!isRecordWithKey(item)) {
-    throw invalidParams('Invalid Zotero attachment item (missing key)');
+  const data = verifiedItemData(itemRes.data, attachmentKey);
+  if (data.itemType !== 'attachment') {
+    throw upstreamError('Zotero item is not an attachment', { attachment_key: attachmentKey });
   }
+  const filename = typeof data.filename === 'string' ? data.filename : undefined;
+  const contentType = typeof data.contentType === 'string' ? data.contentType : undefined;
+  const linkMode = typeof data.linkMode === 'string' ? data.linkMode : undefined;
 
-  const data = isRecord(item.data) ? item.data : {};
-  const filename = typeof (data as any).filename === 'string' ? String((data as any).filename) : undefined;
-  const contentType = typeof (data as any).contentType === 'string' ? String((data as any).contentType) : undefined;
-  const linkMode = typeof (data as any).linkMode === 'string' ? String((data as any).linkMode) : undefined;
-
+  const expectPdf = contentType?.split(';')[0].trim().toLowerCase() === 'application/pdf' ||
+    (!contentType && /\.pdf$/i.test(filename ?? ''));
   const fileRes = await zoteroGetBinary(`/users/0/items/${encodeURIComponent(attachmentKey)}/file`);
 
   if (fileRes.kind === 'file') {
@@ -523,7 +564,8 @@ export async function zoteroDownloadAttachment(params: { attachment_key: string 
       throw invalidParams('Zotero attachment file path is not a file', { file_path: fileRes.filePath });
     }
 
-    const { sha256, bytes } = sha256FileHex(fileRes.filePath);
+    const { sha256, bytes } = sha256FileHex(fileRes.filePath, expectPdf);
+    if (!bytes) throw upstreamError('Zotero returned an empty attachment', { attachment_key: attachmentKey });
     return {
       attachment_key: attachmentKey,
       select_uri: buildZoteroSelectUri(attachmentKey),
@@ -542,6 +584,8 @@ export async function zoteroDownloadAttachment(params: { attachment_key: string 
     };
   }
 
+  if (expectPdf && fileRes.bytes.length) checkPdfHeader(fileRes.bytes);
+  if (!fileRes.bytes.length) throw upstreamError('Zotero returned an empty attachment', { attachment_key: attachmentKey });
   const tmpName = `zotero-mcp-${attachmentKey}-${shortId()}`;
   const tmpPath = path.join(os.tmpdir(), tmpName);
   writeBytesAtomicDurable(tmpPath, Buffer.from(fileRes.bytes));
@@ -638,11 +682,6 @@ function resolveConnectorSelectedTargetId(params: { selectedId: string; targetId
   const candidates = targetIds.filter(id => id.startsWith(`${selectedId}/`) || id.endsWith(`/${selectedId}`));
   if (candidates.length === 1) return candidates[0];
   return undefined;
-}
-
-function selectedLooksLikeLibraryRoot(selectedTargetId: string): boolean {
-  const token = selectedTargetId.split('/')[0] ?? selectedTargetId;
-  return /^L\d+$/i.test(token);
 }
 
 async function listAllZoteroCollections(): Promise<unknown[]> {
@@ -780,10 +819,7 @@ export async function zoteroListCollectionPaths(params?: {
 
 async function resolveSelectedCollectionKey(params: {
   allow_library_root: boolean;
-}): Promise<
-  | { kind: 'collection'; collection_key: string; path: string; library_id?: number; collection_name: string }
-  | { kind: 'library_root'; path: string; library_id?: number }
-> {
+}): Promise<ZoteroSelection> {
   const connectorRes = await zoteroConnectorPostJson<unknown>('/connector/getSelectedCollection', {});
   const payload = connectorRes.data;
   if (!isRecord(payload)) {
@@ -817,6 +853,7 @@ async function resolveSelectedCollectionKey(params: {
 
   const stack: Array<{ id: string; name: string }> = [];
   const pathById = new Map<string, string[]>();
+  let rootId: string | undefined;
   for (const t of targets) {
     const level = Math.max(0, Math.floor(t.level));
     while (stack.length > level) stack.pop();
@@ -825,6 +862,7 @@ async function resolveSelectedCollectionKey(params: {
     }
     stack[level] = { id: t.id, name: normalizePathPart(t.name) };
     stack.length = level + 1;
+    if (t.id === selectedTargetId) rootId = stack[0]?.id;
     pathById.set(t.id, stack.map(n => n.name).filter(Boolean));
   }
 
@@ -833,15 +871,38 @@ async function resolveSelectedCollectionKey(params: {
     throw invalidParams('Cannot resolve selected collection path from Zotero connector targets', { selected_id: selectedId });
   }
 
-  const isRoot = selectedLooksLikeLibraryRoot(selectedTargetId) || selectedPathParts.length === 1;
-  if (isRoot) {
+  const selected = targets.filter(t => t.id === selectedTargetId);
+  if (selected.length !== 1 || !selectedTargetId.trim() || selected[0].level !== selectedPathParts.length - 1) {
+    throw invalidParams('Cannot verify a unique Zotero destination. Check the selection and preview again.');
+  }
+  // A collection path is local to one library. Never map a group collection to
+  // a personal /users/0 key just because their displayed paths coincide.
+  const roots = targets.filter(t => t.level === 0 && t.id === rootId);
+  const root = roots[0];
+  const rootNumber = /^L(\d+)$/i.exec(rootId ?? '')?.[1];
+  const rootLibraryId = rootNumber ? Number(rootNumber) : undefined;
+  const userLibraryId = readNumberField(payload, ['userLibraryID', 'userLibraryId']);
+  const libraryTypes = [
+    readStringField(payload, ['libraryType', 'library_type']),
+    isRecord(payload.library) ? readStringField(payload.library, ['type']) : undefined,
+    isRecord(root) ? readStringField(root, ['libraryType', 'library_type']) : undefined,
+  ].filter((v): v is string => Boolean(v));
+  if (roots.length !== 1 || libraryTypes.some(type => type.toLowerCase() !== 'user') ||
+      (rootLibraryId !== undefined && (!Number.isSafeInteger(rootLibraryId) ||
+        (libraryId !== undefined && libraryId !== rootLibraryId) ||
+        (userLibraryId !== undefined && userLibraryId !== rootLibraryId))) ||
+      (selected[0].level > 0 && !libraryTypes.length && (userLibraryId === undefined || userLibraryId !== rootLibraryId))) {
+    throw invalidParams('Cannot verify the selected collection belongs to the personal Zotero library. Check the selection and preview again.');
+  }
+  const destination = { target_id: selectedTargetId, path: selectedPathParts.join(' / '), library_id: libraryId ?? rootLibraryId };
+  if (selected[0].level === 0) {
     if (!params.allow_library_root) {
       throw invalidParams(
         'Zotero is currently selecting the library root. Please select a collection in Zotero (left sidebar), or pass allow_library_root=true to write to library root.',
         { selected_id: selectedId }
       );
     }
-    return { kind: 'library_root', path: selectedPathParts.join(' / '), library_id: libraryId };
+    return { kind: 'library_root', ...destination };
   }
 
   const collectionParts = selectedPathParts.slice(1);
@@ -865,10 +926,18 @@ async function resolveSelectedCollectionKey(params: {
   return {
     kind: 'collection',
     collection_key: matches[0].key,
-    path: selectedPathParts.join(' / '),
-    library_id: libraryId,
+    ...destination,
     collection_name,
   };
+}
+
+async function verifySelection(expected: ZoteroSelection): Promise<void> {
+  const selected = await resolveSelectedCollectionKey({ allow_library_root: true });
+  if (selected.kind !== expected.kind || selected.target_id !== expected.target_id ||
+      selected.library_id !== expected.library_id || selected.path !== expected.path ||
+      (selected.kind === 'collection' && expected.kind === 'collection' && selected.collection_key !== expected.collection_key)) {
+    throw invalidParams('The selected Zotero library or collection changed. Preview again.', { expected, selected });
+  }
 }
 
 export async function zoteroGetSelectedCollection(params?: {
@@ -930,17 +999,19 @@ function toZoteroNoteHtml(markdown: string): string {
   return `<div>${escaped.replace(/\n/g, '<br/>')}</div>`;
 }
 
-function extractCreatedItemKey(payload: unknown): string | undefined {
-  // Zotero returns { successful: { "0": { key: "...", version: ... } } }
-  if (!isRecord(payload)) return undefined;
-  const successful = payload.successful;
-  if (!isRecord(successful)) return undefined;
-  for (const v of Object.values(successful)) {
-    if (!isRecord(v)) continue;
-    const key = v.key;
-    if (typeof key === 'string' && key.trim()) return key.trim();
+function extractCreatedItemKey(payload: unknown, noteParent?: string): string | undefined {
+  // Every create request sends one item. Only its own success entry is evidence.
+  if (!isRecord(payload) || !isRecord(payload.successful) || Object.keys(payload.successful).length !== 1) return;
+  for (const other of [payload.failed, payload.unchanged]) {
+    if (other !== undefined && (!isRecord(other) || Object.keys(other).length)) return;
   }
-  return undefined;
+  const created = payload.successful['0'];
+  if (!isRecord(created) || typeof created.key !== 'string' || !ZOTERO_KEY_RE.test(created.key) || created.key === noteParent) return;
+  if (created.data !== undefined && (!isRecord(created.data) ||
+      (created.data.key !== undefined && created.data.key !== created.key) ||
+      (noteParent && ((created.data.parentItem !== undefined && created.data.parentItem !== noteParent) ||
+        (created.data.itemType !== undefined && created.data.itemType !== 'note'))))) return;
+  return created.key;
 }
 
 function mergeCollections(existing: unknown, toAdd: string[]): { merged: string[]; added: number } {
@@ -956,25 +1027,19 @@ function mergeCollections(existing: unknown, toAdd: string[]): { merged: string[
 }
 
 function mergeTags(existing: unknown, toAdd: string[]): { merged: Array<{ tag: string }>; added: number } {
-  const out = new Map<string, { tag: string }>();
-  if (Array.isArray(existing)) {
-    for (const t of existing) {
-      if (isRecord(t) && typeof t.tag === 'string' && t.tag.trim()) out.set(t.tag.trim().toLowerCase(), { tag: t.tag.trim() });
-      if (typeof t === 'string' && t.trim()) out.set(t.trim().toLowerCase(), { tag: t.trim() });
-    }
+  const merged: Array<{ tag: string }> = [];
+  for (const value of Array.isArray(existing) ? existing : []) {
+    if (isRecord(value) && typeof value.tag === 'string') merged.push({ ...value, tag: value.tag });
+    if (typeof value === 'string') merged.push({ tag: value });
   }
-  const before = out.size;
-  for (const t of toAdd) out.set(t.toLowerCase(), { tag: t });
-  return { merged: Array.from(out.values()), added: out.size - before };
-}
-
-function extractItemDataForUpdate(item: unknown): { key: string; version: number; data: Record<string, any> } {
-  if (!isRecord(item)) throw invalidParams('Invalid Zotero item (expected object)');
-  const key = typeof item.key === 'string' ? item.key.trim() : '';
-  if (!key) throw invalidParams('Invalid Zotero item: missing key');
-  const version = typeof item.version === 'number' && Number.isFinite(item.version) ? item.version : 0;
-  const data = isRecord(item.data) ? (item.data as Record<string, any>) : {};
-  return { key, version, data };
+  const before = merged.length;
+  const seen = new Set(merged.map(value => value.tag.trim().toLowerCase()));
+  for (const tag of toAdd) {
+    if (seen.has(tag.toLowerCase())) continue;
+    seen.add(tag.toLowerCase());
+    merged.push({ tag });
+  }
+  return { merged, added: merged.length - before };
 }
 
 function isZoteroLocalApiWriteUnsupported(err: unknown): boolean {
@@ -984,7 +1049,8 @@ function isZoteroLocalApiWriteUnsupported(err: unknown): boolean {
   const body = (err.data as any).body;
   if (typeof status !== 'number') return false;
   const msg = typeof body === 'string' ? body.toLowerCase() : '';
-  return status === 400 || status === 501 || msg.includes('method not implemented') || msg.includes('does not support method');
+  return status === 405 || status === 501 ||
+    (status === 400 && (msg.trim() === 'unsupported' || msg.includes('method not implemented') || msg.includes('does not support method')));
 }
 
 async function zoteroConnectorSaveItems(params: { items: unknown[]; uri: string }): Promise<void> {
@@ -994,99 +1060,170 @@ async function zoteroConnectorSaveItems(params: { items: unknown[]; uri: string 
   });
 }
 
-async function createZoteroNote(params: { parent_item_key: string; note_html: string }): Promise<void> {
-  try {
-    await zoteroPostJson('/users/0/items', [
-      {
-        itemType: 'note',
-        parentItem: params.parent_item_key,
-        note: params.note_html,
-      },
-    ]);
-    return;
-  } catch (err) {
-    if (!isZoteroLocalApiWriteUnsupported(err)) throw err;
+async function verifyConnectorDestination(params: { selection?: ZoteroSelection; collection_keys: string[] }): Promise<void> {
+  if (params.selection) {
+    await verifySelection(params.selection);
+  } else {
+    if (params.collection_keys.length !== 1) {
+      throw invalidParams('Connector saveItems requires a single verified destination. Preview again with one collection.');
+    }
+    const selected = await resolveSelectedCollectionKey({ allow_library_root: false });
+    if (selected.kind !== 'collection' || selected.collection_key !== params.collection_keys[0]) {
+      throw invalidParams('Select the requested Zotero collection and preview again.', {
+        selected, requested_collection_key: params.collection_keys[0],
+      });
+    }
   }
+}
 
-  await zoteroConnectorSaveItems({
-    items: [
-      {
-        itemType: 'note',
-        parentItem: params.parent_item_key,
-        note: params.note_html,
+type NoteOutcome = {
+  note_added: boolean;
+  note_error?: { code: string; message: string; retry_safe: false };
+};
+
+async function noteChildKeys(parent: string, html?: string): Promise<Set<string>> {
+  const res = await zoteroGetJson<unknown>('/users/0/items/' + encodeURIComponent(parent) + '/children', { limit: 100 });
+  verifyZoteroChildren(res.data, parent, res.meta.total_results);
+  if (res.meta.total_results === undefined && res.data.length >= 100) throw upstreamError('Incomplete Zotero child listing');
+  const keys = new Set<string>();
+  for (const child of res.data) {
+    if (isRecordWithKey(child) && isRecord(child.data) && child.data.itemType === 'note' &&
+        (html === undefined || (child.data.parentItem === parent && child.data.note === html && !child.data.deleted))) keys.add(child.key);
+  }
+  return keys;
+}
+
+async function createZoteroNote(
+  parent: string, params: { note?: string; selection?: ZoteroSelection; collection_keys: string[] }
+): Promise<NoteOutcome> {
+  const note = toZoteroNoteHtml(params.note ?? '');
+  if (!note) return { note_added: false };
+  const item = { itemType: 'note', parentItem: parent, note };
+  try {
+    try {
+      const receipt = await zoteroPostJson<unknown>('/users/0/items', [item]);
+      if (!extractCreatedItemKey(receipt.data, parent)) throw upstreamError('Missing or conflicting note creation receipt');
+    } catch (err) {
+      if (!isZoteroLocalApiWriteUnsupported(err)) throw err;
+      // Connector has no per-item receipt. A matching note may already exist.
+      const before = await noteChildKeys(parent);
+      await verifyConnectorDestination(params);
+      await zoteroConnectorSaveItems({ items: [item], uri: 'https://local.zotero/connector/saveItems' });
+      const after = await noteChildKeys(parent, note);
+      if ([...after].filter(key => !before.has(key)).length !== 1) throw upstreamError('Unverified Connector note');
+    }
+    return { note_added: true };
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : String(err);
+    return {
+      note_added: false,
+      note_error: {
+        code: err instanceof McpError ? err.code : 'UPSTREAM_ERROR', retry_safe: false,
+        message: reason + '. Check the notes on item ' + parent + ' before retrying. Do not repeat the item write.',
       },
-    ],
-    uri: 'https://local.zotero/connector/saveItems',
-  });
+    };
+  }
 }
 
-function extractIdentifiersFromItemData(data: Record<string, unknown>): {
-  doi?: string;
-  arxiv_id?: string;
-  inspire_recid?: string;
-} {
-  const doiField = typeof (data as any).DOI === 'string' ? (data as any).DOI : typeof (data as any).doi === 'string' ? (data as any).doi : undefined;
-  const doi = doiField ? normalizeZoteroDoi(doiField) : undefined;
-  const urlField = typeof (data as any).url === 'string' ? (data as any).url : typeof (data as any).URL === 'string' ? String((data as any).URL) : undefined;
-  const doiFromUrl = urlField ? normalizeZoteroDoi(urlField) : undefined;
-  const arxivField =
-    typeof (data as any).arXiv === 'string'
-      ? (data as any).arXiv
-      : typeof (data as any).arxiv === 'string'
-        ? (data as any).arxiv
-        : typeof (data as any).arXivID === 'string'
-          ? (data as any).arXivID
-          : typeof (data as any).arxivId === 'string'
-            ? (data as any).arxivId
-            : undefined;
-  const arxivFromUrl = (() => {
-    if (!urlField) return undefined;
-    const m = urlField.match(/arxiv\.org\/abs\/([^\s?#]+)/i);
-    return m ? normalizeZoteroArxivId(m[1]) : undefined;
-  })();
-  const journalAbbrev =
-    typeof (data as any).journalAbbreviation === 'string'
-      ? String((data as any).journalAbbreviation)
-      : typeof (data as any).journalAbbrev === 'string'
-        ? String((data as any).journalAbbrev)
-        : undefined;
-  const arxivFromJournal = journalAbbrev ? normalizeZoteroArxivId(journalAbbrev) : undefined;
-  const arxiv_id = arxivField ? normalizeZoteroArxivId(arxivField) : arxivFromUrl ?? arxivFromJournal ?? undefined;
-  const archive = typeof (data as any).archive === 'string' ? String((data as any).archive).trim() : undefined;
-  const archiveLocation =
-    typeof (data as any).archiveLocation === 'string'
-      ? String((data as any).archiveLocation).trim()
-      : typeof (data as any).archive_location === 'string'
-        ? String((data as any).archive_location).trim()
-        : undefined;
-  const extra = typeof (data as any).extra === 'string' ? String((data as any).extra) : '';
-  const parsed = extra ? parseZoteroExtraIdentifiers(extra) : {};
-  return {
-    doi: doi ?? doiFromUrl ?? parsed.doi,
-    arxiv_id: arxiv_id ?? parsed.arxiv_id,
-    inspire_recid:
-      archive && archive.toLowerCase() === 'inspire' && archiveLocation && /^\d+$/.test(archiveLocation)
-        ? archiveLocation
-        : parsed.inspire_recid,
+function extractIdentifiersFromItemData(
+  data: Record<string, unknown>,
+  extracted = extractZoteroItemIdentifiers({ key: 'source', data })
+): ZoteroStrongIdentifiers {
+  const { doi, arxiv_id, inspire_recid, conflicts, warnings } = extracted;
+  if (warnings.length || conflicts?.length) {
+    throw invalidParams('Unrecognized or conflicting Zotero identifiers. Check the item before importing.', {
+      item_key: extracted.zotero_item_key, identifiers: { doi, arxiv_id, inspire_recid }, warnings, conflicts,
+    });
+  }
+  return { doi, arxiv_id, inspire_recid };
+}
+
+const DEDUPE_LIMIT = 20;
+const STRONG_FIELDS = ['doi', 'arxiv_id', 'inspire_recid'] as const;
+
+function assertCompleteSearch(scanned: number, total?: number): void {
+  if (total === undefined ? scanned >= DEDUPE_LIMIT : scanned !== total) {
+    throw invalidParams('Incomplete Zotero search. Check the candidates before previewing again.', { scanned, total });
+  }
+}
+
+type Candidate = { item_key: string; title?: string; version?: number; identifiers: ZoteroStrongIdentifiers };
+
+function sameIdentifiers(a: ZoteroStrongIdentifiers, b: ZoteroStrongIdentifiers): boolean {
+  return STRONG_FIELDS.every(field => a[field] === b[field]);
+}
+
+async function resolveExistingItem(input: ZoteroStrongIdentifiers): Promise<
+  (Candidate & { candidates_sha256: string }) | undefined
+> {
+  const fields = STRONG_FIELDS.filter(field => input[field]);
+  const candidates = new Map<string, Candidate>();
+  for (const field of fields) {
+    const value = input[field]!;
+    const { items, meta } = await queryZoteroItems({
+      scope: { kind: 'library' }, top_level_only: false, itemType: '-attachment',
+      q: field === 'arxiv_id' ? value.replace(/v\d+$/i, '') : value,
+      qmode: 'everything', limit: DEDUPE_LIMIT, start: 0,
+    });
+    assertCompleteSearch(items.length, meta.total_results);
+    for (const item of items) {
+      if (!isRecord(item) || typeof item.key !== 'string' || !item.key.trim() || !isRecord(item.data)) {
+        throw upstreamError('Incomplete Zotero candidate. Preview again after checking the library.');
+      }
+      if (['note', 'attachment', 'annotation'].includes(String(item.data.itemType).toLowerCase())) continue;
+      const extracted = extractZoteroItemIdentifiers(item);
+      const item_key = normalizeZoteroKey(extracted.zotero_item_key, 'item_key');
+      const identifiers = extractIdentifiersFromItemData(item.data, extracted);
+      const version = typeof item.version === 'number' ? item.version : undefined;
+      const previous = candidates.get(item_key);
+      if ((item.data.key !== undefined && item.data.key !== item_key) ||
+          (previous && (!sameIdentifiers(previous.identifiers, identifiers) || previous.version !== version))) {
+        throw invalidParams('Zotero candidate changed during search. Preview again.', { item_key });
+      }
+      candidates.set(item_key, { item_key, title: extracted.title, identifiers, version });
+    }
+  }
+  // Free-text results may include unrelated works. Keep every exact hit for any strong field.
+  const matches = (c: Candidate, key: keyof ZoteroStrongIdentifiers, workOnly = false) => {
+    const value = workOnly && key === 'arxiv_id' ? input[key]?.replace(/v\d+$/i, '') : input[key];
+    return matchItemIdentifiers({ ...c.identifiers, zotero_item_key: c.item_key }, { [key]: value }, 'exact');
   };
+  const all = Array.from(candidates.values())
+    .filter(c => fields.some(k => matches(c, k, true)))
+    .sort((a, b) => a.item_key.localeCompare(b.item_key));
+  if (!all.length) return undefined;
+
+  // A contradictory identifier excludes the candidate. A missing identifier leaves it unresolved.
+  const possible = all.filter(c => fields.every(k => !c.identifiers[k] || matches(c, k)));
+  if (possible.length !== 1 || !fields.every(k => possible[0].identifiers[k])) {
+    throw invalidParams('No unique Zotero match for all identifiers. Check the candidates and preview again.', {
+      identifiers: input, candidates: all,
+    });
+  }
+  return { ...possible[0], candidates_sha256: sha256HexString(JSON.stringify(all)) };
 }
 
-async function dedupeFindFirst(params: {
-  identifiers: { doi?: string; arxiv_id?: string; inspire_recid?: string; title?: string; item_key?: string };
-}): Promise<{ item_key: string; title?: string; identifiers: { doi?: string; arxiv_id?: string; inspire_recid?: string } } | undefined> {
-  const res = await zoteroFindItems({
-    identifiers: params.identifiers,
-    limit: 20,
-    include_attachments: false,
-    match: 'exact',
-  });
-  const first = res.items[0];
-  if (!first) return undefined;
-  return { item_key: first.item_key, title: first.title, identifiers: first.identifiers };
+async function readUpdateTarget(candidate: Candidate): Promise<{ target: ZoteroUpdateTarget; data: Record<string, unknown> }> {
+  const { data: item } = await zoteroGetJson<unknown>('/users/0/items/' + encodeURIComponent(candidate.item_key));
+  if (!isRecord(item) || item.key !== candidate.item_key || !isRecord(item.data) ||
+      typeof item.version !== 'number' || !Number.isSafeInteger(item.version) || item.version < 0 ||
+      (candidate.version !== undefined && item.version !== candidate.version) ||
+      (item.data.key !== undefined && item.data.key !== candidate.item_key) ||
+      (item.data.version !== undefined && item.data.version !== item.version) ||
+      item.data.deleted || ['note', 'attachment', 'annotation'].includes(String(item.data.itemType).toLowerCase())) {
+    throw invalidParams('Unverified Zotero key or version. Check the item and preview again.', { item_key: candidate.item_key });
+  }
+  const identifiers = extractIdentifiersFromItemData(item.data);
+  if (!sameIdentifiers(candidate.identifiers, identifiers)) {
+    throw invalidParams('Zotero identifiers changed. Preview again.', { expected: candidate, identifiers });
+  }
+  return { target: { item_key: candidate.item_key, version: item.version, identifiers }, data: item.data };
 }
 
-function parseAttachmentKeys(children: unknown[]): string[] {
-  return parseAttachmentSummaries(children).map(a => a.attachment_key);
+async function readAttachmentKeys(item: unknown, itemKey: string): Promise<string[]> {
+  const key = normalizeZoteroKey(itemKey, 'item_key');
+  verifiedItemData(item, key);
+  return (await readZoteroAttachments(key)).map(a => a.attachment_key);
 }
 
 function normalizedTitle(title: string): string {
@@ -1094,11 +1231,12 @@ function normalizedTitle(title: string): string {
 }
 
 function matchItemIdentifiers(
-  extracted: { doi?: string; arxiv_id?: string; inspire_recid?: string; title?: string; zotero_item_key: string },
+  extracted: Omit<ZoteroItemIdentifiers, 'warnings'>,
   query: { doi?: string; arxiv_id?: string; inspire_recid?: string; title?: string; item_key?: string },
   match: 'exact' | 'fuzzy'
 ): boolean {
   if (query.item_key && extracted.zotero_item_key !== query.item_key) return false;
+  if (match === 'exact' && extracted.conflicts?.length && (query.doi || query.arxiv_id || query.inspire_recid)) return false;
 
   if (query.doi) {
     const q = query.doi.trim();
@@ -1122,7 +1260,8 @@ function matchItemIdentifiers(
     } else {
       const qBase = q.replace(/v\d+$/i, '');
       const hBase = h.replace(/v\d+$/i, '');
-      if (hBase !== qBase) return false;
+      if (hBase.toLowerCase() !== qBase.toLowerCase()) return false;
+      if (qBase !== q && hBase !== h && q.toLowerCase() !== h.toLowerCase()) return false;
     }
   }
 
@@ -1402,13 +1541,16 @@ function normalizeZoteroFindIdentifiers(
 
   const title = titleRaw ? normalizeZoteroExactIdentifier(titleRaw, 'identifiers.title') : undefined;
   const item_key = itemKeyRaw ? normalizeZoteroKey(itemKeyRaw, 'identifiers.item_key') : undefined;
-  const inspire_recid = recidRaw ? normalizeZoteroExactIdentifier(recidRaw, 'identifiers.inspire_recid') : undefined;
+  const inspire_recid = normalizeZoteroInspireRecid(recidRaw);
+  if (recidRaw !== undefined && !inspire_recid) {
+    throw invalidParams('inspire_recid must be a positive decimal integer', { inspire_recid: recidRaw });
+  }
 
   if (match !== 'exact') {
     return {
       doi: doiRaw?.trim() || undefined,
       arxiv_id: arxivRaw?.trim() || undefined,
-      inspire_recid: inspire_recid?.trim() || undefined,
+      inspire_recid,
       title,
       item_key,
     };
@@ -1422,13 +1564,10 @@ function normalizeZoteroFindIdentifiers(
     : undefined;
   if (arxivRaw && !arxiv_id) throw invalidParams('Unrecognized arXiv ID format', { arxiv_id: arxivRaw });
 
-  const recid = inspire_recid?.trim();
-  if (recid && !/^\d+$/.test(recid)) throw invalidParams('inspire_recid must be numeric', { inspire_recid: recidRaw });
-
   return {
     doi,
     arxiv_id,
-    inspire_recid: recid,
+    inspire_recid,
     title,
     item_key,
   };
@@ -1508,17 +1647,7 @@ export async function zoteroFindItems(params: {
       issue?: string;
     };
   };
-  items: Array<{
-    item_key: string;
-    item_type?: string;
-    title?: string;
-    select_uri: string;
-    identifiers: { doi?: string; arxiv_id?: string; inspire_recid?: string };
-    creators?: ZoteroCreatorSummary[];
-    date?: string;
-    publication_title?: string;
-    attachment_keys?: string[];
-  }>;
+  items: ZoteroItemSummaryWithAttachments[];
   summary: { matched: number; returned: number; scanned?: number; total_results_header?: number; collections_scanned?: number };
 }> {
   const match = params.match ?? 'exact';
@@ -1589,7 +1718,7 @@ export async function zoteroFindItems(params: {
       };
     }
     const attachment_keys = includeAttachments
-      ? parseAttachmentKeys((await zoteroGetJson<unknown[]>(`/users/0/items/${encodeURIComponent(extracted.zotero_item_key)}/children`)).data)
+      ? await readAttachmentKeys(item, extracted.zotero_item_key)
       : undefined;
 
     const summary = buildZoteroItemSummary(item, extracted);
@@ -1613,7 +1742,9 @@ export async function zoteroFindItems(params: {
 
   const token = pickZoteroSearchToken({ identifiers, filters });
   if (!token) throw invalidParams('identifiers or filters must include at least one non-empty field');
-  if (token.length > 512) throw invalidParams('Search token too long (max 512 chars)', { length: token.length });
+  if (token.length > 512 && token !== identifiers.inspire_recid && !(match === 'exact' && token === identifiers.doi)) {
+    throw invalidParams('Search token too long (max 512 chars)', { length: token.length });
+  }
 
   const candidates = await fetchZoteroItemCandidates({ token, limit, collection_keys: scopedCollectionKeys });
   const items: ZoteroItemSummaryWithAttachments[] = [];
@@ -1630,7 +1761,7 @@ export async function zoteroFindItems(params: {
     if (!matchItemFilters(item, filters, match)) continue;
 
     const attachment_keys = includeAttachments
-      ? parseAttachmentKeys((await zoteroGetJson<unknown[]>(`/users/0/items/${encodeURIComponent(extracted.zotero_item_key)}/children`)).data)
+      ? await readAttachmentKeys(item, extracted.zotero_item_key)
       : undefined;
 
     const summary = buildZoteroItemSummary(item, extracted);
@@ -1652,84 +1783,53 @@ export async function zoteroFindItems(params: {
 }
 
 async function updateExistingZoteroItem(params: {
-  item_key: string;
+  selection?: ZoteroSelection;
+  target: ZoteroUpdateTarget;
   collection_keys: string[];
   tags: string[];
   note?: string;
-  inspire_recid?: string;
-}): Promise<{ collections_added: number; tags_added: number; note_added: boolean }> {
-  const getRes = await zoteroGetJson<unknown>(`/users/0/items/${encodeURIComponent(params.item_key)}`);
-  const { key, data, version } = extractItemDataForUpdate(getRes.data);
+}): Promise<{ collections_added: number; tags_added: number } & NoteOutcome> {
+  const { data } = await readUpdateTarget(params.target);
+  const { item_key: key, version } = params.target;
+  const mergedCollections = mergeCollections(data.collections, params.collection_keys);
+  const mergedTags = mergeTags(data.tags, params.tags);
 
-  const mergedCollections = mergeCollections((data as any).collections, params.collection_keys);
-  const mergedTags = mergeTags((data as any).tags, params.tags);
-
-  const archive = typeof (data as any).archive === 'string' ? String((data as any).archive).trim() : '';
-  const canSetArchive = archive.length === 0 || archive.toLowerCase() === 'inspire';
-  const nextArchive = canSetArchive && params.inspire_recid ? 'INSPIRE' : (data as any).archive;
-  const nextArchiveLocation =
-    canSetArchive && params.inspire_recid ? String(params.inspire_recid) : (data as any).archiveLocation;
-
-  const next = {
-    ...data,
-    collections: mergedCollections.merged,
-    tags: mergedTags.merged,
-    archive: nextArchive,
-    archiveLocation: nextArchiveLocation,
-  } as Record<string, unknown>;
-
-  let needsWriteUpdate = mergedCollections.added > 0 || mergedTags.added > 0 || Boolean(params.inspire_recid);
-  try {
-    if (needsWriteUpdate) {
-      await zoteroPutJson(`/users/0/items/${encodeURIComponent(key)}`, { key, version, data: next });
+  // Deduplication never authorizes replacing bibliographic metadata on an existing item.
+  if (mergedCollections.added || mergedTags.added) {
+    const next = { ...data };
+    if (mergedCollections.added) next.collections = mergedCollections.merged;
+    if (mergedTags.added) next.tags = mergedTags.merged;
+    let putAccepted = false;
+    try {
+      await zoteroPutJson('/users/0/items/' + encodeURIComponent(key), { key, version, data: next }, undefined, {
+        'If-Unmodified-Since-Version': String(version),
+      });
+      putAccepted = true;
+      const current = await readUpdateTarget({ item_key: key, identifiers: params.target.identifiers });
+      if (current.target.version < version ||
+          mergeCollections(current.data.collections, mergedCollections.merged).added ||
+          mergeTags(current.data.tags, mergedTags.merged.map(t => t.tag)).added) {
+        throw upstreamError('Read-back does not contain the expected collections and tags');
+      }
+    } catch (err) {
+      const context = { item_key: key, version, retry_safe: false };
+      if (!putAccepted && err instanceof McpError && isRecord(err.data) && err.data.status === 412) {
+        throw invalidParams('Zotero rejected the previewed item version. Check the library and preview again.', context);
+      }
+      if (!putAccepted && isZoteroLocalApiWriteUnsupported(err)) {
+        throw invalidParams('Cannot update collections or tags through the read-only Zotero Local API. Use dedupe=return_existing.', context);
+      }
+      throw upstreamError('Cannot verify the Zotero update. Check the library before retrying.', {
+        ...context, may_have_been_updated: true, reason: err instanceof Error ? err.message : String(err),
+      });
     }
-  } catch (err) {
-    if (!isZoteroLocalApiWriteUnsupported(err)) throw err;
-    if (needsWriteUpdate) {
-      throw invalidParams(
-        'Zotero Local API write access appears to be disabled (cannot update existing items). Enable Local API write access in Zotero settings, or use dedupe=return_existing.'
-      );
-    }
-  }
-
-  let noteAdded = false;
-  const noteHtml = params.note ? toZoteroNoteHtml(params.note) : '';
-  if (noteHtml) {
-    await createZoteroNote({ parent_item_key: key, note_html: noteHtml });
-    noteAdded = true;
   }
 
   return {
     collections_added: mergedCollections.added,
     tags_added: mergedTags.added,
-    note_added: noteAdded,
+    ...(await createZoteroNote(key, params)),
   };
-}
-
-async function findCreatedItemKey(params: {
-  title?: string;
-  identifiers: { doi?: string; arxiv_id?: string; inspire_recid?: string };
-}): Promise<string> {
-  const attempts = 10;
-  for (let i = 0; i < attempts; i += 1) {
-    const query = {
-      doi: params.identifiers.doi,
-      arxiv_id: params.identifiers.arxiv_id,
-      inspire_recid: params.identifiers.inspire_recid,
-      title: params.title,
-    };
-
-    const res = await zoteroFindItems({ identifiers: query, limit: 20, include_attachments: false, match: 'exact' });
-    const first = res.items[0];
-    if (first?.item_key) return first.item_key;
-
-    await new Promise(r => setTimeout(r, 150));
-  }
-
-  throw invalidParams('Created item was not found in Zotero after connector saveItems (try again)', {
-    identifiers: params.identifiers,
-    title: params.title,
-  });
 }
 
 function inferContentType(filePath: string): string {
@@ -1773,7 +1873,7 @@ async function createZoteroAttachment(params: {
   });
 
   const key = typeof res.attachment_key === 'string' ? res.attachment_key : '';
-  if (!key) {
+  if (!ZOTERO_KEY_RE.test(key) || key === params.parent_item_key) {
     throw upstreamError('Zotero write endpoint did not return an attachment key', {
       parent_item_key: params.parent_item_key,
       file_path: absPath,
@@ -1788,11 +1888,12 @@ async function createZoteroAttachment(params: {
 }
 
 async function createZoteroItem(params: {
+  selection?: ZoteroSelection;
   data: Record<string, unknown>;
   collection_keys: string[];
   tags: string[];
   note?: string;
-}): Promise<{ item_key: string; note_added: boolean }> {
+}): Promise<{ item_key: string } & NoteOutcome> {
   const payloadData: Record<string, unknown> = {
     ...params.data,
     collections: params.collection_keys,
@@ -1807,44 +1908,45 @@ async function createZoteroItem(params: {
   } catch (err) {
     if (!isZoteroLocalApiWriteUnsupported(err)) throw err;
 
-    if (params.collection_keys.length > 0) {
-      if (params.collection_keys.length !== 1) {
-        throw invalidParams(
-          'Zotero Local API write access appears to be disabled. Connector saveItems cannot reliably target multiple collections. Select a single collection in Zotero (left sidebar) or enable Local API write access.',
-          { collection_keys: params.collection_keys }
-        );
-      }
-
-      const selected = await resolveSelectedCollectionKey({ allow_library_root: false });
-      if (selected.kind !== 'collection') {
-        throw invalidParams(
-          'Zotero Local API write access appears to be disabled and Zotero is currently selecting the library root. Select the desired collection in Zotero (left sidebar) or enable Local API write access.'
-        );
-      }
-      if (selected.collection_key !== params.collection_keys[0]) {
-        throw invalidParams(
-          'Zotero Local API write access appears to be disabled. To use connector saveItems, Zotero must be currently selecting the target collection. Select the target collection in Zotero, or enable Local API write access.',
-          { selected_collection_key: selected.collection_key, requested_collection_key: params.collection_keys[0] }
-        );
-      }
-    }
+    // Connector writes to the active UI target, which may have changed during the Local API request.
+    await verifyConnectorDestination(params);
 
     const uri = typeof payloadData.url === 'string' && payloadData.url.trim() ? payloadData.url.trim() : 'https://local.zotero/connector/saveItems';
-    await zoteroConnectorSaveItems({ items: [payloadData], uri });
-
     const identifiers = extractIdentifiersFromItemData(payloadData);
-    const title = typeof (payloadData as any).title === 'string' ? String((payloadData as any).title) : undefined;
-    itemKey = await findCreatedItemKey({ title, identifiers });
+    try {
+      await zoteroConnectorSaveItems({ items: [payloadData], uri });
+
+      // The same complete search found no match at confirmation. A title alone
+      // cannot distinguish a newly saved item from an older item in the library.
+      const created = await resolveExistingItem(identifiers);
+      const title = readStringField(payloadData, ['title']);
+      if (!created || (title && normalizedTitle(created.title ?? '') !== normalizedTitle(title))) {
+        throw invalidParams('Cannot identify a unique newly saved item by its identifiers.');
+      }
+      itemKey = created.item_key;
+    } catch (cause) {
+      throw invalidParams('An item may already have been created after Connector save. Check the library before retrying.', {
+        may_have_been_created: true, retry_safe: false, identifiers,
+        reason: cause instanceof Error ? cause.message : String(cause),
+      });
+    }
   }
 
-  let noteAdded = false;
-  const noteHtml = params.note ? toZoteroNoteHtml(params.note) : '';
-  if (noteHtml) {
-    await createZoteroNote({ parent_item_key: itemKey, note_html: noteHtml });
-    noteAdded = true;
-  }
+  return { item_key: itemKey, ...(await createZoteroNote(itemKey, params)) };
+}
 
-  return { item_key: itemKey, note_added: noteAdded };
+function validateItemSize(data: Record<string, unknown>): void {
+  let bytes: number;
+  try {
+    bytes = Buffer.byteLength(JSON.stringify(data));
+  } catch {
+    throw invalidParams('Item must be JSON-serializable');
+  }
+  if (bytes > 200_000) {
+    throw invalidParams('Item exceeds the 200000-byte JSON limit. No creators were removed.', {
+      bytes, creator_count: Array.isArray(data.creators) ? data.creators.length : undefined,
+    });
+  }
 }
 
 async function resolveZoteroAddSource(params: {
@@ -1853,91 +1955,57 @@ async function resolveZoteroAddSource(params: {
     | { type: 'inspire'; recid: string }
     | { type: 'doi'; doi: string }
     | { type: 'arxiv'; arxiv_id: string };
-}): Promise<{ data: Record<string, unknown>; title?: string; identifiers: { doi?: string; arxiv_id?: string; inspire_recid?: string } }> {
-  if (params.source.type === 'item') {
-    if (!isRecord(params.source.item)) throw invalidParams('item must be an object');
-    const data = params.source.item as Record<string, unknown>;
-    let approxBytes = 0;
+}): Promise<{
+  data: Record<string, unknown>;
+  title?: string;
+  identifiers: ZoteroStrongIdentifiers;
+  earliest_date?: string;
+  collaborations_without_authors?: string[];
+}> {
+  const { source } = params;
+  if (source.type === 'item') {
+    if (!isRecord(source.item)) throw invalidParams('item must be an object');
+    const data = source.item;
+    const title = readStringField(data, ['title']);
+    return { data, title, identifiers: extractIdentifiersFromItemData(data) };
+  }
+
+  let paper: Paper;
+  let requested: ZoteroStrongIdentifiers;
+  if (source.type === 'doi') {
+    const doi = normalizeZoteroDoi(normalizeZoteroExactIdentifier(source.doi, 'doi'));
+    if (!doi) throw invalidParams('Unrecognized DOI format', { doi: source.doi });
+    requested = { doi };
     try {
-      approxBytes = JSON.stringify(data).length;
-    } catch {
-      throw invalidParams('item must be JSON-serializable');
+      paper = await inspireApi.getByDoi(doi);
+    } catch (err) {
+      if (!(err instanceof McpError && (err.code === 'NOT_FOUND' ||
+          (err.code === 'UPSTREAM_ERROR' && isRecord(err.data) && err.data.status === 404)))) throw err;
+      paper = await crossrefApi.getByDoi(doi);
     }
-    if (approxBytes > 200_000) {
-      throw invalidParams('item payload too large (max ~200KB JSON)', { approx_bytes: approxBytes });
+  } else if (source.type === 'arxiv') {
+    const arxiv_id = normalizeZoteroArxivId(normalizeZoteroExactIdentifier(source.arxiv_id, 'arxiv_id'));
+    if (!arxiv_id) throw invalidParams('Unrecognized arXiv ID format', { arxiv_id: source.arxiv_id });
+    requested = { arxiv_id };
+    paper = await inspireApi.getByArxiv(arxiv_id);
+    // An unversioned response may identify the work. Do not lose the requested revision in the preview.
+    if (/v\d+$/.test(arxiv_id) && paper.arxiv_id?.toLowerCase() === arxiv_id.replace(/v\d+$/, '').toLowerCase()) {
+      paper = { ...paper, arxiv_id, arxiv_url: buildArxivUrl(arxiv_id) };
     }
-
-    const identifiers = extractIdentifiersFromItemData(data);
-    const title = typeof (data as any).title === 'string' ? (data as any).title : undefined;
-    return { data, title, identifiers };
+  } else {
+    const recid = normalizeZoteroInspireRecid(source.recid);
+    if (!recid) throw invalidParams('recid must be a positive decimal integer', { recid: source.recid });
+    requested = { inspire_recid: recid };
+    paper = await inspireApi.getPaper(recid);
   }
-
-  if (params.source.type === 'doi') {
-    const doi = normalizeZoteroDoi(normalizeZoteroExactIdentifier(params.source.doi, 'doi'));
-    if (!doi) throw invalidParams('Unrecognized DOI format', { doi: params.source.doi });
-
-    // Try INSPIRE first (richer metadata for HEP papers), fall back to CrossRef for non-HEP DOIs
-    try {
-      const paper = await inspireApi.getByDoi(doi);
-      return {
-        data: buildZoteroItemFromPaper(paper as unknown as Paper),
-        title: paper.title,
-        identifiers: { doi: paper.doi, arxiv_id: paper.arxiv_id, inspire_recid: paper.recid },
-      };
-    } catch (inspireErr) {
-      // Only fall back to CrossRef for "not found" or "upstream error" (INSPIRE 404)
-      // Re-throw transient errors (network, rate-limit) so they surface properly
-      const isNotFound = inspireErr instanceof McpError && (inspireErr.code === 'NOT_FOUND' || inspireErr.code === 'UPSTREAM_ERROR');
-      if (!isNotFound) throw inspireErr;
-
-      const paper = await crossrefApi.getByDoi(doi);
-      return {
-        data: buildZoteroItemFromPaper(paper as unknown as Paper),
-        title: paper.title,
-        identifiers: { doi: paper.doi },
-      };
-    }
+  const data = buildZoteroItemFromPaper(paper);
+  const identifiers = extractIdentifiersFromItemData(data);
+  if (!matchItemIdentifiers({ ...identifiers, zotero_item_key: 'source' }, requested, 'exact')) {
+    throw invalidParams('Source metadata does not match the requested identifier', { requested, identifiers });
   }
-
-  if (params.source.type === 'arxiv') {
-    const arxiv_id = normalizeZoteroArxivId(normalizeZoteroExactIdentifier(params.source.arxiv_id, 'arxiv_id'));
-    if (!arxiv_id) throw invalidParams('Unrecognized arXiv ID format', { arxiv_id: params.source.arxiv_id });
-    const paper = await inspireApi.getByArxiv(arxiv_id);
-    return {
-      data: buildZoteroItemFromPaper(paper as unknown as Paper),
-      title: paper.title,
-      identifiers: { doi: paper.doi, arxiv_id: paper.arxiv_id, inspire_recid: paper.recid },
-    };
-  }
-
-  const recid = normalizeZoteroExactIdentifier(params.source.recid, 'recid');
-  if (!/^\d+$/.test(recid)) throw invalidParams('recid must be numeric', { recid: params.source.recid });
-  const paper = await inspireApi.getPaper(recid);
   return {
-    data: buildZoteroItemFromPaper(paper as unknown as Paper),
-    title: paper.title,
-    identifiers: { doi: paper.doi, arxiv_id: paper.arxiv_id, inspire_recid: paper.recid },
-  };
-}
-
-async function previewUpdateExistingZoteroItem(params: {
-  item_key: string;
-  collection_keys: string[];
-  tags: string[];
-  note?: string;
-  inspire_recid?: string;
-}): Promise<{ collections_added: number; tags_added: number; note_added: boolean }> {
-  const getRes = await zoteroGetJson<unknown>(`/users/0/items/${encodeURIComponent(params.item_key)}`);
-  const { data } = extractItemDataForUpdate(getRes.data);
-
-  const mergedCollections = mergeCollections((data as any).collections, params.collection_keys);
-  const mergedTags = mergeTags((data as any).tags, params.tags);
-  const noteAdded = Boolean(params.note && params.note.trim());
-
-  return {
-    collections_added: mergedCollections.added,
-    tags_added: mergedTags.added,
-    note_added: noteAdded,
+    data, title: paper.title, identifiers, earliest_date: paper.earliest_date,
+    collaborations_without_authors: !paper.authors.length ? paper.collaborations : undefined,
   };
 }
 
@@ -2102,6 +2170,25 @@ export async function zoteroExportItems(params: {
   };
 }
 
+type AttachmentPreview = NonNullable<ZoteroAddConfirmPayloadV1['write']['attachment']>;
+
+function previewAttachment(file_path: string, mode: 'import' | 'link'): AttachmentPreview {
+  if (!path.isAbsolute(file_path) || !fs.statSync(file_path, { throwIfNoEntry: false })?.isFile()) {
+    throw invalidParams('Choose an existing file and preview the attachment again.', { file_path });
+  }
+  const real_path = fs.realpathSync(file_path);
+  const digest = sha256FileHex(real_path);
+  if (!digest.bytes) throw invalidParams('Cannot attach an empty file', { file_path });
+  return { file_path, real_path, ...digest, mode };
+}
+
+function checkAttachment(preview: AttachmentPreview): void {
+  const file = previewAttachment(preview.file_path, preview.mode);
+  if (file.real_path !== preview.real_path || file.sha256 !== preview.sha256) {
+    throw invalidParams('Attachment changed. Preview the file again before confirming.');
+  }
+}
+
 export async function zoteroAdd(params: {
   source:
     | { type: 'item'; item: Record<string, unknown> }
@@ -2123,27 +2210,30 @@ export async function zoteroAdd(params: {
       select_uri?: string;
       summary: {
         title?: string;
-        identifiers: { doi?: string; arxiv_id?: string; inspire_recid?: string };
+        identifiers: ZoteroStrongIdentifiers;
         collections_added: number;
         tags_added: number;
         note_added: boolean;
-      };
+      } & Partial<AttachOutcome>;
     }
   | {
       status: 'needs_confirm';
       confirm_token: string;
       expires_at: string;
       plan: {
-        will: 'created' | 'updated';
+        will: 'created' | 'updated' | 'existing';
+        attachment?: AttachmentPreview;
         item_key?: string;
-        selection?: { kind: 'collection'; collection_key: string; path: string } | { kind: 'library_root'; path: string };
+        target?: ZoteroUpdateTarget;
+        earliest_date?: string;
+        selection?: ZoteroSelection;
         effective_collection_keys: string[];
         collections_added: number;
         tags: string[];
         tags_added: number;
         note_added: boolean;
         item_preview: Record<string, unknown>;
-        identifiers: { doi?: string; arxiv_id?: string; inspire_recid?: string };
+        identifiers: ZoteroStrongIdentifiers;
       };
       warnings: string[];
     }
@@ -2156,21 +2246,6 @@ export async function zoteroAdd(params: {
   const filePath = typeof params.file_path === 'string' && params.file_path.trim() ? params.file_path.trim() : undefined;
   const attachMode: 'import' | 'link' = params.attach_mode ?? 'import';
 
-  const attachWarnings: string[] = [];
-  if (filePath) {
-    if (attachMode === 'link') {
-      attachWarnings.push(
-        'attach_mode=link references the file in place; file-management plugins (e.g. Attanger/ZotFile) may rename or move the source file. Use attach_mode=import to copy into Zotero storage and leave the source untouched.'
-      );
-    }
-    const ping = await pingZoteroWriteEndpoint();
-    if (!ping.available) {
-      attachWarnings.push(
-        `Zotero write endpoint unavailable — file_path will NOT be attached on confirm (the item write still proceeds). Install/enable the zotero-inspire plugin (>= 3.0.3). Detail: ${ping.error ?? 'unknown'}`
-      );
-    }
-  }
-
   const requestedCollectionKeys = normalizeCollectionKeys(params.collection_keys);
   const resolvedSelected =
     requestedCollectionKeys.length > 0 ? undefined : await resolveSelectedCollectionKey({ allow_library_root: allowLibraryRoot });
@@ -2180,145 +2255,104 @@ export async function zoteroAdd(params: {
   const resolvedSource = await resolveZoteroAddSource({ source: params.source });
   const identifiers = resolvedSource.identifiers;
 
-  const dedupeCandidates: Array<{ doi?: string; arxiv_id?: string; inspire_recid?: string }> = [];
-  if (identifiers.doi) dedupeCandidates.push({ doi: identifiers.doi });
-  if (identifiers.arxiv_id) dedupeCandidates.push({ arxiv_id: identifiers.arxiv_id });
-  if (identifiers.inspire_recid) dedupeCandidates.push({ inspire_recid: identifiers.inspire_recid });
-
-  for (const candidate of dedupeCandidates) {
-    const existing = await dedupeFindFirst({ identifiers: candidate });
-    if (!existing) continue;
-
-    if (dedupe === 'return_existing') {
-      return {
-        status: 'existing',
-        item_key: existing.item_key,
-        select_uri: open ? buildZoteroSelectUri(existing.item_key) : undefined,
-        summary: {
-          title: existing.title,
-          identifiers: existing.identifiers,
-          collections_added: 0,
-          tags_added: 0,
-          note_added: false,
-        },
-      };
-    }
-    if (dedupe === 'error_on_existing') {
-      throw invalidParams('Item already exists in Zotero', {
-        item_key: existing.item_key,
-        identifiers,
-      });
-    }
-
-    const preview = await previewUpdateExistingZoteroItem({
-      item_key: existing.item_key,
-      collection_keys: effectiveCollectionKeys,
-      tags,
-      note,
-      inspire_recid: identifiers.inspire_recid,
-    });
-
-    const payload: ZoteroAddConfirmPayloadV1 = {
-      planned: { mode: 'update_existing', item_key: existing.item_key },
-      prepared_item: {
-        data: resolvedSource.data,
-        title: resolvedSource.title,
-        identifiers,
-      },
-      write: {
-        effective_collection_keys: effectiveCollectionKeys,
-        allow_library_root: allowLibraryRoot,
-        tags,
-        note,
-        file_path: filePath,
-        attach_mode: attachMode,
-        dedupe,
-        open_in_zotero: open,
-      },
-      selection:
-        resolvedSelected?.kind === 'collection'
-          ? { kind: 'collection', collection_key: resolvedSelected.collection_key, path: resolvedSelected.path }
-          : resolvedSelected?.kind === 'library_root'
-            ? { kind: 'library_root', path: resolvedSelected.path }
-            : undefined,
-    };
-
-    const token = createConfirmAction({ kind: 'zotero_add_v1', payload: { params: payload } });
-
+  validateItemSize({ ...resolvedSource.data, collections: effectiveCollectionKeys, tags: zoteroTagsPayload(tags) });
+  const existing = await resolveExistingItem(identifiers);
+  if (existing && dedupe === 'return_existing') {
     return {
-      status: 'needs_confirm',
-      confirm_token: token.confirm_token,
-      expires_at: token.expires_at,
-      plan: {
-        will: 'updated',
-        item_key: existing.item_key,
-        selection: payload.selection,
-        effective_collection_keys: effectiveCollectionKeys,
-        collections_added: preview.collections_added,
-        tags,
-        tags_added: preview.tags_added,
-        note_added: Boolean(note && note.trim()),
-        item_preview: summarizeZoteroItemData(resolvedSource.data),
-        identifiers,
+      status: 'existing',
+      item_key: existing.item_key,
+      select_uri: open ? buildZoteroSelectUri(existing.item_key) : undefined,
+      summary: {
+        title: existing.title,
+        identifiers: existing.identifiers,
+        collections_added: 0,
+        tags_added: 0,
+        note_added: false,
+        ...(filePath ? {
+          file_attached: false,
+          attach_mode: attachMode,
+          attach_error: { code: 'EXISTING_ITEM', message: 'No file attached. Preview with dedupe=update_existing to attach to this item.' },
+        } : {}),
       },
-      warnings: attachWarnings,
     };
   }
-
-  if (effectiveCollectionKeys.length === 0 && !allowLibraryRoot) {
+  if (existing && dedupe === 'error_on_existing') {
+    throw invalidParams('Item already exists in Zotero', { item_key: existing.item_key, identifiers });
+  }
+  if (!existing && effectiveCollectionKeys.length === 0 && !allowLibraryRoot) {
     throw invalidParams(
       'No collection selected. Please select a collection in Zotero (left sidebar), provide collection_keys explicitly, or set allow_library_root=true to write to library root.'
     );
   }
 
+  const update = existing ? await readUpdateTarget(existing) : undefined;
+  const warnings: string[] = [];
+  if (filePath) {
+    if (attachMode === 'link') {
+      warnings.push(
+        'attach_mode=link references the file in place; file-management plugins (e.g. Attanger/ZotFile) may rename or move the source file. Use attach_mode=import to copy into Zotero storage and leave the source untouched.'
+      );
+    }
+    const ping = await pingZoteroWriteEndpoint();
+    if (!ping.available || (ping.capabilities && !ping.capabilities.includes('attach_file'))) {
+      warnings.push(
+        'Zotero attachment endpoint unavailable during preview. Confirmation will still attempt the requested attachment ' +
+        'once the item is verified. Check file_attached and attach_error in the result. ' +
+        (ping.error ?? 'The plugin did not advertise attach_file.')
+      );
+    }
+  }
+
+  if (resolvedSource.collaborations_without_authors?.length) {
+    warnings.push('INSPIRE lists collaborations but no author byline. Check attribution before confirming. ' +
+      'To specify creators, use source.type=item. Collaborations include ' + resolvedSource.collaborations_without_authors.join(', '));
+  }
+  if (params.source.type !== 'item' && resolvedSource.data.itemType === 'journalArticle' && !resolvedSource.data.date) {
+    warnings.push('Journal publication year unavailable. The earliest date is shown separately.');
+  }
+  if (!existing && !STRONG_FIELDS.some(field => identifiers[field])) {
+    warnings.push('Connector save cannot verify a new item by title alone. Without a returned key, check the library before retrying. No note or file will be added to an unverified item.');
+  }
+  if (!existing && effectiveCollectionKeys.length > 1) {
+    warnings.push('Connector saveItems requires a single selected collection when Local API writes are unavailable.');
+  }
+  const attachment = filePath ? previewAttachment(filePath, attachMode) : undefined;
+  const collectionsAdded = mergeCollections(update?.data.collections, effectiveCollectionKeys).added;
+  const tagsAdded = mergeTags(update?.data.tags, tags).added;
+  const changes = collectionsAdded || tagsAdded || note?.trim() || attachment;
   const payload: ZoteroAddConfirmPayloadV1 = {
-    planned: { mode: 'create' },
-    prepared_item: {
-      data: resolvedSource.data,
-      title: resolvedSource.title,
-      identifiers,
-    },
+    planned: existing && update
+      ? { mode: 'update_existing', target: update.target, candidates_sha256: existing.candidates_sha256 }
+      : { mode: 'create' },
+    prepared_item: resolvedSource,
     write: {
       effective_collection_keys: effectiveCollectionKeys,
       allow_library_root: allowLibraryRoot,
       tags,
       note,
-      file_path: filePath,
-      attach_mode: attachMode,
-      dedupe,
+      attachment,
       open_in_zotero: open,
     },
-    selection:
-      resolvedSelected?.kind === 'collection'
-        ? { kind: 'collection', collection_key: resolvedSelected.collection_key, path: resolvedSelected.path }
-        : resolvedSelected?.kind === 'library_root'
-          ? { kind: 'library_root', path: resolvedSelected.path }
-          : undefined,
+    selection: resolvedSelected,
   };
 
-  const warnings: string[] = [];
-  if (effectiveCollectionKeys.length > 1) {
-    warnings.push(
-      'Multiple collection_keys requested. If Zotero Local API write access is disabled, connector saveItems may not reliably target multiple collections; enable Local API write access or use a single collection.'
-    );
-  }
-  warnings.push(...attachWarnings);
-
-  const token = createConfirmAction({ kind: 'zotero_add_v1', payload: { params: payload } });
-
+  const token = createConfirmAction({ kind: 'zotero_add_v1', payload: { params: structuredClone(payload) } });
   return {
     status: 'needs_confirm',
-    confirm_token: token.confirm_token,
-    expires_at: token.expires_at,
+    ...token,
     plan: {
-      will: 'created',
+      will: update ? (changes ? 'updated' : 'existing') : 'created',
+      attachment,
+      item_key: update?.target.item_key,
+      target: update?.target,
       selection: payload.selection,
       effective_collection_keys: effectiveCollectionKeys,
-      collections_added: effectiveCollectionKeys.length,
+      collections_added: collectionsAdded,
       tags,
-      tags_added: tags.length,
+      tags_added: tagsAdded,
       note_added: Boolean(note && note.trim()),
-      item_preview: summarizeZoteroItemData(resolvedSource.data),
+      item_preview: summarizeZoteroItemData(update?.data ?? resolvedSource.data),
+      earliest_date: update ? undefined : resolvedSource.earliest_date,
       identifiers,
     },
     warnings,
@@ -2341,10 +2375,11 @@ interface AttachOutcome {
  */
 async function attachFileSafely(
   parentKey: string,
-  filePath: string,
-  mode: 'import' | 'link'
+  attachment: AttachmentPreview
 ): Promise<AttachOutcome> {
+  const { file_path: filePath, mode } = attachment;
   try {
+    checkAttachment(attachment);
     const r = await createZoteroAttachment({ parent_item_key: parentKey, file_path: filePath, mode });
     return { file_attached: true, attach_mode: mode, attachment_key: r.attachment_key };
   } catch (err) {
@@ -2360,113 +2395,44 @@ export async function zoteroAddConfirm(payload: ZoteroAddConfirmPayloadV1): Prom
   select_uri?: string;
   summary: {
     title?: string;
-    identifiers: { doi?: string; arxiv_id?: string; inspire_recid?: string };
+    earliest_date?: string;
+    identifiers: ZoteroStrongIdentifiers;
     collections_added: number;
     tags_added: number;
     note_added: boolean;
-    file_attached?: boolean;
-    attach_mode?: 'import' | 'link';
-    attachment_key?: string;
-    attach_error?: { code?: string; message: string };
-  };
+    note_error?: { code: string; message: string; retry_safe: false };
+  } & Partial<AttachOutcome>;
 }> {
   const allowLibraryRoot = payload.write.allow_library_root;
   const tags = normalizeTagStrings(payload.write.tags);
-  const dedupe = payload.write.dedupe;
   const open = payload.write.open_in_zotero;
   const note = typeof payload.write.note === 'string' ? payload.write.note : undefined;
-  const filePath = typeof payload.write.file_path === 'string' && payload.write.file_path.trim() ? payload.write.file_path.trim() : undefined;
-  const attachMode = payload.write.attach_mode;
+  const attachment = payload.write.attachment;
   const effectiveCollectionKeys = normalizeCollectionKeys(payload.write.effective_collection_keys);
   const identifiers = payload.prepared_item.identifiers;
 
+  const existing = await resolveExistingItem(identifiers);
+  if (payload.selection) await verifySelection(payload.selection);
+  if (attachment) checkAttachment(attachment);
   if (payload.planned.mode === 'update_existing') {
+    const { target, candidates_sha256 } = payload.planned;
+    if (!existing || existing.item_key !== target.item_key || candidates_sha256 !== existing.candidates_sha256 ||
+        !sameIdentifiers(existing.identifiers, target.identifiers)) {
+      throw invalidParams('Zotero candidates changed since preview. Preview again.', { target, current: existing?.item_key });
+    }
     const updated = await updateExistingZoteroItem({
-      item_key: payload.planned.item_key,
-      collection_keys: effectiveCollectionKeys,
-      tags,
-      note,
-      inspire_recid: identifiers.inspire_recid,
+      target, selection: payload.selection, collection_keys: effectiveCollectionKeys, tags, note,
     });
-
-    const attach = filePath ? await attachFileSafely(payload.planned.item_key, filePath, attachMode) : undefined;
-    const fileAttached = attach?.file_attached ?? false;
-
+    const attach = attachment ? await attachFileSafely(target.item_key, attachment) : undefined;
     return {
-      status: updated.collections_added > 0 || updated.tags_added > 0 || updated.note_added || fileAttached ? 'updated' : 'existing',
-      item_key: payload.planned.item_key,
-      select_uri: open ? buildZoteroSelectUri(payload.planned.item_key) : undefined,
-      summary: {
-        title: payload.prepared_item.title,
-        identifiers,
-        collections_added: updated.collections_added,
-        tags_added: updated.tags_added,
-        note_added: updated.note_added,
-        file_attached: fileAttached || undefined,
-        attach_mode: attach?.attach_mode,
-        attachment_key: attach?.attachment_key,
-        attach_error: attach?.attach_error,
-      },
+      status: updated.collections_added || updated.tags_added || updated.note_added || attach?.file_attached ? 'updated' : 'existing',
+      item_key: target.item_key,
+      select_uri: open ? buildZoteroSelectUri(target.item_key) : undefined,
+      summary: { title: existing.title, identifiers: target.identifiers, ...updated, ...attach },
     };
   }
-
-  const dedupeCandidates: Array<{ doi?: string; arxiv_id?: string; inspire_recid?: string }> = [];
-  if (identifiers.doi) dedupeCandidates.push({ doi: identifiers.doi });
-  if (identifiers.arxiv_id) dedupeCandidates.push({ arxiv_id: identifiers.arxiv_id });
-  if (identifiers.inspire_recid) dedupeCandidates.push({ inspire_recid: identifiers.inspire_recid });
-
-  for (const candidate of dedupeCandidates) {
-    const existing = await dedupeFindFirst({ identifiers: candidate });
-    if (!existing) continue;
-
-    if (dedupe === 'return_existing') {
-      return {
-        status: 'existing',
-        item_key: existing.item_key,
-        select_uri: open ? buildZoteroSelectUri(existing.item_key) : undefined,
-        summary: {
-          title: existing.title,
-          identifiers: existing.identifiers,
-          collections_added: 0,
-          tags_added: 0,
-          note_added: false,
-        },
-      };
-    }
-    if (dedupe === 'error_on_existing') {
-      throw invalidParams('Item already exists in Zotero', {
-        item_key: existing.item_key,
-        identifiers,
-      });
-    }
-
-    const updated = await updateExistingZoteroItem({
-      item_key: existing.item_key,
-      collection_keys: effectiveCollectionKeys,
-      tags,
-      note,
-      inspire_recid: identifiers.inspire_recid,
-    });
-
-    const attach = filePath ? await attachFileSafely(existing.item_key, filePath, attachMode) : undefined;
-    const fileAttached = attach?.file_attached ?? false;
-
-    return {
-      status: updated.collections_added > 0 || updated.tags_added > 0 || updated.note_added || fileAttached ? 'updated' : 'existing',
-      item_key: existing.item_key,
-      select_uri: open ? buildZoteroSelectUri(existing.item_key) : undefined,
-      summary: {
-        title: existing.title,
-        identifiers: existing.identifiers,
-        collections_added: updated.collections_added,
-        tags_added: updated.tags_added,
-        note_added: updated.note_added,
-        file_attached: fileAttached || undefined,
-        attach_mode: attach?.attach_mode,
-        attachment_key: attach?.attachment_key,
-        attach_error: attach?.attach_error,
-      },
-    };
+  if (existing) {
+    throw invalidParams('A matching item appeared after the create preview. Preview again.', { item_key: existing.item_key });
   }
 
   if (effectiveCollectionKeys.length === 0 && !allowLibraryRoot) {
@@ -2475,10 +2441,11 @@ export async function zoteroAddConfirm(payload: ZoteroAddConfirmPayloadV1): Prom
     );
   }
 
-  const created = await createZoteroItem({ data: payload.prepared_item.data, collection_keys: effectiveCollectionKeys, tags, note });
+  const created = await createZoteroItem({
+    selection: payload.selection, data: payload.prepared_item.data, collection_keys: effectiveCollectionKeys, tags, note,
+  });
 
-  const attach = filePath ? await attachFileSafely(created.item_key, filePath, attachMode) : undefined;
-  const fileAttached = attach?.file_attached ?? false;
+  const attach = attachment ? await attachFileSafely(created.item_key, attachment) : undefined;
 
   return {
     status: 'created',
@@ -2486,19 +2453,35 @@ export async function zoteroAddConfirm(payload: ZoteroAddConfirmPayloadV1): Prom
     select_uri: open ? buildZoteroSelectUri(created.item_key) : undefined,
     summary: {
       title: payload.prepared_item.title,
+      earliest_date: payload.prepared_item.earliest_date,
       identifiers,
       collections_added: effectiveCollectionKeys.length,
       tags_added: tags.length,
       note_added: created.note_added,
-      file_attached: fileAttached || undefined,
-      attach_mode: attach?.attach_mode,
-      attachment_key: attach?.attachment_key,
-      attach_error: attach?.attach_error,
+      note_error: created.note_error,
+      ...attach,
     },
   };
 }
 
 const ZOTERO_KEY_RE = /^[A-Za-z0-9]{1,32}$/;
+
+async function readDeleteTarget(key: string): Promise<ZoteroDeleteConfirmPayloadV1['items'][number]> {
+  const res = await zoteroGetJsonAllow404<unknown>('/users/0/items/' + encodeURIComponent(key));
+  if (!('data' in res)) return { item_key: key, missing: true };
+  const item = res.data;
+  if (!isRecord(item) || item.key !== key || !isRecord(item.data) ||
+      typeof item.version !== 'number' || !Number.isSafeInteger(item.version) || item.version < 0 ||
+      (item.data.version !== undefined && item.data.version !== item.version) ||
+      (item.data.key !== undefined && item.data.key !== key) ||
+      item.data.parentItem || typeof item.data.itemType !== 'string' || !item.data.itemType.trim()) {
+    throw invalidParams('Cannot verify the Zotero item before deletion. Preview again.', { item_key: key });
+  }
+  return {
+    item_key: key, version: item.version, item_type: item.data.itemType,
+    title: typeof item.data.title === 'string' ? item.data.title : undefined,
+  };
+}
 
 /**
  * Preview a Zotero delete (trash or erase) and return a confirm_token. Resolves
@@ -2516,7 +2499,7 @@ export async function zoteroDelete(params: {
   expires_at: string;
   plan: {
     will: 'trash' | 'erase';
-    items: Array<{ item_key: string; title?: string; item_type?: string; missing?: boolean }>;
+    items: ZoteroDeleteConfirmPayloadV1['items'];
     count: number;
     missing_count: number;
   };
@@ -2534,21 +2517,7 @@ export async function zoteroDelete(params: {
   }
 
   const items: ZoteroDeleteConfirmPayloadV1['items'] = [];
-  for (const key of keys) {
-    const res = await zoteroGetJsonAllow404<{ data?: { title?: string; itemType?: string } }>(
-      `/users/0/items/${encodeURIComponent(key)}`
-    );
-    if ('status' in res && res.status === 404) {
-      items.push({ item_key: key, missing: true });
-      continue;
-    }
-    const data = (res as { data: { data?: { title?: string; itemType?: string } } }).data.data;
-    items.push({
-      item_key: key,
-      title: typeof data?.title === 'string' ? data.title : undefined,
-      item_type: typeof data?.itemType === 'string' ? data.itemType : undefined,
-    });
-  }
+  for (const key of keys) items.push(await readDeleteTarget(key));
 
   const payload: ZoteroDeleteConfirmPayloadV1 = { mode, items };
   const token = createConfirmAction({ kind: 'zotero_delete_v1', payload: { params: payload } });
@@ -2579,7 +2548,7 @@ export async function zoteroDelete(params: {
  * still reports exactly which keys succeeded, were skipped, or failed.
  */
 export async function zoteroDeleteConfirm(payload: ZoteroDeleteConfirmPayloadV1): Promise<{
-  status: 'deleted';
+  status: 'deleted' | 'partial' | 'failed' | 'skipped';
   mode: 'trash' | 'erase';
   results: Array<{ item_key: string; ok: boolean; skipped?: boolean; error?: string }>;
   summary: { requested: number; succeeded: number; skipped: number; failed: number };
@@ -2593,6 +2562,11 @@ export async function zoteroDeleteConfirm(payload: ZoteroDeleteConfirmPayloadV1)
       continue;
     }
     try {
+      const current = await readDeleteTarget(item.item_key);
+      if (current.missing || current.version !== item.version || current.title !== item.title ||
+          current.item_type !== item.item_type) {
+        throw invalidParams('Zotero delete target changed. Preview again.', { item_key: item.item_key });
+      }
       await zoteroInspireWrite(op, { item_key: item.item_key });
       results.push({ item_key: item.item_key, ok: true });
     } catch (err) {
@@ -2605,7 +2579,7 @@ export async function zoteroDeleteConfirm(payload: ZoteroDeleteConfirmPayloadV1)
   const failed = results.filter(r => !r.ok && !r.skipped).length;
 
   return {
-    status: 'deleted',
+    status: succeeded === payload.items.length ? 'deleted' : succeeded ? 'partial' : failed ? 'failed' : 'skipped',
     mode: payload.mode,
     results,
     summary: { requested: payload.items.length, succeeded, skipped, failed },

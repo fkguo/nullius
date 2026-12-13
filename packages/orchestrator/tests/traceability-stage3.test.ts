@@ -56,9 +56,32 @@ describe('runIdEpochSeconds (both id shapes, nominal detection)', () => {
     });
     expect(runIdEpochSeconds('blind')).toBeNull();
   });
+
+  it('accepts implicit UTC only for the automatic notebook-review shape, without calendar rollovers', () => {
+    expect(runIdEpochSeconds('20260806T171530-notebook-review-01abcdef')).toEqual({
+      epoch: Date.parse('2026-08-06T17:15:30Z') / 1000, nominal: false,
+    });
+    for (const id of ['20260806T171530-other', '20260806T171530-notebook-review-extra',
+      '20260229-sample', '20260806T240000Z-sample', '20260431T171530-notebook-review-01abcdef']) {
+      expect(runIdEpochSeconds(id)).toBeNull();
+    }
+  });
 });
 
 describe('trace backfill (D8)', () => {
+  it('uses the UTC second from a notebook review name for heuristic alignment only', () => {
+    initRepo(projectRoot);
+    const before = commitAt(projectRoot, '2026-08-02T12:15:30Z', 'a.txt');
+    commitAt(projectRoot, '2026-08-02T12:15:31Z', 'b.txt');
+    const id = '20260802T121530-notebook-review-01abcdef';
+    mkRun(id);
+    expect(backfillRunOrigins(projectRoot)).toMatchObject({ aligned: 1, unbound: 0 });
+    expect(readValidityLedger(projectRoot).runs.get(id)?.origin).toMatchObject({
+      binding_quality: 'aligned_heuristic', aligned_commit: before,
+      alignment: { nominal_timestamp: false, window_prev_s: 0, window_next_s: 1 },
+    });
+  });
+
   it('aligns, flags nominal, reports unbound, and never touches validity', () => {
     initRepo(projectRoot);
     const c1 = commitAt(projectRoot, '2026-08-01T10:00:00Z', 'a.txt');
@@ -94,6 +117,45 @@ describe('trace backfill (D8)', () => {
 });
 
 describe('round-chain proposal and confirmation (D3)', () => {
+  it('keeps the full series across dates and proposes only unique consecutive rounds', () => {
+    // Matching topic words alone must never connect experiments.
+    for (const id of [
+      '20260801-m1-r007-sample-a-r1', '20260802-m2-r007-sample-a-r2',
+      '20260801-m1-r008-sample-b-r1', '20260802-m1-r009-sample-b-r2',
+      '20260801-m1-r010-sample-c-r1', '20260802-m1-r010-sample-c-r3',
+      '20260801-m1-sample-d-r1', '20260802-m1-sample-d-r2', '20260803-m1-sample-d-r02',
+      '20260804-m1-sample-d-r3', '20260805-m1-sample-e-r1', '20260804-m1-sample-e-r2',
+      '20260801-m1-r011-sample-f-r9', '20260802T113022Z-m1-r011-sample-f-r10',
+    ]) mkRun(id);
+    const { proposals } = proposeRoundChains(projectRoot);
+    expect(proposals).toEqual([{
+      slug: 'm1-r011-sample-f',
+      supersede: [{ old_run_id: '20260801-m1-r011-sample-f-r9', new_run_id: '20260802T113022Z-m1-r011-sample-f-r10' }],
+    }]);
+    expect(readValidityLedger(projectRoot).events).toHaveLength(0);
+  });
+
+  it('does not select a competing round from a different root or suggest a void successor', () => {
+    for (const id of ['20260801-sample-r1', '20260802-sample-r2', '20260801-test-r1', '20260802-test-r2']) mkRun(id);
+    fs.mkdirSync(path.join(projectRoot, 'team/runs/20260803-sample-r2'), { recursive: true });
+    appendValidityEvent(projectRoot, buildValidityEvent({
+      event: 'void', run_id: '20260802-test-r2', actor: 't', reason: 'withdrawn',
+    }));
+    expect(proposeRoundChains(projectRoot).proposals).toEqual([]);
+  });
+
+  it('reserves an unreadable competing round without suppressing an unrelated pair', () => {
+    for (const name of ['20260801-check-r1', '20260802-check-r2', '20260803-check-r2',
+      '20260801-other-r1', '20260802-other-r2']) mkRun(name);
+    const hidden = path.join(projectRoot, 'artifacts/runs/20260803-check-r2');
+    fs.chmodSync(hidden, 0);
+    try {
+      expect(proposeRoundChains(projectRoot).proposals.map(p => p.slug)).toEqual(['other']);
+    } finally {
+      fs.chmodSync(hidden, 0o755);
+    }
+  });
+
   it('proposes only undecided chain pairs and confirms exactly what the file says', () => {
     initRepo(projectRoot);
     commitAt(projectRoot, '2026-08-01T10:00:00Z', 'a.txt');
@@ -495,7 +557,7 @@ describe('stage-3 r2 review locks', () => {
     expect(report.sections[0]!.class).toBe('current');
   });
 
-  it('stamp CLI restores a pre-existing mirror when the append fails', () => {
+  it('stamp CLI preserves an unregistered mirror before any append', () => {
     initRepo(projectRoot);
     fs.writeFileSync(path.join(projectRoot, '.gitignore'), 'artifacts/\n');
     commitAt(projectRoot, '2026-08-01T10:00:00Z', 'a.txt');
@@ -506,11 +568,12 @@ describe('stage-3 r2 review locks', () => {
     const out: string[] = [];
     const err: string[] = [];
     try {
-      expect(() => runTraceCommand(projectRoot, {
+      expect(runTraceCommand(projectRoot, {
         action: 'stamp', target: 'artifacts/runs/the-run', eventId: null,
         by: null, reason: null, scope: null, actor: 'test', deps: {},
       }, { cwd: projectRoot, stdout: (t: string) => { out.push(t); }, stderr: (t: string) => { err.push(t); } }))
-        .toThrow(/ledger is locked/);
+        .toBe(1);
+      expect(err.join('')).toMatch(/existing run_origin/);
     } finally {
       fs.rmSync(`${ledgerPath}.lock`, { force: true });
     }

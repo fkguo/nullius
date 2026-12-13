@@ -23,8 +23,8 @@ def _write_nullius_workspace(root):
     (root / "package.json").write_text(json.dumps({"name": "nullius"}))
     package = root / "packages/orchestrator/package.json"
     package.parent.mkdir(parents=True, exist_ok=True)
-    package.write_text(json.dumps({"name": "@nullius/orchestrator", "bin": {"nullius": "dist/cli.js"}}))
-    for relative in ("packages/orchestrator/src/cli.ts", "packages/literature-workflows/src/index.ts",
+    package.write_text(json.dumps({"name": "@nullius/orchestrator", "bin": {"nullius": "bin/nullius.js"}}))
+    for relative in ("packages/orchestrator/bin/nullius.js", "packages/orchestrator/src/cli.ts", "packages/literature-workflows/src/index.ts",
                      "packages/project-contracts/src/project_contracts/research_contract.py"):
         target = root / relative
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -196,3 +196,92 @@ def test_plugin_rejects_external_payload_symlink(packed, tmp_path):
     link.symlink_to(outside)
     with pytest.raises(RuntimeError, match="outside source root"):
         build(source_root=source, output=output, force=True)
+
+
+def test_plugin_checksum_failure_or_interrupted_restore_preserves_existing_pack(packed, monkeypatch):
+    source, output, manifest = packed
+    relative = "skills/research-harness/scripts/task_brief.py"
+    previous = (output / relative).read_bytes()
+    old_manifest = (output / "SOURCE_MANIFEST.json").read_bytes()
+    assert hashlib.sha256(previous).hexdigest() == manifest["files"][relative]["sha256"]
+    rename = Path.rename
+
+    def corrupt(path, target):
+        result = rename(path, target)
+        if path.name == "payload" and target == output:
+            (output / relative).write_bytes(b"incorrect contents")
+            (output / "local-addition").write_bytes(b"keep me")
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "rename", corrupt)
+        with pytest.raises(RuntimeError, match="checksum mismatch"):
+            build(source_root=source, output=output, force=True)
+    assert (output / relative).read_bytes() == previous
+    assert (output / "SOURCE_MANIFEST.json").read_bytes() == old_manifest
+
+    saved, = output.parent.glob(".nullius-interrupted-*/snapshot/interrupted/local-addition")
+    assert saved.read_bytes() == b"keep me"
+
+    def block_activation_and_restore(path, target):
+        if target == output:
+            raise OSError("unavailable")
+        return rename(path, target)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "rename", block_activation_and_restore)
+        with pytest.raises(OSError, match="unavailable"):
+            build(source_root=source, output=output, force=True)
+    assert not output.exists()
+    backup = output.parent / ".nullius.replacing" / "previous"
+    assert (backup / relative).read_bytes() == previous
+    source.rename(source.parent / "source-offline")
+    with pytest.raises(RuntimeError, match="recovered interrupted installation"):
+        build(source_root=source, output=output, force=True)
+    assert (output / relative).read_bytes() == previous
+    assert (output / "SOURCE_MANIFEST.json").read_bytes() == old_manifest
+    assert not backup.exists()
+
+
+@pytest.mark.parametrize("placement", ["inside", "ancestor", "linked-parent", "inside-journal"])
+def test_plugin_source_overlap_blocks_recovery(tmp_path, monkeypatch, placement):
+    import build_personal_plugin as builder
+
+    source = tmp_path / "source"
+    output = source / "nullius"
+    if placement == "ancestor":
+        source = output / "source"
+    if placement == "inside-journal":
+        source = output.parent / ".nullius.replacing" / "previous"
+    source.mkdir(parents=True)
+    if placement == "linked-parent":
+        link = tmp_path / "link"
+        link.symlink_to(source, target_is_directory=True)
+        output = link / "nullius"
+    (source / "local-only").write_bytes(b"source")
+    recovered = []
+    monkeypatch.setattr(builder, "recover", recovered.append)
+    with pytest.raises(ValueError, match="outside the source checkout"):
+        build(source_root=source, output=output, force=True)
+    assert not recovered
+    assert (source / "local-only").read_bytes() == b"source"
+
+
+@pytest.mark.parametrize("linked", ["marker", "directory"])
+def test_plugin_force_rejects_linked_marker(tmp_path, linked, packed):
+    source, _, _ = packed
+    output = tmp_path / "existing/nullius"
+    output.mkdir(parents=True)
+    (output / "local").write_bytes(b"original")
+    retained = tmp_path / "retained"
+    retained.mkdir()
+    (retained / "plugin.json").write_text("{}")
+    metadata = output / ".codex-plugin"
+    if linked == "directory":
+        metadata.symlink_to(retained, target_is_directory=True)
+    else:
+        metadata.mkdir()
+        (metadata / "plugin.json").symlink_to(retained / "plugin.json")
+    with pytest.raises(ValueError, match="not a plugin"):
+        build(source_root=source, output=output, force=True)
+    assert (output / "local").read_bytes() == b"original"

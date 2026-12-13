@@ -152,7 +152,7 @@
           "type": "array",
           "items": { "type": "string" },
           "minItems": 1,
-          "description": "Validation commands to run after applying gene"
+          "description": "Project checks or evidence locations for human review, never executable instructions"
         },
         "epigenetic_marks": {
           "type": "array",

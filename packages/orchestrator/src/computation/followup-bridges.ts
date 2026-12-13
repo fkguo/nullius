@@ -1,7 +1,11 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import {
+  mintUlid,
+  parseScopedArtifactUri,
   parseWritingReviewBridgeV1,
+  withLedgerLock,
+  writeBytesAtomicDurable,
   parseStagedContentArtifactV1,
   type ArtifactRefV1,
   type ComputationResultV1,
@@ -13,6 +17,10 @@ import { loopNodeIdsFor } from './feedback-lowering.js';
 import { detectDraftContext, slugFor } from './followup-bridge-context.js';
 import { buildReviewFollowup } from './followup-bridge-review.js';
 import { writeJsonAtomic } from './io.js';
+import { assertComputationResultValid } from './result-schema.js';
+import { assertNoSymlinkComponents } from './path-safety.js';
+import { loadVerifiedRunJson } from '../orch-tools/validation-chain-binding.js';
+
 type BridgeAuthorityInput = Pick<
   ComputationResultV1,
   'run_id' | 'objective_title' | 'summary' | 'manifest_ref' | 'produced_artifact_refs' | 'feedback_lowering' | 'verification_refs'
@@ -222,79 +230,100 @@ export function writeComputationFollowupBridgeArtifacts(runId: string, runDir: s
   });
 }
 
+/** A draft can finish after verification published a newer result. Apply
+ * follow-up changes to the live record under the verification writer lock. */
+export function editFollowupResult<T>(
+  params: { runId: string; runDir: string },
+  edit: (current: ComputationResultV1) => T,
+): T {
+  const file = path.join(params.runDir, 'artifacts', 'computation_result_v1.json');
+  assertNoSymlinkComponents(params.runDir, file, 'follow-up result');
+  return withLedgerLock(file, 'Inspect the current result and its writers before removing the lock.', () => {
+    const original = fs.readFileSync(file);
+    const current = assertComputationResultValid(JSON.parse(original.toString('utf8')));
+    if (current.run_id !== params.runId) throw new Error('Follow-up result belongs to another run.');
+    const before = JSON.stringify(current);
+    const value = edit(current);
+    if (JSON.stringify(current) !== before) {
+      writeBytesAtomicDurable(file, JSON.stringify(assertComputationResultValid(current), null, 2) + '\n', undefined, () => {
+        assertNoSymlinkComponents(params.runDir, file, 'follow-up result');
+        if (!fs.readFileSync(file).equals(original)) throw new Error('Computation result changed during follow-up.');
+      });
+    }
+    return value;
+  });
+}
+
+export function reviewBridgeRef(result: ComputationResultV1): ArtifactRefV1 | undefined {
+  const refs = result.followup_bridge_refs.filter(ref => {
+    const parsed = parseScopedArtifactUri(ref.uri, { scheme: 'rep', scope: 'runs' });
+    return parsed?.scopeId === result.run_id && /^artifacts\/review_followup_bridge_[^/]+\.json$/u.test(parsed.artifactName);
+  });
+  if (refs.length > 1) throw new Error('Multiple current review bridges.');
+  return refs[0];
+}
+
 export function refreshReviewFollowupBridge(params: {
   runId: string;
   runDir: string;
   computationResult: ComputationResultV1;
   reviewTaskId: string;
   upstreamDraftTaskId: string;
-}): { status: 'refreshed'; ref: ArtifactRefV1 } | { status: 'already_current'; ref: ArtifactRefV1 } | { status: 'missing_task_scoped_output' } | null {
-  const bridgePath = path.join(params.runDir, 'artifacts', 'review_followup_bridge_v1.json');
-  if (!params.computationResult.followup_bridge_refs || !params.computationResult.workspace_feedback) {
-    return null;
-  }
-  if (!params.computationResult.workspace_feedback.tasks.some(task => task.kind === 'review' && task.status === 'pending')) {
-    return null;
-  }
-  const selectedReviewTask = params.computationResult.workspace_feedback.tasks.find(
-    task => task.task_id === params.reviewTaskId && task.kind === 'review' && task.status === 'pending',
-  );
-  if (!selectedReviewTask) {
-    return null;
-  }
-  if (!params.computationResult.workspace_feedback.tasks.some(task => task.kind === 'draft_update')) {
-    return null;
-  }
-  if (!fs.existsSync(bridgePath)) {
-    return null;
-  }
+}): WritingReviewBridgeV1 | null {
   const latestDraft = selectLatestSectionOutputForTask(params.runDir, params.upstreamDraftTaskId);
   if (!latestDraft) return null;
-  const currentBridge = parseWritingReviewBridgeV1(
-    JSON.parse(fs.readFileSync(bridgePath, 'utf-8')) as unknown,
-  );
-  if (currentBridge.bridge_kind !== 'review') return null;
-  const draftSourceUnchanged = currentBridge.context.draft_source_artifact_name === latestDraft.artifactName
-    && currentBridge.context.draft_source_content_type === latestDraft.contentType;
-  const seedAlreadyBoundToLatestDraft = currentBridge.target.seed_payload.source_artifact_name === latestDraft.artifactName
-    && currentBridge.target.seed_payload.source_content_type === latestDraft.contentType;
-  if (draftSourceUnchanged && seedAlreadyBoundToLatestDraft && !currentBridge.context.review_source_artifact_name) {
-    return {
-      status: 'already_current',
-      ref: createRunArtifactRef(params.runId, params.runDir, bridgePath, 'writing_review_bridge'),
-    };
-  }
-
-  const refreshedBridge: WritingReviewBridgeV1 = {
-    ...currentBridge,
-    target: {
-      ...currentBridge.target,
-      seed_payload: {
-        ...currentBridge.target.seed_payload,
-        source_artifact_name: latestDraft.artifactName,
-        source_content_type: latestDraft.contentType,
-      },
-    },
-    context: {
-      draft_context_mode: 'existing_draft',
-      draft_source_artifact_name: latestDraft.artifactName,
-      draft_source_content_type: latestDraft.contentType,
-    },
-  };
-  writeJsonAtomic(bridgePath, refreshedBridge);
-  const refreshedRef = createRunArtifactRef(params.runId, params.runDir, bridgePath, 'writing_review_bridge');
-  const reviewBridgeUri = makeRunArtifactUri(params.runId, 'artifacts/review_followup_bridge_v1.json');
-  const followupRefs = params.computationResult.followup_bridge_refs;
-  const bridgeIndex = followupRefs.findIndex(ref => ref.uri === reviewBridgeUri);
-  if (bridgeIndex >= 0) {
-    followupRefs[bridgeIndex] = refreshedRef;
-    writeJsonAtomic(
-      path.join(params.runDir, 'artifacts', 'computation_result_v1.json'),
-      params.computationResult,
+  const updated = editFollowupResult(params, current => {
+    if (JSON.stringify(current.manifest_ref) !== JSON.stringify(params.computationResult.manifest_ref)
+      || JSON.stringify(current.produced_artifact_refs) !== JSON.stringify(params.computationResult.produced_artifact_refs)) {
+      throw new Error('Production changed during the draft update.');
+    }
+    const tasks = current.workspace_feedback.tasks;
+    const review = tasks.find(task => task.kind === 'review' && task.task_id === params.reviewTaskId && task.status === 'pending');
+    const ref = reviewBridgeRef(current);
+    if (!ref || !review || !tasks.some(task => task.kind === 'draft_update' && task.task_id === params.upstreamDraftTaskId)) return null;
+    const currentBridge = parseWritingReviewBridgeV1(
+      loadVerifiedRunJson(params.runDir, params.runId, ref, 'review bridge'),
     );
-  }
-  return {
-    status: 'refreshed',
-    ref: refreshedRef,
-  };
+    if (currentBridge.bridge_kind !== 'review' || currentBridge.run_id !== params.runId) return null;
+    const draftSourceUnchanged = currentBridge.context.draft_source_artifact_name === latestDraft.artifactName
+      && currentBridge.context.draft_source_content_type === latestDraft.contentType;
+    const seedAlreadyBoundToLatestDraft = currentBridge.target.seed_payload.source_artifact_name === latestDraft.artifactName
+      && currentBridge.target.seed_payload.source_content_type === latestDraft.contentType;
+    if (draftSourceUnchanged && seedAlreadyBoundToLatestDraft && !currentBridge.context.review_source_artifact_name) {
+      return { bridge: currentBridge, current };
+    }
+    const refreshedBridge: WritingReviewBridgeV1 = {
+      ...currentBridge,
+      verification_refs: current.verification_refs,
+      target: {
+        ...currentBridge.target,
+        seed_payload: {
+          ...currentBridge.target.seed_payload,
+          source_artifact_name: latestDraft.artifactName,
+          source_content_type: latestDraft.contentType,
+        },
+      },
+      context: {
+        draft_context_mode: 'existing_draft',
+        draft_source_artifact_name: latestDraft.artifactName,
+        draft_source_content_type: latestDraft.contentType,
+      },
+    };
+    // Publish a new bridge before switching the sole mutable result index.
+    // A failed index write must leave the previous draft reference readable.
+    const bridgePath = path.join(params.runDir, 'artifacts', 'review_followup_bridge_' + mintUlid() + '.json');
+    writeJsonAtomic(bridgePath, refreshedBridge);
+    const updatedRef = createRunArtifactRef(params.runId, params.runDir, bridgePath, 'writing_review_bridge');
+    current.followup_bridge_refs[current.followup_bridge_refs.indexOf(ref)] = updatedRef;
+    review.metadata = { ...review.metadata, bridge_uri: updatedRef.uri };
+    const node = current.workspace_feedback.workspace.nodes.find(item => item.node_id === review.target_node_id);
+    if (node) node.metadata = {
+      ...node.metadata, review_bridge_uri: updatedRef.uri,
+      source_artifact_name: latestDraft.artifactName, source_content_type: latestDraft.contentType,
+    };
+    return { bridge: refreshedBridge, current };
+  });
+  if (!updated) return null;
+  Object.assign(params.computationResult, updated.current);
+  return updated.bridge;
 }

@@ -44,7 +44,10 @@ export class McpError extends Error {
   ) {
     super(message);
     this.name = 'McpError';
-    this.retryable = RETRYABLE_BY_CODE[code];
+    // A request that may already have committed must not be retried on the
+    // basis of the transport error category alone.
+    this.retryable = RETRYABLE_BY_CODE[code] &&
+      !(data && typeof data === 'object' && 'retry_safe' in data && data.retry_safe === false);
     this.retryAfterMs = code === 'RATE_LIMIT' && data && typeof data === 'object' && 'retryAfter' in data
       ? (typeof (data as Record<string, unknown>).retryAfter === 'number'
         ? (data as Record<string, unknown>).retryAfter as number

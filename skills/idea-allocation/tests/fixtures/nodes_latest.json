@@ -9,6 +9,7 @@
         "evidence_count": 40,
         "updated_at": "2026-07-01T09:00:00Z",
         "gaia_package_ref": "project://argument-graphs/a1pha000-gaia#sha256:e314d88c63c80b8845d2c1347e0f20b77db5825076d847ecd1c143a925afc676",
+        "assessment_scope": "scientific_merit",
         "status": "current"
       },
       "literature_coverage": {
@@ -24,6 +25,7 @@
         "value": 0.2,
         "evidence_count": 3,
         "updated_at": "2026-07-02T10:30:00Z",
+        "assessment_scope": "scientific_merit",
         "status": "current"
       },
       "literature_coverage": {
@@ -38,6 +40,7 @@
         "value": 0.55,
         "evidence_count": 12,
         "updated_at": "2026-07-03T08:15:00Z",
+        "assessment_scope": "scientific_merit",
         "status": "current"
       },
       "literature_coverage": {
@@ -63,6 +66,7 @@
     },
     {
       "node_id": "eps110n0",
+      "revision": 2,
       "lifecycle_state": "waiting_activation",
       "activation_condition": {
         "kind": "data_release",
@@ -109,6 +113,7 @@
     },
     {
       "node_id": "mx000000",
+      "revision": 3,
       "lifecycle_state": "admission_blocked",
       "activation_condition": {
         "kind": "required_evidence",
@@ -124,6 +129,7 @@
         "value": 0.6,
         "evidence_count": 8,
         "updated_at": "2026-06-15T10:00:00Z",
+        "assessment_scope": "scientific_merit",
         "status": "stale"
       },
       "literature_coverage": {

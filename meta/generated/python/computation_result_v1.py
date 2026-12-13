@@ -419,6 +419,22 @@ class VerificationRefs(BaseModel):
     coverage_refs: Annotated[list[CoverageRef] | None, Field(min_length=1)] = None
 
 
+class Decision(StrEnum):
+    not_required = "not_required"
+    not_granted = "not_granted"
+    approved = "approved"
+
+
+class Approval(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    required: bool
+    decision: Decision
+    approval_id: Annotated[str | None, Field(min_length=1)] = None
+    packet_sha256: Annotated[str | None, Field(pattern="^[a-f0-9]{64}$")] = None
+
+
 class StepTool(StrEnum):
     mathematica = "mathematica"
     julia = "julia"
@@ -437,6 +453,12 @@ class ExecutorProvenance(BaseModel):
     orchestrator_component: Annotated[str, Field(min_length=1)]
     execution_surface: Annotated[str, Field(min_length=1)]
     approval_gate: Literal["A3"]
+    approval: Annotated[
+        Approval | None,
+        Field(
+            description="A3 policy and matching decision at dispatch. Absent on historical results, where approval is unknown. The gate name alone is not evidence of approval."
+        ),
+    ] = None
     step_tools: list[StepTool]
     step_ids: list[StepId]
 

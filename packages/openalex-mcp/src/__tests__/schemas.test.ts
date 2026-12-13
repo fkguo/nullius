@@ -214,3 +214,21 @@ describe('OpenAlex Zod schemas', () => {
     });
   });
 });
+
+describe('cursor bulk start', () => {
+  for (const [schema, required] of [
+    [OpenAlexSearchSchema, { query: 'test' }],
+    [OpenAlexFilterSchema, { entity: 'works', filter: 'is_oa:true' }],
+    [OpenAlexCitationsSchema, { work_id: 'W707' }],
+  ] as const) {
+    it(`restricts only conflicting starts for ${Object.keys(required)[0]}`, () => {
+      const args = { ...required, per_page: 2, page: 2 };
+      const conflict = schema.safeParse({ ...args, max_results: 3 });
+      expect(conflict.success).toBe(false);
+      if (!conflict.success) expect(conflict.error.issues[0].message).toMatch(/page 1.*cursor/);
+      expect(schema.safeParse(args).success).toBe(true);
+      expect(schema.safeParse({ ...args, max_results: 2 }).success).toBe(true);
+      expect(schema.safeParse({ ...args, max_results: 3, cursor: 'next' }).success).toBe(true);
+    });
+  }
+});

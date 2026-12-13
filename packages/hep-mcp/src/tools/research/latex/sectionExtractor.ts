@@ -53,8 +53,9 @@ export function extractText(nodes: LatexNode[]): string {
     } else if (latexParser.isSpace(node) || latexParser.isSoftbreak(node)) {
       parts.push(' ');
     } else if (latexParser.isCommand(node)) {
-      // Handle special commands
-      if (node.name === 'textbf' || node.name === 'textit' || node.name === 'emph') {
+      if (['%', '&', '#', '_', '$', '{', '}'].includes(node.name)) {
+        parts.push(node.name);
+      } else if (node.name === 'textbf' || node.name === 'textit' || node.name === 'emph') {
         if (node.args.length > 0 && latexParser.isGroup(node.args[0])) {
           parts.push(extractText(node.args[0].content));
         }

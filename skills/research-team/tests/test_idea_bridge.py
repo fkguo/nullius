@@ -39,6 +39,13 @@ class TestLoadIdeaSeeds:
         assert len(seeds) == 1
         assert seeds[0]["thesis_statement"] == "Test thesis about QCD"
 
+    def test_render_seed_pack(self, tmp_path):
+        path = tmp_path / "pack.json"
+        path.write_text(json.dumps({"seeds": [{"seed_type": "user", "content": "只保留正值",
+                                               "source_uris": ["file:///survey"]}]}))
+        text = "\n".join(_format_idea_seed_section(_load_idea_seeds(path)))
+        assert "只保留正值" in text and "file:///survey" in text
+
     def test_load_bare_array(self, tmp_path):
         data = [{"thesis_statement": "Idea 1"}, {"thesis_statement": "Idea 2"}]
         p = tmp_path / "ideas.json"
@@ -88,12 +95,14 @@ class TestFormatIdeaSeedSection:
         assert "sigma" in text
         assert "[literature] Main claim" in text
 
-    def test_format_truncates_at_10(self):
+    def test_format_keeps_all_explicit_seeds_and_claims(self):
         seeds = [{"thesis_statement": f"Idea {i}"} for i in range(15)]
-        lines = _format_idea_seed_section(seeds)
-        text = "\n".join(lines)
-        assert "Seed 10" in text
-        assert "Seed 11" not in text
+        seeds[-1]["claims"] = [{"claim_text": str(i)} for i in range(3)] + [
+            {"claim_text": "A distinct prediction", "support_type": "llm_inference"}]
+        seeds[-1]["testable_hypotheses"] = ["test"] * 5 + ["final hypothesis"]
+        text = "\n".join(_format_idea_seed_section(seeds))
+        assert "Seed 15" in text and "final hypothesis" in text
+        assert "[llm_inference] A distinct prediction" in text
 
     def test_format_empty(self):
         lines = _format_idea_seed_section([])
@@ -161,8 +170,7 @@ class TestLeadsToIdeaCards:
         assert "candidate_formalisms" in card
         assert "minimal_compute_plan" in card
         assert "claims" in card
-        assert "Novel approach to X" in card["thesis_statement"]
-        assert len(card["thesis_statement"]) >= 20  # idea_card_v1 minLength
+        assert card["thesis_statement"] == "Novel approach to X"
         assert card["testable_hypotheses"][0] == "Measurable difference in Y"
         assert card["required_observables"][0] == "Compute Y at point P"
         # Should have 2 claims: main + baseline
@@ -176,15 +184,14 @@ class TestLeadsToIdeaCards:
         # Only 1 claim (no baseline claim)
         assert len(cards[0]["claims"]) == 1
 
-    def test_short_title_padded_to_minlength(self):
-        """Short lead titles must be padded to meet idea_card_v1 minLength 20 (R1 fix)."""
+    def test_short_title_preserved(self):
         leads = [{"title": "Short", "baseline": "", "discriminant": "D", "minimal_test": "T", "kill_criterion": "K"}]
         cards = _leads_to_idea_cards(leads)
-        assert len(cards[0]["thesis_statement"]) >= 20
-        assert "Short" in cards[0]["thesis_statement"]
+        assert cards[0]["thesis_statement"] == "Short"
+        assert cards[0]["claims"][0]["claim_text"] == "Short"
 
     def test_long_title_not_padded(self):
-        """Titles already >= 20 chars should not be modified."""
+        """Long titles also retain the original wording."""
         long_title = "This is a sufficiently long lead title for testing"
         leads = [{"title": long_title, "baseline": "", "discriminant": "D", "minimal_test": "T", "kill_criterion": "K"}]
         cards = _leads_to_idea_cards(leads)
@@ -208,5 +215,4 @@ class TestLeadsToIdeaCards:
         # Reload
         reloaded = _load_idea_seeds(export_path)
         assert len(reloaded) == 1
-        assert "Test lead" in reloaded[0]["thesis_statement"]
-        assert len(reloaded[0]["thesis_statement"]) >= 20
+        assert reloaded[0]["thesis_statement"] == "Test lead"

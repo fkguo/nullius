@@ -1,6 +1,6 @@
 {
   "name": "@nullius/hep-mcp",
-  "version": "0.6.1",
+  "version": "0.7.0",
   "description": "Current HEP MCP domain pack: literature, paper evidence, data and provider tools (runs belong to the orchestrator)",
   "author": "Feng-Kun Guo",
   "type": "module",
@@ -33,7 +33,6 @@
     "pretest": "node ../../scripts/ensure-workspace-package-artifacts.mjs @nullius/shared @nullius/orchestrator @nullius/arxiv-mcp @nullius/hepdata-mcp @nullius/openalex-mcp @nullius/pdg-mcp @nullius/zotero-mcp",
     "test": "vitest run",
     "test:eval": "vitest run tests/eval",
-    "test:eval:update": "EVAL_UPDATE_SNAPSHOTS=1 EVAL_UPDATE_BASELINES=1 vitest run tests/eval",
     "test:watch": "vitest",
     "catalog": "tsx scripts/generate_tool_catalog.ts",
     "docs:tool-counts:sync": "tsx scripts/sync_tool_counts.ts",

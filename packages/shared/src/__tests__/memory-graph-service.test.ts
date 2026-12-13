@@ -39,6 +39,26 @@ describe('memory-graph service', () => {
     });
   });
 
+  it('retains execution and verification events without recommending them as methods', async () => {
+    await withTempDb(async dbPath => {
+      const graph = createMemoryGraph({ dbPath });
+      const signals = ['declared dependency'];
+      const signal_key = computeSignalKey(signals);
+      await graph.recordSignalSnapshot('first', signals);
+      for (const id of ['first', 'second']) {
+        await graph.recordOutcome(id, 'boundary:compute_result:completed', { signal_key, success: true });
+        await graph.recordOutcome(id, 'boundary:verification:failed', { signal_key, success: false });
+      }
+      await graph.aggregateEdges();
+      expect((await graph.getRecentEvents(10)).map(row => row.event_type).sort())
+        .toEqual(['outcome', 'outcome', 'outcome', 'outcome', 'signal']);
+      const advice = await graph.getMemoryAdvice(signals);
+      expect(advice.preferredGeneId).toBeNull();
+      expect(advice.bannedGeneIds).toEqual([]);
+      expect(advice.scores.size).toBe(0);
+    });
+  });
+
   it('does not probe sqlite3 until the first store operation and then fails closed if sqlite3 is missing', async () => {
     await withTempDb(async dbPath => {
       const originalPath = process.env.PATH;

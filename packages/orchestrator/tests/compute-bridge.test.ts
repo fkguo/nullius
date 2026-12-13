@@ -1,6 +1,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { withExplicitSurfaceMethod } from './explicitArtifactWriterMethod.js';
+import { compileExecutionPlan } from '../src/computation/execution-plan.js';
+import { explicitArtifactWriterMethod } from './explicitArtifactWriterMethod.js';
 import { fileURLToPath } from 'node:url';
 import Ajv2020 from 'ajv/dist/2020.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -34,7 +35,7 @@ const executionPlanSchema = JSON.parse(
 ) as Record<string, unknown>;
 
 function stagedIdeaSurface() {
-  return withExplicitSurfaceMethod({
+  return {
     outline_seed_path: 'artifacts/outline_seed_v1.json',
     outline: {
       thesis: 'Bridge staged hypotheses into a provider-neutral execution plan before any compute approval.',
@@ -52,15 +53,17 @@ function stagedIdeaSurface() {
         { step: 'Assemble consistency equations', method: 'structured derivation', estimated_difficulty: 'moderate' },
       ],
     },
-  });
+  };
 }
 
-function stagedIdeaSurfaceWithProviderBundle() {
+function testBridgeInput() {
+  const stagedIdea = stagedIdeaSurface();
+  const methodSpec = explicitArtifactWriterMethod(compileExecutionPlan('test-plan', stagedIdea));
+  return { stagedIdea, methodSpec };
+}
+
+function providerMethod() {
   return {
-    ...stagedIdeaSurface(),
-    hints: {
-      ...stagedIdeaSurface().hints,
-      method_spec: {
         files: [
           {
             path: 'scripts/write_provider_result.py',
@@ -91,8 +94,6 @@ function stagedIdeaSurfaceWithProviderBundle() {
             },
           ],
         },
-      },
-    },
   };
 }
 
@@ -115,7 +116,7 @@ describe('compute bridge', () => {
       projectRoot,
       runDir,
       runId: 'run-bridge-dry',
-      stagedIdea: stagedIdeaSurface(),
+      ...testBridgeInput(),
     });
 
     expect(result.status).toBe('dry_run');
@@ -135,14 +136,14 @@ describe('compute bridge', () => {
     const runDir = path.join(projectRoot, 'run-bridge-provider');
     registerCleanup(projectRoot);
     fs.mkdirSync(path.join(runDir, 'artifacts'), { recursive: true });
-    writeJson(path.join(runDir, 'artifacts', 'outline_seed_v1.json'), stagedIdeaSurfaceWithProviderBundle().outline);
+    writeJson(path.join(runDir, 'artifacts', 'outline_seed_v1.json'), stagedIdeaSurface().outline);
 
     const result = await bridgeStagedIdeaToComputation({
       dryRun: true,
       projectRoot,
       runDir,
       runId: 'run-bridge-provider',
-      stagedIdea: stagedIdeaSurfaceWithProviderBundle(),
+      stagedIdea: stagedIdeaSurface(), methodSpec: providerMethod(),
     });
 
     expect(result.status).toBe('dry_run');
@@ -152,7 +153,7 @@ describe('compute bridge', () => {
       entry_point: { script: string; tool: string };
       steps: Array<{ id: string; script: string; expected_outputs: string[] }>;
     };
-    expect(manifest.description).toContain('Provider-backed execution materialized from staged method_spec.run_card');
+    expect(manifest.description).toContain('Supplied computation method');
     expect(manifest.entry_point).toMatchObject({
       script: 'scripts/write_provider_result.py',
       tool: 'python',
@@ -183,7 +184,7 @@ describe('compute bridge', () => {
       projectRoot,
       runDir,
       runId,
-      stagedIdea: stagedIdeaSurface(),
+      ...testBridgeInput(),
     });
 
     expect(result.status).toBe('requires_approval');
@@ -192,9 +193,9 @@ describe('compute bridge', () => {
 
     const packetPath = path.join(projectRoot, result.packet_json_path);
     const packet = JSON.parse(fs.readFileSync(packetPath, 'utf-8')) as { details_md: string; risks: string[] };
-    expect(packet.details_md).toContain('Bridge objective');
-    expect(packet.details_md).toContain('Required observables: observable_a');
-    expect(packet.risks.some(risk => risk.includes('Execution authority comes from the staged method bundle'))).toBe(true);
+    expect(packet.details_md).toContain('Workspace');
+    expect(packet.details_md).not.toContain('Source handoff');
+    expect(packet.risks.some(risk => risk.includes('Execution authority comes from the explicit run-local manifest'))).toBe(true);
   });
 
   it('requests content-bound approval when a historical A3 marker has no packet', async () => {
@@ -206,7 +207,7 @@ describe('compute bridge', () => {
     const manager = initRunState(projectRoot, runId);
     fs.writeFileSync(manager.policyPath, JSON.stringify({ require_approval_for: { compute_runs: true } }) + '\n');
     markA3Satisfied(manager, 'A3-historical-unbound');
-    const result = await bridgeStagedIdeaToComputation({ dryRun: false, projectRoot, runDir, runId, stagedIdea: stagedIdeaSurface() });
+    const result = await bridgeStagedIdeaToComputation({ dryRun: false, projectRoot, runDir, runId, ...testBridgeInput() });
     expect(result.status).toBe('requires_approval');
     expect(result.gate_id).toBe('A3');
     expect(result.approval_id).not.toBe('A3-historical-unbound');
@@ -230,7 +231,7 @@ describe('compute bridge', () => {
     fs.mkdirSync(path.join(runDir, 'artifacts'), { recursive: true });
     const manager = initRunState(projectRoot, runId);
     fs.writeFileSync(manager.policyPath, JSON.stringify({ require_approval_for: { compute_runs: true } }) + '\n');
-    const input = { dryRun: false, projectRoot, runDir, runId, stagedIdea: stagedIdeaSurface() };
+    const input = { dryRun: false, projectRoot, runDir, runId, ...testBridgeInput() };
     const request = await bridgeStagedIdeaToComputation(input);
     expect(request.status).toBe('requires_approval');
     if (request.status !== 'requires_approval') throw new Error('approval request was not created');

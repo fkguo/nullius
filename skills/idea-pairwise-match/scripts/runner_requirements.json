@@ -1,0 +1,43 @@
+{
+  "runners": {
+    "codex": ["review-swarm", "codex-cli-runner"],
+    "claude-cli": ["review-swarm", "claude-cli-runner"],
+    "opencode": ["opencode-cli-runner"],
+    "gemini": ["gemini-cli-runner"],
+    "kimi": ["kimi-cli-runner"]
+  },
+  "packages": {
+    "review-swarm": [
+      "scripts/bin/run_multi_task.py",
+      "scripts/bin/review_contract.py",
+      "scripts/bin/runtime_capture_observation.py",
+      "scripts/bin/complete_assistant_text.py",
+      "scripts/bin/opencode_capture.py"
+    ],
+    "codex-cli-runner": [
+      "scripts/run_codex.sh",
+      "scripts/client_compat.py"
+    ],
+    "claude-cli-runner": [
+      "scripts/run_claude.sh",
+      "scripts/client_compat.py",
+      "scripts/context_sources.py",
+      "scripts/process_budget.py",
+      "scripts/complete_assistant_text.py"
+    ],
+    "opencode-cli-runner": [
+      "scripts/run_opencode.sh",
+      "scripts/client_compat.py",
+      "scripts/process_budget.py"
+    ],
+    "gemini-cli-runner": [
+      "scripts/run_gemini.sh",
+      "scripts/client_compat.py"
+    ],
+    "kimi-cli-runner": [
+      "scripts/run_kimi.sh",
+      "scripts/client_compat.py",
+      "scripts/process_budget.py"
+    ]
+  }
+}

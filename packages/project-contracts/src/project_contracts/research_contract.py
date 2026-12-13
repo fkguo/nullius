@@ -8,6 +8,7 @@ import stat
 from pathlib import Path
 from typing import Any
 
+from .markdown_visibility import visible_markdown
 from .project_policy import (
     PROJECT_POLICY_REAL_PROJECT,
     assert_path_allowed,
@@ -51,7 +52,7 @@ def _replace_sync_block(contract_text: str, block: str) -> str:
 #   * any other non-blank line folds into the entry above it, which is where
 #     a DOI link on a continuation line survives;
 #   * a blank line closes the open entry;
-#   * the References section ENDS at any line beginning with "#" — including
+#   * the References section ENDS at the next visible Markdown heading — including
 #     a "### Errata and corrections" subsection a curator adds.
 # Entries written as a table, as running prose, inside a block quote, or as
 # an HTML list are not recognized at all. It therefore UNDER-collects, at a
@@ -89,16 +90,19 @@ def _collect_notebook_sections(notebook_text: str) -> tuple[list[str], list[str]
         if joined:
             references.append(joined if _BULLET_ITEM_RE.match(joined) else f"- {joined}")
 
-    for line in notebook_text.splitlines():
+    for line in visible_markdown(notebook_text).splitlines():
         stripped = line.strip()
-        if stripped.startswith("#"):
+        heading = re.fullmatch(r" {0,3}(#{1,6})[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*", line)
+        if heading:
             _flush()
-            if stripped.startswith("## References"):
-                in_references = True
-                continue
             in_references = False
-            if stripped.startswith("## "):
-                headings.append(stripped[3:].strip())
+            if heading[1] == "##":
+                title = heading[2].strip()
+                label = re.sub(r"^\d+[.)]\s*", "", title.strip("*_` "))
+                in_references = bool(re.fullmatch(
+                    r"(?:references|参考文献)(?:\s*\([^()]*\))?", label.strip("*_`:： "), re.I))
+                if not in_references:
+                    headings.append(title)
             continue
         if not in_references:
             continue

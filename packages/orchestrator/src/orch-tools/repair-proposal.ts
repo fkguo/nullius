@@ -1,34 +1,17 @@
-import { resolveEvidencePath } from '../run-directories.js';
-import { resolveUnderRoot } from '../computation/path-safety.js';
-import * as fs from 'node:fs';
-import type { MutationProposalV1 } from '@nullius/shared';
-import { invalidParams } from '@nullius/shared';
+import type { ExecutionHistory } from '../computation/execution-history.js';
+import { repairEvidence } from '../computation/repair-gene-library.js';
 import type { RunState } from '../types.js';
-import { decisionOverlayForFingerprint, mutationProposalFingerprint } from '../proposal-decisions.js';
+import { decisionOverlayForFingerprint, readCurrentProposal, mutationProposalFingerprint } from '../proposal-decisions.js';
 
 function readMutationProposalPointer(state: RunState, artifactKey: string): string | null {
   const pointer = state.artifacts?.[artifactKey];
   return typeof pointer === 'string' && pointer.length > 0 ? pointer : null;
 }
 
-function resolveMutationProposalPath(projectRoot: string, pointer: string): string {
-  const resolved = resolveUnderRoot(projectRoot, pointer);
-  if (resolved === null) {
-    throw invalidParams('mutation proposal pointer escapes project root.', {
-      project_root: projectRoot,
-      pointer,
-    });
-  }
-  return resolveEvidencePath(projectRoot, resolved);
-}
-
-function readJsonFile<T>(filePath: string): T {
-  return JSON.parse(fs.readFileSync(filePath, 'utf-8')) as T;
-}
-
 function readMutationProposalView(params: {
   projectRoot: string;
   state: RunState;
+  history?: () => ExecutionHistory;
   artifactKey: string;
   missingCode: string;
   invalidCode: string;
@@ -41,8 +24,10 @@ function readMutationProposalView(params: {
     return { proposal: null, error: null };
   }
   try {
-    const filePath = resolveMutationProposalPath(params.projectRoot, pointer);
-    if (!fs.existsSync(filePath)) {
+    const kind = params.artifactKey === 'mutation_proposal_repair_v1' ? 'repair'
+      : params.artifactKey === 'mutation_proposal_optimize_v1' ? 'optimize' : 'innovate';
+    const current = readCurrentProposal(params.projectRoot, params.state, kind, params.history);
+    if (!current) {
       return {
         proposal: null,
         error: {
@@ -51,14 +36,12 @@ function readMutationProposalView(params: {
         },
       };
     }
-    const proposal = readJsonFile<MutationProposalV1>(filePath);
+    const { proposal } = current;
     const overlay = decisionOverlayForFingerprint({
       projectRoot: params.projectRoot,
-      proposalKind: params.artifactKey === 'mutation_proposal_repair_v1'
-        ? 'repair'
-        : params.artifactKey === 'mutation_proposal_optimize_v1'
-          ? 'optimize'
-          : 'innovate',
+      proposalKind: kind,
+      proposalId: proposal.proposal_id,
+      contentHash: current.support?.proposal_sha256,
       proposalFingerprint: mutationProposalFingerprint(proposal),
     });
     return {
@@ -69,8 +52,11 @@ function readMutationProposalView(params: {
         gene_id: proposal.gene_id,
         gate_level: proposal.gate_level,
         status: proposal.status,
+        evidence_status: current.support ? 'current' : 'historical_unbound',
+        observation_count: current.support?.observations.length ?? null,
         run_id: proposal.run_id ?? params.state.run_id,
         signals: proposal.signals,
+        ...(kind === 'repair' ? { evidence: repairEvidence(params.projectRoot, proposal, current.support) } : {}),
         blast_severity: proposal.blast_severity ?? null,
         created_at: proposal.created_at,
         decision: overlay.decision,
@@ -91,13 +77,13 @@ function readMutationProposalView(params: {
   }
 }
 
-export function readRepairProposalView(projectRoot: string, state: RunState): {
+export function readRepairProposalView(projectRoot: string, state: RunState, history?: () => ExecutionHistory): {
   repair_mutation_proposal: Record<string, unknown> | null;
   repair_mutation_proposal_error: Record<string, unknown> | null;
 } {
   const view = readMutationProposalView({
     projectRoot,
-    state,
+    state, history,
     artifactKey: 'mutation_proposal_repair_v1',
     missingCode: 'REPAIR_PROPOSAL_MISSING',
     invalidCode: 'REPAIR_PROPOSAL_INVALID',
@@ -108,13 +94,13 @@ export function readRepairProposalView(projectRoot: string, state: RunState): {
   };
 }
 
-export function readOptimizeProposalView(projectRoot: string, state: RunState): {
+export function readOptimizeProposalView(projectRoot: string, state: RunState, history?: () => ExecutionHistory): {
   optimize_mutation_proposal: Record<string, unknown> | null;
   optimize_mutation_proposal_error: Record<string, unknown> | null;
 } {
   const view = readMutationProposalView({
     projectRoot,
-    state,
+    state, history,
     artifactKey: 'mutation_proposal_optimize_v1',
     missingCode: 'OPTIMIZE_PROPOSAL_MISSING',
     invalidCode: 'OPTIMIZE_PROPOSAL_INVALID',
@@ -125,13 +111,13 @@ export function readOptimizeProposalView(projectRoot: string, state: RunState): 
   };
 }
 
-export function readInnovateProposalView(projectRoot: string, state: RunState): {
+export function readInnovateProposalView(projectRoot: string, state: RunState, history?: () => ExecutionHistory): {
   innovate_mutation_proposal: Record<string, unknown> | null;
   innovate_mutation_proposal_error: Record<string, unknown> | null;
 } {
   const view = readMutationProposalView({
     projectRoot,
-    state,
+    state, history,
     artifactKey: 'mutation_proposal_innovate_v1',
     missingCode: 'INNOVATE_PROPOSAL_MISSING',
     invalidCode: 'INNOVATE_PROPOSAL_INVALID',

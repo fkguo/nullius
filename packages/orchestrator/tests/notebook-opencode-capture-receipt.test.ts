@@ -52,7 +52,9 @@ def build_report(text: str) -> str:
                 data = (root / u['path']).read_bytes()[u['start_byte']:u['end_byte']]
                 body = data[u['body_start_byte'] - u['start_byte']:].decode('utf-8')
                 line = next((ln for ln in body.splitlines() if ln.strip().strip('\ufeff') and not ln.startswith('#')), body)
-                a = {'path': u['path'], 'quote': line}
+                quote = line.encode('utf-8')
+                start = u['start_byte'] + data.find(quote, u['body_start_byte'] - u['start_byte'])
+                a = {'path': u['path'], 'quote': line, 'start_byte': start, 'end_byte': start + len(quote)}
                 nonempty = bool(data.decode('utf-8').strip().strip('\ufeff'))
                 units.append({
                     'unit_id': u['unit_id'],
@@ -152,6 +154,11 @@ if session_id is None:
         emit_step(sid, 'msg-1', 'length', 'thinking before continuation', t0)
     else:
         t0 = token_specs[0] if len(token_specs) > 0 else {'input': 42000, 'output': 3500, 'reasoning': 1500, 'cache': {'read': 5000, 'write': 0}}
+        if mode in ('retry-start', 'foreign-start', 'retry-after-text'):
+            earlier = 'other' if mode == 'foreign-start' else 'msg-1'
+            print(json.dumps({'type': 'step_start', 'sessionID': sid, 'part': {'messageID': earlier}}), flush=True)
+            if mode == 'retry-after-text':
+                print(json.dumps({'type': 'text', 'sessionID': sid, 'part': {'messageID': earlier, 'text': 'partial'}}), flush=True)
         if mode in ('unfinished-step', 'unfinished-reasoning'):
             previous = {'sessionID': sid, 'messageID': 'msg-previous'}
             if mode == 'unfinished-step':
@@ -230,8 +237,8 @@ afterEach(() => {
 });
 
 describe('opencode_review_stream_json capture-receipt verification', () => {
-  it('accepts a valid single-attempt opencode review and binds observed token usage', async () => {
-    vi.stubEnv('OPENCODE_TEST_MODE', 'single');
+  it.each(['single', 'retry-start'])('binds the complete OpenCode report and observed usage for %s', async mode => {
+    vi.stubEnv('OPENCODE_TEST_MODE', mode);
     vi.stubEnv('OPENCODE_TEST_TOKENS', JSON.stringify([
       { input: 42000, output: 3500, reasoning: 1500, cache: { read: 5000, write: 1000 } },
     ]));
@@ -251,6 +258,8 @@ describe('opencode_review_stream_json capture-receipt verification', () => {
 
   it.each([
     { name: 'a started reasoning step without a matching finish', mode: 'unfinished-step', input: 42000, output: 3500 },
+    { name: 'a repeated start after partial text', mode: 'retry-after-text', input: 42000, output: 3500 },
+    { name: 'a start belonging to another message', mode: 'foreign-start', input: 42000, output: 3500 },
     { name: 'reasoning for another message without a matching start or finish', mode: 'unfinished-reasoning', input: 42000, output: 3500 },
     { name: 'a full input window and zero output for a nonempty report without provider total', mode: 'single', input: 200000, output: 0 },
   ])('rejects $name at review, notebook check and closeout', async ({ mode, input, output }) => {

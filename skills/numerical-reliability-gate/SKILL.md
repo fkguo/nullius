@@ -1,6 +1,6 @@
 ---
 name: numerical-reliability-gate
-description: "Convergence and reliability gate for NUMERICAL results in any field, including fits, optimizations, integrals, eigenvalues, roots, poles, zeros, ODE/PDE solutions, Monte-Carlo estimates, and downstream feature extraction. Use before a RESULT-BEARING computed number — one a conclusion or durable artifact will rest on — is trusted, compared, published, or folded into durable research artifacts; numbers that exist only to exercise code (test fixtures, internal tooling values) are covered by ordinary tests, not this gate. Stops at the needed accuracy; requires resolution convergence, independent-confirmation checks, regression anchors, post-correction downstream recomputation, method-precondition checks, configuration-threading audits, gate-discrimination (negative-control) audits of purpose-built validation chains, accelerated/heuristic fast-path scoping, and honest uncertainty/reporting. Emits an auditable reliability matrix. Sibling to derivation-verify for symbolic claims and julia-perf for speed claims."
+description: "Convergence and reliability gate for NUMERICAL results in any field, including fits, optimizations, integrals, eigenvalues, roots, poles, zeros, ODE/PDE solutions, Monte-Carlo estimates, and downstream feature extraction. Use before relying on a computed quantity in a comparison, conclusion, publication or durable research artifact. Ordinary software tests cover values used only to exercise code. Stops at the needed accuracy; requires resolution convergence, independent-confirmation checks, applicable regression anchors, post-correction downstream recomputation, method-precondition checks, configuration-threading audits, gate-discrimination (negative-control) audits of purpose-built validation chains, accelerated/heuristic fast-path scoping, and honest uncertainty/reporting. Emits an auditable reliability matrix. Sibling to derivation-verify for symbolic claims and julia-perf for speed claims."
 ---
 
 # Numerical Reliability Gate
@@ -70,6 +70,12 @@ candidate or is discarded. Gate evidence is keyed **per quantity** to the evalua
 produced it: a later change re-opens only the checks whose fingerprint inputs it altered, and every
 other row's evidence remains valid without re-execution or re-review — the matrix is not globally
 invalidated by unrelated edits.
+
+Check the quantities a conclusion uses with `--require-reliable ID ...` on
+`scripts/check_reliability_matrix.py`. Choose IDs from the intended use before inspecting outcomes.
+Report the reliable count, unresolved IDs and reasons alongside the matrix check. A well-formed
+matrix can describe zero reliable results. A passing structure or budget check alone authorizes
+no result. Resolve substantive applicability and independence from the underlying evidence.
 
 ## Host-aware execution (quality first)
 
@@ -177,6 +183,15 @@ G0 comes first because it sets how far every later check is run.
   conditioned as resolution grows; flag any method known to be fragile beyond a regime (e.g. a
   continued-fraction interpolation that destabilizes past `~N` nodes) and do not report its value past
   that regime without the robust method confirming it.
+  **Reconstruct generated inputs from the original definition.** Independently derive the expected
+  endpoints, inclusion rules, extent, index-to-value assignment and units. Compare them against
+  what the solver actually consumed. Probe an omitted interior entry, a swapped assignment or a
+  unit change where relevant. Higher precision with the same generator can repeat the same error.
+  **Separate the paths.** Retain each path's inputs, outputs and failures. At common inputs check the
+  original equation, the representation change, discretization, iteration and final quantity
+  separately. Look for compensating errors. Localize a failed path before extending its verdict
+  to another. Keep failed paths visible when one succeeds. Explain any discrepancy before
+  claiming agreement, including which paths remain applicable.
   **Independence is structural, not nominal.** A second computation counts as a cross-check only when it
   evaluates the *same* quantity under the *same* model by an independently constructed and executed route. A solver/engine that
   implements a structurally *different* model (a different governing relation, a different approximation, a
@@ -274,12 +289,12 @@ G0 comes first because it sets how far every later check is run.
   generates those look-alikes is changed. A discretization that admits look-alikes must be shown not to have
   produced this one; "an invariant found it" does not settle the question when the invariant is computed on
   that same discretization.
-- **G4 — Regression anchor before any variation.** Before trusting a variation — a bug fix, a new
-  cutoff/regime, a scheme swap — assert the **default / reference configuration reproduces a KNOWN
-  reference result** (a published value, a prior converged anchor). Two corollaries: reproduce the
-  *original* (even buggy) result before claiming a fix changes it; and if a change that *should* move a
-  reference observable leaves it unchanged (or vice versa), the change is not doing what you think —
-  stop. (Pairs with `research-harness` "anchor on the final adopted version".)
+- **G4 — Check the baseline a variation depends on.** A new prediction need not reproduce a paper.
+  When the conclusion depends on an established configuration, recover its known result under
+  the stated criterion before interpreting the change. An internal benchmark suffices when that
+  is the relevant dependency. Preserve the original output when quantifying a correction. If a
+  change moves a control that should stay fixed, or fails to move a sensitive control, investigate
+  before trusting the dependent quantities.
 - **G5 — Degeneracy honesty.** In a many-parameter fit with flat directions (individual parameters
   unconstrained, the Hessian not positive-definite), do **not** quote individual parameter values or
   their covariance intervals as if determined. Quote only the **identifiable combinations / observables
@@ -356,6 +371,11 @@ G0 comes first because it sets how far every later check is run.
   `‖Oψ − λψ‖ / ‖Oψ‖` (documented norm; guard a near-zero `‖Oψ‖` with a fixed reference scale) and the
   variance — not merely that ψ has the assumed symmetry; if the precondition
   residual is non-negligible the value is `precondition_violated`, labeled **invalid** (not "approximate").
+  For a constrained or redundant representation, derive rank, symmetries and null directions
+  analytically. Check how each constraint removes or preserves them. Test elimination stability
+  separately by changing pivot order or using an independent solve. Evaluate the original
+  equations and requested quantities. A shift can improve the conditioning of a different
+  problem while concealing a structural degeneracy. Use it as a negative control when relevant.
 - **G8 — Reference-number reproduction (a claimed match is computed, not asserted).** When a result is
   reported as *reproducing / matching / agreeing with* a **published reference value**, the gate is to
   **compute the claimed observable on a comparable state / regime / configuration and compare to the
@@ -379,6 +399,21 @@ G0 comes first because it sets how far every later check is run.
   [research-harness](../research-harness/SKILL.md) reruns committed project code in a fresh checkout
   and compares its outputs to the project's declared expectations. Establish the identity of those
   expectations with the external source and the fidelity of the calculation separately.
+
+  For a reproduction, use the original inputs first. Follow omitted inputs through the cited
+  sources to the relevant version, table or equation. Record the values, units and conventions.
+  If an input remains unknown, disclose any assumption and keep that comparison conditional.
+  Preserve the first comparison, including discrepancies. After a successful reproduction,
+  update inputs separately when the research question warrants it. Check later revisions by the
+  same authors and generally prefer newer applicable measurements. Verify definitions, uncertainty,
+  correlations and which result supersedes which before substituting a value. Recency alone
+  cannot establish comparability. For a new calculation, choose inputs for the question at hand.
+
+  When quantitative literature comparisons exist, show the checked results and discrepancies in
+  a table or figure suited to the question. Distinguish the published result, original-input result
+  and any updated calculation. Identify uncertainty, missing or unresolved entries and differing
+  conditions. Keep separate curves for different configurations. Check each displayed quantity
+  before drawing conclusions, including values added only for orientation.
 
   Record the source and implemented approximations, including which contributions are retained,
   how they are evaluated and the regime of validity. Trace the fitted inputs to their calibration
@@ -409,6 +444,13 @@ G0 comes first because it sets how far every later check is run.
   previously agreeing quantities still agree. A resolved discrepancy in a quantity independent of
   that input rules it out as the sole cause. Sensitivity alone shows only that the input can matter.
   If several explanations still fit the comparisons, retain them as unresolved.
+
+  Distinguish a finite reference calculation, a proved upper or lower bound, a local replay
+  and convergence to the target. For a bound, state the direction, assumptions and proof.
+  Align inputs, zero point, representation, units and available precision before comparing.
+  Use the original inputs first when reproducing a source. A rounded entry limits what can
+  be inferred about the underlying number. An overall fit error supplies no individual
+  point's precision without a separate argument.
 
 - **G9 — Gate discrimination: a validation must be able to fail (independent reference, negative
   controls).** When a value's trust rests on a purpose-built consistency check — "it reduces to a

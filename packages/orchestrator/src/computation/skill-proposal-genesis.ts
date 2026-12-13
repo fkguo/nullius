@@ -1,31 +1,15 @@
+import { runDirFor } from '../run-paths.js';
+import { makeRunArtifactUri } from './artifact-refs.js';
 import { createHash } from 'node:crypto';
 import { shortId } from '@nullius/shared';
-import * as fs from 'node:fs';
 import * as path from 'node:path';
 import type { ComputationManifestV1, ComputationResultV1, SkillProposalV2 } from '@nullius/shared';
 import { writeJsonAtomic } from './io.js';
-import { listRunDirectories, readRunDirFor } from '../run-directories.js';
+import { matchingExecutions, readExecutionHistory, type ExecutionHistory } from './execution-history.js';
 import { shouldSuppressProposal, skillProposalFingerprint } from '../proposal-decisions.js';
 
 function proposalArtifactPath(projectRoot: string, runId: string): string {
-  return path.join(projectRoot, 'artifacts', 'runs', runId, 'skill_proposal_v2.json');
-}
-
-function packageSignature(manifest: ComputationManifestV1): { workflowSignature: string; packageNames: string[]; toolNames: string[] } | null {
-  const packageNames = [
-    ...(manifest.dependencies?.mathematica_packages ?? []).map(pkg => `mathematica:${pkg}`),
-    ...(manifest.dependencies?.julia_packages ?? []).map(pkg => `julia:${pkg}`),
-    ...(manifest.dependencies?.python_packages ?? []).map(pkg => `python:${pkg}`),
-  ].sort();
-  if (packageNames.length === 0) {
-    return null;
-  }
-  const toolNames = [...new Set(manifest.steps.map(step => step.tool))].sort();
-  return {
-    workflowSignature: [...toolNames, ...packageNames].join('|'),
-    packageNames,
-    toolNames,
-  };
+  return path.join(runDirFor(projectRoot, runId), 'skill_proposal_v2.json');
 }
 
 function artifactUriToPseudoTraceId(uri: string): string {
@@ -34,45 +18,12 @@ function artifactUriToPseudoTraceId(uri: string): string {
   return createHash('sha1').update(uri).digest('hex').slice(0, 8);
 }
 
-function readJsonIfExists<T>(filePath: string): T | null {
-  if (!fs.existsSync(filePath)) {
-    return null;
-  }
-  return JSON.parse(fs.readFileSync(filePath, 'utf-8')) as T;
-}
-
-function matchingSuccessfulRuns(params: {
-  projectRoot: string;
-  currentRunId: string;
-  workflowSignature: string;
-}): Array<{
-  runId: string;
-  computationResult: ComputationResultV1;
-  manifestPath: string;
-}> {
-  const matches: Array<{ runId: string; computationResult: ComputationResultV1; manifestPath: string }> = [];
-  for (const entry of listRunDirectories(params.projectRoot).filter(entry => !entry.ambiguous)) {
-    const runId = entry.run_id;
-    const runDir = path.join(params.projectRoot, entry.relative_path);
-    if (runId.startsWith('.')) continue;
-    const resultPath = path.join(runDir, 'artifacts', 'computation_result_v1.json');
-    const result = readJsonIfExists<ComputationResultV1>(resultPath);
-    if (!result || result.execution_status !== 'completed') continue;
-    const manifestPath = path.join(runDir, 'computation', 'manifest.json');
-    const manifest = readJsonIfExists<ComputationManifestV1>(manifestPath);
-    if (!manifest) continue;
-    const signature = packageSignature(manifest);
-    if (!signature || signature.workflowSignature !== params.workflowSignature) continue;
-    matches.push({ runId, computationResult: result, manifestPath });
-  }
-  return matches;
-}
-
 export function maybeGenerateSkillProposal(params: {
   projectRoot: string;
   runId: string;
   manifest: ComputationManifestV1;
   computationResult: ComputationResultV1;
+  history?: ExecutionHistory;
 }): {
   proposalPath: string;
   proposal: SkillProposalV2;
@@ -80,36 +31,28 @@ export function maybeGenerateSkillProposal(params: {
 } | {
   suppressed: true;
   proposalFingerprint: string;
+  priorProposalId: string;
   decision: string;
 } | null {
   if (params.computationResult.execution_status !== 'completed') {
     return null;
   }
-  const signature = packageSignature(params.manifest);
-  if (!signature) {
-    return null;
-  }
-  const matches = matchingSuccessfulRuns({
-    projectRoot: params.projectRoot,
-    currentRunId: params.runId,
-    workflowSignature: signature.workflowSignature,
-  });
-  const distinctRuns = [...new Set(matches.map(match => match.runId))];
-  if (distinctRuns.length < 2) {
-    return null;
-  }
+  if (params.runId !== params.computationResult.run_id) return null;
+  const matches = matchingExecutions(params.history ?? readExecutionHistory(params.projectRoot), params.computationResult);
+  const signature = matches.find(row => row.runId === params.runId);
+  if (!signature?.packageNames.length || matches.length < 2) return null;
 
-  const evidence = matches.flatMap((match, index) => {
-    const computationUri = `rep://runs/${match.runId}/artifact/artifacts/computation_result_v1.json`;
+  const evidence = matches.flatMap((match) => {
+    const computationUri = makeRunArtifactUri(match.runId, 'artifacts/computation_result_v1.json');
     const computationTrace = {
       trace_id: artifactUriToPseudoTraceId(`${computationUri}#result`),
       run_id: match.runId,
-      file_path: path.relative(params.projectRoot, path.join(readRunDirFor(params.projectRoot, match.runId), 'artifacts', 'computation_result_v1.json')).split(path.sep).join('/'),
+      file_path: path.relative(params.projectRoot, path.join(match.directory, 'artifacts', 'computation_result_v1.json')).split(path.sep).join('/'),
       timestamp: match.computationResult.finished_at,
       artifact_uri: computationUri,
     };
-    if (index === matches.length - 1) {
-      const manifestUri = `rep://runs/${match.runId}/artifact/computation/manifest.json`;
+    if (match.runId === params.runId) {
+      const manifestUri = match.computationResult.manifest_ref.uri;
       return [
         computationTrace,
         {
@@ -133,9 +76,9 @@ export function maybeGenerateSkillProposal(params: {
     proposal_type: 'new_skill',
     origin: 'agent_trace',
     name: `package-playbook-${createHash('sha1').update(signature.workflowSignature).digest('hex').slice(0, 8)}`,
-    description: `Repeated completed executions using ${signature.packageNames.join(', ')} may warrant review for a reusable package playbook.`,
+    description: `Repeated completed executions declaring ${signature.packageNames.join(', ')} may warrant review for a reusable package playbook.`,
     trigger: {
-      description: `Repeated completed package-usage executions detected for ${signature.packageNames.join(', ')}`,
+      description: `Repeated completed executions declaring ${signature.packageNames.join(', ')}`,
       pattern_kind: 'package_usage_pattern',
       tool_names: signature.toolNames,
       package_names: signature.packageNames,
@@ -161,7 +104,8 @@ export function maybeGenerateSkillProposal(params: {
     return {
       suppressed: true,
       proposalFingerprint,
-      decision: suppression.decision?.decision ?? 'dismissed',
+      priorProposalId: suppression.decision!.proposal_id,
+      decision: suppression.decision!.decision,
     };
   }
 

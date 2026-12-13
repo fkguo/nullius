@@ -3,6 +3,8 @@
  * Cross-validates LaTeX bibliography entries against INSPIRE database
  */
 
+import { matchesLiteratureIdentity } from '../../../api/literatureIdentity.js';
+import { McpError } from '@nullius/shared';
 import * as api from '../../../api/client.js';
 import type { BibEntry } from './bibliographyExtractor.js';
 
@@ -233,17 +235,6 @@ export function normalizeJournal(journal: string): string {
 }
 
 /**
- * Compare years with tolerance for publication delays
- */
-function yearsMatch(local: string | undefined, inspire: number | undefined): boolean {
-  if (!local || !inspire) return true; // Skip if either missing
-  const localYear = parseInt(local, 10);
-  if (isNaN(localYear)) return true;
-  // Allow 1 year difference for publication delays
-  return Math.abs(localYear - inspire) <= 1;
-}
-
-/**
  * Find discrepancies between local entry and INSPIRE data
  */
 function findDiscrepancies(
@@ -316,167 +307,74 @@ interface MatchResult {
   paper?: { title?: string; year?: number; authors?: string[] };
 }
 
-/**
- * Try to match entry by recid (if stored in inspire_recid field)
- */
-async function matchByRecid(entry: BibEntry): Promise<MatchResult | null> {
-  if (!entry.inspire_recid) return null;
-
-  try {
-    const paper = await api.getPaper(entry.inspire_recid);
-    return {
-      result: {
-        key: entry.key,
-        status: 'matched',
-        inspire_recid: paper.recid,
-        match_method: 'recid',
-      },
-      paper,
-    };
-  } catch (err) {
-    // Return error status for API failures
-    return {
-      result: {
-        key: entry.key,
-        status: 'error',
-        error: `recid lookup failed: ${err instanceof Error ? err.message : String(err)}`,
-      },
-    };
+/** Do not turn a missing record ID or conflicting strong identifiers into a match. */
+function recordMatch(entry: BibEntry, method: MatchMethod, paper: {
+  recid?: string; doi?: string; arxiv_id?: string; title?: string; year?: number; authors?: string[];
+}): MatchResult {
+  const conflict = !matchesLiteratureIdentity(paper, {
+    recid: entry.inspire_recid, doi: entry.doi, arxiv_id: entry.arxiv_id,
+  });
+  if (conflict) {
+    return { result: { key: entry.key, status: 'error', error: 'Missing or conflicting INSPIRE identifiers' } };
   }
+  return { result: { key: entry.key, status: 'matched', inspire_recid: paper.recid, match_method: method }, paper };
 }
 
-/**
- * Try to match entry by DOI
- */
-async function matchByDoi(entry: BibEntry): Promise<MatchResult | null> {
-  if (!entry.doi) return null;
-
-  try {
-    const paper = await api.getByDoi(entry.doi);
-    return {
-      result: {
-        key: entry.key,
-        status: 'matched',
-        inspire_recid: paper.recid,
-        match_method: 'doi',
-      },
-      paper,
-    };
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    // 404 means not found, other errors are API failures
-    if (msg.includes('404') || msg.includes('not found')) {
-      return null;
+async function matchByIdentifier(entry: BibEntry): Promise<MatchResult | null> {
+  for (const [field, method, lookup] of [
+    [entry.inspire_recid, 'recid', api.getPaper],
+    [entry.doi, 'doi', api.getByDoi],
+    [entry.arxiv_id, 'arxiv', api.getByArxiv],
+  ] as const) {
+    if (!field) continue;
+    try {
+      return recordMatch(entry, method, await lookup(field));
+    } catch (err) {
+      if (err instanceof McpError && err.code === 'NOT_FOUND') continue;
+      return { result: { key: entry.key, status: 'error', error: err instanceof Error ? err.message : String(err) } };
     }
-    return {
-      result: {
-        key: entry.key,
-        status: 'error',
-        error: `DOI lookup failed: ${msg}`,
-      },
-    };
   }
+  return null;
 }
 
-/**
- * Try to match entry by arXiv ID
- */
-async function matchByArxiv(entry: BibEntry): Promise<MatchResult | null> {
-  if (!entry.arxiv_id) return null;
-
+/** A keyword search is only a candidate. Require a unique, matching record. */
+async function matchBySearch(
+  entry: BibEntry, method: 'texkey' | 'publication_info', query: string,
+  matches: (hit: { texkey?: string; publication_summary?: string }) => boolean,
+): Promise<MatchResult | null> {
   try {
-    const paper = await api.getByArxiv(entry.arxiv_id);
-    return {
-      result: {
-        key: entry.key,
-        status: 'matched',
-        inspire_recid: paper.recid,
-        match_method: 'arxiv',
-      },
-      paper,
-    };
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    if (msg.includes('404') || msg.includes('not found')) {
-      return null;
+    const { total, papers, has_more } = await api.search(query, { size: 1 });
+    if (total === 0 && !has_more && papers.length === 0) return null;
+    const paper = papers[0];
+    if (total !== 1 || has_more || !paper?.recid || !matches(paper)) {
+      throw new Error('No unique verifiable hit');
     }
-    return {
-      result: {
-        key: entry.key,
-        status: 'error',
-        error: `arXiv lookup failed: ${msg}`,
-      },
-    };
+    return recordMatch(entry, method, paper);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    return { result: { key: entry.key, status: 'error', error: method + ' lookup failed: ' + message } };
   }
 }
 
-/**
- * Try to match entry by texkey
- */
 async function matchByTexkey(entry: BibEntry): Promise<MatchResult | null> {
   if (!isValidTexkey(entry.key)) return null;
-
-  try {
-    const searchResult = await api.search(`texkey:${entry.key}`, { size: 1 });
-    if (searchResult.papers.length > 0) {
-      const paper = searchResult.papers[0];
-      return {
-        result: {
-          key: entry.key,
-          status: 'matched',
-          inspire_recid: paper.recid,
-          match_method: 'texkey',
-        },
-        paper,
-      };
-    }
-  } catch {
-    // Search failed
-  }
-  return null;
+  return matchBySearch(entry, 'texkey', 'texkey:' + entry.key, paper => paper.texkey === entry.key);
 }
 
-/**
- * Try to match entry by publication info (journal, volume, page)
- */
 async function matchByPublicationInfo(entry: BibEntry): Promise<MatchResult | null> {
-  if (!entry.journal) return null;
-
-  let volume: string | undefined;
-  let page: string | undefined;
-
-  if (entry.raw) {
-    const volMatch = entry.raw.match(/\b(\d{1,4})\s*[,(]/);
-    if (volMatch) volume = volMatch[1];
-    const pageMatch = entry.raw.match(/\b(\d{6}|\d{4,5})\b/);
-    if (pageMatch) page = pageMatch[1];
-  }
-
-  if (!volume) return null;
-
-  try {
-    const journal = normalizeJournal(entry.journal);
-    const query = page ? `j ${journal},${volume},${page}` : `j ${journal},${volume}`;
-    const searchResult = await api.search(query, { size: 1 });
-
-    if (searchResult.papers.length > 0) {
-      const paper = searchResult.papers[0];
-      if (yearsMatch(entry.year, paper.year)) {
-        return {
-          result: {
-            key: entry.key,
-            status: 'matched',
-            inspire_recid: paper.recid,
-            match_method: 'publication_info',
-          },
-          paper,
-        };
-      }
-    }
-  } catch {
-    // Search failed
-  }
-  return null;
+  const volume = entry.volume?.trim();
+  const page = entry.pages?.split(/[-–—]/)[0].trim();
+  if (!entry.journal || !volume || !page) return null;
+  const journal = normalizeJournal(entry.journal);
+  // Compare the fields shown by the INSPIRE client, without inferring page numbers
+  // from years in raw bibliography text or equating preprint and publication years.
+  const key = (name: string) => normalizeJournal(name).replace(/[.\s]/g, '').toLowerCase();
+  return matchBySearch(entry, 'publication_info', 'j ' + [journal, volume, page].join(','), paper => {
+    const row = paper.publication_summary?.replace(/\s*\[arXiv:[^\]]+\]$/, '');
+    const fields = row?.match(/^(.+?)\s+(\S+)\s+(?:\((\d{4})\)\s+)?(\S+)$/);
+    return !!fields && key(fields[1]) === key(journal) && fields[2] === volume && fields[4] === page
+      && (!fields[3] || !entry.year || fields[3] === entry.year);
+  });
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -491,16 +389,11 @@ export async function validateBibliography(
   options: ValidateBibliographyOptions = {}
 ): Promise<ValidationResult[]> {
   const { check_discrepancies = true, max_entries } = options;
-  const toValidate = max_entries ? entries.slice(0, max_entries) : entries;
+  const toValidate = max_entries !== undefined ? entries.slice(0, max_entries) : entries;
   const results: ValidationResult[] = [];
 
   for (const entry of toValidate) {
-    let matchResult: MatchResult | null = null;
-
-    // Try matching methods in priority order
-    matchResult = await matchByRecid(entry);
-    if (!matchResult) matchResult = await matchByDoi(entry);
-    if (!matchResult) matchResult = await matchByArxiv(entry);
+    let matchResult = await matchByIdentifier(entry);
     if (!matchResult) matchResult = await matchByTexkey(entry);
     if (!matchResult) matchResult = await matchByPublicationInfo(entry);
 
@@ -515,7 +408,11 @@ export async function validateBibliography(
       }
       results.push(result);
     } else {
-      results.push({ key: entry.key, status: 'not_found' });
+      const attempted = entry.inspire_recid || entry.doi || entry.arxiv_id || isValidTexkey(entry.key)
+        || (entry.journal && entry.volume?.trim() && entry.pages?.trim());
+      results.push(attempted
+        ? { key: entry.key, status: 'not_found' }
+        : { key: entry.key, status: 'error', error: 'No usable identifier or publication locator to query' });
     }
   }
 

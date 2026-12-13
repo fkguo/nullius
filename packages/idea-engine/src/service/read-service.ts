@@ -1,17 +1,9 @@
 import { IdeaEngineStore } from '../store/engine-store.js';
 import { budgetSnapshot } from './budget-snapshot.js';
+import { loadCampaignWithNodes } from './campaign-state.js';
 import { RpcError } from './errors.js';
 import { filterNodes, type NodeRecord, type NodeListFilter } from './filter-nodes.js';
 import { validateReadParams } from './validators.js';
-
-interface CampaignRecord extends Record<string, unknown> {
-  campaign_id: string;
-  status: string;
-  created_at: string;
-  budget: Record<string, number | null>;
-  usage: Record<string, number>;
-  early_stop_reason?: string;
-}
 
 export class IdeaEngineReadService {
   readonly store: IdeaEngineStore;
@@ -39,21 +31,9 @@ export class IdeaEngineReadService {
     );
   }
 
-  private loadCampaignOrError(campaignId: string): CampaignRecord {
-    const campaign = this.store.loadCampaign<CampaignRecord>(campaignId);
-    if (!campaign || campaign.campaign_id !== campaignId) {
-      throw new RpcError(-32003, 'campaign_not_found', {
-        reason: 'campaign_not_found',
-        campaign_id: campaignId,
-      });
-    }
-    return campaign;
-  }
-
   private campaignStatus(campaignId: string): Record<string, unknown> {
     return this.store.withMutationLock(campaignId, () => {
-      const campaign = this.loadCampaignOrError(campaignId);
-      const nodes = this.store.loadNodes<NodeRecord>(campaign.campaign_id);
+      const { campaign, nodes } = loadCampaignWithNodes(this.store, campaignId);
       const result: Record<string, unknown> = {
         campaign_id: campaign.campaign_id,
         status: campaign.status,
@@ -70,8 +50,7 @@ export class IdeaEngineReadService {
 
   private nodeGet(campaignId: string, nodeId: string): Record<string, unknown> {
     return this.store.withMutationLock(campaignId, () => {
-      const campaign = this.loadCampaignOrError(campaignId);
-      const nodes = this.store.loadNodes<NodeRecord>(campaign.campaign_id);
+      const { nodes } = loadCampaignWithNodes<NodeRecord>(this.store, campaignId);
       const node = nodes[nodeId];
       if (!node) {
         throw new RpcError(-32004, 'node_not_found', {
@@ -98,8 +77,7 @@ export class IdeaEngineReadService {
     limit: number,
   ): Record<string, unknown> {
     return this.store.withMutationLock(campaignId, () => {
-      const campaign = this.loadCampaignOrError(campaignId);
-      const nodes = this.store.loadNodes<NodeRecord>(campaign.campaign_id);
+      const { nodes } = loadCampaignWithNodes<NodeRecord>(this.store, campaignId);
       const filtered = filterNodes(nodes, filter).sort((left, right) => {
         const leftCreated = String(left.created_at ?? '');
         const rightCreated = String(right.created_at ?? '');

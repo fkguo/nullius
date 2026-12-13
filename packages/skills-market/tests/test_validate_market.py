@@ -194,7 +194,11 @@ def test_research_team_package_metadata_describes_copy_vs_symlink_install() -> N
         allowed_types=types,
         allowed_channels=channels,
         allowed_platforms=platforms,
-        package_versions={"research-team": str(data["version"]), "literature-workflows": "0.1.0"},
+        package_versions={
+            "research-team": str(data["version"]),
+            "citation-triangulation": "0.1.0",
+            "literature-workflows": "0.1.0",
+        },
         allowed_properties=properties,
     )
     assert errs == []

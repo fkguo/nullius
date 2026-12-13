@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 vi.mock('../../src/api/rateLimiter.js', () => ({
+  recordInspireCacheHit: vi.fn(),
   inspireFetch: vi.fn(),
 }));
 
@@ -35,6 +36,14 @@ describe('API Client: search cache', () => {
     inspireFetch.mockReset();
   });
 
+  it.each(['page=1&size=1', 'page=3&size=1', 'page=2&size=2', 'page=2&page=2&size=1'])('refuses inconsistent page coordinates before caching (%s)', async params => {
+    inspireFetch.mockResolvedValueOnce(Response.json({
+      hits: { total: 2, hits: [makeHit(1)] }, links: { next: '/api/literature?q=x&' + params },
+    }));
+    await expect(api.search('x', { size: 1, page: 1 })).rejects.toMatchObject({ code: 'UPSTREAM_ERROR' });
+    expect(inspireFetch).toHaveBeenCalledTimes(1);
+  });
+
   it('keeps next_url/has_more when returning cached search results', async () => {
     const nextUrl = 'https://inspirehep.net/api/literature?page=2&size=1&q=x';
 
@@ -56,6 +65,13 @@ describe('API Client: search cache', () => {
     expect(second.next_url).toBe(nextUrl);
 
     expect(inspireFetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('distinguishes a missing next link from a complete last page', async () => {
+    inspireFetch.mockResolvedValueOnce(Response.json({ hits: { total: 2, hits: [makeHit(1)] } }));
+    expect(await api.search('x', { size: 1 })).toMatchObject({
+      has_more: false, coverage_incomplete: true, warning: expect.stringContaining('Incomplete'),
+    });
   });
 
   it('keeps has_more=false when returning cached last-page results', async () => {

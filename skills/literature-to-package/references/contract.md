@@ -198,26 +198,31 @@ Gate checks:
 
 - `MISSING_SPEC` / `SPEC_REFERENCES_SOURCE_CODE` — the SPEC must exist and must not
   mention the reference code (it is written from the literature).
-- `INSUFFICIENT_INDEPENDENT_IMPLEMENTATIONS` — the floor is **2** implementations
-  with `independent: true`; `PORT_CLAIMED_INDEPENDENT` — `independent: true`
+- `INVALID_INDEPENDENCE_FLAG` — each implementation declares a JSON boolean
+  `independent`. Strings and numbers cannot stand in for a boolean.
+- `INSUFFICIENT_INDEPENDENT_IMPLEMENTATIONS` — the floor is **2** distinct files
+  with `independent: true`. Path aliases, symbolic links and hard links to the same
+  file count once. A reference file cannot count as an independent implementation.
+  Distinct files alone cannot establish independent work.
+  `PORT_CLAIMED_INDEPENDENT` — `independent: true`
   requires `origin: "fresh"`: a port or adaptation of reference code is a
   transcription of the thing under test, not an independent path.
 - `IMPLEMENTATION_COUPLING` / `REFERENCE_CODE_COUPLING` — an independent
   implementation must not reference a sibling implementation or the reference code.
   (Textual stem matching; a **detector, not a proof** — see Approximations.)
 - `MISSING_INDEPENDENT_REVIEW` / `REVIEW_NOT_APPROVED` / `REVIEW_VERDICT_UNRECOGNIZED`
-  — at least one independent review verdict file, and every recorded verdict must
-  approve. Accepted verdict formats (MIRRORED from the review-swarm output
-  contract, `skills/review-swarm/scripts/bin/review_contract.py`; the repo
-  anti-drift lock cross-checks the mirror against that source): a Markdown report
-  whose first non-empty line is `VERDICT: READY`, that carries **all required
-  report headers as real heading lines** (`## Blockers`, `## High-severity`, `## Non-blocking`,
-  `## Real-research fit`, `## Robustness & safety`, `## Specific patch
-  suggestions` — a bare VERDICT line is a stub, and a prose mention of the
-  header names is not a section), and whose `## Blockers` section lists no
-  blocker items; or a JSON object (optionally in a ```json fence) with the required
+  — at least one independent review verdict file. Every entry must be a package-relative
+  file path and every verdict must approve. The gate calls the installed `review-swarm` parser. A missing or
+  outdated parser cannot approve. A Markdown report may give its verdict before or after the
+  findings. Address the six review topics with headings or labeled values. A bare
+  verdict or prose mentioning the topics is insufficient. Approval requires an
+  explicit READY with no blockers. If a reviewer adds a qualification after
+  an empty blocker declaration, `REVIEW_CONTEXT_REQUIRED` asks for clarification.
+  Preserve the original and check the explanation with that reviewer. Count only
+  the resolved decision. Alternatively, submit a JSON object (optionally in a ```json fence) with the required
   fields `verdict` / `blocking_issues` / `summary`, `"verdict": "PASS"` and an
-  empty `blocking_issues` list. `NOT_READY` / `FAIL` / listed blockers →
+  empty `blocking_issues` list and a nonblank summary. Repeated verdicts or
+  duplicate JSON keys require clarification. `NOT_READY` / `FAIL` / listed blockers →
   `REVIEW_NOT_APPROVED`; anything that follows neither format →
   `REVIEW_VERDICT_UNRECOGNIZED` (a misformatted verdict is diagnosed as such,
   never silently approved and never conflated with a rejection). Convergence is
@@ -289,18 +294,18 @@ skills; it verifies their emitted verdicts all pass.
 
 Pass semantics per verdict:
 
-- `derivation` — a derivation-verify output: `total_claims >= 1`,
-  `converged == total_claims`, `unconverged == []`.
-- `numerical_reliability` — a `numerical_reliability_matrix_v1` artifact:
-  `schema_version == 1` (an unversioned object is not the artifact), a non-empty
-  `matrix` whose every row carries a non-empty `id` + `verdict` and whose EVERY
-  row verdict is recomputed to be `reliable`, an empty `not_reliable` list, and
-  count fields that agree with the rows (`reliable` == reliable-row count;
-  `total`, when present, == row count). Identity/count fields must be strict
-  integers — JSON booleans do not count (`true == 1` in the implementation
-  language must not launder an unversioned object). The summary fields are never
-  trusted over the rows; per-row evidence rules stay owned by the sibling
-  contract.
+- `derivation` — a derivation-verify output with a nonempty `matrix` of converged rows,
+  `converged == total_claims` equal to its length, `unconverged == []` and no dropped claims.
+  Supply the executor output with its adjudication and at least two accepted indices into each
+  claim’s original derivations. An explicit veto, unavailable result or unmet method risk blocks
+  the corresponding claim. Use unique claim IDs and distinct successful execution records.
+  The reader checks these declarations and explicit scalar contradictions. It cannot recreate the
+  original session, authenticate an edited transcript or judge a symbolic derivation.
+- `numerical_reliability` — a nonempty `numerical_reliability_matrix_v1`. The installed
+  `numerical-reliability-gate` checker must accept this matrix in full mode. Review its
+  coverage and warnings in the phase notes. Every included row must be reliable and
+  supported by independent comparisons. A candidate remains
+  available for follow-up outside this selection and cannot support the package conclusion.
 - `performance` — a performance-gate verdict object with `"verdict": "pass"`
   (an inconclusive / missing benchmark is not a pass).
 

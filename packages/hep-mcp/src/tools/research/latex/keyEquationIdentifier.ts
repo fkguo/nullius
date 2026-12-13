@@ -5,9 +5,10 @@ import type {
 import { latexParser } from 'latex-utensils';
 import { buildToolSamplingMetadata } from '../../../core/sampling-metadata.js';
 import { extractSamplingText } from '../../../core/semantics/samplingUtils.js';
-import { extractEquations, type Equation } from './equationExtractor.js';
+import { extractEquationOccurrences, type EquationOccurrence } from './equationExtractor.js';
 import {
   buildKeyEquationAssessmentPrompt,
+  hashKeyEquationRequest,
   parseKeyEquationSamplingResponse,
   type KeyEquationImportanceBand,
   type KeyEquationSelectionStatus,
@@ -27,8 +28,9 @@ const KEY_SECTIONS = ['abstract', 'summary', 'conclusion', 'conclusions', 'resul
 const SECTION_COMMANDS = new Set(['section', 'subsection', 'subsubsection', 'chapter']);
 export const DEEP_ANALYZE_INTERNAL_TOOL_NAME = 'inspire_deep_analyze_internal' as const;
 
-export interface KeyEquation extends Equation {
-  candidate_key: string;
+export interface KeyEquation extends EquationOccurrence {
+  /** Hash of untruncated candidate data. Only dispatched messages have provenance.input_hash. */
+  candidate_hash: string;
   selection_status: KeyEquationSelectionStatus;
   importance_band?: KeyEquationImportanceBand;
   importance_score: number;
@@ -43,6 +45,8 @@ export interface KeyEquation extends Equation {
 }
 
 export interface KeyEquationOptions {
+  occurrences?: readonly EquationOccurrence[];
+  incomplete_input?: boolean;
   max_equations?: number;
   min_score?: number;
   include_inline?: boolean;
@@ -54,8 +58,7 @@ export interface KeyEquationOptions {
 }
 
 type KeyEquationCandidate = {
-  equation: Equation;
-  candidate_key: string;
+  equation: EquationOccurrence;
   reference_count: number;
   section?: string;
   in_key_section: boolean;
@@ -87,24 +90,33 @@ function getNodeStartOffset(node: LatexNode): number | undefined {
   return typeof offset === 'number' ? offset : undefined;
 }
 
-function findSectionAtPosition(nodes: LatexNode[], targetOffset?: number): string | undefined {
-  if (typeof targetOffset !== 'number') return undefined;
-  let currentSection: string | undefined;
-  const traverse = (nodeList: LatexNode[]): boolean => {
+/** Index expanded positions once, including repeated visits to the same file. */
+function indexSections(nodes: LatexNode[]): (targetOffset?: number) => string | undefined {
+  const sections: Array<{ offset: number; title: string }> = [];
+  function traverse(nodeList: LatexNode[]): void {
     for (const node of nodeList) {
-      const nodeOffset = getNodeStartOffset(node);
-      if (typeof nodeOffset === 'number' && nodeOffset > targetOffset) return true;
       if (latexParser.isCommand(node) && SECTION_COMMANDS.has(normalizeSectionCommandName(node.name))) {
+        const offset = getNodeStartOffset(node);
         const arg = node.args[0];
-        if (arg && latexParser.isGroup(arg)) currentSection = extractText(arg.content);
+        if (offset !== undefined && arg && latexParser.isGroup(arg)) {
+          sections.push({ offset, title: extractText(arg.content) });
+        }
       }
-      if (latexParser.isEnvironment(node) && traverse(node.content)) return true;
-      if (latexParser.isGroup(node) && traverse(node.content)) return true;
+      if (latexParser.isEnvironment(node) || latexParser.isGroup(node)) traverse(node.content);
     }
-    return false;
-  };
+  }
   traverse(nodes);
-  return currentSection;
+  return targetOffset => {
+    if (targetOffset === undefined) return undefined;
+    let lo = 0;
+    let hi = sections.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (sections[mid].offset <= targetOffset) lo = mid + 1;
+      else hi = mid;
+    }
+    return sections[lo - 1]?.title;
+  };
 }
 
 function findKeywords(text: string): string[] {
@@ -118,19 +130,16 @@ function isKeySection(sectionName?: string): boolean {
   return KEY_SECTIONS.some(section => lower.includes(section));
 }
 
-function extractContext(texContent: string, equationLatex: string, windowSize: number): string {
-  const idx = texContent.indexOf(equationLatex);
-  if (idx === -1) return '';
-  return texContent
-    .slice(Math.max(0, idx - windowSize), Math.min(texContent.length, idx + equationLatex.length + windowSize))
-    .replace(/\\[a-zA-Z]+\{[^}]*\}/g, ' ')
-    .replace(/\\[a-zA-Z]+/g, ' ')
-    .replace(/[{}]/g, '')
-    .replace(/\s+/g, ' ')
-    .trim();
+function extractContext(texContent: string, equation: EquationOccurrence, windowSize: number): string {
+  if (!equation.expanded_range) return '';
+  const { start, end } = equation.expanded_range;
+  const before = texContent.slice(Math.max(0, start - windowSize), start);
+  const after = texContent.slice(end, end + windowSize);
+  // Keep surrounding formulas intact, including braces and command separators.
+  return [before, after].join(' […] ').trim();
 }
 
-function deriveCandidatePriority(candidate: Omit<KeyEquationCandidate, 'candidate_priority' | 'signal_summary' | 'candidate_key' | 'equation'>): { score: number; signals: string[] } {
+function deriveCandidatePriority(candidate: Omit<KeyEquationCandidate, 'candidate_priority' | 'signal_summary' | 'equation'>): { score: number; signals: string[] } {
   const signals: string[] = [];
   let score = Math.min(candidate.reference_count, 4) * 3;
   if (candidate.reference_count > 0) signals.push(`ref_count:${candidate.reference_count}`);
@@ -160,12 +169,13 @@ function unavailableCandidates(
   provenanceStatus: SemanticAssessmentProvenance['status'],
   reasonCode: string,
   promptVersion: string,
-  inputHash: string,
+  candidateHash: string,
+  inputHash?: string,
   model?: string,
 ): KeyEquation[] {
   return candidates.map(candidate => ({
     ...candidate.equation,
-    candidate_key: candidate.candidate_key,
+    candidate_hash: candidateHash,
     selection_status: selectionStatus,
     importance_score: 0,
     confidence: 0,
@@ -176,11 +186,11 @@ function unavailableCandidates(
     context_keywords: candidate.context_keywords,
     selection_rationale: reasonCode,
     provenance: {
-      backend: selectionStatus === 'unavailable' ? 'diagnostic' : 'mcp_sampling',
+      backend: inputHash ? 'mcp_sampling' : 'diagnostic',
       status: provenanceStatus,
       reason_code: reasonCode,
       prompt_version: promptVersion,
-      input_hash: inputHash,
+      ...(inputHash ? { input_hash: inputHash } : {}),
       model,
       signals: candidate.signal_summary,
     },
@@ -202,16 +212,19 @@ export async function identifyKeyEquations(
     tool_name = DEEP_ANALYZE_INTERNAL_TOOL_NAME,
     createMessage,
   } = options;
-  const promptVersion = 'sem11_key_equation_importance_v1';
-  const maxSampleCandidates = Math.max(max_equations, 6);
-  let equations = extractEquations(ast, { content: texContent });
-  if (!include_inline) equations = equations.filter(eq => eq.type !== 'inline');
+  const promptVersion = 'key_equation_occurrences';
+  const equations = options.occurrences ?? extractEquationOccurrences(
+    { ast, content: texContent, filePath: 'unknown' },
+    { includeInline: include_inline },
+  );
 
+  if (!equations.length) return [];
+  const sectionAt = indexSections(ast.content);
   const refCounts = countReferences(texContent);
   const rankedCandidates = equations
-    .map((equation, index) => {
-      const section = findSectionAtPosition(ast.content, equation.location?.offset);
-      const contextText = extractContext(texContent, equation.latex, context_window);
+    .map(equation => {
+      const section = sectionAt(equation.expanded_range?.start);
+      const contextText = extractContext(texContent, equation, context_window);
       const contextKeywords = findKeywords(contextText);
       const seed = {
         reference_count: equation.label ? (refCounts.get(equation.label) ?? 0) : 0,
@@ -223,7 +236,6 @@ export async function identifyKeyEquations(
       const derived = deriveCandidatePriority(seed);
       return {
         equation,
-        candidate_key: equation.label || `eq_${index + 1}`,
         ...seed,
         candidate_priority: derived.score,
         signal_summary: derived.signals,
@@ -231,87 +243,81 @@ export async function identifyKeyEquations(
     })
     .sort((a, b) => b.candidate_priority - a.candidate_priority);
 
-  const candidates = rankedCandidates.slice(0, maxSampleCandidates);
-  const candidateGenerationTruncated = rankedCandidates.length > maxSampleCandidates;
+  const candidates = rankedCandidates.slice(0, max_equations);
+  const candidateGenerationTruncated = rankedCandidates.length > max_equations;
 
   if (candidates.length === 0) return [];
 
-  const inputHash = sha256Hex(JSON.stringify({
-    document_title: document_title ?? '',
-    abstract,
-    candidates: candidates.map(candidate => ({
-      candidate_key: candidate.candidate_key,
-      label: candidate.equation.label ?? null,
-      latex: candidate.equation.latex,
-      reference_count: candidate.reference_count,
-      section: candidate.section ?? null,
-      signal_summary: candidate.signal_summary,
-    })),
+  const promptCandidates = candidates.map(candidate => ({
+    candidate_key: candidate.equation.candidate_key,
+    label: candidate.equation.label,
+    latex: candidate.equation.latex,
+    reference_count: candidate.reference_count,
+    section: candidate.section,
+    context_text: candidate.context_text,
+    signal_summary: candidate.signal_summary,
+  }));
+  const candidateHash = sha256Hex(JSON.stringify({
+    candidates: promptCandidates,
     candidate_generation_truncated: candidateGenerationTruncated,
   }));
+  const unavailable = (reason: string, inputHash?: string) => unavailableCandidates(
+    candidates, 'unavailable', 'unavailable', reason, promptVersion, candidateHash, inputHash,
+  );
+  if (options.incomplete_input) return unavailable('incomplete_input');
+  if (candidateGenerationTruncated) return unavailable('candidate_generation_truncated');
+  if (candidates.some(candidate => !candidate.equation.expanded_range)) return unavailable('source_location_unavailable');
+  const candidateKeys = new Set(promptCandidates.map(candidate => candidate.candidate_key));
+  if (candidateKeys.size !== candidates.length) return unavailable('duplicate_candidate_key');
+  if (!createMessage) return unavailable('sampling_unavailable');
 
-  if (candidateGenerationTruncated) {
-    return unavailableCandidates(
-      candidates,
-      'unavailable',
-      'unavailable',
-      'candidate_generation_truncated',
+  const request: CreateMessageRequestParamsBase = {
+    messages: [{
+      role: 'user',
+      content: {
+        type: 'text',
+        text: buildKeyEquationAssessmentPrompt({
+          prompt_version: promptVersion,
+          document_title,
+          abstract,
+          candidates: promptCandidates,
+        }),
+      },
+    }],
+    maxTokens: 900,
+    metadata: buildToolSamplingMetadata({
+      tool: tool_name,
+      module: 'sem11_key_equation_importance',
       promptVersion,
-      inputHash,
-    );
+      costClass: 'medium',
+    }),
+  };
+  const inputHash = hashKeyEquationRequest(request.messages, promptVersion);
+  let pending: Promise<CreateMessageResult>;
+  try {
+    pending = createMessage(request);
+  } catch {
+    // A synchronous capability check failed before handing the request to the transport.
+    return unavailable('sampling_unavailable');
   }
-
-  if (!createMessage) {
-    return unavailableCandidates(candidates, 'unavailable', 'unavailable', 'sampling_unavailable', promptVersion, inputHash);
-  }
-
   let response: CreateMessageResult;
   try {
-    response = await createMessage({
-      messages: [{
-        role: 'user',
-        content: {
-          type: 'text',
-          text: buildKeyEquationAssessmentPrompt({
-            prompt_version: promptVersion,
-            document_title,
-            abstract,
-            candidates: candidates.map(candidate => ({
-              candidate_key: candidate.candidate_key,
-              label: candidate.equation.label,
-              latex: candidate.equation.latex,
-              reference_count: candidate.reference_count,
-              section: candidate.section,
-              context_text: candidate.context_text,
-              signal_summary: candidate.signal_summary,
-            })),
-          }),
-        },
-      }],
-      maxTokens: 900,
-      metadata: buildToolSamplingMetadata({
-        tool: tool_name,
-        module: 'sem11_key_equation_importance',
-        promptVersion,
-        costClass: 'medium',
-      }),
-    });
+    response = await pending;
   } catch {
-    return unavailableCandidates(candidates, 'unavailable', 'unavailable', 'sampling_error', promptVersion, inputHash);
+    return unavailable('sampling_error', inputHash);
   }
-
-  const parsed = parseKeyEquationSamplingResponse(extractSamplingText(response.content));
+  const parsed = parseKeyEquationSamplingResponse(extractSamplingText(response.content), candidateKeys);
   if (!parsed) {
-    return unavailableCandidates(candidates, 'unavailable', 'invalid', 'invalid_response', promptVersion, inputHash, response.model);
+    return unavailableCandidates(candidates, 'unavailable', 'invalid', 'invalid_response', promptVersion, candidateHash, inputHash, response.model);
   }
   if (parsed.overall_status === 'abstained') {
-    return unavailableCandidates(candidates, 'abstained', 'abstained', 'model_abstained', promptVersion, inputHash, response.model);
+    return unavailableCandidates(candidates, 'abstained', 'abstained', 'model_abstained', promptVersion, candidateHash, inputHash, response.model);
   }
 
   const evaluations = new Map(parsed.evaluations.map(item => [item.candidate_key, item]));
   return candidates
     .map(candidate => {
-      const evaluation = evaluations.get(candidate.candidate_key);
+      const evaluation = evaluations.get(candidate.equation.candidate_key);
       const selectionStatus = evaluation?.selection_status ?? 'uncertain';
       const importanceBand = evaluation?.importance_band ?? (selectionStatus === 'selected' ? 'medium' : undefined);
       const provenance: SemanticAssessmentProvenance = {
@@ -325,7 +331,7 @@ export async function identifyKeyEquations(
       };
       return {
         ...candidate.equation,
-        candidate_key: candidate.candidate_key,
+        candidate_hash: candidateHash,
         selection_status: selectionStatus,
         importance_band: importanceBand,
         importance_score: importanceScore(selectionStatus, importanceBand),

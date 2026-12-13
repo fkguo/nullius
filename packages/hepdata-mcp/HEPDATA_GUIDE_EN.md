@@ -26,7 +26,12 @@ hepdata_search → hepdata_get_record → hepdata_get_table
 
 ## hepdata_search — Parameter Reference
 
-### Exact ID lookup (unambiguous, preferred when you have an ID)
+Use at most one of `inspire_recid`, `arxiv_id`, `doi` and `query`. Structured filters work alone or with any one key.
+For identifier searches, `results` lists only matching records. The optional `identity_issues` lists excluded candidates
+with conflicting (`conflict`) or unverified (`unverified`) identifiers. Both the upstream `total` and the
+`max_results` budget refer to candidates before this check.
+
+### Search by identifier
 
 ```json
 { "inspire_recid": 728302 }
@@ -135,7 +140,7 @@ Use INSPIRE/HEPData reaction notation: **ALL CAPS, spaces around `-->`**.
 ```
 
 `max_results` enables **bounded auto-pagination**: the search fetches successive
-pages (each a separate, rate-limited request) and accumulates results until that
+pages (each a separate, rate-limited request) and accumulates candidates until that
 many are collected, or HEPData runs out of matches — whichever comes first. Omit
 it for single-page behavior (effective default = `size`). A **hard cap of 200**
 applies: larger values are clamped down to 200, so a single search can never
@@ -186,6 +191,13 @@ use `hepdata_download` to write those to disk.
 
 ### JSON format — Response Structure
 
+`qualifiers` retains the original conditions, units and column spans. When `qualifier_mapping.status` is `mapped`,
+match each measurement to the entry in `qualifier_mapping.columns` with the same `group`. For example, if two
+conditions span two columns and one column respectively, groups 0 and 1 share the first condition and group 2
+has the second, even when the measurements arrive in a different order.
+On `unresolved`, pass `qualifier_mapping.source` to `hepdata_get_table` to inspect the original YAML.
+A status of `absent` means the JSON supplied no qualifiers.
+
 `values` is an array of rows. Each row has `x` (independent variables) and `y` (measured quantities).
 
 **`x` entries:**
@@ -202,6 +214,7 @@ use `hepdata_download` to write those to disk.
 ```json
 {
   "name": "Table 1",
+  "qualifier_mapping": { "status": "absent" },
   "description": "Bare cross section for e+e- → π+π-",
   "headers": [
     { "name": "M_ππ² [GeV²]", "colspan": 1 },
@@ -253,28 +266,30 @@ path for whole-submission archives and heavy/binary formats.
 | `yoda1` | `.tar.gz` archive of every table as YODA1 | `hepdata_submission_yoda1.tar.gz` |
 | `yoda.h5` | `.tar.gz` archive of every table as YODA HDF5 | `hepdata_submission_yoda_h5.tar.gz` |
 
-Each format is written to its **own** file under the submission's artifacts
-directory, so downloading multiple formats of the same submission never
-overwrites a previous one. The returned `uri` mirrors the on-disk filename.
+The server saves a separate file whenever the format or content changes.
+Repeated downloads of the same format and bytes reuse the existing file after checking its contents.
+In the example below, `{sha256}` stands for the full 64-digit hexadecimal digest.
 
 **Response fields:**
 
 ```json
 {
-  "uri": "hepdata://artifacts/submissions/96268/hepdata_submission.zip",
-  "file_path": "/path/to/data/artifacts/submissions/96268/hepdata_submission.zip",
+  "uri": "hepdata://artifacts/submissions/96268/{sha256}/hepdata_submission.zip",
+  "file_path": "/path/to/data/artifacts/submissions/96268/{sha256}/hepdata_submission.zip",
+  "sha256": "{sha256}",
   "size_bytes": 48320,
   "tables_count": 15
 }
 ```
 
-- `uri` — artifact reference for downstream pipeline use
+- `uri` — artifact reference within the data root of this call
+- `sha256` — SHA-256 digest of the downloaded bytes
 - `file_path` — absolute path on local disk
-- `size_bytes` — archive size in bytes
-- `tables_count` — number of data tables in the submission
+- `size_bytes` — file size in bytes
+- `tables_count` — table count from the metadata request preceding the download
 
-Storage root is controlled by the `HEPDATA_DATA_DIR` environment variable
-(defaults to a platform-standard data directory).
+Through `@nullius/hep-mcp`, setting `project_root` selects `<project_root>/artifacts/hep-mcp/hepdata/`.
+Without a project, both servers use `HEPDATA_DATA_DIR`, then `HEP_DATA_DIR/hepdata`, then `~/.hep-mcp/hepdata`.
 
 ---
 

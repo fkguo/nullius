@@ -57,3 +57,17 @@ def gaia_bin() -> str:
 @pytest.fixture()
 def fixtures_dir() -> Path:
     return FIXTURES_DIR
+
+
+@pytest.fixture()
+def project_without_marker(tmp_path, monkeypatch):
+    """Run root-discovery negatives even if the temporary tree is under a project."""
+    original = Path.is_dir
+
+    def is_dir(path):
+        if path.name == ".nullius" and not path.is_relative_to(tmp_path):
+            return False
+        return original(path)
+
+    monkeypatch.setattr(Path, "is_dir", is_dir)
+    return tmp_path

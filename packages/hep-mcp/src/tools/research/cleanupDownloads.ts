@@ -57,7 +57,7 @@ export async function cleanupDownloads(params: CleanupDownloadsParams): Promise<
     // Filter by arxiv_id if provided
     if (arxiv_id) {
       const normalizedId = arxiv_id.replace('/', '-');
-      if (!dir.name.includes(normalizedId)) continue;
+      if (dir.name !== 'arxiv-' + normalizedId) continue;
     }
 
     // Filter by age if provided
@@ -68,7 +68,11 @@ export async function cleanupDownloads(params: CleanupDownloadsParams): Promise<
     }
 
     // Calculate size
-    const size = getDirSize(dirPath);
+    const size = disposableBytes(dirPath);
+    if (size === null) {
+      result.skipped_unmarked++;
+      continue;
+    }
     result.freed_bytes += size;
     result.deleted_paths.push(dirPath);
     result.deleted_count++;
@@ -82,20 +86,19 @@ export async function cleanupDownloads(params: CleanupDownloadsParams): Promise<
   return result;
 }
 
-function getDirSize(dirPath: string): number {
+// An old marker cannot make a snapshot disposable, even in a custom subdirectory.
+function disposableBytes(dirPath: string): number | null {
   let size = 0;
   try {
-    const entries = fs.readdirSync(dirPath, { withFileTypes: true });
-    for (const entry of entries) {
+    for (const entry of fs.readdirSync(dirPath, { withFileTypes: true })) {
+      if (entry.name === 'snapshots' || entry.isSymbolicLink()) return null;
       const fullPath = path.join(dirPath, entry.name);
-      if (entry.isDirectory()) {
-        size += getDirSize(fullPath);
-      } else {
-        size += fs.statSync(fullPath).size;
-      }
+      const bytes = entry.isDirectory() ? disposableBytes(fullPath) : fs.lstatSync(fullPath).size;
+      if (bytes === null) return null;
+      size += bytes;
     }
   } catch {
-    // Ignore errors
+    return null;
   }
   return size;
 }

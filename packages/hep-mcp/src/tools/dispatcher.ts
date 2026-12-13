@@ -5,6 +5,8 @@ import {
   McpError,
   unsafeFs,
   extractTraceId,
+  ARXIV_SEARCH,
+  OPENALEX_SEARCH,
   INSPIRE_FIND_CONNECTIONS,
   INSPIRE_SEARCH,
   INSPIRE_SEARCH_NEXT,
@@ -12,7 +14,6 @@ import {
   INSPIRE_NETWORK_ANALYSIS,
   INSPIRE_TOPIC_ANALYSIS,
   INSPIRE_TRACE_ORIGINAL_SOURCE,
-  MAX_INLINE_RESULT_BYTES,
   HARD_CAP_RESULT_BYTES,
   PERMISSION_POLICY,
   redact,
@@ -206,6 +207,11 @@ function tryFormatMarkdown(
       has_more: hasMore,
     });
 
+    if (r.review && typeof r.review === 'object') {
+      const review = r.review as Record<string, unknown>;
+      text += '\n\nReview screening (' + review.classification + '), retained ' + review.retained + ', excluded ' + review.excluded + '.';
+    }
+    if (typeof r.warning === 'string') text += '\n\n' + r.warning;
     if (hasMore && nextUrl) {
       text += `\n\n---\n\nNext page: call \`inspire_search_next\` with \`next_url\`:\n\n\`\`\`\n${nextUrl}\n\`\`\`\n`;
     }
@@ -219,7 +225,10 @@ function tryFormatMarkdown(
       const papers: unknown[] = Array.isArray(r.papers) ? r.papers : Array.isArray(r) ? r as unknown[] : [];
       if (papers.length > 0) {
         const title = mode === 'get_references' ? 'References' : 'Citations';
-        return formatPaperListMarkdown(papers as PaperSummary[], title);
+        let text = formatPaperListMarkdown(papers as PaperSummary[], title);
+        if (r.truncated_by_limit) text += '\n\nThis list is truncated by the requested limit.';
+        if (r.unresolved_count) text += '\n\nUnresolved references in this list: ' + r.unresolved_count;
+        return text;
       }
     }
     return null;
@@ -232,25 +241,37 @@ function tryFormatMarkdown(
 // formatToolResult — H-13 L0+L1+L3 unified
 // ─────────────────────────────────────────────────────────────────────────────
 
-/** The longest prefix of `text` whose UTF-8 encoding fits in `maxBytes`. */
-function truncateUtf8(text: string, maxBytes: number): string {
-  const bytes = Buffer.from(text, 'utf-8');
-  if (bytes.length <= maxBytes) return text;
-  let end = maxBytes;
-  // Step back over continuation bytes (10xxxxxx) to a character start.
-  while (end > 0 && (bytes[end]! & 0xc0) === 0x80) end -= 1;
-  return bytes.subarray(0, end).toString('utf-8');
+// Return changes only. The caller keeps its query and continuation token.
+// On a numbered page preserve the zero-based position, including odd page sizes.
+function smallerPage(name: string, args: Record<string, unknown>, raw: Record<string, unknown>): Record<string, number> | undefined {
+  const half = (count: number) => Math.max(1, Math.floor(count / 2));
+  if (name === ARXIV_SEARCH) {
+    const cap = Number(args.max_results);
+    return cap > 1 ? { start: Number(args.start), max_results: half(cap) } : undefined;
+  }
+  if (name === INSPIRE_SEARCH && !args.output_dir) {
+    const count = Math.min(Number(args.size), Number(raw.max_results ?? args.size));
+    if (count <= 1) return undefined;
+    const offset = (Number(args.page) - 1) * count;
+    let size = half(count);
+    while (offset % size !== 0 && size > 1) size--;
+    return { size, page: 1 + offset / size, max_results: size };
+  }
+  if (name === OPENALEX_SEARCH && !args.sample) {
+    const cap = Math.min(Number(args.per_page), Number(args.max_results ?? args.per_page));
+    if (cap <= 1 || Number(args.page) > 1) return undefined;
+    return { max_results: half(cap) };
+  }
+  if (typeof args.max_entries === 'number' && args.max_entries > 1) return { max_entries: half(args.max_entries) };
+  return undefined;
 }
 
-/**
- * `structuredContent` mirrors the JSON text block exactly: it is the same
- * (possibly compacted) object the text serialises, and it is left out for
- * string results, markdown text and hard-truncated text.
- */
+/** Preserve complete JSON. Structured results and the text block carry the same value. */
 function formatToolResult(
   name: string,
   result: unknown,
-  args: Record<string, unknown>
+  args: Record<string, unknown>,
+  raw: Record<string, unknown>
 ): { content: ToolResultContentBlock[]; structuredContent?: Record<string, unknown> } {
   // String result: pass through
   if (typeof result === 'string') {
@@ -274,24 +295,17 @@ function formatToolResult(
   const json = JSON.stringify(processed);
   const size = Buffer.byteLength(json, 'utf-8');
 
-  const structuredContent = structuredContentOf(processed);
-  const structured = structuredContent ? { structuredContent } : {};
-
-  // L3: fast path — small result
-  if (size <= MAX_INLINE_RESULT_BYTES) {
-    return { content: [{ type: 'text', text: json }], ...structured };
-  }
-
-  // L3: over soft limit — hard truncate if beyond hard cap, counting UTF-8
-  // bytes (as `size` does) and cutting on a character boundary.
   if (size > HARD_CAP_RESULT_BYTES) {
-    return {
-      content: [{ type: 'text', text: truncateUtf8(json, HARD_CAP_RESULT_BYTES) + '\n... [TRUNCATED, original: ' + size + ' bytes]' }],
-    };
+    const retry = smallerPage(name, args, raw);
+    throw invalidParams(retry
+      ? 'JSON result too large. Apply retry_changes to the original request and check all remaining pages.'
+      : 'JSON result too large. Narrow the request or use a supported file export.', {
+      reason: 'result_too_large', tool: name, result_bytes: size, max_bytes: HARD_CAP_RESULT_BYTES,
+      ...(retry ? { retry_changes: retry } : {}),
+    });
   }
-
-  // Between soft and hard cap — return as-is
-  return { content: [{ type: 'text', text: json }], ...structured };
+  const structuredContent = structuredContentOf(processed);
+  return { content: [{ type: 'text', text: json }], ...(structuredContent ? { structuredContent } : {}) };
 }
 
 function formatToolError(
@@ -370,18 +384,16 @@ export async function handleToolCall(
   ctx?: ToolCallContext
 ): Promise<{ content: ToolResultContentBlock[]; isError?: boolean; structuredContent?: Record<string, unknown> }> {
   try {
-    // P3-C (redesigned 2026-05-23): event-driven anchor verification before
-    // data root resolution. State-touch classification per audit table in
-    // `state-touch-classification.ts`; the call short-circuits via skip layer C
-    // for read-only provider re-exports and pure HTTP inspire research tools.
-    verifyHarnessInvocationMarker(process.cwd(), {
-      toolIsStateTouching: isStateTouchingHepMcp(name, args),
-    });
-    return await withHepDataRoot(projectRootArg(args), () =>
-      withPdgDataDir(resolvedPdgDataDirForCurrentHepRoot(), () =>
+    return await withHepDataRoot(projectRootArg(args), () => {
+      // A long-lived host can serve several projects from a single cwd.
+      const root = getDataRootInfo().project_root;
+      verifyHarnessInvocationMarker(root ?? process.cwd(), {
+        toolIsStateTouching: isStateTouchingHepMcp(name, root ? { ...args, project_root: root } : args),
+      });
+      return withPdgDataDir(resolvedPdgDataDirForCurrentHepRoot(), () =>
         handleToolCallInResolvedDataRoot(name, args, mode, ctx)
-      )
-    );
+      );
+    });
   } catch (err) {
     return formatToolError(err, ctx);
   }
@@ -505,6 +517,7 @@ async function handleToolCallInResolvedDataRoot(
       createMessage: ctx?.createMessage,
       callTool: loopbackCallTool,
     });
+    const response = formatToolResult(name, result, parsedArgs, cleanArgs);
     recordToolUsage(name);
     const durationMs = Date.now() - startMs;
 
@@ -513,7 +526,7 @@ async function handleToolCallInResolvedDataRoot(
 
     if (reportProgress) reportProgress(1, 1, `completed: ${name}`);
     span?.end('OK');
-    return formatToolResult(name, result, parsedArgs);
+    return response;
   } catch (err) {
     const durationMs = Date.now() - startMs;
     if (reportProgress) reportProgress(1, 1, `failed: ${name}`);

@@ -28,7 +28,7 @@ CORE_DOCS = (
 )
 _RE_TEX = re.compile(r"\\(input|include|includegraphics\*?|bibliography|addbibresource)\s*(?:\[[^\]]*\])?\s*\{([^}]+)\}")
 _RE_MD_LINK = re.compile(r"!?\[[^\]\n]*\]\(\s*(<[^>\n]*>|(?:\\.|[^()\s]|\([^()\n]*\))+)(?:\s+(?:\"[^\"\n]*\"|'[^'\n]*'))?\s*\)")
-_RE_MD_DEF = re.compile(r"(?m)^ {0,3}\[([^\]\n]+)\]:\s*(<[^>\n]*>|\S+)(?:\s+.*)?$")
+_RE_MD_DEF = re.compile(r"(?m)^ {0,3}\[([^\]\n]+)\]:\s*(<[^>\n]*>|\S+)(?:[ \t]+.*)?$")
 _RE_MD_REF = re.compile(r"!?\[([^\]\n]+)\](?:\[([^\]\n]*)\])?")
 _GRAPHICS_EXTS = (".pdf", ".png", ".jpg", ".jpeg", ".eps", ".ps")
 
@@ -45,7 +45,16 @@ def _visible_markdown(text: str) -> str:
     lines = []
     fence = ""
     length = 0
+    list_indent = 0
     for line in text.splitlines():
+        if not fence and line.strip():
+            marker = re.match(r"^ {0,3}(?:[-+*]|[0-9]{1,9}[.)])[ \t]+", line)
+            if marker:
+                list_indent = marker.end()
+            elif len(line) - len(line.lstrip(" ")) < list_indent:
+                list_indent = 0
+            elif list_indent:
+                line = line[list_indent:]
         match = re.match(r"^ {0,3}(\x60{3,}|~{3,})", line)
         if match:
             token = match.group(1)
@@ -104,8 +113,10 @@ def _tex_code(text: str) -> str:
                 if (i - j) % 2 == 0:
                     cut = i
                     break
-        lines.append(line[:cut])
-    return "\n".join(lines)
+        # A TeX comment eats the end of line, while ordinary line
+        # breaks separate words (including words inside filenames).
+        lines.append((line[:cut] if cut < len(line) else line + "\n").lstrip(" \t"))
+    return "".join(lines)
 
 
 def _tex_dependencies(tex: Path, build_root: Path) -> list[Path]:
@@ -114,7 +125,7 @@ def _tex_dependencies(tex: Path, build_root: Path) -> list[Path]:
     for match in _RE_TEX.finditer(text):
         command, raw = match.groups()
         for name in raw.split(",") if command == "bibliography" else [raw]:
-            name = name.strip()
+            name = re.sub(r"[ \t\n]+", " ", name).strip()
             if not name or "\\" in name or "#" in name:
                 raise ValueError(f"{tex}: unresolved TeX dependency {raw!r}; supply a literal local reference")
             target = build_root / name
@@ -122,6 +133,8 @@ def _tex_dependencies(tex: Path, build_root: Path) -> list[Path]:
                 matches = [target.with_suffix(ext) for ext in _GRAPHICS_EXTS if target.with_suffix(ext).is_file()]
                 if not matches:
                     raise ValueError(f"{tex}: missing graphic {name}")
+                if len(matches) != 1 or re.search(r"\\(graphicspath|DeclareGraphicsExtensions)\b", text):
+                    raise ValueError(f"{tex}: ambiguous graphic {name}; specify its path and extension")
                 target = matches[0]
             elif not target.suffix:
                 target = target.with_suffix(".bib" if command in {"bibliography", "addbibresource"} else ".tex")
@@ -344,6 +357,27 @@ class Selection:
             raise ValueError(f"copied dependency set changed during export: {sorted(map(str, missing))}")
 
 
+def _bundle_destination(project: Path, destination: Path, tag: str, force: bool) -> tuple[int, int] | None:
+    if any(part.is_symlink() for part in (destination, *destination.parents)):
+        raise ValueError("bundle destination cannot traverse symbolic links")
+    destination = destination.resolve()
+    if destination == project or destination in project.parents:
+        raise ValueError("export destination must not equal or contain the source project")
+    parts = [part.casefold() for part in destination.parts]
+    if any(a in {"artifacts", "team"} and b == "runs" for a, b in zip(parts, parts[1:])):
+        raise ValueError("run evidence is read-only for bundle export")
+    if not destination.exists():
+        return None
+    if not force:
+        raise ValueError(f"bundle already exists: {destination} (use --force to replace)")
+    manifest = destination / "MANIFEST.md"
+    if (not destination.is_dir() or manifest.is_symlink() or not manifest.is_file()
+            or not manifest.read_bytes().startswith(f"# Research bundle — {tag}\n".encode())):
+        raise ValueError("--force can replace only an existing export of this tag; use a fresh output directory")
+    info = destination.stat()
+    return info.st_dev, info.st_ino
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--tag", required=True, help="Run tag / bundle label.")
@@ -360,20 +394,13 @@ def main() -> int:
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", tag) or ".." in tag:
         print("ERROR: tag must be one safe path segment", file=sys.stderr)
         return 2
-    destination = (project / args.out / f"paper_bundle_{tag}").resolve()
+    destination = project / args.out / f"paper_bundle_{tag}"
     staging: Path | None = None
     try:
         canonical_run_root(project)
-        if destination == project or destination in project.parents:
-            raise ValueError("export destination must not equal or contain the source project")
-        folded = tuple(part.lower() for part in destination.parts)
-        if any(part == "team" and folded[i + 1:i + 2] == ("runs",) for i, part in enumerate(folded)):
-            raise ValueError("historical run evidence is read-only; cannot export there")
+        initial = _bundle_destination(project, destination, tag, args.force)
+        destination = destination.resolve()
         selected_run = read_run_directory(project, tag)
-        if selected_run and (destination == selected_run or selected_run in destination.parents or destination in selected_run.parents):
-            raise ValueError("export destination overlaps the selected run")
-        if destination.exists() and not args.force:
-            raise ValueError(f"bundle already exists: {destination} (use --force to replace)")
         selected = Selection(project, destination)
         notes = []
         if not args.without_project_docs:
@@ -434,9 +461,29 @@ def main() -> int:
         if selected.remote_links:
             lines += ["", "## Remote links (not copied or verified)", "", *[f"- {url}" for url in sorted(selected.remote_links)]]
         (staging / "MANIFEST.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
-        if destination.exists():
-            shutil.rmtree(destination)
-        staging.rename(destination)
+        if _bundle_destination(project, destination, tag, args.force) != initial:
+            raise ValueError("export destination changed during copy")
+        if initial is None:
+            staging.rename(destination)
+        else:
+            # Rename the previous export before publishing. Never recurse
+            # through the user-supplied path, even on a failed replacement.
+            backup = staging.with_name(staging.name + ".previous")
+            destination.rename(backup)
+            try:
+                staging.rename(destination)
+            except OSError:
+                try:
+                    if not destination.exists() and not destination.is_symlink():
+                        backup.rename(destination)
+                finally:
+                    if backup.exists():
+                        print(f"Previous bundle preserved at {backup}", file=sys.stderr)
+                raise
+            try:
+                shutil.rmtree(backup)
+            except OSError as exc:
+                print(f"WARNING: bundle replaced, cleanup incomplete at {backup}: {exc}", file=sys.stderr)
         staging = None
         print(f"[ok] wrote bundle: {destination}")
         print(f"[ok] wrote manifest: {destination / 'MANIFEST.md'}")

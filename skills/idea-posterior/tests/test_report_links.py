@@ -134,6 +134,28 @@ def test_autolinks_bare_local_paths_and_literature_ids(tmp_path: Path) -> None:
     ]
 
 
+def test_doi_semicolon_distinguishes_identifier_from_list_separator(tmp_path: Path) -> None:
+    report = tmp_path / "report.md"
+    report.write_text("DOI:10.1000/a;12; DOI:10.1000/x(8);12.", encoding="utf-8")
+    assert links.normalize_file(report, tmp_path)
+    assert links.report_targets(report.read_text(encoding="utf-8")) == {
+        "https://doi.org/10.1000/a;12", "https://doi.org/10.1000/x(8);12",
+    }
+    assert not links.normalize_file(report, tmp_path, check=True)
+
+
+def test_report_and_writeback_read_the_same_quoted_link_target(tmp_path: Path) -> None:
+    url = "https://doi.org/10.1000/title(12)"
+    report = tmp_path / "report.md"
+    text = f'[原文]( <{url}> "Title" )'
+    report.write_text(text, encoding="utf-8")
+    assert links.report_targets(text) == {url}
+    assert not links.normalize_file(report, tmp_path, check=True)
+    assert links.report_link_issues(report, tmp_path) == []
+    report.write_text("[Missing](<missing.md>)", encoding="utf-8")
+    assert len(links.report_link_issues(report, tmp_path)) == 1
+
+
 def test_reports_broken_local_markdown_links(tmp_path: Path) -> None:
     project = tmp_path / "project"
     report_dir = project / "artifacts" / "campaign"

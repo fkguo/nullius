@@ -71,7 +71,7 @@ export interface GeneNodePayload {
   target_scope?: string;
   mutation_type?: "repair" | "optimize" | "innovate";
   /**
-   * Validation commands to run after applying gene
+   * Project checks or evidence locations for human review, never executable instructions
    *
    * @minItems 1
    */

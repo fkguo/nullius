@@ -38,52 +38,37 @@ Exit codes:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
+from md_utils import finding_items, plain_label, reviewer_text
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from convergence_schema import validate_convergence_result  # type: ignore
 
 _DISPOSITION_RE = re.compile(
-    r"^(?:fix\s+now\b.*|acceptance\s+point\s+\S.*|discard:\s*\S.*)$",
+    r"^(?:fix\s+now\b.*|acceptance\s+point\s+\S.*|discard[:：]\s*\S.*)$",
     re.IGNORECASE,
 )
 
-_SECTION_RE_TEMPLATE = r"^\s{{0,3}}##\s+{heading}\s*$"
-
 
 def _normalize_finding(text: str) -> str:
-    """Normalize a finding text for identity matching: strip markdown
-    emphasis and code markers, collapse whitespace, lowercase — so
-    "**actual finding**" and "actual finding" are the same identity."""
-    stripped = re.sub(r"[*_`]", "", text)
-    return re.sub(r"\s+", " ", stripped).strip().lower()
+    """Preserve case, operators and embedded underscores in scientific identifiers."""
+    text = " ".join(text.split())
+    for mark in ("**", "__", "`", "*", "_"):
+        if len(text) > 2 * len(mark) and text.startswith(mark) and text.endswith(mark):
+            return text[len(mark):-len(mark)].strip()
+    return text
 
 
 def _member_minor_findings(report_text: str) -> list[str]:
-    """Extract normalized Minor Issues finding texts from a member report,
-    with the same list-item discipline as the convergence gate's counter."""
-    pat = re.compile(_SECTION_RE_TEMPLATE.format(heading=re.escape("Minor Issues")),
-                     re.MULTILINE | re.IGNORECASE)
-    m = pat.search(report_text)
-    if not m:
-        return []
-    start = m.end()
-    m2 = re.compile(r"^\s{0,3}##\s+", re.MULTILINE).search(report_text, start)
-    section = report_text[start : m2.start() if m2 else len(report_text)]
-    findings: list[str] = []
-    for ln in section.splitlines():
-        s = ln.strip()
-        if not (re.match(r"^[-*+]\s", s) or re.match(r"^\d+\.\s", s)):
-            continue
-        body = re.sub(r"^(?:[-*+]\s+|\d+\.\s+)", "", s).strip()
-        if _normalize_finding(body) in {"", "(none)", "none", "...", "n/a"}:
-            continue
-        findings.append(_normalize_finding(body))
-    return findings
+    items = finding_items(report_text, "Minor Issues")
+    return [_normalize_finding(item) for item in items]
 
 
 def _fail(msg: str) -> int:
@@ -127,7 +112,11 @@ def _count_minor_issues(convergence: dict) -> tuple[int, list[str]]:
     return total, errors
 
 
-def _completed_disposition_rows(adjudication_text: str) -> tuple[list[str], list[str]]:
+def _member_name(value: str) -> str:
+    return re.sub(r"^member[-_ ]*", "", plain_label(value))
+
+
+def _completed_disposition_rows(adjudication_text: str) -> tuple[list[tuple[str, str]], list[str]]:
     """Count completed disposition rows and collect malformed-row diagnostics.
 
     Only rows of the DISPOSITION table are counted: the table whose header
@@ -137,16 +126,19 @@ def _completed_disposition_rows(adjudication_text: str) -> tuple[list[str], list
     and template placeholder rows are skipped; a counted row with a filled
     finding cell but an empty or malformed disposition cell is a defect.
     """
-    completed_rows: list[str] = []
+    completed_rows: list[tuple[str, str]] = []
     problems: list[str] = []
     in_disposition_table = False
-    for raw in adjudication_text.splitlines():
+    for raw in reviewer_text(adjudication_text).splitlines():
         line = raw.strip()
-        if not (line.startswith("|") and line.endswith("|")):
-            # Any non-table line ends the current table.
+        cells = [c.strip().replace(r"\|", "|") for c in re.split(r"(?<!\\)\|", line)]
+        if len(cells) < 2:
             in_disposition_table = False
             continue
-        cells = [c.strip() for c in line.strip("|").split("|")]
+        if not cells[0]:
+            cells.pop(0)
+        if cells and not cells[-1]:
+            cells.pop()
         # Separator rows keep the current table state.
         if all(re.fullmatch(r":?-{3,}:?", c) for c in cells if c):
             continue
@@ -155,12 +147,12 @@ def _completed_disposition_rows(adjudication_text: str) -> tuple[list[str], list
         # the adjudication also carries other tables (e.g. the blocking-issue
         # action table) whose last cells must neither satisfy nor trip this
         # gate.
-        if cells and cells[0].lower() in {"finding", "item"}:
-            in_disposition_table = bool(cells) and cells[-1].lower().startswith("disposition")
+        if cells and plain_label(cells[0]) in {"finding", "item"}:
+            in_disposition_table = bool(cells) and plain_label(cells[-1]).startswith("disposition")
             continue
         if not in_disposition_table or len(cells) < 3:
             continue
-        finding, disposition = cells[0], cells[-1]
+        finding, disposition = cells[0], _normalize_finding(cells[-1])
         if not finding:
             continue  # template placeholder row
         if not disposition:
@@ -172,13 +164,13 @@ def _completed_disposition_rows(adjudication_text: str) -> tuple[list[str], list
                 "template placeholder — fill it in"
             )
             continue
-        if not _DISPOSITION_RE.match(disposition):
+        if not _DISPOSITION_RE.match(disposition) or re.search(r"\bor\s+(?:discard[:：]|fix now\b|acceptance point\b)", disposition, re.I):
             problems.append(
                 f"row {finding!r}: disposition {disposition!r} matches none of "
                 "'fix now', 'acceptance point <name>', 'discard: <reason>'"
             )
             continue
-        completed_rows.append(_normalize_finding(finding))
+        completed_rows.append((_member_name(cells[1]), _normalize_finding(finding)))
     return completed_rows, problems
 
 
@@ -242,6 +234,25 @@ def main() -> int:
     owed, count_errors = _count_minor_issues(convergence)
     if count_errors:
         return _input_error("; ".join(count_errors))
+    member_findings: list[tuple[str, str]] = []
+    if args.member_report:
+        reports = convergence["report_status"]
+        originals = {Path(p["source_path"]).resolve(): (_member_name(member), p.get("source_sha256"))
+                     for member, p in reports.items() if isinstance(p.get("source_path"), str)}
+        if len(originals) != len(reports) or len(args.member_report) != len(reports) or {
+            path.resolve() for path in args.member_report
+        } != set(originals):
+            return _input_error("supplied member reports do not match the reports the convergence gate read")
+        for path, (member, digest) in originals.items():
+            try:
+                raw = path.read_bytes()
+                if hashlib.sha256(raw).hexdigest() != digest:
+                    return _input_error("unverified or changed report since convergence: " + str(path))
+                member_findings.extend((member, item) for item in _member_minor_findings(raw.decode("utf-8")))
+            except (OSError, UnicodeError) as e:
+                return _input_error(f"unreadable member report: {e}")
+        if len(member_findings) != owed:
+            return _input_error("member findings differ from the recorded count")
     if owed == 0:
         print("- Gate: PASS (no minor issues recorded; no dispositions owed)", file=sys.stderr)
         print(json.dumps({"status": "pass", "minor_issues": 0, "dispositions": 0}))
@@ -268,82 +279,35 @@ def main() -> int:
             "cell means the adjudication is not finished"
         )
 
-    member_findings: list[str] = []
     if args.member_report:
-        # Source binding: the supplied reports must be exactly the reports the
-        # convergence gate read (report_status.*.source_path). Substituting a
-        # different pair of files would let fabricated findings stand in for
-        # the recorded ones.
-        recorded_paths = set()
-        for payload in (convergence.get("report_status") or {}).values():
-            if isinstance(payload, dict) and isinstance(payload.get("source_path"), str):
-                recorded_paths.add(Path(payload["source_path"]).resolve())
-        supplied_paths = {rp.resolve() for rp in args.member_report}
-        if recorded_paths and supplied_paths != recorded_paths:
-            return _input_error(
-                "supplied member reports do not match the reports the convergence "
-                f"gate read — recorded {sorted(str(x) for x in recorded_paths)}, "
-                f"supplied {sorted(str(x) for x in supplied_paths)}"
-            )
-        if not recorded_paths:
-            return _input_error(
-                "convergence result records no report source paths; cannot bind the "
-                "supplied member reports to the recorded findings"
-            )
-    for report_path in args.member_report:
-        if not report_path.is_file():
-            return _input_error(f"member report not found: {report_path}")
-        try:
-            member_findings.extend(_member_minor_findings(report_path.read_text(encoding="utf-8")))
-        except OSError as e:
-            return _input_error(f"unreadable member report: {e}")
-
-    if args.member_report:
-        # Identity binding: every finding extracted from the member reports
-        # (a multiset — the same text from two members owes two rows) must be
-        # covered by a completed disposition row whose finding cell matches
-        # it (equal, or the row carries the finding text plus context). Rows
-        # not matching any finding neither satisfy nor mask anything.
+        # Consume each matching row exactly once. Resolve exact texts first
+        # so that a short item cannot claim a longer finding with context.
         from collections import Counter
-
-        finding_counts = Counter(member_findings)
+        pending = Counter(member_findings)
         available = Counter(completed_rows)
-        covered_counts: dict[str, int] = {f: 0 for f in finding_counts}
-        # Two-phase assignment so a short finding cannot greedily consume a
-        # row that exactly matches a longer one: exact-equality rows bind
-        # first, substring (finding-plus-context) rows second.
-        for finding, needed in finding_counts.items():
-            if available.get(finding, 0) > 0:
-                take = min(needed, available[finding])
-                available[finding] -= take
-                covered_counts[finding] += take
-        for finding, needed in sorted(
-            finding_counts.items(), key=lambda kv: -len(kv[0])
-        ):
-            still = needed - covered_counts[finding]
-            if still <= 0:
-                continue
-            for row, row_count in list(available.items()):
-                if row_count <= 0 or row == finding:
-                    continue
-                if finding in row:
-                    take = min(still, row_count)
-                    available[row] -= take
-                    covered_counts[finding] += take
-                    still -= take
-                if still <= 0:
+        for key in pending.keys() & available.keys():
+            take = min(pending[key], available[key])
+            pending[key] -= take
+            available[key] -= take
+        for key in sorted(pending, key=lambda k: -len(k[1])):
+            member, finding = key
+            for row, count in available.items():
+                if not pending[key]:
                     break
-        unmatched = [
-            f"{finding!r} (owed {needed}, matched {covered_counts[finding]})"
-            for finding, needed in finding_counts.items()
-            if covered_counts[finding] < needed
-        ]
-        if len(member_findings) < owed:
-            return _fail(
-                f"{owed} minor issue(s) recorded at convergence but only "
-                f"{len(member_findings)} extracted from the supplied member reports — "
-                "supply the same reports the convergence gate read"
-            )
+                if not count or row[0] != member:
+                    continue
+                base, suffix = row[1][:len(finding)], row[1][len(finding):]
+                # Sentence case may differ. Preserve identifiers and units.
+                if base != finding and not (re.match(r"^[a-z]{2,} ", finding)
+                                            and base == finding[0].upper() + finding[1:]):
+                    continue
+                if suffix and not (suffix.startswith(" (") and suffix.endswith(")")):
+                    continue
+                take = min(count, pending[key])
+                pending[key] -= take
+                available[row] -= take
+        unmatched = [f"{member}: {text!r} ({remaining} missing)"
+                     for (member, text), remaining in pending.items() if remaining]
         if unmatched:
             return _fail(
                 "recorded findings without a matching completed disposition row: "

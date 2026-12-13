@@ -297,6 +297,32 @@ class BridgePaper(BaseModel):
     connections: float
 
 
+class Status(StrEnum):
+    returned = "returned"
+    unavailable = "unavailable"
+
+
+class Target(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    recid: str
+    title: str
+
+
+class ReferenceLookup(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    recid: str
+    status: Status
+    returned_count: Annotated[int, Field(ge=0)]
+    unresolved_count: Annotated[int, Field(ge=0)]
+    truncated_by_limit: bool
+    error: str | None = None
+    targets: list[Target] | None = None
+
+
 class ConnectionsResult(BaseModel):
     model_config = ConfigDict(
         extra="forbid",
@@ -304,7 +330,16 @@ class ConnectionsResult(BaseModel):
     internal_edges: list[InternalEdge]
     bridge_papers: list[BridgePaper]
     isolated_papers: list[str]
+    complete: Annotated[
+        bool,
+        Field(
+            description="All requested reference lookups returned fully resolved lists within the requested traversal, independently of metadata enrichment."
+        ),
+    ]
+    unknown_papers: list[str]
+    reference_lookups: list[ReferenceLookup]
     external_hubs: list[PaperSummaryRef] | None = None
+    external_hubs_missing_metadata: list[str] | None = None
 
 
 class Paper(BaseModel):
@@ -384,7 +419,7 @@ class SurveyResult(BaseModel):
     suggested_reading_order: list[str]
 
 
-class Status(StrEnum):
+class Status1(StrEnum):
     available = "available"
     unavailable = "unavailable"
 
@@ -393,7 +428,7 @@ class TopicMetadataQuery(BaseModel):
     model_config = ConfigDict(
         extra="forbid",
     )
-    status: Status
+    status: Status1
     query: str
     requested_page_size: Annotated[int, Field(ge=1)]
     sort: str | None = None

@@ -280,8 +280,11 @@ python3 scripts/check_kit.py --kit-root <repo> --gate G0   # one gate
 python3 scripts/check_kit.py --kit-root <repo> --gate all  # everything
 ```
 
-The checker verifies file presence, required headings (English or Chinese aliases),
-non-empty critical sections, unresolved `TODO:` placeholders, and a few content signals
-(a partition total and fixture path in G3, table rows in G4). It is deliberately
-structural: it cannot judge whether the content is true. Passing it is necessary, not
-sufficient.
+The checker locates the required Markdown headings in English or Chinese, checks
+that each section contains text and flags unresolved template placeholders. It
+also looks for numbers in the partition section, a path in the fixture section
+and a table with data in G4. These signals cannot establish that the partition
+covers the dataset, the path is correct, or the examples exercise each flow.
+Read the sections and check the underlying records. When a heading cannot be
+located, identify the corresponding text before aligning the heading with
+the template. Keep the original wording when it already expresses the rule.

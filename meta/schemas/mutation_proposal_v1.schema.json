@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://nullius.dev/schemas/mutation_proposal_v1.schema.json",
   "title": "MutationProposal V1",
-  "description": "Evolution mutation proposal — repair, optimize, or innovate. Produced by EVO-21 proactive evolution engine.",
+  "description": "Suggestion for human review. A proposed repair, optimization or innovation does not attest execution or benefit.",
   "type": "object",
   "required": ["proposal_id", "mutation_type", "gene_id", "signals", "strategy", "gate_level", "status", "created_at"],
   "properties": {
@@ -53,7 +53,7 @@
     },
     "run_id": {
       "type": ["string", "null"],
-      "pattern": "^run_[0-9a-z-]+$"
+      "minLength": 1
     },
     "created_at": {
       "type": "string",

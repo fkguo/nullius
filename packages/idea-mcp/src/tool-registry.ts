@@ -103,7 +103,7 @@ const RAW_IDEA_TOOLS: IdeaToolDef[] = [
   {
     name: 'idea_campaign_init',
     title: 'Create idea campaign',
-    description: 'Create a new idea campaign using the live charter/seed/budget contract.',
+    description: 'Create an idea campaign. The entire seed batch must fit budget.max_nodes when specified.',
     schema: z.object({
       charter: CampaignCharterSchema,
       seed_pack: SeedPackSchema,

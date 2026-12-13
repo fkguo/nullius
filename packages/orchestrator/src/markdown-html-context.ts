@@ -34,7 +34,9 @@ export function createMarkdownHtmlContext() {
           if (tag !== enclosing || tag === 'plaintext') continue;
           if (match[1] && --depth === 0) enclosing = null;
           else if (!match[1] && !rawText.has(tag)) depth++;
-        } else if (!match[1] && excluded.has(tag)) {
+        } else if (!match[1] && (excluded.has(tag)
+          || /\sstyle\s*=\s*["']?[^"'<>]*\b(?:display\s*:\s*none|visibility\s*:\s*hidden)\b/i.test(match[0])
+          || /\shidden(?:\s|=|\/?>)/i.test(match[0].replace(/"[^"]*"|'[^']*'/g, '')))) {
           enclosing = tag; depth = 1;
         }
       }

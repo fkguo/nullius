@@ -28,17 +28,13 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
+from md_utils import VERDICT_HEADINGS, report_sections, reviewer_text
 from run_paths import canonical_output_runs, read_team_payloads
 
 
 
 ROUND_SUFFIX_RE = re.compile(r"(?:-r\d+)+$")
 ROUND_ONE_RE = re.compile(r"-r(\d+)$")
-# A review round counts as verdict-bearing when at least one member report
-# carries the required verdict heading (the runner's health-check criterion).
-VERDICT_HEADING_RE = re.compile(r"^##\s+Verdict\s*$", re.IGNORECASE | re.MULTILINE)
-
-
 def canonical_base(tag: str) -> str:
     return ROUND_SUFFIX_RE.sub("", tag)
 
@@ -67,7 +63,7 @@ def find_max_round(base: str, out_dir: Path) -> int:
 
 def round_verdict_status(base: str, round_n: int, out_dir: Path) -> str:
     """Classify the latest round's verdict evidence:
-    'verdict'       — some member report carries a '## Verdict' heading;
+    'verdict'       — some member report has a nonempty verdict section;
     'no_verdict'    — reports exist, all readable, none carries the heading
                       (the unavailability-terminated / failed-round signature);
     'indeterminate' — at least one report file could not be read (a
@@ -89,7 +85,7 @@ def round_verdict_status(base: str, round_n: int, out_dir: Path) -> str:
             except OSError:
                 unreadable = True
                 continue
-            if VERDICT_HEADING_RE.search(text):
+            if any(section.strip() for section in report_sections(reviewer_text(text), *VERDICT_HEADINGS)):
                 return "verdict"
     if not found:
         return "absent"

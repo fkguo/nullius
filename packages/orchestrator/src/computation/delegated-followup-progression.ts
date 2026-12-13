@@ -1,5 +1,3 @@
-import * as fs from 'node:fs';
-import * as path from 'node:path';
 import type { ComputationResultV1 } from '@nullius/shared';
 import { feedbackAuthorityError } from './feedback-authority.js';
 import { createTeamExecutionState } from '../team-execution-state.js';
@@ -18,7 +16,6 @@ import {
 } from './delegated-followup-selection.js';
 import { refreshReviewFollowupBridge } from './followup-bridges.js';
 import { evaluateReviewFollowupGate } from './review-followup-gate.js';
-import type { WritingReviewBridgeV1 } from '@nullius/shared';
 
 export type DelegatedComputationFollowupLaunchStatus =
   | 'launched'
@@ -94,6 +91,32 @@ async function launchDelegatedTask(params: {
 }): Promise<DelegatedComputationFollowupLaunchOutcome> {
   const authorityError = feedbackAuthorityError(params.computationResult, params.runDir);
   if (authorityError) return { launchResult: { status: 'skipped_invalid_team_execution', task_id: params.task.task_id, task_kind: params.task.kind, error: authorityError }, teamState: null };
+  // The same gate applies whether a review follows the draft immediately
+  // or is the first task selected on a later call.
+  if (params.task.kind === 'review') {
+    const task = params.task;
+    const upstreamDraftTaskId = sourceTaskIdFromMetadata(task)
+      ?? new TeamExecutionStateManager(params.projectRoot).loadTaskRefRegistry(params.runId)?.refs_by_task_id[task.task_id]?.source_task_id;
+    const bridge = upstreamDraftTaskId && refreshReviewFollowupBridge({
+      runId: params.runId, runDir: params.runDir, computationResult: params.computationResult,
+      reviewTaskId: task.task_id, upstreamDraftTaskId,
+    });
+    if (!bridge) return {
+      launchResult: { status: 'skipped_missing_task_scoped_output', task_id: task.task_id, task_kind: task.kind,
+        error: 'no task-scoped staged draft output found for the upstream draft_update task' },
+      teamState: null,
+    };
+    const { computationResult, projectRoot, runDir } = params;
+    const gate = evaluateReviewFollowupGate({ bridge, computationResult, projectRoot, runDir });
+    if (gate.decision === 'block' || (gate.decision === 'unavailable' && (computationResult.verification_refs || bridge.verification_refs))) return {
+      launchResult: { status: 'blocked_by_gate', task_id: task.task_id, task_kind: task.kind,
+        error: gate.reason ?? 'review follow-up is blocked by verification or integrity truth' },
+      teamState: null,
+    };
+    // refreshReviewFollowupBridge updated the result and its task reference.
+    const refreshed = computationResult.workspace_feedback.tasks.find(item => item.task_id === task.task_id)!;
+    task.metadata = refreshed.metadata;
+  }
   let team: DelegatedFollowupTeamConfig;
   try {
     team = buildTeamConfigForDelegatedFollowupTask(params.task);
@@ -185,48 +208,6 @@ export async function progressDelegatedComputationFollowups(params: {
   });
   if (!nextTask || nextTask.kind !== 'review') {
     return firstLaunch.launchResult;
-  }
-
-  const upstreamDraftTaskId = sourceTaskIdFromMetadata(nextTask);
-  if (!upstreamDraftTaskId) {
-    return {
-      status: 'skipped_missing_task_scoped_output',
-      task_id: nextTask.task_id,
-      task_kind: nextTask.kind,
-      error: 'review follow-up is missing an upstream draft task linkage',
-    };
-  }
-
-  const refreshedReviewBridge = refreshReviewFollowupBridge({
-    runId: params.runId,
-    runDir: params.runDir,
-    computationResult: params.computationResult,
-    reviewTaskId: nextTask.task_id,
-    upstreamDraftTaskId,
-  });
-  if (!refreshedReviewBridge || refreshedReviewBridge.status === 'missing_task_scoped_output') {
-    return {
-      status: 'skipped_missing_task_scoped_output',
-      task_id: nextTask.task_id,
-      task_kind: nextTask.kind,
-      error: 'no task-scoped staged draft output found for the upstream draft_update task',
-    };
-  }
-
-  const refreshedBridge = JSON.parse(
-    fs.readFileSync(path.join(params.runDir, 'artifacts', 'review_followup_bridge_v1.json'), 'utf-8'),
-  ) as WritingReviewBridgeV1;
-  const gateResult = evaluateReviewFollowupGate({
-    bridge: refreshedBridge,
-    runDir: params.runDir,
-  });
-  if (gateResult.decision === 'block') {
-    return {
-      status: 'blocked_by_gate',
-      task_id: nextTask.task_id,
-      task_kind: nextTask.kind,
-      error: gateResult.reason ?? 'review follow-up is blocked by verification or integrity truth',
-    };
   }
 
   const secondLaunch = await launchDelegatedTask({

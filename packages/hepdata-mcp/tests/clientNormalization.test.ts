@@ -1,3 +1,4 @@
+import { gzipSync } from 'node:zlib';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 const { hepdataFetchMock } = vi.hoisted(() => ({
@@ -151,7 +152,7 @@ describe('HEPData getTable formats', () => {
 
 describe('HEPData downloadSubmission formats', () => {
   it('defaults to the original submission path', async () => {
-    hepdataFetchMock.mockResolvedValue(new Response(new ArrayBuffer(8), { status: 200 }));
+    hepdataFetchMock.mockResolvedValue(new Response(new Uint8Array(Buffer.from('UEsDBBQAAAAAABGkjF2rSMLkCQAAAAkAAAAKAAAAaW5wdXQueWFtbGRhdGE6IFtdClBLAQIUAxQAAAAAABGkjF2rSMLkCQAAAAkAAAAKAAAAAAAAAAAAAACAAQAAAABpbnB1dC55YW1sUEsFBgAAAAABAAEAOAAAADEAAAAAAA==', 'base64')), { status: 200 }));
 
     await downloadSubmission(123);
     expect(hepdataFetchMock).toHaveBeenCalledWith('/download/submission/123/original');
@@ -160,7 +161,7 @@ describe('HEPData downloadSubmission formats', () => {
   it('builds the format-specific submission path for each format', async () => {
     for (const format of ['json', 'csv', 'root', 'yaml', 'yoda', 'yoda1', 'yoda.h5'] as const) {
       hepdataFetchMock.mockReset();
-      hepdataFetchMock.mockResolvedValue(new Response(new ArrayBuffer(4), { status: 200 }));
+      hepdataFetchMock.mockResolvedValue(new Response(format === 'json' ? '[]' : new Uint8Array(gzipSync('data')), { status: 200 }));
       await downloadSubmission(123, format);
       expect(hepdataFetchMock).toHaveBeenCalledWith(`/download/submission/123/${format}`);
     }
@@ -204,15 +205,181 @@ describe('HEPData searchRecords bounded auto-pagination', () => {
     expect(result.results.map(r => r.hepdata_id)).toEqual([1, 2, 3, 4, 5]);
   });
 
+  it('does not turn a repeated page or an error envelope into evidence', async () => {
+    hepdataFetchMock.mockResolvedValueOnce(searchPage([1], 2)).mockResolvedValueOnce(searchPage([1], 2));
+    await expect(searchRecords({ query: 'x', size: 1, max_results: 2 })).rejects.toThrow(/repeated/);
+    hepdataFetchMock.mockResolvedValueOnce(Response.json({ error: 'failure' }));
+    await expect(searchRecords({ query: 'x' })).rejects.toThrow(/invalid search page/);
+    hepdataFetchMock.mockResolvedValueOnce(Response.json({ error: 'failure' }));
+    await expect(getTable(12, 'json')).rejects.toThrow(/table/);
+  });
+
+  it('stops at an exact page boundary and rejects rows beyond the total', async () => {
+    hepdataFetchMock.mockResolvedValueOnce(searchPage([1], 1));
+    const result = await searchRecords({ query: 'x', size: 1, max_results: 2 });
+    expect(result.results.map(row => row.hepdata_id)).toEqual([1]);
+    expect(hepdataFetchMock).toHaveBeenCalledTimes(1);
+    hepdataFetchMock.mockResolvedValueOnce(searchPage([2], 1));
+    await expect(searchRecords({ query: 'x', size: 1, page: 2 })).rejects.toThrow(/invalid search page/);
+  });
+
   it('clamps max_results to the 200 hard cap (no unbounded crawl)', async () => {
     // Always-full pages of 25 would loop forever without the cap; with the cap
     // the loop performs at most ceil(200/25)=8 fetches and yields exactly 200.
+    let id = 0;
     hepdataFetchMock.mockImplementation(() =>
-      Promise.resolve(searchPage(Array.from({ length: 25 }, (_, i) => i + 1), 100000)),
+      Promise.resolve(searchPage(Array.from({ length: 25 }, () => ++id), 100000)),
     );
 
     const result = await searchRecords({ query: 'x', size: 25, max_results: 100000 });
     expect(result.results.length).toBe(200);
     expect(hepdataFetchMock).toHaveBeenCalledTimes(8);
+  });
+});
+
+describe('HEPData identity checks', () => {
+  it('stops competing primary keys before transport, including direct calls', async () => {
+    const args = { query: 'Demo', inspire_recid: 42, arxiv_id: '2401.04042', doi: '10.1234/sample' };
+    await expect(searchRecords(args)).rejects.toMatchObject({ code: 'INVALID_PARAMS' });
+    const { handleToolCall } = await import('../src/tools/index.js');
+    const result = await handleToolCall('hepdata_search', args);
+    expect(JSON.parse(result.content[0].text).error.code).toEqual('INVALID_PARAMS');
+    expect(hepdataFetchMock).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [{ inspire_recid: 42 }, 'ins42'],
+    [{ doi: 'https://doi.org/10.1234/Sample' }, '10.1234/Sample'],
+    [{ arxiv_id: 'arXiv:2401.04042' }, '2401.04042'],
+    [{ arxiv_id: '2401.04042v3' }, '2401.04042v3'],
+  ] as const)('admits the verified ID only for %o', async (primary, q) => {
+    const rows = [
+      { id: 1, inspire_id: '43', arxiv_id: '2401.04043v2', doi: '10.1234/other' },
+      { id: 2 },
+      { id: 3, inspire_id: '042', arxiv_id: 'arXiv:2401.04042v3', doi: '10.1234/sample' },
+    ];
+    hepdataFetchMock.mockResolvedValueOnce(Response.json({ total: 15, results: rows }));
+    const result = await searchRecords({ ...primary, observables: 'SIG', size: 3 });
+    expect(result.results.map(r => r.hepdata_id)).toEqual([3]);
+    expect(result.total).toBe(15);
+    expect(result.identity_issues).toMatchObject([
+      { hepdata_id: 1, reason: 'conflict' },
+      { hepdata_id: 2, reason: 'unverified' },
+    ]);
+    expect(hepdataFetchMock).toHaveBeenCalledOnce();
+    const url = new URL(hepdataFetchMock.mock.calls[0][0], 'https://example.invalid');
+    expect(Object.fromEntries(url.searchParams)).toMatchObject({ q, observables: 'SIG' });
+  });
+
+  it('does not assume an unversioned or different revision is the requested one', async () => {
+    const results = ['2401.04042', '2401.04042v2'].map((arxiv_id, id) => ({ id: id + 1, arxiv_id }));
+    hepdataFetchMock.mockResolvedValueOnce(Response.json({ total: 2, results }));
+    const result = await searchRecords({ arxiv_id: '2401.04042v3' });
+    expect(result.results).toEqual([]);
+    expect(result.identity_issues?.map(issue => issue.reason)).toEqual(['unverified', 'conflict']);
+  });
+
+  it.each([{}, { query: 'signal & background' }])('encodes every structured filter with %o', async primary => {
+    const filters = {
+      collaboration: 'XYZ', observables: 'SIG', reactions: 'E+ E- --> PI+ PI-',
+      cmenergies: '0.0,2.0', phrases: 'Form Factor', subject_areas: 'hep-ex',
+    };
+    hepdataFetchMock.mockResolvedValueOnce(searchPage([7], 1));
+    const answer = await searchRecords({ ...primary, ...filters });
+    expect(answer.results).toMatchObject([{ hepdata_id: 7 }]);
+    const url = new URL(hepdataFetchMock.mock.calls[0][0], 'https://example.invalid');
+    expect(Object.fromEntries(url.searchParams)).toEqual({
+      ...filters, page: '1', size: '10', format: 'json',
+      ...('query' in primary ? { q: primary.query } : {}),
+    });
+  });
+
+  it('refuses a conflicting record on exact retrieval', async () => {
+    hepdataFetchMock.mockResolvedValueOnce(Response.json({ recid: 43, record: {} }));
+    await expect(getRecord(42)).rejects.toMatchObject({ code: 'UPSTREAM_ERROR' });
+  });
+});
+
+describe('HEPData table qualifier mapping', () => {
+  const grouped = () => ({
+    name: 'Table 1',
+    headers: [{ name: 'E', units: 'GeV', colspan: 1 }, { name: 'S', units: 'nb', colspan: 3 }],
+    qualifiers: {
+      Beam: [{ value: 'proton', colspan: 2 }, { value: 'pion', colspan: 1 }],
+      Angle: [{ value: 90, units: 'deg', colspan: 3 }],
+    },
+    qualifiers_order: ['Angle', 'Beam'],
+    values: [[2, 0, 1], [1, 2, 0]].map((order, row) => ({
+      x: [{ value: String(row + 1) }],
+      y: order.map(group => ({
+        group, value: row + 20 + group,
+        errors: [
+          { label: 'stat', asymerror: { plus: (group + 3) + '%', minus: '-' + (group + 2) + '%' } },
+          { label: 'sys', symerror: '2%' },
+        ],
+      })),
+    })),
+  });
+
+  it('joins spans to numerical groups independent of row order and matches the native YAML', async () => {
+    const source = grouped();
+    const yaml = `dependent_variables:
+- header: {name: S, units: nb}
+  qualifiers: [{name: Beam, value: proton}, {name: Angle, value: 90, units: deg}]
+  values: [{value: 20, errors: [{label: stat, asymerror: {plus: '3%', minus: '-2%'}}, {label: sys, symerror: '2%'}]},
+           {value: 21, errors: [{label: stat, asymerror: {plus: '3%', minus: '-2%'}}, {label: sys, symerror: '2%'}]}]
+- header: {name: S, units: nb}
+  qualifiers: [{name: Beam, value: proton}, {name: Angle, value: 90, units: deg}]
+  values: [{value: 21, errors: [{label: stat, asymerror: {plus: '4%', minus: '-3%'}}, {label: sys, symerror: '2%'}]},
+           {value: 22, errors: [{label: stat, asymerror: {plus: '4%', minus: '-3%'}}, {label: sys, symerror: '2%'}]}]
+- header: {name: S, units: nb}
+  qualifiers: [{name: Beam, value: pion}, {name: Angle, value: 90, units: deg}]
+  values: [{value: 22, errors: [{label: stat, asymerror: {plus: '5%', minus: '-4%'}}, {label: sys, symerror: '2%'}]},
+           {value: 23, errors: [{label: stat, asymerror: {plus: '5%', minus: '-4%'}}, {label: sys, symerror: '2%'}]}]
+`;
+    hepdataFetchMock.mockResolvedValueOnce(Response.json(source)).mockResolvedValueOnce(new Response(yaml));
+    const data = await getTable(531, 'json') as HepDataTableData;
+    const raw = await getTable(531, 'yaml') as string;
+    expect(raw).toBe(yaml);
+    const { load } = await import('js-yaml');
+    const native = load(raw) as { dependent_variables: {
+      header: { name: string; units: string };
+      qualifiers: { name: string; value: string | number; units?: string }[];
+      values: unknown[];
+    }[] };
+    expect(data).toMatchObject(source);
+    const mapping = data.qualifier_mapping;
+    if (mapping.status !== 'mapped') throw Error('Expected group assignment');
+    expect(mapping.columns).toHaveLength(3);
+    for (const [group, reference] of native.dependent_variables.entries()) {
+      const column = mapping.columns[group];
+      expect(column.group).toBe(group);
+      expect(column.header).toMatchObject(reference.header);
+      for (const { name, ...qualifier } of reference.qualifiers) {
+        expect(column.qualifiers[name]).toMatchObject(qualifier);
+      }
+      for (const [index, row] of data.values.entries()) {
+        expect(row.y.find(y => y.group === group)).toMatchObject(reference.values[index]);
+      }
+    }
+  });
+
+  it.each([
+    ['blank qualifier', (data: ReturnType<typeof grouped>) => { data.qualifiers.Beam[0].value = ' '; }],
+    ['conflicting qualifier group', (data: ReturnType<typeof grouped>) => { Object.assign(data.qualifiers.Beam[0], { group: 2 }); }],
+    ['short qualifier width', (data: ReturnType<typeof grouped>) => { data.qualifiers.Beam[0].colspan = 1; }],
+    ['unbounded width', (data: ReturnType<typeof grouped>) => { data.qualifiers.Angle[0].colspan = 1e12; }],
+    ['wrong header', (data: ReturnType<typeof grouped>) => { data.headers[1].colspan = 2; }],
+    ['duplicate group', (data: ReturnType<typeof grouped>) => { data.values[1].y[0].group = 2; }],
+    ['out-of-range group', (data: ReturnType<typeof grouped>) => { data.values[0].y[1].group = 7; }],
+    ['missing cell', (data: ReturnType<typeof grouped>) => { data.values[1].y.pop(); }],
+  ] as const)('preserves the original and withholds an interpretation for %s', async (_, change) => {
+    const source = grouped();
+    change(source);
+    hepdataFetchMock.mockResolvedValueOnce(Response.json(source));
+    const data = await getTable(531, 'json') as HepDataTableData;
+    expect(data).toMatchObject(source);
+    expect(data.qualifier_mapping).toMatchObject({ status: 'unresolved', source: { table_id: 531, format: 'yaml' } });
+    expect(data.qualifier_mapping).not.toHaveProperty('columns');
   });
 });

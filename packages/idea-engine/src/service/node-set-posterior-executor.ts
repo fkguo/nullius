@@ -1,4 +1,5 @@
 import type { IdeaEngineContractCatalog } from '../contracts/catalog.js';
+import { payloadHash } from '../hash/payload-hash.js';
 import type { IdeaEngineStore } from '../store/engine-store.js';
 import { budgetSnapshot } from './budget-snapshot.js';
 import { recordOrReplay, responseIdempotency, storeIdempotency } from './idempotency.js';
@@ -6,10 +7,14 @@ import { RpcError, schemaValidationError } from './errors.js';
 import {
   POSTERIOR_WRITE_STATES,
   ensureNodeInCampaign,
+  hasClosePriorRefs,
+  isPortfolioScoringEligible,
+  nodeLiteratureCoverage,
   nodeLifecycleReason,
   nodeLifecycleState,
+  validatePosteriorExtraction,
 } from './node-shared.js';
-import { ensureCampaignNotCompleted, loadCampaignOrError } from './campaign-state.js';
+import { ensureCampaignNotCompleted, loadCampaignWithNodes } from './campaign-state.js';
 
 /**
  * node.set_posterior: record the externally computed belief-graph posterior
@@ -48,10 +53,9 @@ export function executeNodeSetPosterior(options: {
       return replay.payload;
     }
 
-    const campaign = loadCampaignOrError(options.store, campaignId);
+    const { campaign, nodes } = loadCampaignWithNodes(options.store, campaignId);
     ensureCampaignNotCompleted(campaign);
 
-    const nodes = options.store.loadNodes<Record<string, unknown>>(campaignId);
     const node = ensureNodeInCampaign({
       campaignId,
       contracts: options.contracts,
@@ -78,43 +82,65 @@ export function executeNodeSetPosterior(options: {
     }
 
     const posteriorParams = options.params.posterior as Record<string, unknown>;
-    const literatureCoverageParams = options.params.literature_coverage as Record<string, unknown>;
+    if (posteriorParams.assessment_scope !== 'scientific_merit') {
+      throw schemaValidationError('posterior.assessment_scope must be scientific_merit after a resource-independent assessment');
+    }
+    const literatureCoverage = nodeLiteratureCoverage(options.params);
+    const coverageStatus = literatureCoverage.status;
+    const target = { campaign_id: campaignId, node_id: nodeId };
+    // The project-side writer checks file bytes. Bind its declaration to
+    // this node under lock, after lookup so the exact retry can still replay.
+    const extraction = posteriorParams.extraction as Record<string, unknown> | undefined;
+    const reviewed = extraction
+      ? validatePosteriorExtraction(posteriorParams, target, literatureCoverage.report_ref)
+      : posteriorParams.reviewed_revision;
+    if (reviewed !== node.revision) {
+      const data = {
+        reason: 'stale_revision',
+        ...target,
+        details: {
+          expected_revision: reviewed,
+          current_revision: node.revision,
+          message: 'the node changed after assessment. Review the latest card and assess again',
+        },
+      };
+      options.contracts.validateErrorData(data);
+      throw new RpcError(-32019, 'revision_conflict', data);
+    }
     const now = options.now();
-    const coverageStatus = literatureCoverageParams.status === 'saturated' || literatureCoverageParams.status === 'coverage_incomplete'
-      ? literatureCoverageParams.status
-      : 'metadata_only';
     if (coverageStatus === 'metadata_only') {
       throw schemaValidationError('node.set_posterior requires source-first close-prior literature coverage, not metadata_only', {
         campaign_id: campaignId,
         node_id: nodeId,
       });
     }
-    const hasRefs = typeof literatureCoverageParams.survey_ref === 'string' && literatureCoverageParams.survey_ref.trim().length > 0
-      && typeof literatureCoverageParams.close_prior_matrix_ref === 'string' && literatureCoverageParams.close_prior_matrix_ref.trim().length > 0;
-    if (!hasRefs) {
+    if (!hasClosePriorRefs(literatureCoverage)) {
       throw schemaValidationError('node.set_posterior requires survey_ref and close_prior_matrix_ref for close-prior literature coverage', {
         campaign_id: campaignId,
         node_id: nodeId,
       });
     }
-    const coverageSupportsCurrent = coverageStatus === 'saturated' || literatureCoverageParams.exploratory_allocation === true;
+    const coverageSupportsCurrent = isPortfolioScoringEligible(literatureCoverage);
     const resolvedStatus = typeof posteriorParams.status === 'string'
       ? posteriorParams.status
       : (coverageSupportsCurrent ? 'current' : 'provisional');
-    if (resolvedStatus === 'current' && !coverageSupportsCurrent) {
+    if ((resolvedStatus === 'current' && !coverageSupportsCurrent)
+        || (literatureCoverage.exploratory_allocation === true
+          && (coverageStatus !== 'coverage_incomplete' || resolvedStatus !== 'provisional'))) {
       const data = {
         reason: 'posterior_status_not_supported_by_coverage',
         campaign_id: campaignId,
         node_id: nodeId,
         details: {
           coverage_status: coverageStatus,
-          message: 'posterior.status=current requires saturated coverage or the explicit exploratory waiver on coverage_incomplete; write provisional instead',
+          message: 'current requires saturated coverage. Exploratory allocation requires coverage_incomplete and provisional status',
         },
       };
       options.contracts.validateErrorData(data);
       throw new RpcError(-32002, 'schema_validation_failed', data);
     }
     const posterior: Record<string, unknown> = {
+      assessment_scope: posteriorParams.assessment_scope,
       value: Number(posteriorParams.value),
       evidence_count: Number(posteriorParams.evidence_count),
       updated_at: now,
@@ -123,14 +149,7 @@ export function executeNodeSetPosterior(options: {
     if (typeof posteriorParams.gaia_package_ref === 'string' && posteriorParams.gaia_package_ref.length > 0) {
       posterior.gaia_package_ref = posteriorParams.gaia_package_ref;
     }
-    const literatureCoverage: Record<string, unknown> = {
-      status: coverageStatus,
-    };
-    for (const key of ['survey_ref', 'close_prior_matrix_ref', 'exploratory_allocation'] as const) {
-      if (literatureCoverageParams[key] !== undefined) {
-        literatureCoverage[key] = literatureCoverageParams[key];
-      }
-    }
+    if (extraction) posterior.extraction = extraction;
 
     const derivedLifecycle = resolvedStatus === 'current' ? 'admitted' : 'needs_refresh';
     const updatedNode = structuredClone(node);
@@ -163,7 +182,11 @@ export function executeNodeSetPosterior(options: {
     };
     options.contracts.validateResult('node.set_posterior', result);
 
+    const extra = {
+      operation_id: payloadHash(['node.set_posterior', idempotencyKeyValue]),
+    };
     storeIdempotency({
+      nodeChange: { before: payloadHash(node), after: payloadHash(updatedNode), extra },
       campaignId,
       createdAt: now,
       idempotencyKeyValue,
@@ -176,7 +199,7 @@ export function executeNodeSetPosterior(options: {
     });
 
     options.store.saveNodes(campaignId, nodes);
-    options.store.appendNodeLog(campaignId, updatedNode, 'set_posterior');
+    options.store.appendNodeLog(campaignId, updatedNode, 'set_posterior', extra);
 
     storeIdempotency({
       campaignId,

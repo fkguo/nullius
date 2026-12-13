@@ -109,13 +109,21 @@ than inferring support from graph proximity.
    publisher's deposited record, then landing pages and secondary indexes); a
    deposit or landing page may list a presenting author first.
 3. **Confirm existence.** Resolve each `evidence_uri`. If a source cannot be resolved, the
-   verdict for that claim is `source_unavailable` — stop, do not guess.
+   verdict for that claim is `source_unavailable` — stop, do not guess. An
+   `existence_only` check leaves the content unverified even when the source
+   exists. Use `text_entailment` or `numeric_match` to evaluate its content.
 4. **Fetch the relevant source content** (not just the abstract when the claim is specific):
 
    | Domain | Fetch the cited source with |
    | --- | --- |
    | HEP | `inspire_paper_source` / `arxiv_paper_source` (+ `pdf_parse` for PDF-only); `pdg_get_measurements` / `hepdata_get_table` when the claim cites a measurement |
    | general | `openalex_content` / `arxiv_paper_source` (+ `pdf_parse` for PDF-only) |
+
+   For repeated reads, keep the source revision and digest with the locator.
+   With the combined HEP tools, pass the returned `content.arxiv_id` and
+   `content.manifest_sha256` as `identifier` and `manifest_sha256` to parsing
+   and bibliography checks in that project. A digest fixes the bytes. Verify
+   the edition separately when the response did not identify it.
 
 5. **Judge support against the fetched text.** Locate the passage (section / equation /
    table / figure) that bears on the claim and decide whether it substantiates the claim.
@@ -128,10 +136,20 @@ equation, or discussion that the rendered asset is meant to carry.
 
 ## The non-negotiable rule: quote the span
 
-**A `substantiated` or `partial` verdict MUST carry at least one verbatim span quoted from
-the fetched source** (with a locator — section/equation/table/figure/page). If you cannot
-quote the source text that grounds the claim, the claim is **not** grounded: record
-`not_substantiated`.
+For a `substantiated` or `partial` verdict, quote the relevant source verbatim.
+For literature, each work relied on needs a span carrying its exact
+`evidence_uri`, `quote` and `locator` together. Give the page, equation,
+table or figure. For an unpaginated source use a section and paragraph.
+Keep edition identifiers, query strings, fragment routes, revision
+selectors and content digests intact. A plain section anchor may identify
+another passage in the same work.
+Store the source digest alongside the reading record when a URL can change.
+Check the passage at that location in the cited edition. A filled-in
+locator alone cannot establish what the passage says.
+
+Keep an incomplete quotation as a draft. Missing quotations or missing
+literature locations leave the claim `unverified`. A structured data record
+can identify its value directly without a page number.
 
 ## Citation identity is a prior gate, not something full text can repair
 
@@ -146,7 +164,12 @@ derived `citation_identities` check per `evidence_uri`, with verdict `matched`.
   Completing a full-text claim check cannot compensate for this failure.
 - `metadata_unavailable` downgrades a positive verdict to
   `source_unavailable`. Do not silently treat an unverified displayed title as
-  canonical merely because its URL resolves.
+  canonical merely because its URL resolves. If `title_unresolved` appears
+  or the two metadata checks disagree, compare the original title page
+  with both raw titles, including signs, script positions and overbars.
+  Record the page or authoritative record and its hash, use the verified
+  spelling in the displayed entry, and rerun the comparison on that input.
+  Preserve the original records and leave any unresolved entry unverified.
 - A canonical identifier reused under two different displayed titles must
   expose at least one mismatch. Conflicting canonical metadata for the same
   identifier invalidates the report rather than allowing either record to pass.
@@ -209,8 +232,16 @@ values separately for each source and case, alongside the values actually used
 in the comparison. A shared model name or citation does not establish parameter
 identity. Mark inputs as documented to match, different, unknown, or inapplicable. Cite a formula or parameter table for what
 it specifies and the reported result for what was calculated. When a relevant
-input is missing, follow the source's references, supplements, or archived
-materials. Attribute a value from a related work to the target calculation
+input is missing, follow the original references, appendices, supplements,
+archived materials and errata. Quote both the passage that selects the input
+and its definition or table row. Record the actual value, unit, convention
+and applicable case with each source version and locator. If the cited work
+has several parameter sets, use only the set explicitly tied to this case.
+A method citation alone leaves the choice unknown. If two passages select
+different sets, preserve both and check for a correction before choosing.
+For a reproduction, compare with those inputs first. Keep any later update
+separate. A new prediction can start from the best applicable inputs.
+Attribute a value from a related work to the target calculation
 only when a source connects the two. Otherwise record it as an assumption.
 
 State what the source can resolve. Agreement at printed precision, an estimate
@@ -246,7 +277,10 @@ checklist (items (a)–(o)); `deep-literature-review` produces the notes this di
 Emit one `claim_grounding_report_v1.json` for the claim set, conforming to the
 `ClaimGroundingReportV1` contract in `@nullius/shared`
 (`packages/shared/src/claim-grounding.ts` — the single source of truth for the shape).
-One entry per claim:
+Use `assembleClaimGroundingReport` to derive the stored report. The following
+outline shows one entry in the cited subset. Replace the example metadata
+with the actual record and its digest. Never copy a stored decision into a
+fresh entry without checking its source again.
 
 ```json
 {
@@ -256,6 +290,7 @@ One entry per claim:
   "claims": [
     {
       "claim_index": 0,
+      "claim_binding_sha256": "<derived by assembly>",
       "claim_text": "...",
       "support_type": "literature",
       "evidence_uris": ["https://doi.org/10.1000/example.123"],
@@ -289,6 +324,7 @@ One entry per claim:
       "domain": "general",
       "method": "text_entailment",
       "verdict": "substantiated",
+      "verification_status": "verified",
       "supporting_spans": [
         { "evidence_uri": "https://doi.org/10.1000/example.123", "quote": "The evaluated result satisfies the stated criterion.", "locator": "Results" }
       ],
@@ -299,9 +335,18 @@ One entry per claim:
 }
 ```
 
-This is an intentional pre-release tightening of the v1 shape: an older v1
-report without `citation_identities` is unbound and is rejected. Regenerate it
-from canonical metadata; do not grandfather its earlier positive verdict.
+For each source with a stable `claim_id`, retain that ID. For an idea card,
+the exact statement, support type and complete set of evidence URIs identify
+the claim. Number the cited subset from zero with no gaps or duplicates.
+The derived `claim_binding_sha256` also covers the source reference, metadata
+records, verdict, method, supporting spans and numeric input. It detects
+edits to a stored record. It cannot authenticate a source or detect a
+server replacing content behind an unchanged URI.
+
+Keep older unbound reports in their original location. The safe parser
+returns `ok: false` with `history_only` for inspecting an unbound report.
+Do not apply its verdicts. Recheck the cited sources before writing a new
+decision in a separate report.
 
 - **Do not set `verification_status` yourself.** It is derived from the verdict by the
   contract (`substantiated`→`verified`, `conflicting`→`falsified`, everything else→`unverified`).
@@ -318,11 +363,17 @@ from canonical metadata; do not grandfather its earlier positive verdict.
 ## Writing back into the claims
 
 `verification_status` and `verification_notes` are schema-allowed idea-card claim fields.
-The pure helper `applyGroundingToClaims(claims, report)` returns an updated claims array with
-those two fields set from the report (matched by `claim_index`), leaving every other field
-untouched. **Default to writing a grounded copy** (e.g. `*_grounded.json`); only overwrite the
-original idea-card when the owner asks — staged handoff artifacts are otherwise treated as
-immutable.
+The pure helper `applyGroundingToClaims(claims, report)` first validates the
+whole report and matches every in-scope claim exactly once. Reordering is
+safe. An edited statement, changed type or source, missing entry, duplicate
+or out-of-range index rejects the whole update. The ordinal describes the
+original cited subset and cannot transfer a verdict to another statement.
+An early review of a subset applies only to that subset. Leave original
+calculations, assumptions and inferences to their own checks.
+
+The helper returns a copy updated only in those two verification fields.
+Write a separate grounded copy by default and preserve the original card,
+including immutable handoff materials.
 
 ## numeric_match — grounding a numeric claim by computed comparison
 
@@ -402,11 +453,12 @@ recorded deviation in view.
 
 Entry shape as YOU supply it to `assembleClaimGroundingReport` (one `numeric_match` entry;
 the domain/routing follows the claim's source exactly as in the main procedure — this
-example uses the general route):
+example uses the general route). Include the source's `citation_identities`
+input as well. The excerpt below shows the comparison fields.
 
 ```json
 {
-  "claim_index": 3,
+  "claim_index": 0,
   "claim_text": "The reported coefficient is 1.2 with uncertainty 0.1 in the stated units.",
   "support_type": "literature",
   "evidence_uris": ["https://doi.org/10.1000/example"],

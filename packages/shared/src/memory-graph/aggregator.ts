@@ -20,7 +20,7 @@ export async function aggregateEdges(
     if (!isOutcomePayload(payload)) continue;
     const typedPayload = payload as MemoryGraphOutcomePayload & { gene_id?: string };
     const geneId = typedPayload.executed_gene_id ?? typedPayload.gene_id ?? '';
-    if (!geneId) continue;
+    if (!geneId || geneId.startsWith('boundary:') || typedPayload.gene_id?.startsWith('boundary:')) continue;
     await store.upsertEdgeStat({
       signalKey: payload.signal_key,
       geneId,

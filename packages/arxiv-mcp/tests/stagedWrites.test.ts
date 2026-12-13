@@ -86,9 +86,10 @@ describe('arXiv source download and extraction stage their writes', () => {
     expect(result.success).toBe(true);
     expect(fs.readFileSync(victim, 'utf-8')).toBe('ORIGINAL');
     expect(fs.readFileSync(victimArchive, 'utf-8')).toBe('ORIGINAL');
-    expect(fs.lstatSync(path.join(destDir, 'main.tex')).isFile()).toBe(true);
-    expect(fs.readFileSync(path.join(destDir, 'main.tex'), 'utf-8')).toBe(MAIN_TEX);
-    expect(fs.lstatSync(path.join(destDir, 'source.tar.gz')).isFile()).toBe(true);
+    expect(fs.lstatSync(result.main_tex!).isFile()).toBe(true);
+    expect(fs.readFileSync(result.main_tex!, 'utf-8')).toBe(MAIN_TEX);
+    expect(fs.lstatSync(path.join(path.dirname(result.manifest_path!), 'source.tar.gz')).isFile()).toBe(true);
+    expect(fs.readlinkSync(path.join(destDir, 'source.tar.gz'))).toBe(victimArchive);
     expect(fs.readlinkSync(path.join(destDir, 'extracted_content'))).toBe(victim);
   });
 
@@ -101,7 +102,8 @@ describe('arXiv source download and extraction stage their writes', () => {
 
     expect(result.success).toBe(false);
     expect(fs.readFileSync(path.join(destDir, 'source.tar.gz'), 'utf-8')).toBe('previous');
-    expect(fs.readdirSync(destDir)).toEqual(['source.tar.gz']);
+    expect(fs.readdirSync(path.join(destDir, 'snapshots'))).toEqual([]);
+    expect(leftovers()).toEqual([]);
   });
 
   it('removes the decompressed file after unpacking a tar, but not an entry that replaced it', async () => {
@@ -110,7 +112,7 @@ describe('arXiv source download and extraction stage their writes', () => {
     const first = await getPaperContent({ identifier: ARXIV_ID, output_dir: base, prefer: 'latex' });
 
     expect(first.success).toBe(true);
-    expect(fs.readFileSync(path.join(destDir, 'paper.tex'), 'utf-8')).toBe(MAIN_TEX);
+    expect(fs.readFileSync(first.main_tex!, 'utf-8')).toBe(MAIN_TEX);
     expect(leftovers()).toEqual([]);
 
     // While the archive is inspected, another file (renamed over it, so it
@@ -126,15 +128,46 @@ describe('arXiv source download and extraction stage their writes', () => {
 
     const second = await getPaperContent({ identifier: ARXIV_ID, output_dir: base, prefer: 'latex' });
 
-    expect(second.success).toBe(true);
+    expect(second.success).toBe(false);
+    expect(second.fallback_reason).toContain('changed during extraction');
     expect(leftovers()).toHaveLength(1);
+  });
+
+  it('refuses a replaced extraction directory before installing main.tex', async () => {
+    mockIsTar.mockImplementationOnce(async () => {
+      const parent = path.join(destDir, 'snapshots');
+      const stage = fs.readdirSync(parent).find(name => name.startsWith('.download-'))!;
+      const files = path.join(parent, stage, 'files');
+      fs.renameSync(files, path.join(base, 'moved'));
+      fs.symlinkSync(outside, files);
+      return false;
+    });
+    serve(zlib.gzipSync(MAIN_TEX));
+    await expect(getPaperContent({ identifier: ARXIV_ID, output_dir: base })).rejects.toMatchObject({ code: 'UNSAFE_FS' });
+    expect(fs.readdirSync(outside)).toEqual([]);
+    expect(leftovers()).toEqual([]);
+  });
+
+  it('does not publish an incomplete source tree after skipping a link in the tar', async () => {
+    const src = fs.mkdtempSync(path.join(base, 'archive-'));
+    fs.writeFileSync(path.join(src, 'main.tex'), MAIN_TEX);
+    fs.symlinkSync('main.tex', path.join(src, 'child.tex'));
+    const file = path.join(base, 'archive.tar');
+    tar.c({ cwd: src, file, sync: true, portable: true }, ['main.tex', 'child.tex']);
+    serve(zlib.gzipSync(fs.readFileSync(file)));
+    const result = await getPaperContent({ identifier: ARXIV_ID, output_dir: base });
+    expect(result.success).toBe(false);
+    expect(result.fallback_reason).toMatch(/unsupported|unsafe/);
+    expect(fs.readdirSync(path.join(destDir, 'snapshots'))).toEqual([]);
   });
 
   it('removes the decompressed file when it cannot be renamed to main.tex', async () => {
     // A non-empty directory appears at main.tex after the cache check, so the
     // final rename fails.
     mockIsTar.mockImplementationOnce(async () => {
-      fs.mkdirSync(path.join(destDir, 'main.tex', 'inner'), { recursive: true });
+      const parent = path.join(destDir, 'snapshots');
+      const stage = fs.readdirSync(parent).find(name => name.startsWith('.download-'))!;
+      fs.mkdirSync(path.join(parent, stage, 'files', 'main.tex', 'inner'), { recursive: true });
       return false;
     });
     serve(zlib.gzipSync(MAIN_TEX));
@@ -143,6 +176,6 @@ describe('arXiv source download and extraction stage their writes', () => {
 
     expect(result.success).toBe(false);
     expect(leftovers()).toEqual([]);
-    expect(fs.statSync(path.join(destDir, 'main.tex')).isDirectory()).toBe(true);
+    expect(fs.readdirSync(path.join(destDir, 'snapshots'))).toEqual([]);
   });
 });

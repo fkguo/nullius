@@ -33,6 +33,22 @@
       "type": "integer",
       "description": "Seed of the sampling draw, recorded so the decision is reproducible."
     },
+    "inputs": {
+      "type": "object",
+      "description": "Recorded on every new allocation. Historical decisions without these inputs are read-only.",
+      "required": ["algorithm_version", "deep_slots", "recon_slots", "nodes_sha256"],
+      "properties": {
+        "algorithm_version": { "enum": [1, 2], "description": "Version 2 requires a scientific assessment scope. Version 1 is retained for historical reads." },
+        "deep_slots": { "type": "integer", "minimum": 0 },
+        "recon_slots": { "type": "integer", "minimum": 0 },
+        "nodes_sha256": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$",
+          "description": "Digest of the normalized list ordered by node_id, serialized as compact JSON with sorted keys."
+        }
+      },
+      "additionalProperties": false
+    },
     "candidates": {
       "type": "array",
       "items": {
@@ -79,7 +95,7 @@
             "type": ["number", "null"],
             "minimum": 0,
             "maximum": 1,
-            "description": "The Thompson draw for this node in this decision round; null for a cold-start candidate."
+            "description": "The Thompson draw for this node. Null outside the formal ranking."
           },
           "posterior_status": {
             "type": ["string", "null"],
@@ -105,7 +121,7 @@
           },
           "exploratory_allocation": {
             "type": "boolean",
-            "description": "True only for an explicitly declared exploratory allocation over coverage_incomplete literature; ordinary coverage_incomplete nodes must not be allocation eligible."
+            "description": "True only for explicit provisional exploration, limited to spare reconnaissance capacity."
           },
           "allocation": {
             "enum": [
@@ -170,6 +186,58 @@
         },
         "additionalProperties": false
       }
+    }
+  },
+  "if": { "required": ["inputs"] },
+  "then": {
+    "properties": {
+      "candidates": { "items": { "$ref": "#/$defs/current_candidate" } }
+    }
+  },
+  "$defs": {
+    "current_candidate": {
+      "type": "object",
+      "oneOf": [
+        {
+          "properties": {
+            "allocation_eligible": { "const": true },
+            "exploratory_allocation": { "const": false },
+            "lifecycle_state": { "const": "admitted" },
+            "posterior_status": { "const": "current" },
+            "literature_coverage_status": { "const": "saturated" },
+            "posterior_value": { "type": "number" },
+            "evidence_count": { "type": "integer" },
+            "sampled_value": { "type": "number" }
+          }
+        },
+        {
+          "properties": {
+            "allocation_eligible": { "const": false },
+            "exploratory_allocation": { "const": true },
+            "lifecycle_state": { "const": "needs_refresh" },
+            "posterior_status": { "const": "provisional" },
+            "literature_coverage_status": { "const": "coverage_incomplete" },
+            "posterior_value": { "type": "number" },
+            "evidence_count": { "type": "integer" },
+            "sampled_value": { "type": "null" },
+            "allocation": { "enum": ["reconnaissance", "hold"] }
+          }
+        },
+        {
+          "properties": {
+            "allocation_eligible": { "const": false },
+            "exploratory_allocation": { "const": false },
+            "sampled_value": { "type": "null" }
+          },
+          "if": { "properties": { "lifecycle_state": { "const": "candidate" } } },
+          "then": { "properties": { "allocation": { "const": "reconnaissance" } } },
+          "else": {
+            "if": { "properties": { "lifecycle_state": { "const": "admission_review" } } },
+            "then": { "properties": { "allocation": { "enum": ["reconnaissance", "hold"] } } },
+            "else": { "properties": { "allocation": { "const": "hold" } } }
+          }
+        }
+      ]
     }
   },
   "additionalProperties": false

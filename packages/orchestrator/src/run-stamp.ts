@@ -1,18 +1,24 @@
+import { StateManager } from './state-manager.js';
 import { assertWritableRunId } from './run-paths.js';
 import { RUNS_ROOT_RELATIVE } from './run-paths.js';
-import { resolveUnderRoot } from './computation/path-safety.js';
+import { assertNoSymlinkComponents, resolveUnderRoot } from './computation/path-safety.js';
+import { fileArgumentCandidates, portableFileKey, stepOutputNames } from './computation/production-evidence.js';
 import { execFileSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import type { RunOriginV1, ValidityEventV1 } from '@nullius/shared';
-import { mintUlid, moveEntryDurable, ULID_PATTERN, writeBytesAtomicDurable } from '@nullius/shared';
+import {
+  fsyncParentDirectoryDurable, mintUlid, moveEntryDurable, unlinkIfSameFile, withLedgerLock, ULID_PATTERN,
+  writeBytesAtomicDurable, type FileIdentity,
+} from '@nullius/shared';
 import { createHash } from 'node:crypto';
 import { appendValidityEvent, buildValidityEvent, readValidityLedger, type ValidityLedgerView } from './validity-ledger.js';
-import { captureRunOrigin, isControlPlanePath, isTraceabilityArtifactPath, readAttemptSnapshotRef, swapAttemptSnapshotRef } from './run-origin.js';
+import { captureRunOrigin, isControlPlanePath, isTraceabilityArtifactPath } from './run-origin.js';
 import { validateResultRegistry } from './result-registry.js';
 import { textOutsideNotebookCurrentState } from './notebook-current-state.js';
 import { refreshRunIndexBlock, textOutsideRunIndex } from './run-index.js';
+import { readTaskBriefNavigation } from './task-brief-navigation.js';
 
 /** The actor recorded on ledger events when the caller has no better name:
  *  the OS user, matching what the hand-invoked CLI has always written. */
@@ -139,6 +145,29 @@ export function sameResearchCode(projectRoot: string, commitA: string, commitB: 
     });
 }
 
+/** Initial and retrospective records share the same create-only publication.
+ * The ledger remains authoritative when the directory is read-only. */
+export function publishInitialMirror(file: string, origin: unknown) {
+  let directory: string | undefined;
+  let identity: FileIdentity | undefined;
+  const rollback = () => unlinkIfSameFile(file, identity);
+  try {
+    directory = fs.mkdtempSync(path.join(path.dirname(file), '.origin-'));
+    const staged = path.join(directory, 'run_origin.json');
+    writeBytesAtomicDurable(staged, `${JSON.stringify(origin, null, 2)}\n`);
+    identity = fs.statSync(staged, { bigint: true });
+    fs.linkSync(staged, file);
+    fsyncParentDirectoryDurable(file);
+    return { state: 'written', rollback } as const;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'EEXIST') return { state: 'existing' } as const;
+    rollback();
+    return { state: 'unwritable', rollback } as const;
+  } finally {
+    if (directory) fs.rmSync(directory, { recursive: true, force: true });
+  }
+}
+
 /** What a stamp rollback may do to the mirror file: undo only what THIS
  *  invocation wrote. Between our mirror write and the rollback a concurrent
  *  stamper may have won the ledger race and written ITS mirror — removing
@@ -156,12 +185,14 @@ export function mirrorRollbackAction(
 }
 
 export type ExistingStampGrade =
+  | { grade: 'unbound'; bindingQuality: 'unbound' }
   | { grade: 'same_tree'; bindingQuality: string }
   | { grade: 'untracked_delta'; bindingQuality: string; signalUntracked: number }
   | { grade: 'different_tree' };
 
 /** Grade an already-recorded stamp against the CURRENT tree.
  *
+ *  - unbound: neither capture identifies a tree. Equality is unknown.
  *  - same_tree: the tracked research code is the same AND no new
  *    code-bearing untracked paths appeared — a benign re-entry.
  *  - untracked_delta: the tracked tree is unchanged, but the recorded
@@ -187,10 +218,12 @@ export function gradeExistingStamp(
   const probe = captureRunOrigin(projectRoot, runId, { pin: false });
   const knownCommit = stampedCodeCommit(recordedOrigin);
   const probeCommit = stampedCodeCommit(probe);
-  const same = knownCommit === null || probeCommit === null
-    ? knownCommit === probeCommit
-    : sameResearchCode(projectRoot, knownCommit, probeCommit);
-  if (!same) return { grade: 'different_tree' };
+  if (recordedOrigin?.binding_quality === 'unbound' && probe.binding_quality === 'unbound') {
+    return { grade: 'unbound', bindingQuality: 'unbound' };
+  }
+  if (!knownCommit || !probeCommit || !sameResearchCode(projectRoot, knownCommit, probeCommit)) {
+    return { grade: 'different_tree' };
+  }
   const recordedRecord = recordedOrigin as unknown as Record<string, unknown> | null;
   const recordedQuality = typeof recordedRecord?.binding_quality === 'string'
     ? recordedRecord.binding_quality
@@ -209,20 +242,24 @@ export function gradeExistingStamp(
  *  (including under scripts/), so metabolism-vs-code cannot be decided by
  *  location alone — the declaration decides. Unreadable or malformed
  *  manifest → empty set (conservative: nothing gets excluded on its say-so). */
-function declaredOutputPaths(projectRoot: string, ownRunPrefix: string): Set<string> {
+function declaredOutputPaths(
+  projectRoot: string,
+  ownRunPrefix: string,
+  workspaces = findComputationWorkspaces(path.join(projectRoot, ownRunPrefix)),
+): Set<string> {
   const declared = new Set<string>();
-  const runDir = path.join(projectRoot, ownRunPrefix);
-  for (const workspace of findComputationWorkspaces(runDir)) {
+  for (const workspace of workspaces) {
     if (!workspace.manifestPath) continue;
     const workspacePrefix = workspace.workspaceRel === ''
       ? ownRunPrefix
       : path.posix.join(ownRunPrefix, workspace.workspaceRel);
     try {
       const parsed = JSON.parse(fs.readFileSync(workspace.manifestPath, 'utf-8')) as {
+        outputs?: string[];
         steps?: Array<{ expected_outputs?: string[] }>;
       };
       for (const step of parsed.steps ?? []) {
-        for (const output of step.expected_outputs ?? []) {
+        for (const output of stepOutputNames(parsed, step)) {
           if (typeof output === 'string' && output.length > 0) {
             declared.add(path.posix.join(workspacePrefix, output.split('\\').join('/')));
           }
@@ -302,6 +339,10 @@ function isRunnerWriteSurface(insideOwnRun: string, workspaceRels: string[]): bo
   // Executor payloads are run-produced evidence. This only narrows the re-entry
   // code-delta signal; captureRunOrigin still counts all untracked bytes.
   if (insideOwnRun.startsWith('research_team/')) return true;
+  return isWorkspaceProduct(insideOwnRun, workspaceRels);
+}
+
+function isWorkspaceProduct(insideOwnRun: string, workspaceRels: string[]): boolean {
   // The runner's own entries under WHATEVER directory the manifest made
   // the workspace ('computation' is the convention, not a guarantee).
   const roots = workspaceRels.length > 0 ? workspaceRels : ['computation'];
@@ -418,6 +459,8 @@ export function stampRunDirectory(
   // stampers would run past it is closed by the same predicate evaluated
   // INSIDE the append lock below.
   const preRead = readValidityLedger(projectRoot);
+  const refusal = existingLaunchRefusal(projectRoot, runId, runDir, preRead);
+  if (refusal) return { kind: 'rejected', message: refusal };
   const preKnown = preRead.runs.get(runId);
   if (preKnown?.stamped) {
     return { kind: 'run_already_stamped', runId, recordedOrigin: preKnown.origin };
@@ -430,25 +473,11 @@ export function stampRunDirectory(
   // Mirror attempted before the append so its outcome is recorded in the
   // authoritative event; AUTHORITY stays with the ledger regardless of
   // write order (all consumers read the ledger, D2).
-  const mirrorPath = path.join(runDir, 'run_origin.json');
-  const previousMirror = fs.existsSync(mirrorPath) ? fs.readFileSync(mirrorPath, 'utf-8') : null;
-  let mirrorWritten = true;
-  try {
-    writeBytesAtomicDurable(mirrorPath, `${JSON.stringify(origin, null, 2)}\n`);
-  } catch {
-    mirrorWritten = false;
-    // Commit-uncertain: the atomic helper renames before its final
-    // durability step, so on failure the destination may already hold
-    // the new bytes. Best-effort restore either way — harmless when the
-    // rename never happened, and the only defense against clobbering a
-    // pre-existing legacy mirror with no ledger event behind it.
-    try {
-      if (previousMirror !== null) writeBytesAtomicDurable(mirrorPath, previousMirror);
-      else fs.rmSync(mirrorPath, { force: true });
-    } catch {
-      // Restore is best-effort; the divergence scan surfaces leftovers.
-    }
+  const mirror = publishInitialMirror(path.join(runDir, 'run_origin.json'), origin);
+  if (mirror.state === 'existing') {
+    return { kind: 'rejected', message: 'An origin appeared during capture. Recheck this run before proceeding.' };
   }
+  const mirrorWritten = mirror.state === 'written';
   const payload = {
     ...(origin as unknown as Record<string, unknown>),
     ...(mirrorWritten ? {} : { run_dir_unwritable: true }),
@@ -462,36 +491,18 @@ export function stampRunDirectory(
     event_id: eventId,
     ts_utc: (payload as { captured_at_utc: string }).captured_at_utc,
   });
-  const writtenMirrorBytes = `${JSON.stringify(origin, null, 2)}\n`;
-  const rollbackMirror = () => {
-    if (!mirrorWritten) return;
-    try {
-      const current = fs.existsSync(mirrorPath) ? fs.readFileSync(mirrorPath, 'utf-8') : null;
-      const action = mirrorRollbackAction(current, writtenMirrorBytes, previousMirror);
-      if (action === 'restore_previous') writeBytesAtomicDurable(mirrorPath, previousMirror!);
-      else if (action === 'remove') fs.rmSync(mirrorPath, { force: true });
-      // (A writer sneaking in between the read above and the write here is
-      // a residual window; its worst case is the same divergence the
-      // mirror scan already surfaces.)
-    } catch {
-      // A failing restore must not mask the primary outcome; the
-      // divergence scan surfaces the leftover mirror on the next read.
-    }
-  };
   let appendOutcome;
   try {
     appendOutcome = appendValidityEvent(projectRoot, event, { onlyIfRunUnstamped: true });
   } catch (error) {
-    // No orphan and no clobber: a mirror this invocation created is
-    // removed; a pre-existing one is restored to its prior content.
-    rollbackMirror();
+    mirror.rollback();
     throw error;
   }
   if (appendOutcome === 'skipped_run_already_stamped') {
     // A concurrent stamper won the race between our pre-read and the lock:
     // their stamp is the record, our capture and mirror are not. Roll the
     // mirror back and report theirs.
-    rollbackMirror();
+    mirror.rollback();
     const postRead = readValidityLedger(projectRoot);
     return {
       kind: 'run_already_stamped',
@@ -502,7 +513,7 @@ export function stampRunDirectory(
   if (appendOutcome === 'skipped_attempt_not_chain_head') {
     // Plain stamps never pass onlyIfAttemptChainHead; reaching this arm
     // would mean the option object above changed without this fork.
-    rollbackMirror();
+    mirror.rollback();
     throw new Error('unreachable: plain stamp append reported an attempt-chain skip');
   }
   // Keep the project index current without changing the user's notebook.
@@ -610,10 +621,26 @@ export function findComputationWorkspaces(
     const fileNames = new Set(entries.filter(entry => entry.isFile()).map(entry => entry.name));
     const isWorkspace = fileNames.has('manifest.json') || fileNames.has('execution_status.json');
     if (isWorkspace) {
+      const statusPath = fileNames.has('execution_status.json') ? path.join(abs, 'execution_status.json') : null;
+      let manifestPath = fileNames.has('manifest.json') ? path.join(abs, 'manifest.json') : null;
+      if (statusPath) {
+        try {
+          // A native status names the exact run-relative manifest. A decoy
+          // manifest.json beside it must not change the budget or input set.
+          const status = JSON.parse(fs.readFileSync(statusPath, 'utf8'));
+          if (Object.hasOwn(status, 'manifest_path')) {
+            const name = typeof status.manifest_path === 'string' ? path.posix.basename(status.manifest_path) : '';
+            manifestPath = fileNames.has(name) && path.posix.join(rel, name) === status.manifest_path
+              ? path.join(abs, name) : null;
+          }
+        } catch {
+          // The retry entrance refuses unreadable status before any move.
+        }
+      }
       found.push({
         workspaceRel: rel,
-        manifestPath: fileNames.has('manifest.json') ? path.join(abs, 'manifest.json') : null,
-        statusPath: fileNames.has('execution_status.json') ? path.join(abs, 'execution_status.json') : null,
+        manifestPath,
+        statusPath,
       });
     }
     for (const entry of entries) {
@@ -638,33 +665,53 @@ export function findComputationWorkspaces(
  *  which the relaunch requires in place. Malformed entries (absolute,
  *  dot-dot, URI-schemed) are simply not credited — conservative toward the
  *  product side. */
-function manifestInputPaths(workspace: ComputationWorkspace): Set<string> {
+function manifestInputPaths(workspace: ComputationWorkspace, runDir: string): Set<string> {
   const inputs = new Set<string>();
   if (!workspace.manifestPath) return inputs;
   const prefix = workspace.workspaceRel;
   const toRunRel = (wsRel: string): string => (prefix === '' ? wsRel : path.posix.join(prefix, wsRel));
-  inputs.add(toRunRel('manifest.json'));
-  const credit = (declared: unknown): void => {
+  inputs.add(toRunRel(path.basename(workspace.manifestPath)));
+  const directory = path.dirname(workspace.manifestPath);
+  const outputs = new Set<string>();
+  const credit = (declared: unknown, argument = false): void => {
     if (typeof declared !== 'string' || declared.length === 0) return;
-    const clean = declared.split('\\').join('/');
-    if (clean.startsWith('/') || clean.split('/').includes('..') || /^[A-Za-z][A-Za-z0-9+.-]*:/u.test(clean)) return;
-    inputs.add(toRunRel(clean));
+    const file = resolveUnderRoot(directory, declared);
+    if (!file || (argument && outputs.has(file)) || !fs.existsSync(file) || !fs.lstatSync(file).isFile()) return;
+    const name = path.relative(directory, file).split(path.sep).join('/');
+    if (name !== 'execution_status.json' && !name.startsWith('logs/')) inputs.add(toRunRel(name));
   };
   try {
     const parsed = JSON.parse(fs.readFileSync(workspace.manifestPath, 'utf-8')) as {
       entry_point?: { script?: string };
-      steps?: Array<{ script?: string }>;
+      outputs?: string[];
+      steps?: Array<{ script?: string; args?: string[]; expected_outputs?: string[] }>;
+      preflight?: string[];
       dependencies?: {
         lock_files?: string[];
         data_files?: string[];
         external_dependency_refs?: Array<{ path?: string }>;
       };
     };
-    credit(parsed.entry_point?.script);
-    for (const step of parsed.steps ?? []) credit(step.script);
+    for (const step of parsed.steps ?? []) {
+      for (const output of stepOutputNames(parsed, step)) outputs.add(path.resolve(directory, output));
+    }
+    credit(parsed.entry_point?.script?.trim());
+    for (const step of parsed.steps ?? []) {
+      credit(step.script?.trim());
+      for (const arg of fileArgumentCandidates(step.args)) credit(arg, true);
+    }
+    for (const arg of fileArgumentCandidates(parsed.preflight)) credit(arg, true);
     for (const lockFile of parsed.dependencies?.lock_files ?? []) credit(lockFile);
     for (const dataFile of parsed.dependencies?.data_files ?? []) credit(dataFile);
-    for (const ref of parsed.dependencies?.external_dependency_refs ?? []) credit(ref?.path);
+    // An external dependency can live outside this workspace but still
+    // inside the run. It must not move into its own attempt archive.
+    for (const ref of parsed.dependencies?.external_dependency_refs ?? []) {
+      if (typeof ref?.path !== 'string' || !path.isAbsolute(ref.path)) continue;
+      const file = resolveUnderRoot(runDir, ref.path);
+      if (file && fs.lstatSync(file, { throwIfNoEntry: false })?.isFile()) {
+        inputs.add(path.relative(runDir, file).split(path.sep).join('/'));
+      }
+    }
   } catch {
     // Unreadable manifest credits nothing as input beyond itself.
   }
@@ -674,9 +721,9 @@ function manifestInputPaths(workspace: ComputationWorkspace): Set<string> {
 /** Run-relative paths of files git tracks inside this run directory.
  *  Tracked files are part of the captured tree by definition — moving one
  *  would DIRTY the very tree the fresh capture is about to bind, so they
- *  are residue (they exist) but never movable. Empty set when git cannot
- *  answer. */
-function trackedPathsUnder(projectRoot: string, runDir: string): Set<string> {
+ *  are residue (they exist) but never movable. An unbound project can
+ *  operate without Git. A bound run must not silently lose this protection. */
+function trackedPathsUnder(projectRoot: string, runDir: string, bound: boolean): Set<string> {
   const tracked = new Set<string>();
   const contained = resolveUnderRoot(projectRoot, runDir);
   if (contained === null) return tracked;
@@ -684,18 +731,58 @@ function trackedPathsUnder(projectRoot: string, runDir: string): Set<string> {
   try {
     const output = execFileSync(
       'git',
-      ['--no-optional-locks', '-c', 'core.fsmonitor=false', '-C', projectRoot, 'ls-files', '--', rel],
-      { encoding: 'utf-8', timeout: 30_000, stdio: ['ignore', 'pipe', 'pipe'] },
+      ['--no-optional-locks', '-c', 'core.fsmonitor=false', '-C', projectRoot, 'ls-files', '-z', '--', rel],
+      { encoding: 'utf-8', timeout: 30_000, maxBuffer: 32 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] },
     );
     const prefix = `${rel.split(path.sep).join('/')}/`;
-    for (const line of output.split('\n')) {
-      const trimmed = line.trim();
-      if (trimmed.startsWith(prefix)) tracked.add(trimmed.slice(prefix.length));
+    for (const line of output.split('\0')) {
+      if (line.startsWith(prefix)) tracked.add(line.slice(prefix.length));
     }
-  } catch {
-    // No git answer → nothing credited as tracked.
+  } catch (error) {
+    if (bound) throw error;
   }
   return tracked;
+}
+
+/** A stow record and its ignored bytes are a single, run-relative unit.
+ * Keep status reads cheap. Only the write preflight needs to look for
+ * historical manifests below the current run. */
+export function hasStoredRunOutputs(runDir: string): boolean {
+  try {
+    return !!fs.lstatSync(path.join(runDir, 'bulk_manifest.json'), { throwIfNoEntry: false });
+  } catch {
+    return true;
+  }
+}
+
+function retryStorageRefusal(runDir: string): string | null {
+  const refusal = 'bulk_manifest.json binds stored output paths. Keep the recorded run intact and use a fresh run id';
+  // Older storage policies could record several runs in one manifest.
+  // Do not move one of its entries, or block an unrelated sibling.
+  const shared = path.join(path.dirname(runDir), 'bulk_manifest.json');
+  const info = fs.lstatSync(shared, { throwIfNoEntry: false });
+  if (info) {
+    if (!info.isFile()) return refusal;
+    try {
+      const manifest = JSON.parse(fs.readFileSync(shared, 'utf8'));
+      const prefix = path.basename(runDir) + '/';
+      if (manifest.entries.some((entry: { path: string }) => entry.path.startsWith(prefix))) return refusal;
+    } catch {
+      return refusal;
+    }
+  }
+  const pending = [runDir];
+  let visited = 0;
+  while (pending.length) {
+    const dir = pending.pop()!;
+    if (++visited > 10_000) return 'storage scan truncated; preserve the existing evidence and use a fresh run id';
+    if (hasStoredRunOutputs(dir)) return refusal;
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (!entry.isDirectory() || entry.name === '.git' || (dir === runDir && entry.name === 'attempts')) continue;
+      pending.push(path.join(dir, entry.name));
+    }
+  }
+  return null;
 }
 
 /** The PRODUCT surface of the current attempt, one enumeration shared by
@@ -710,7 +797,7 @@ function trackedPathsUnder(projectRoot: string, runDir: string): Set<string> {
  *    manifest.json) is neither residue nor movable;
  *  - manifest-credited inputs (each workspace's manifest + the scripts it
  *    names) stay;
- *  - a root-level computation/ WITHOUT a manifest or status file keeps the
+ *  - a root-level computation/ WITHOUT a workspace anywhere under it keeps the
  *    legacy convention: it is an input-staging area, and only the runner's
  *    own four entries under it count (a launch that dies before its first
  *    product must still heal as `missing`);
@@ -722,16 +809,41 @@ function trackedPathsUnder(projectRoot: string, runDir: string): Set<string> {
 function enumerateAttemptProducts(
   projectRoot: string,
   runDir: string,
-): { workspaces: ComputationWorkspace[]; residue: string[]; movable: string[]; truncated: boolean } {
+  bound: boolean,
+): { workspaces: ComputationWorkspace[]; residue: string[]; movable: string[]; truncated: boolean; conflict?: string } {
   const discovery = { truncated: false };
   const workspaces = findComputationWorkspaces(runDir, discovery);
   const inputs = new Set<string>();
   for (const workspace of workspaces) {
-    for (const input of manifestInputPaths(workspace)) inputs.add(input);
+    for (const input of manifestInputPaths(workspace, runDir)) inputs.add(input);
   }
-  const tracked = trackedPathsUnder(projectRoot, runDir);
+  const tracked = trackedPathsUnder(projectRoot, runDir, bound);
   const residue: string[] = [];
   const movable: string[] = [];
+  const runPrefix = path.relative(projectRoot, runDir).split(path.sep).join('/') + '/';
+  const declared = declaredOutputPaths(projectRoot, runPrefix, workspaces);
+  const workspaceRels = workspaces.map(workspace => workspace.workspaceRel);
+  const product = (name: string) => declared.has(runPrefix + name)
+    || name === 'artifacts/computation_result_v1.json' || isWorkspaceProduct(name, workspaceRels);
+  // A brief guides later reads of the run even when it is untracked. A
+  // declared output cannot also be kept live under the guise of a brief.
+  const brief = readTaskBriefNavigation(projectRoot);
+  // A historical conflict cannot be resolved by moving a required input.
+  const outputKeys = new Set([...declared].map(portableFileKey));
+  let conflict = [...inputs].find(name => outputKeys.has(portableFileKey(runPrefix + name)));
+  const briefs = ['task_brief.md'];
+  if (brief.status === 'available' && brief.path?.startsWith(runPrefix)) briefs.push(brief.path.slice(runPrefix.length));
+  for (const name of briefs) {
+    if (!fs.lstatSync(path.join(runDir, name), { throwIfNoEntry: false })?.isFile()) continue;
+    if (product(name)) conflict = name;
+    else inputs.add(name);
+  }
+  for (const name of tracked) {
+    if (!inputs.has(name) && product(name) && fs.existsSync(path.join(runDir, name))) {
+      conflict = name;
+      break;
+    }
+  }
   const hasPrefixIn = (set: Set<string>, rel: string): boolean => {
     const prefix = `${rel}/`;
     for (const candidate of set) {
@@ -739,7 +851,7 @@ function enumerateAttemptProducts(
     }
     return false;
   };
-  const workspaceRoots = new Set(workspaces.map(workspace => workspace.workspaceRel));
+  const hasComputationWorkspace = workspaceRels.some(rel => rel === 'computation' || rel.startsWith('computation/'));
   const classify = (rel: string): void => {
     const abs = rel === '' ? runDir : path.join(runDir, rel);
     let entries: fs.Dirent[];
@@ -760,7 +872,7 @@ function enumerateAttemptProducts(
       }
       if (inputs.has(childRel)) continue;
       if (entry.isDirectory()) {
-        if (rel === '' && entry.name === 'computation' && !workspaceRoots.has('computation')) {
+        if (rel === '' && entry.name === 'computation' && !hasComputationWorkspace) {
           // Legacy input-staging convention: only the runner's entries count.
           for (const runnerEntry of RUNNER_PRODUCT_ENTRIES) {
             const runnerRel = path.posix.join('computation', runnerEntry);
@@ -783,7 +895,7 @@ function enumerateAttemptProducts(
     }
   };
   classify('');
-  return { workspaces, residue, movable, truncated: discovery.truncated };
+  return { workspaces, residue, movable, truncated: discovery.truncated, conflict };
 }
 
 /** The terminal result artifact a COMPLETED front-door run writes. The
@@ -792,7 +904,7 @@ function enumerateAttemptProducts(
  *  status file alone could be laundered by hand-editing one JSON field. */
 export type TerminalResultWitness = 'completed' | 'absent' | 'unreadable' | 'other';
 
-export function readTerminalResultWitness(runDir: string): TerminalResultWitness {
+export function readTerminalResultWitness(runDir: string, runId?: string, originEventId?: string): TerminalResultWitness {
   const artifactPath = path.join(runDir, 'artifacts', 'computation_result_v1.json');
   // Existence is judged by the ENTRY (lstat), not by what it resolves to:
   // existsSync follows symlinks, so a dangling symlink planted where the
@@ -803,7 +915,7 @@ export function readTerminalResultWitness(runDir: string): TerminalResultWitness
   // parent directory): only "provably no entry" (ENOENT/ENOTDIR) may say
   // 'absent'.
   try {
-    fs.lstatSync(artifactPath);
+    if (!fs.lstatSync(artifactPath).isFile()) return 'unreadable';
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     return code === 'ENOENT' || code === 'ENOTDIR' ? 'absent' : 'unreadable';
@@ -813,7 +925,11 @@ export function readTerminalResultWitness(runDir: string): TerminalResultWitness
       execution_status?: string;
       status?: string;
       ok?: boolean;
+      run_id?: string;
+      origin_event_id?: string;
     };
+    if (runId && ((parsed.run_id !== undefined && parsed.run_id !== runId)
+      || (parsed.origin_event_id !== undefined && parsed.origin_event_id !== originEventId))) return 'unreadable';
     // The canonical artifact (computation/result.ts) records
     // `execution_status`; the extra spellings keep hand-written or older
     // artifacts conservative.
@@ -1099,17 +1215,239 @@ function recoverOrphanStagings(runDir: string, view: ValidityLedgerView, runId: 
   }
 }
 
+function retryBinding(projectRoot: string, runId: string, view: ValidityLedgerView) {
+  const entry = view.runs.get(runId);
+  if (!entry || !entry.stamped || entry.attempts.latest_ordinal < 1) {
+    return {
+      kind: 'rejected' as const,
+      message: `trace retry: ${runId} carries no origin binding — stamp the first attempt with \`nullius trace stamp\`, `
+        + 'then retry only after a resultless crash',
+    };
+  }
+  if (entry.validity !== 'active') {
+    return {
+      kind: 'rejected' as const,
+      message: `trace retry: ${runId} is ${entry.validity} — a DECIDED run is content territory; `
+        + 'reinstate first if the decision was wrong, or open a fresh run id',
+    };
+  }
+  if (entry.conflicting_stamps || entry.attempts.conflicting_attempts || entry.no_authoritative_identity
+    || entry.attempts.chain_defect) {
+    return {
+      kind: 'rejected' as const,
+      message: `trace retry: ${runId} has ledger integrity or attempt-chain defects; repair the record first — `
+        + 'a retry must chain from an unambiguous binding',
+    };
+  }
+  const bindingQuality = (entry.origin as { binding_quality?: string } | null)?.binding_quality ?? null;
+  if (entry.backfilled || bindingQuality === 'aligned_heuristic') {
+    return {
+      kind: 'rejected' as const,
+      message: `trace retry: ${runId}'s ${bindingQuality} origin was reconstructed after the fact; use a fresh run id`,
+    };
+  }
+  const registry = validateResultRegistry(projectRoot, view);
+  if (registry.rows.some(row => row.run_id === runId || row.source?.run_id === runId)) {
+    return {
+      kind: 'rejected' as const,
+      message: `trace retry: ${runId} is named by the results registry — a consumed result never takes the `
+        + 'cheap path; supersede or void it (full ceremony) and open a fresh run id',
+    };
+  }
+  return { kind: 'eligible' as const, entry };
+}
+
+/** A manually stamped first launch has no native status yet. It still owns
+ * its identity, including any withdrawal, closure or recorded consumption. */
+function existingLaunchRefusal(projectRoot: string, runId: string, runDir: string, view: ValidityLedgerView): string | null {
+  const entry = view.runs.get(runId);
+  if (!entry?.stamped) {
+    if (entry && (entry.validity !== 'active' || entry.no_authoritative_identity)) {
+      return `Cannot launch ${runId} with a decided or conflicting identity. Use a fresh run id.`;
+    }
+    if (fs.lstatSync(path.join(runDir, 'run_origin.json'), { throwIfNoEntry: false })) {
+      return `Preserve the existing run_origin.json for ${runId} without a matching ledger record. Use a fresh run id.`;
+    }
+    return null;
+  }
+  const permission = retryBinding(projectRoot, runId, view);
+  if (permission.kind === 'rejected') return permission.message;
+  if (entry.attempts.latest_failed) return 'The latest attempt was closed without opening a retry. Use a fresh run id.';
+  return null;
+}
+
+type RetryStatus = {
+  run_id?: string;
+  started_at?: string;
+  status?: string;
+  errors?: string[];
+  manifest_path?: string;
+  manifest_sha256?: string;
+  origin_event_id?: string;
+  deadline_at?: string | null;
+};
+
+/** The manifest that incurred the failure supplies the cap. If status
+ * names a manifest, its disappearance or replacement cannot relax it. */
+function retryBudgetRefusal(
+  status: RetryStatus, manifest: string | null, attempts: number,
+): string | null {
+  if (!manifest) return status.manifest_path !== undefined ? 'the recorded manifest is unavailable' : null;
+  try {
+    const bytes = fs.readFileSync(manifest);
+    if (status.manifest_sha256 !== undefined && createHash('sha256').update(bytes).digest('hex') !== status.manifest_sha256) {
+      return 'the recorded manifest changed; use a fresh run id';
+    }
+    const parsed = JSON.parse(bytes.toString('utf8'));
+    if (status.manifest_path && parsed.computation_budget?.max_runtime_minutes !== undefined && status.deadline_at == null) {
+      return 'the prior execution has no anchored deadline; use a fresh run id';
+    }
+    const cap = parsed.max_attempts;
+    if (cap === undefined) return null;
+    if (!Number.isSafeInteger(cap) || cap < 1) return 'invalid manifest crash budget';
+    return attempts >= cap ? `has exhausted its ${cap}-attempt crash budget; use a fresh run id` : null;
+  } catch {
+    return 'the recorded manifest is unreadable; use a fresh run id';
+  }
+}
+
+/** A failed native launch must already own an eligible binding. Check
+ * before CLI reset and approval, then repeat at the retry entrance. */
+export function failedLaunchRefusal(
+  projectRoot: string, runDir: string, manifestPath: string, status: RetryStatus,
+): string | null {
+  const contained = resolveContainedRunDirectory(projectRoot, runDir, 'trace retry');
+  if (contained.kind === 'rejected') return contained.message;
+  const { runId } = contained;
+  if (hasStoredRunOutputs(runDir)) return 'bulk_manifest.json binds stored output paths. Use a fresh run id.';
+  const permission = retryBinding(projectRoot, runId, readValidityLedger(projectRoot));
+  if (permission.kind === 'rejected') return permission.message;
+  const { entry } = permission;
+  if (!status.origin_event_id || status.origin_event_id !== entry.origin?.event_id || entry.attempts.latest_failed) {
+    return 'the prior execution lacks the current attempt origin binding; use a fresh run id';
+  }
+  if (status.manifest_path !== path.relative(runDir, manifestPath).split(path.sep).join('/') || !status.manifest_sha256) {
+    return 'the prior execution used a different or unverified manifest; use a fresh run id';
+  }
+  return retryBudgetRefusal(status, manifestPath, entry.attempts.crash_retry_count + 1);
+}
+
+/** Manual retry moves the last native status out of the live workspace.
+ * The attempt event binds its bytes. Later empty-attempt self-heals must
+ * not grant a fresh clock, or let a replacement manifest relax its cap. */
+export function archivedRetryWindow(
+  projectRoot: string, runId: string, runDir: string, manifestPath: string,
+): { started_at: string; deadline_at: string | null } | { refusal: string } | null {
+  if (!isInsideStampableRoot(projectRoot, runDir)) return null;
+  let view: ValidityLedgerView;
+  try {
+    view = readValidityLedger(projectRoot);
+  } catch (error) {
+    // First launches report an unavailable ledger through the launch stamp.
+    // Local evidence of a prior attempt requires an authoritative read.
+    if (fs.lstatSync(path.join(runDir, 'run_origin.json'), { throwIfNoEntry: false })
+      || fs.lstatSync(path.join(runDir, 'attempts'), { throwIfNoEntry: false })) throw error;
+    return null;
+  }
+  const refusalReason = existingLaunchRefusal(projectRoot, runId, runDir, view);
+  if (refusalReason) return { refusal: refusalReason };
+  const origin = view.runs.get(runId)?.origin;
+  if (origin) {
+    const { grade } = gradeExistingStamp(projectRoot, runId, origin);
+    if (grade === 'different_tree' || grade === 'untracked_delta') {
+      return { refusal: 'The code has changed since this attempt was stamped. Use a fresh run id.' };
+    }
+  }
+  const attempts = view.runs.get(runId)?.attempts;
+  const closed = attempts?.closures.filter(c => c.previous_outcome === 'failed' || c.previous_outcome === 'stalled')
+    .sort((a, b) => b.ordinal - a.ordinal)[0];
+  if (!attempts || !closed) return null;
+  const event = view.events.find(e => e.event_id === closed.event_id)?.attempt;
+  const archive = path.join('attempts', `attempt-${closed.ordinal}`);
+  const invalid = { refusal: 'Cannot authenticate the archived execution status for the retry. Use a fresh run id.' };
+  if (closed.quarantined_to !== archive || !event?.evidence.execution_status_sha256) return invalid;
+  const manifest = resolveUnderRoot(runDir, manifestPath);
+  if (!manifest) return invalid;
+  const name = path.relative(runDir, manifest).split(path.sep).join('/');
+  const file = path.join(runDir, archive, path.dirname(name), 'execution_status.json');
+  let previous: RetryStatus;
+  try {
+    assertNoSymlinkComponents(runDir, file, 'archived execution status');
+    if (!fs.lstatSync(file).isFile()) return invalid;
+    const bytes = fs.readFileSync(file);
+    if (createHash('sha256').update(bytes).digest('hex') !== event.evidence.execution_status_sha256) return invalid;
+    previous = JSON.parse(bytes.toString('utf8'));
+  } catch {
+    return invalid;
+  }
+  if (!previous.manifest_path) return null; // A hand-recorded attempt has no native window.
+  if (previous.run_id !== runId || previous.manifest_path !== name || !previous.manifest_sha256
+    || !previous.started_at || !Number.isFinite(Date.parse(previous.started_at))) return invalid;
+  const refusal = retryBudgetRefusal(previous, manifest, attempts.crash_retry_count);
+  if (refusal) return { refusal };
+  if (previous.deadline_at != null && !(Date.parse(previous.deadline_at) > Date.now())) {
+    return { refusal: 'The archived native deadline is invalid or expired. Use a fresh run id.' };
+  }
+  return { started_at: previous.started_at, deadline_at: previous.deadline_at ?? null };
+}
+
+// A completion in project state or history still counts when a run loses
+// both its status and its receipt. Manual and automatic retries agree.
+export function recordedCompletion(projectRoot: string, runId: string): string | null {
+  const manager = new StateManager(projectRoot);
+  const current = manager.readState();
+  if (current.run_id === runId && current.workflow_id === 'computation' && current.run_status === 'completed') {
+    return 'The orchestrator records a COMPLETED execution. Use a fresh run id.';
+  }
+  if (fs.existsSync(manager.ledgerPath)) {
+    for (const line of fs.readFileSync(manager.ledgerPath, 'utf8').split('\n')) {
+      if (!line.includes('execution_completed') && !line.includes('native_execution_abandoned') && !line.includes('approval_rejected') && !line.includes('approval_timeout')) continue;
+      let event;
+      try { event = JSON.parse(line); } catch { continue; }
+      if (event?.run_id === runId && event.event_type === 'approval_timeout' && event.details?.policy_action === 'reject') {
+        return 'An expired approval ended this run. Use a fresh run id.';
+      }
+      if (event?.run_id === runId && event.event_type === 'approval_rejected' && event.details?.terminal === true) {
+        return 'This native retry was rejected. Use a fresh run id.';
+      }
+      if (event?.run_id === runId && event.event_type === 'native_execution_abandoned') {
+        return 'This execution was abandoned. Use a fresh run id.';
+      }
+      if (event?.run_id === runId && event.event_type === 'execution_completed') {
+        return 'The orchestrator ledger records a COMPLETED execution. Use a fresh run id.';
+      }
+    }
+  }
+  return null;
+}
+
+type RetryOptions = {
+  actor?: string;
+  reason?: string;
+  recordOnly?: boolean;
+  eventId?: string;
+  deps?: Record<string, string>;
+};
+
 export function openRetryAttempt(
-  projectRoot: string,
-  target: string,
-  options: {
-    actor?: string;
-    reason?: string;
-    recordOnly?: boolean;
-    eventId?: string;
-    deps?: Record<string, string>;
-  } = {},
+  projectRoot: string, target: string, options: RetryOptions = {},
 ): OpenRetryResult {
+  // A concurrent registration must not select a source between the
+  // consumption check and moving that source to the attempt archive.
+  const result = withLedgerLock(path.join(projectRoot, 'project_index.md'),
+    'Inspect result registration and attempt archives after all writers have stopped.',
+    () => openRetryAttemptLocked(projectRoot, target, options));
+  if (result.kind === 'retried') {
+    try {
+      refreshRunIndexBlock(projectRoot, { insertIfMissing: false });
+    } catch {
+      // A stale projection is surfaced on the next status/current read.
+    }
+  }
+  return result;
+}
+
+function openRetryAttemptLocked(projectRoot: string, target: string, options: RetryOptions): OpenRetryResult {
   const contained = resolveContainedRunDirectory(projectRoot, target, 'trace retry');
   if (contained.kind === 'rejected') return contained;
   const { runDir, runId } = contained;
@@ -1145,44 +1483,14 @@ export function openRetryAttempt(
     }
   }
 
-  const entry = view.runs.get(runId);
-  if (!entry || !entry.stamped || entry.attempts.latest_ordinal < 1) {
-    return {
-      kind: 'rejected',
-      message: `trace retry: ${runId} carries no origin binding — stamp the first attempt with \`nullius trace stamp\`, `
-        + 'then retry only after a resultless crash',
-    };
-  }
-  if (entry.validity !== 'active') {
-    return {
-      kind: 'rejected',
-      message: `trace retry: ${runId} is ${entry.validity} — a DECIDED run is content territory; `
-        + 'reinstate first if the decision was wrong, or open a fresh run id',
-    };
-  }
-  if (entry.conflicting_stamps || entry.attempts.conflicting_attempts || entry.no_authoritative_identity
-    || entry.attempts.chain_defect) {
-    return {
-      kind: 'rejected',
-      message: `trace retry: ${runId} has ledger integrity or attempt-chain defects; repair the record first — `
-        + 'a retry must chain from an unambiguous binding',
-    };
-  }
-  const bindingQuality = (entry.origin as { binding_quality?: string } | null)?.binding_quality ?? null;
-  if (bindingQuality === 'aligned_heuristic' || bindingQuality === 'unbound') {
-    return {
-      kind: 'rejected',
-      message: `trace retry: ${runId}'s binding is ${bindingQuality} — no exact identity to chain from; `
-        + 'legacy-aligned runs take fresh run ids',
-    };
-  }
-  const registry = validateResultRegistry(projectRoot, view);
-  if (registry.rows.some(row => row.run_id === runId)) {
-    return {
-      kind: 'rejected',
-      message: `trace retry: ${runId} is named by the results registry — a consumed result never takes the `
-        + 'cheap path; supersede or void it (full ceremony) and open a fresh run id',
-    };
+  const completion = recordedCompletion(projectRoot, runId);
+  if (completion) return { kind: 'rejected', message: completion };
+  const permission = retryBinding(projectRoot, runId, view);
+  if (permission.kind === 'rejected') return permission;
+  const { entry } = permission;
+  if (!options.recordOnly) {
+    const refusal = retryStorageRefusal(runDir);
+    if (refusal) return { kind: 'rejected', message: `trace retry: ${refusal}` };
   }
   // Heal the debris of prior CRASHED retries first, so the boundary below
   // judges the true surface (a stranded archive would otherwise hide the
@@ -1202,7 +1510,7 @@ export function openRetryAttempt(
         + 'retry again shortly (stale stagings recover automatically after ~10 minutes)',
     };
   }
-  const terminalWitness = readTerminalResultWitness(runDir);
+  const terminalWitness = readTerminalResultWitness(runDir, runId, entry.origin?.event_id);
   if (terminalWitness === 'completed') {
     return {
       kind: 'rejected',
@@ -1215,8 +1523,7 @@ export function openRetryAttempt(
     return {
       kind: 'rejected',
       message: `trace retry: ${runId}'s terminal result artifact (artifacts/computation_result_v1.json) is `
-        + 'unreadable — the boundary cannot certify the prior execution did not complete; repair or remove the '
-        + 'artifact (recording why) before retrying',
+        + 'unreadable or belongs to a different attempt. Preserve it and reconcile the evidence before retrying.',
     };
   }
   const closedOrdinal = entry.attempts.latest_ordinal;
@@ -1232,7 +1539,13 @@ export function openRetryAttempt(
   // second-class) where it cannot. "Completed" is content territory. The
   // status file lives wherever the manifest put the workspace — discovery,
   // not a hardcoded computation/ path, decides what the machine can see.
-  const products = enumerateAttemptProducts(projectRoot, runDir);
+  const products = enumerateAttemptProducts(projectRoot, runDir, entry.origin?.binding_quality !== 'unbound');
+  if (products.conflict && !options.recordOnly) {
+    return {
+      kind: 'rejected',
+      message: `trace retry: cannot quarantine protected output ${products.conflict} without changing the existing record. Use a fresh run id.`,
+    };
+  }
   if (products.truncated) {
     return {
       kind: 'rejected',
@@ -1253,14 +1566,25 @@ export function openRetryAttempt(
   const statusPath = statusWorkspaces[0]?.statusPath ?? null;
   let outcome: 'failed' | 'missing' | 'stalled' | 'declared_no_result';
   const evidence: RetryEvidence = { method: 'declared', detail: '' };
+  let status: RetryStatus = {};
   if (statusPath !== null) {
     let statusRaw: string;
-    let status: { status?: string; errors?: string[] } = {};
     try {
       statusRaw = fs.readFileSync(statusPath, 'utf-8');
-      status = JSON.parse(statusRaw) as { status?: string; errors?: string[] };
+      status = JSON.parse(statusRaw) as RetryStatus;
     } catch {
       return { kind: 'rejected', message: `trace retry: ${runId}'s execution status file is unreadable; repair or remove it first` };
+    }
+    // Hand-written status may omit identifiers. An explicit contradiction
+    // cannot witness a failure or stall of this attempt, even for record-only.
+    if (!status || typeof status !== 'object' || Array.isArray(status)) {
+      return { kind: 'rejected', message: `trace retry: ${runId}'s execution status must be an object` };
+    }
+    if (status.run_id !== undefined && status.run_id !== runId) {
+      return { kind: 'rejected', message: `trace retry: execution status run_id does not match ${runId}` };
+    }
+    if (status.origin_event_id !== undefined && status.origin_event_id !== entry.origin?.event_id) {
+      return { kind: 'rejected', message: `trace retry: execution status origin_event_id does not match the current attempt of ${runId}` };
     }
     if (status.status === 'completed') {
       return {
@@ -1333,23 +1657,11 @@ export function openRetryAttempt(
   if (outcome !== 'missing' && !options.recordOnly) {
     const manifestWorkspaces = products.workspaces.filter(workspace => workspace.manifestPath !== null);
     const budgetManifestPath = statusWorkspaces[0]?.manifestPath
-      ?? (manifestWorkspaces.length === 1 ? manifestWorkspaces[0]!.manifestPath : null);
-    let maxAttempts: number | null = null;
-    try {
-      if (budgetManifestPath !== null) {
-        const parsed = JSON.parse(fs.readFileSync(budgetManifestPath, 'utf-8')) as { max_attempts?: number };
-        if (typeof parsed.max_attempts === 'number' && parsed.max_attempts >= 1) maxAttempts = parsed.max_attempts;
-      }
-    } catch {
-      // an unreadable manifest never decides the boundary; the schema gate owns manifest validity
-    }
-    if (maxAttempts !== null && entry.attempts.crash_retry_count + 1 >= maxAttempts) {
-      return {
-        kind: 'rejected',
-        message: `trace retry: ${runId} has exhausted its ${maxAttempts}-attempt crash budget — the full `
-          + 'supersede/void ceremony with a fresh run id is the remaining path (a --record-only closure '
-          + 'stays available for honest bookkeeping)',
-      };
+      ?? (status.manifest_path === undefined && manifestWorkspaces.length === 1 ? manifestWorkspaces[0]!.manifestPath : null);
+    const reason = retryBudgetRefusal(status, budgetManifestPath, entry.attempts.crash_retry_count + 1);
+    if (reason) return { kind: 'rejected', message: `trace retry: ${runId} ${reason}` };
+    if (status.deadline_at != null && !(Date.parse(status.deadline_at) > Date.now())) {
+      return { kind: 'rejected', message: `trace retry: ${runId} has an invalid or expired native deadline; use a fresh run id` };
     }
   }
 
@@ -1437,40 +1749,13 @@ export function openRetryAttempt(
   const mirrorPath = path.join(runDir, 'run_origin.json');
   const previousMirror = fs.existsSync(mirrorPath) ? fs.readFileSync(mirrorPath, 'utf-8') : null;
   let writtenMirrorBytes: string | null = null;
-  let reclaimedSha: string | null = null;
   if (!options.recordOnly) {
-    // A pin already sitting on the NEXT ordinal is normally the debris of
-    // a retry that crashed between pinning and appending. But "no ledger
-    // event references it" was proven by a view that has aged — a sibling
-    // may have pinned AND appended since. Re-read immediately before
-    // reclaiming: if the chain moved, this invocation lost and must not
-    // touch the ref (stealing a committed pin would leave the authoritative
-    // binding's snapshot unprotected).
-    const observedPin = readAttemptSnapshotRef(projectRoot, runId, closedOrdinal + 1);
-    if (observedPin !== null) {
-      const fresh = readValidityLedger(projectRoot).runs.get(runId);
-      const chainMoved = (fresh?.attempts.latest_ordinal ?? closedOrdinal) !== closedOrdinal
-        || (fresh?.attempts.closures.some(closure => closure.ordinal === closedOrdinal) ?? false);
-      if (chainMoved) {
-        rollbackStaging();
-        return {
-          kind: 'attempt_conflict',
-          runId,
-          message: `trace retry: a concurrent retry advanced ${runId}'s attempt chain first; re-read and retry from the new state`,
-        };
-      }
-    }
     try {
       origin = captureRunOrigin(projectRoot, runId, {
         deps: options.deps ?? {},
         eventId,
         attemptOrdinal: closedOrdinal + 1,
-        attemptPinReclaimSha: observedPin,
       });
-      const pinned = (origin as unknown as { snapshot_commit?: string }).snapshot_commit;
-      if (observedPin !== null && typeof pinned === 'string' && pinned !== observedPin) {
-        reclaimedSha = observedPin;
-      }
     } catch (error) {
       // The capture failed AFTER products moved into staging; put them
       // back — a throw must not strand the live surface in the archive.
@@ -1533,29 +1818,17 @@ export function openRetryAttempt(
     }
   };
 
-  // If this invocation reclaimed an observed pin and then LOST, the sha it
-  // displaced may be the one a winning sibling's event references — swap
-  // it back so the authoritative binding's snapshot stays GC-protected.
-  const rollbackReclaimedPin = (): void => {
-    if (reclaimedSha === null || origin === null) return;
-    const ours = (origin as unknown as { snapshot_commit?: string }).snapshot_commit;
-    if (typeof ours !== 'string') return;
-    swapAttemptSnapshotRef(projectRoot, runId, closedOrdinal + 1, ours, reclaimedSha);
-  };
-
   let appendOutcome;
   try {
     appendOutcome = appendValidityEvent(projectRoot, event, { onlyIfAttemptChainHead: true });
   } catch (error) {
     rollbackStaging();
     rollbackMirror();
-    rollbackReclaimedPin();
     throw error;
   }
   if (appendOutcome === 'skipped_attempt_not_chain_head') {
     rollbackStaging();
     rollbackMirror();
-    rollbackReclaimedPin();
     return {
       kind: 'attempt_conflict',
       runId,
@@ -1572,15 +1845,6 @@ export function openRetryAttempt(
       // event's quarantined_to names the canonical intent
     }
   }
-  // A retry advances the chain the index displays (attempt ordinal,
-  // latest-run cell); best-effort, one call per retry, covers the CLI
-  // verb and the front-door auto-retry alike.
-  try {
-    refreshRunIndexBlock(projectRoot, { insertIfMissing: false });
-  } catch {
-    // surfaced on the next status/current read as out-of-sync
-  }
-
   return {
     kind: 'retried',
     runId,

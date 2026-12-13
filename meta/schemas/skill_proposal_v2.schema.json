@@ -41,7 +41,7 @@
       "type": "array",
       "items": { "$ref": "#/$defs/EvidenceTrace" },
       "minItems": 1,
-      "description": "Concrete trace events that evidence this pattern. Must include ≥3 instances for agent_trace origin."
+      "description": "Supporting references. An agent trace requires at least three references, which may include a manifest and receipts from two distinct executions. Count observations separately."
     },
     "generalization_confidence": {
       "type": "number",
@@ -178,7 +178,7 @@
         },
         "run_id": {
           "type": "string",
-          "pattern": "^run_[0-9a-z-]+$"
+          "minLength": 1
         },
         "file_path": {
           "type": "string"

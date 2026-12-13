@@ -366,23 +366,12 @@ class ModelConfig:
     writer_model: str
     auditor_backend: str
     auditor_model: str
-    # Resolved runner path per backend family (only the families that were found /
-    # explicitly overridden are present). Back-compat: claude_runner / gemini_runner
-    # remain available as convenience accessors.
     runners: dict[str, Path]
     fallback_auditor: str
     fallback_auditor_model: str
     codex_model: str
     codex_verify: bool
     codex_config_overrides: tuple[str, ...]
-
-    @property
-    def claude_runner(self) -> Path:
-        return self.runners["claude"]
-
-    @property
-    def gemini_runner(self) -> Path:
-        return self.runners["gemini"]
 
 
 def _run_cmd(cmd: list[str], *, trace_path: Path, stage: str) -> int:
@@ -574,39 +563,12 @@ def _extract_protected_env_blocks(tex: str, *, env_names: list[str]) -> list[str
     return out
 
 
-def _detect_revision_context(*, tex: str, extra_context: str, readthrough_md: str) -> dict[str, Any]:
-    headers = re.findall(r"\\(?:sub)*section\*?\{([^}]+)\}", tex)
-    short_headers = [h.strip() for h in headers if len(h.strip().split()) <= 8]
-    starred_header_count = len(re.findall(r"\\(?:sub)*section\*\{", tex))
-    response_pair_count = len(
-        re.findall(
-            r"\\(?:sub)*section\*?\{[^}]*comment[^}]*\}[\s\S]{0,800}?\\(?:sub)*section\*?\{[^}]*response[^}]*\}",
-            tex,
-            flags=re.I,
-        )
-    )
-    author_reply_count = len(
-        re.findall(r"\bwe\s+(?:revised|clarified|added|corrected|updated|expanded)\b", tex, flags=re.I)
-    )
-    manuscript_marker_count = len(
-        re.findall(r"\\(?:sub)*section\*?\{[^}]*(?:manuscript|revision|revised text)[^}]*\}", tex, flags=re.I)
-    )
-    score = 0
-    signals: list[str] = []
-    if starred_header_count >= 3 and len(short_headers) >= 3:
-        score += 1
-        signals.append("multi-section short-header exchange structure")
-    if response_pair_count >= 1:
-        score += 1
-        signals.append("comment-response header pairing")
-    if author_reply_count >= 1 and manuscript_marker_count >= 1:
-        score += 1
-        signals.append("author reply declarations plus manuscript-revision section")
-    if re.search(r"\breferee\b|\breviewer\b", tex + "\n" + extra_context + "\n" + readthrough_md, flags=re.I):
-        score += 1
-        signals.append("review-dialogue role markers")
-    mode = "referee_response" if score >= 2 else "paper_revision"
-    return {"mode": mode, "signals": signals, "score": score}
+def _detect_revision_context(*, readthrough_md: str) -> dict[str, str]:
+    """Only an explicit classification of the actual text may set editing scope."""
+    mode = (_extract_status_value(readthrough_md, "DOCUMENT_MODE") or "").lower()
+    if mode not in {"paper_revision", "referee_response"}:
+        raise ValueError("Clarify DOCUMENT_MODE from the original text before editing")
+    return {"mode": mode}
 
 
 def _postprocess_latexdiff_tex(raw: str) -> str:
@@ -799,15 +761,18 @@ def _build_latexdiff_artifacts(
 def _build_response_localization_audit(
     *,
     document_mode: str,
-    changes_md: str,
+    audit_md: str,
     clean_tex: str,
     tracked_tex: str,
     tracked_delivery: dict[str, Any] | None = None,
 ) -> str:
-    lower_changes = changes_md.lower()
-    declares_revision = bool(re.search(r"\b(?:revised|clarified|added|corrected|updated|expanded)\b", lower_changes))
-    has_anchor = bool(re.search(r"\b(?:section|eq\.?|equation|figure|fig\.|table|appendix|paragraph|line|abstract|introduction|conclusion)\b", lower_changes))
-    localization_status = "NOT VERIFIED" if (document_mode == "referee_response" and declares_revision and not has_anchor) else "VERIFIED"
+    localization_status = "NA"
+    mapping = "No response audit requested."
+    if document_mode == "referee_response":
+        status = _extract_status_value(audit_md, "RESPONSE_LOCALIZATION")
+        evidence = _extract_status_value(audit_md, "LOCALIZATION_EVIDENCE")
+        localization_status = "VERIFIED" if status and status.upper() == "VERIFIED" and evidence else "NOT VERIFIED"
+        mapping = evidence or "Missing auditor mapping between declarations and manuscript locations."
     tracked_status = (tracked_delivery or {}).get("status", "unknown")
     tracked_kind = (tracked_delivery or {}).get("delivery_kind", "unknown")
     clean_pdf_verified = (tracked_delivery or {}).get("compile_verification", {}).get("clean_pdf_verified", False)
@@ -824,10 +789,7 @@ def _build_response_localization_audit(
         "",
         "## Modification declaration mapping",
     ]
-    if localization_status == "NOT VERIFIED":
-        lines.append("- NOT VERIFIED: revision declarations were found, but no minimal location anchor was detected in changes.md.")
-    else:
-        lines.append("- VERIFIED: no unlocalized revision declaration was detected by the lightweight audit.")
+    lines.append(mapping)
     lines.extend(
         [
             "",
@@ -849,7 +811,9 @@ def _system_prompt_readthrough() -> str:
         "OUTPUT FORMAT (strict):\n"
         "- Output only tagged blocks; no code fences; no text outside blocks.\n"
         "- Use these exact markers and block names.\n\n"
+        "- Identify the document by its content. For an exchange with referees, including replies with revised manuscript text, choose referee_response. A manuscript that discusses reviewing can still be paper_revision. If the speaker roles remain unclear, use UNCERTAIN and explain.\n"
         "%%__CODEX_BLOCK__READTHROUGH_MD__BEGIN__\n"
+        "DOCUMENT_MODE: paper_revision|referee_response|UNCERTAIN\n"
         "(global summary: what the draft argues; main contributions; structure; notation inventory; where claims are made)\n"
         "%%__CODEX_BLOCK__READTHROUGH_MD__END__\n\n"
         "%%__CODEX_BLOCK__RISK_FLAGS_MD__BEGIN__\n"
@@ -942,10 +906,12 @@ def _system_prompt_auditor(*, document_mode: str = "paper_revision") -> str:
             "REFEREE-RESPONSE MODE CONTRACT:\n"
             "- Referee comments remain read-only.\n"
             "- Audit response localization: every 'we revised/clarified/added/corrected' declaration must be localized to the shortest sufficient manuscript location.\n"
+            "- Compare the replies and each claimed change with the candidate and diff. Provide a declaration-to-location mapping, or explain why there are no declarations. Missing context or any unlocated change requires NOT_VERIFIED and NOT_READY.\n"
             "- If author replies were weakened by generic politeness or caveat inflation, flag it.\n\n"
         )
     return (
         "You are an independent technical auditor for an academic LaTeX draft.\n"
+        "Check editing scope against the text and diff. Misclassified speaker roles or edited referee comments are blocking.\n"
         "You do NOT rewrite the TeX. You judge correctness/precision, overclaims, missing references, and LaTeX safety risks.\n\n"
         "VERDICT RULE:\n"
         "- If there are blocking correctness/evidence/LaTeX-safety issues introduced or left unresolved, set VERDICT: NOT_READY and list concrete fixes.\n"
@@ -970,7 +936,11 @@ def _system_prompt_auditor(*, document_mode: str = "paper_revision") -> str:
         "CLAIM_STRENGTH: PASS|FAIL\n"
         "CLAIM_STRENGTH_REASON: <short reason or N/A>\n"
         "NOVELTY_SUPPORT: FULL_TEXT|METADATA_ONLY|UNSUPPORTED|NA\n"
-        "CORRECTION_CONVERGENCE: PASS|FAIL\n\n"
+        "CORRECTION_CONVERGENCE: PASS|FAIL\n"
+        + ("RESPONSE_LOCALIZATION: VERIFIED|NOT_VERIFIED\n"
+           "LOCALIZATION_EVIDENCE: <one line with the actual mapping or reason>\n"
+           if document_mode == "referee_response" else "")
+        + "\n"
         "## Blockers\n(only if NOT_READY)\n\n"
         "## Non-blocking\n\n"
         "## Evidence & verification\n\n"
@@ -1059,17 +1029,12 @@ def _system_prompt_deep_verifier_secondary() -> str:
 
 
 def _parse_verdict_line(text: str, *, label: str) -> str:
-    first = ""
-    for ln in text.splitlines():
-        if ln.strip():
-            first = ln.strip()
-            break
-    # Be tolerant to harmless trailing text, but keep the contract strict-ish.
-    if first.startswith("VERDICT: READY"):
-        return "READY"
-    if first.startswith("VERDICT: NOT_READY"):
-        return "NOT_READY"
-    raise ValueError(f"{label} first line must start with VERDICT: READY|NOT_READY, got: {first!r}")
+    lines = text.lstrip("\ufeff").strip().splitlines()
+    first = lines[0] if lines else ""
+    match = re.fullmatch(r"VERDICT\s*[:：]\s*(READY|NOT_READY)", first, re.I | re.ASCII)
+    if not match or _extract_status_value(text, "VERDICT") is None:
+        raise ValueError(f"{label} needs a single unambiguous first-line verdict, got: {first!r}")
+    return match[1].upper()
 
 
 def _parse_verdict(audit_md: str) -> str:
@@ -1077,9 +1042,21 @@ def _parse_verdict(audit_md: str) -> str:
 
 
 def _extract_status_value(text: str, key: str) -> str | None:
-    pat = re.compile(rf"^\s*{re.escape(key)}\s*:\s*(.+?)\s*$", flags=re.M)
-    m = pat.search(text)
-    return m.group(1).strip() if m else None
+    """Read one complete field, including the bulleted fields in generated audits."""
+    pattern = re.compile(rf"(?:[-*+]\s+)?{re.escape(key)}\s*[:：]\s*(.*)", re.I | re.ASCII)
+    values = []
+    fence = ""
+    for line in text.lstrip("\ufeff").splitlines():
+        if fence:
+            if re.fullmatch(fence + fence[0] + r"*", line.strip()):
+                fence = ""
+            continue
+        marker = re.match(r"(`{3,}|~{3,})", line.strip())
+        if marker:
+            fence = marker[1]
+        elif match := pattern.fullmatch(line.strip()):
+            values.append(match[1].strip())
+    return values[0] if len(values) == 1 and values[0] else None
 
 
 def _collect_contract_blockers(
@@ -1099,12 +1076,13 @@ def _collect_contract_blockers(
         blockers.append("Full-document tracked delivery requires a real latexdiff artifact. comment-only fallback is forbidden.")
 
     response_localization = _extract_status_value(response_revision_audit_md, "localization_status")
-    if document_mode == "referee_response" and response_localization != "VERIFIED":
+    if document_mode == "referee_response" and (response_localization or "").upper() != "VERIFIED":
         blockers.append("Response localization audit is not VERIFIED; referee-response runs cannot converge until every revision declaration is localized.")
 
     contract_values: dict[str, str | None] = {}
     for key, legal_values in required_contract_fields.items():
         value = _extract_status_value(audit_md, key)
+        value = value.upper() if value else None
         contract_values[key] = value
         if value is None:
             blockers.append(f"Missing required audit contract field: {key}.")
@@ -1112,7 +1090,6 @@ def _collect_contract_blockers(
         if value not in legal_values:
             blockers.append(f"Illegal value for required audit contract field {key}: {value}.")
 
-    novelty_support = _extract_status_value(audit_md, "NOVELTY_SUPPORT")
     if contract_values.get("NOVELTY_SUPPORT") == "METADATA_ONLY":
         blockers.append("Novelty support is metadata-only; full-text evidence is required for novelty claims.")
     elif contract_values.get("NOVELTY_SUPPORT") == "UNSUPPORTED":
@@ -1250,15 +1227,15 @@ def main() -> int:
     ap.add_argument("--max-input-tokens-est", type=int, default=60000)
     ap.add_argument("--max-prompt-tokens-est", type=int, default=120000)
     ap.add_argument("--max-rounds", type=int, default=1, help="Max audit->repair cycles")
-    ap.add_argument("--min-clean-size-ratio", type=float, default=0.85)
+    ap.add_argument("--min-clean-size-ratio", type=float, default=0.85, help="Below this ratio require an explicit audit of the removed content")
     ap.add_argument("--fail-on-label-removal", action="store_true")
 
-    ap.add_argument("--context-file", type=Path, default=None, help="Optional extra context appended to writer prompts")
+    ap.add_argument("--context-file", type=Path, default=None, help="Optional read-only context for the initial reading, writer and relevant audits")
     ap.add_argument(
         "--context-dir",
         type=Path,
         default=None,
-        help="Optional directory of extra context files (*.md/*.txt) appended to writer prompts (deterministic name-sorted).",
+        help="Optional directory of extra context files (*.md/*.txt) for reading, writing and relevant audits (name-sorted).",
     )
     ap.add_argument("--claude-runner", type=Path, default=None)
     ap.add_argument("--gemini-runner", type=Path, default=None)
@@ -1447,20 +1424,12 @@ def main() -> int:
             )
             return 2
 
-    # Resolve one runner per backend family. claude/gemini keep dedicated override
-    # flags (--claude-runner/--gemini-runner) for back-compat; every other family is
-    # auto-detected via the same sibling-skills probe. Explicit overrides win.
-    runner_overrides: dict[str, Path | None] = {
-        "claude": (args.claude_runner.expanduser().resolve() if args.claude_runner else _resolve_family_runner("claude")),
-        "gemini": (args.gemini_runner.expanduser().resolve() if args.gemini_runner else _resolve_family_runner("gemini")),
+    # Only selected backends must have an installed runner.
+    runner_overrides = {
+        "claude": args.claude_runner.expanduser().resolve() if args.claude_runner else None,
+        "gemini": args.gemini_runner.expanduser().resolve() if args.gemini_runner else None,
     }
-
-    # claude + gemini remain always-required (the default writer/auditor pair, and
-    # the historical contract), plus any additional family actually selected by the
-    # chosen writer/auditor/fallback/secondary backends.
-    required_families: set[str] = {"claude", "gemini"}
-    required_families.add(str(args.writer_backend))
-    required_families.add(str(args.auditor_backend))
+    required_families = {args.writer_backend, args.auditor_backend}
     if str(args.fallback_auditor) != "off":
         required_families.add(str(args.fallback_auditor))
     if str(args.secondary_deep_verify_backend) != "off":
@@ -1569,13 +1538,16 @@ def main() -> int:
 
     # Stage 1: read-through.
     if args.stub_models:
-        readthrough_md = "# Read-through (stub)\n\n- Stub mode: no model calls.\n"
+        readthrough_md = "DOCUMENT_MODE: paper_revision\n# Read-through (stub)\n\n- Stub mode: no model calls.\n"
         risk_flags_md = ""
         style_notes_md = ""
+        revision_context = _detect_revision_context(readthrough_md=readthrough_md)
     else:
         stage = "readthrough"
         sys_txt = _system_prompt_readthrough()
         user_txt = f"INPUT FILE: {input_path.name}\n\n{original_tex}"
+        if extra_context.strip():
+            user_txt += "\n\n## Read-only context\n" + extra_context
         sys_path, user_path = write_prompt(stage, system=sys_txt, user=user_txt)
         out_raw = raw_dir / f"{stage}_{cfg.writer_backend}.txt"
         code = _run_backend(
@@ -1612,6 +1584,7 @@ def main() -> int:
             readthrough_md = _extract_block(raw_text, name="READTHROUGH_MD")
             risk_flags_md = _extract_block(raw_text, name="RISK_FLAGS_MD")
             style_notes_md = _extract_block(raw_text, name="GLOBAL_STYLE_NOTES_MD")
+            revision_context = _detect_revision_context(readthrough_md=readthrough_md)
         except Exception as exc:
             fatal_errors.append(f"stage {stage} parse error: {exc}")
             _write_text(out_dir / f"raw_{stage}.txt", raw_text)
@@ -1636,7 +1609,6 @@ def main() -> int:
     _write_text(out_dir / "risk_flags.md", risk_flags_md)
     _write_text(out_dir / "global_style_notes.md", style_notes_md)
 
-    revision_context = _detect_revision_context(tex=original_tex, extra_context=extra_context, readthrough_md=readthrough_md)
     document_mode = str(revision_context["mode"])
     correction_constraints: list[str] = []
     if document_mode == "referee_response":
@@ -1729,6 +1701,8 @@ def main() -> int:
         clean_tex = _extract_block(raw_text, name="CLEAN_TEX")
         return clean_tex, changes_md, open_q
 
+    shrinkage_review = False
+
     def write_candidate_artifacts(*, original: str, clean: str, changes_md: str, open_q: str) -> None:
         diff = _unified_diff(original, clean)
 
@@ -1759,9 +1733,11 @@ def main() -> int:
 
         ratio_info = _compute_clean_size_ratio_details(original, clean)
         ratio = float(ratio_info["effective_ratio"])
-        if ratio < args.min_clean_size_ratio:
-            raise RuntimeError(
-                "clean.tex suspiciously short: "
+        nonlocal shrinkage_review
+        shrinkage_review = ratio < args.min_clean_size_ratio
+        if shrinkage_review:
+            warnings.append(
+                "clean.tex shrinkage requires auditor review: "
                 f"effective_ratio={ratio:.3f} (raw_ratio={float(ratio_info['raw_ratio']):.3f}, "
                 f"non_comment_ratio={float(ratio_info['non_comment_ratio']):.3f}) "
                 f"< --min-clean-size-ratio={args.min_clean_size_ratio}"
@@ -1823,18 +1799,30 @@ def main() -> int:
             tracked_delivery_meta = exc.metadata
             warnings.append(f"tracked delivery NOT_READY: {exc}")
 
-        tracked_for_audit = ""
+    def apply_audit_contract(audit_md: str) -> tuple[str, str]:
         tracked_artifact = tracked_delivery_meta.get("artifact_path")
-        if tracked_artifact and Path(str(tracked_artifact)).is_file():
-            tracked_for_audit = Path(str(tracked_artifact)).read_text(encoding="utf-8", errors="replace")
+        tracked_tex = Path(tracked_artifact).read_text(encoding="utf-8") if tracked_artifact else ""
         response_audit_md = _build_response_localization_audit(
             document_mode=document_mode,
-            changes_md=changes_md,
-            clean_tex=clean,
-            tracked_tex=tracked_for_audit,
+            audit_md=audit_md,
+            clean_tex=current_clean_tex,
+            tracked_tex=tracked_tex,
             tracked_delivery=tracked_delivery_meta,
         )
         _write_text(response_revision_audit_path, response_audit_md)
+        blockers = _collect_contract_blockers(
+            document_mode=document_mode,
+            audit_md=audit_md,
+            response_revision_audit_md=response_audit_md,
+            tracked_delivery=tracked_delivery_meta,
+        )
+        if shrinkage_review and (
+            (_extract_status_value(audit_md, "CONTENT_PRESERVED") or "").upper() != "PASS"
+            or not _extract_status_value(audit_md, "REMOVAL_REVIEW")
+        ):
+            blockers.append("Review the removed text against the original and explain whether the edit preserves required content.")
+        result = _force_audit_not_ready(audit_md, reasons=blockers)
+        return result, _parse_verdict(result)
 
     rounds_completed = 0
     converged = False
@@ -1997,6 +1985,12 @@ def main() -> int:
             return audit_md, verif_md, verif_json_obj, verdict
 
         sys_txt = _system_prompt_auditor(document_mode=document_mode)
+        if shrinkage_review:
+            sys_txt += (
+                "\nThe candidate is shorter. Check every removal in changes.diff against the requested scope. "
+                "Include CONTENT_PRESERVED: PASS or FAIL and REMOVAL_REVIEW: <specific removals and justification> "
+                "on separate lines in AUDIT_MD. Missing material or unresolved uncertainty requires NOT_READY.\n"
+            )
         parts: list[str] = []
         parts.append(f"FILE: {input_path.name}\n")
         parts.append("## Read-through\n" + readthrough_md + "\n")
@@ -2004,7 +1998,8 @@ def main() -> int:
         parts.append("## changes.md (writer)\n" + (out_dir / "changes.md").read_text(encoding="utf-8", errors="replace") + "\n")
         parts.append("## Candidate clean.tex\n" + (out_dir / "clean.tex").read_text(encoding="utf-8", errors="replace") + "\n")
         parts.append("## Tracked delivery metadata\n" + json.dumps(tracked_delivery_meta, indent=2, sort_keys=True) + "\n")
-        parts.append("## Response revision audit\n" + response_revision_audit_path.read_text(encoding="utf-8", errors="replace") + "\n")
+        if extra_context.strip():
+            parts.append("## Read-only context\n" + extra_context + "\n")
         if previous_audit:
             parts.append("## Previous audit (context)\n" + previous_audit + "\n")
         base_user_txt = "\n".join(parts)
@@ -2061,7 +2056,7 @@ def main() -> int:
                     stage_name=stage_name,
                     user_txt=user_txt,
                 )
-                if not raw_text.strip():
+                if last_code != 0 or not raw_text.strip():
                     if attempt == 0:
                         warnings.append(f"{auditor_backend} auditor failed or empty output (exit {last_code}); retrying once")
                     continue
@@ -2083,7 +2078,7 @@ def main() -> int:
                     stage_name=f"{stage}_fallback_{fallback_backend}",
                     user_txt=base_user_txt,
                 )
-                if not fb_raw.strip():
+                if fb_code != 0 or not fb_raw.strip():
                     raise RuntimeError(f"fallback auditor failed (exit {fb_code})")
                 try:
                     return parse_auditor_payload(fb_raw)
@@ -2100,7 +2095,7 @@ def main() -> int:
             stage_name=stage,
             user_txt=base_user_txt,
         )
-        if not raw_text.strip():
+        if code != 0 or not raw_text.strip():
             raise RuntimeError(f"auditor failed (exit {code})")
         return parse_auditor_payload(raw_text)
 
@@ -2114,8 +2109,8 @@ def main() -> int:
         nonlocal deep_verifier_timed_out
         if not cfg.codex_verify:
             deep_verifier_timed_out = False
-            md = "VERDICT: READY\n\n(skipped: --no-codex-verify)\n"
-            return md, "READY"
+            md = "STATUS: SKIPPED\n\n(skipped: --no-codex-verify)\n"
+            return md, "SKIPPED"
         if args.stub_models:
             deep_verifier_timed_out = False
             return "VERDICT: READY\n\n(stub)\n", "READY"
@@ -2249,7 +2244,7 @@ def main() -> int:
         )
 
         raw_text = out_last.read_text(encoding="utf-8", errors="replace") if out_last.exists() else ""
-        if proc.returncode != 0 and not raw_text.strip():
+        if proc.returncode != 0:
             raise RuntimeError(f"codex deep verifier failed (exit {proc.returncode}); see {out_log}")
         if not raw_text.strip():
             raise RuntimeError(f"codex deep verifier returned empty output; see {out_log}")
@@ -2291,12 +2286,12 @@ def main() -> int:
         user_txt = "\n".join(parts)
 
         sys_path, user_path = write_prompt(stage, system=sys_txt, user=user_txt)
-        out_raw = raw_dir / f"{stage}_{backend}.txt"
-
         # Retry once on failure for non-claude backends, similar to the auditor path.
         last_code = 1
         attempts = 1 if backend == "claude" else 2
         for attempt in range(attempts):
+            attempt_stage = stage if not attempt else f"{stage}_retry"
+            out_raw = raw_dir / f"{attempt_stage}_{backend}.txt"
             last_code = _run_backend(
                 backend=backend,
                 runners=cfg.runners,
@@ -2305,15 +2300,15 @@ def main() -> int:
                 prompt_file=user_path,
                 out_file=out_raw,
                 trace_path=trace_path,
-                stage=stage,
+                stage=attempt_stage,
             )
-            if out_raw.is_file() and out_raw.read_text(encoding="utf-8", errors="replace").strip():
+            if last_code == 0 and out_raw.is_file() and out_raw.read_text(encoding="utf-8", errors="replace").strip():
                 break
             if attempt == 0 and attempts > 1:
                 warnings.append(f"secondary deep verifier ({backend}) failed (exit {last_code}); retrying once")
 
         raw_text = out_raw.read_text(encoding="utf-8", errors="replace") if out_raw.exists() else ""
-        if not raw_text.strip():
+        if last_code != 0 or not raw_text.strip():
             raise RuntimeError(f"secondary deep verifier failed (exit {last_code})")
 
         sec_md = _extract_block(raw_text, name="DEEP_VERIFICATION_SECONDARY_MD")
@@ -2341,14 +2336,7 @@ def main() -> int:
         )
         return 2
 
-    tool_contract_blockers = _collect_contract_blockers(
-        document_mode=document_mode,
-        audit_md=audit_md,
-        response_revision_audit_md=response_revision_audit_path.read_text(encoding="utf-8", errors="replace"),
-        tracked_delivery=tracked_delivery_meta,
-    )
-    audit_md = _force_audit_not_ready(audit_md, reasons=tool_contract_blockers)
-    verdict = _parse_verdict(audit_md)
+    audit_md, verdict = apply_audit_contract(audit_md)
 
     _write_text(out_dir / "audit.md", audit_md)
     _write_text(out_dir / "verification_requests.md", verif_md)
@@ -2492,14 +2480,7 @@ def main() -> int:
                 fatal_errors.append(str(exc))
                 break
 
-            tool_contract_blockers = _collect_contract_blockers(
-                document_mode=document_mode,
-                audit_md=audit_md,
-                response_revision_audit_md=response_revision_audit_path.read_text(encoding="utf-8", errors="replace"),
-                tracked_delivery=tracked_delivery_meta,
-            )
-            audit_md = _force_audit_not_ready(audit_md, reasons=tool_contract_blockers)
-            verdict = _parse_verdict(audit_md)
+            audit_md, verdict = apply_audit_contract(audit_md)
 
             _write_text(out_dir / "audit.md", audit_md)
             _write_text(out_dir / "verification_requests.md", verif_md)
@@ -2544,7 +2525,7 @@ def main() -> int:
             prev_secondary_deep_verification_md = secondary_deep_verification_md
             prev_deep_context_md = deep_verification_context_md
 
-        converged = is_ready(audit_verdict=verdict, deep_verdict=deep_verdict, secondary_deep_verdict=secondary_deep_verdict)
+        converged = not fatal_errors and is_ready(audit_verdict=verdict, deep_verdict=deep_verdict, secondary_deep_verdict=secondary_deep_verdict)
 
     exit_status = 0 if (converged and not fatal_errors) else (1 if not fatal_errors else 2)
     _write_json(

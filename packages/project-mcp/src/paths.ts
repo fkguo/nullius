@@ -1,4 +1,4 @@
-import { assertWritableRunId, resolveUnderRoot } from '@nullius/orchestrator';
+import { assertComputationStaging, assertWritableRunId, resolveUnderRoot } from '@nullius/orchestrator';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -67,9 +67,16 @@ export function filePath(root: string, value: string, write: boolean): string {
       throw new McpError('UNSAFE_FS', 'Use canonical project commands for managed instructions and projections.');
     }
     if (folded.startsWith('artifacts/runs/')) {
-      assertWritableRunId(root, relative.split('/')[2]!);
+      const runId = relative.split('/')[2]!;
+      assertWritableRunId(root, runId);
       const upload = /^artifacts\/runs\/[^/]+\/(verification\/(?:[^/]+\/)*[^/]+\.(py|js|mjs)|inputs\/.+|computation\/(scripts\/.+|inputs\/.+|manifest\.json))$/;
       if (!upload.test(folded)) throw new McpError('UNSAFE_FS', 'Generated run outputs and verification receipts cannot be uploaded.');
+      if (parts[3] !== 'verification') {
+        guardHarnessPaths(root);
+        const runDir = path.join(root, ...relative.split('/').slice(0, 3));
+        boundPath(root, path.join(runDir, 'artifacts/computation_result_v1.json'));
+        assertComputationStaging(runDir, { projectRoot: root, runId, uploadPath: target });
+      }
     } else if (folded.startsWith('artifacts/') && !folded.startsWith('artifacts/inputs/')) {
       throw new McpError('UNSAFE_FS', 'Upload source inputs under artifacts/inputs; generated artifacts remain runtime-owned.');
     }

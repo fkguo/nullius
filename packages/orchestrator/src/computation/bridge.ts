@@ -1,5 +1,6 @@
+import { parseProviderBackedMethodBundle } from './reviewed-method.js';
 import { assertExecutionRunDirectory } from '../run-paths.js';
-import { ensureA3Approval } from './approval.js';
+import { assertA3Destination, ensureA3Approval } from './approval.js';
 import { prepareManifest } from './manifest.js';
 import { compileExecutionPlan, type StagedIdeaSurface } from './execution-plan.js';
 import { executionPlanArtifactPath, executionPlanRelativePath, keepStagedCreatedAt, materializeExecutionPlan } from './materialize-execution-plan.js';
@@ -14,6 +15,8 @@ export interface ComputeBridgeInput {
   runDir: string;
   dryRun?: boolean;
   stagedIdea: StagedIdeaSurface;
+  methodSpec?: Record<string, unknown>;
+  reviewed?: { path: string; sha256: string; handoff_sha256: string };
 }
 
 export type ComputeBridgeResult = (ExecuteComputationManifestResult | PlannedExecutionResult) & {
@@ -28,12 +31,13 @@ export type ComputeBridgeResult = (ExecuteComputationManifestResult | PlannedExe
 function ensurePlanningRunIsActive(projectRoot: string, runId: string): void {
   const manager = new StateManager(projectRoot);
   const state = manager.readState();
-  if (state.run_id !== runId || state.workflow_id !== 'computation') {
+  if (state.run_id !== runId || (state.workflow_id && state.workflow_id !== 'computation')) {
     return;
   }
   if (state.run_status !== 'idle') {
     return;
   }
+  state.workflow_id = 'computation';
   manager.transitionStatus(state, 'running', {
     notes: `planning activated: ${runId}`,
     details: { source: 'orch_run_plan_computation' },
@@ -75,12 +79,15 @@ export async function bridgeStagedIdeaToComputation(
   if (current.run_status === 'paused' && current.artifacts.native_execution_status) {
     throw new Error('paused native computation: continuation in place is unsupported');
   }
-  const executionPlan = compileExecutionPlan(input.runId, input.stagedIdea);
+  assertA3Destination(input.projectRoot, input.runId);
+  const executionPlan = compileExecutionPlan(input.runId, input.stagedIdea,
+    input.methodSpec ? parseProviderBackedMethodBundle(input.methodSpec) : undefined);
   const planPath = executionPlanArtifactPath(input.runDir);
   // Neither read nor written through a link, checked before anything is written.
   assertNoSymlinkComponents(input.runDir, planPath, 'computation/execution_plan_v1.json', { allowMissingLeaf: true });
   const { manifestPath } = materializeExecutionPlan(input.runDir, executionPlan, {
-    methodSpec: input.stagedIdea.hints?.method_spec ?? null,
+    projectRoot: input.projectRoot, requireSelectedRun: !input.dryRun,
+    methodSpec: input.methodSpec, reviewed: input.reviewed,
   });
   writeJsonAtomic(planPath, keepStagedCreatedAt(planPath, executionPlan));
   const prepared = prepareManifest({
@@ -90,7 +97,7 @@ export async function bridgeStagedIdeaToComputation(
     runDir: input.runDir,
     runId: input.runId,
   });
-  ensurePlanningRunIsActive(input.projectRoot, input.runId);
+  if (!input.dryRun) ensurePlanningRunIsActive(input.projectRoot, input.runId);
   const result: ExecuteComputationManifestResult | PlannedExecutionResult = input.dryRun
     ? {
       status: 'dry_run',

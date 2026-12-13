@@ -26,6 +26,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from agent_reply import read_answer
+
 MEMBRANE_VERSION = "v2_llm"
 
 # HTTP status codes that should NOT be retried (auth failures, forbidden)
@@ -344,8 +346,8 @@ def _call_llm(
     # Extract content
     try:
         content_str = resp_data["choices"][0]["message"]["content"]
-        return json.loads(content_str)
-    except (KeyError, IndexError, json.JSONDecodeError) as exc:
+        return read_answer(content_str)
+    except (KeyError, IndexError, ValueError) as exc:
         raise RuntimeError(
             f"Failed to parse LLM response: {exc}. Raw: {json.dumps(resp_data)[:500]}"
         ) from exc
@@ -396,8 +398,8 @@ def _call_llm_tier2(
 
     try:
         content_str = resp_data["choices"][0]["message"]["content"]
-        return json.loads(content_str)
-    except (KeyError, IndexError, json.JSONDecodeError) as exc:
+        return read_answer(content_str)
+    except (KeyError, IndexError, ValueError) as exc:
         raise RuntimeError(
             f"Failed to parse Tier 2 LLM response: {exc}"
         ) from exc
@@ -442,15 +444,7 @@ def _call_llm_tier3(
         raise
 
     content_str = resp_data["choices"][0]["message"]["content"]
-    # Try to extract JSON from markdown fences or raw
-    cleaned = content_str.strip()
-    if cleaned.startswith("```"):
-        # Strip ```json ... ```
-        first_nl = cleaned.index("\n") if "\n" in cleaned else len(cleaned)
-        cleaned = cleaned[first_nl + 1:]
-        if cleaned.rstrip().endswith("```"):
-            cleaned = cleaned.rstrip()[:-3]
-    return json.loads(cleaned.strip())
+    return read_answer(content_str)
 
 
 # ---------------------------------------------------------------------------
@@ -482,7 +476,7 @@ def _validate_classification(cls: dict, n_segments: int) -> bool:
     Any violation → invalid → caller defaults to BLOCK.
     """
     idx = cls.get("segment_index")
-    if not isinstance(idx, int) or idx < 1 or idx > n_segments:
+    if type(idx) is not int or idx < 1 or idx > n_segments:
         return False
     decision = cls.get("decision")
     if decision not in ("BLOCK", "PASS"):
@@ -549,8 +543,14 @@ def _classify_segments(
             seen_indices: set[int] = set()
             duplicate_indices: set[int] = set()
             for cls in classifications:
+                if not isinstance(cls, dict):
+                    continue
+                cls = dict(cls)
+                for key in ("decision", "block_type", "pass_type"):
+                    if isinstance(cls.get(key), str) and cls[key].isascii():
+                        cls[key] = cls[key].strip().upper()
                 idx = cls.get("segment_index")
-                if isinstance(idx, int):
+                if type(idx) is int:
                     if idx in seen_indices:
                         duplicate_indices.add(idx)
                     seen_indices.add(idx)

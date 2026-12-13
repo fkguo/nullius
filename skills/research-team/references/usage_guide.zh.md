@@ -46,25 +46,35 @@ cd /path/to/project
 
 SKILL_DIR="${SKILL_DIR:-$(for r in "${CLAUDE_CONFIG_DIR:-$HOME/.claude}" "${CODEX_HOME:-$HOME/.codex}" "$HOME/.config/opencode" "$HOME/.kimi-code"; do [ -d "$r/skills/research-team" ] && echo "$r/skills/research-team" && break; done || true)}"
 bash "${SKILL_DIR}/scripts/bin/run_team_cycle.sh" \
-  --tag 20260502T023000Z-m0-topic \
+  --tag 20260502-m0-r001-topic-r1 \
   --notes research_contract.md \
   --out-dir artifacts \
   --member-a-system prompts/_system_member_a.txt \
   --member-b-system prompts/_system_member_b.txt \
-  --auto-tag \
   --preflight-only
 ```
 
 preflight 执行已配置的确定性检查、创建父 run 与本轮 packet，然后在 member 执行前返回；
 默认 `host_native` 配置也支持此准备步骤。成功只说明准备完成，不授予 reviewer 判词或结果接受。
 
-`--auto-tag` 将 base tag 解析为 `<base>-rN`，同一个值就是父 run 的
-`run_id`。新 team/draft cycle 的 packet、日志、检查点与工作区位于
+预检与正式审阅使用同一个 ID。示例中的 `r001` 是实验序号，`r1` 是审阅轮次。
+完整 UTC 名称如 `20260502T023000Z-m0-topic-r1` 也可使用。开启里程碑检查后，
+显式指定的 `--milestone M2` 优先，否则从名称中识别 `m2` 或 `M2` 等独立段。
+未指定且名称中没有里程碑时跳过该检查。
+
+使用 `--auto-tag` 时，只解析一次，后续直接传入已确定的 `<base>-rN`。
+它也是父 run 的 `run_id`。新 team/draft cycle 的 packet、日志、检查点与工作区位于
 `artifacts/runs/<tag>/research_team/`，来源记录盖章在父 run 上。
 `--out-dir` 必须指向项目的 `artifacts` 目录。执行 receipt 与导航指针不授予科学验收。
 不要把裸 UUID 或 `run_<uuid>` 当作给人看的研究 tag。
 
 ## 执行已选定的正式周期
+
+若已在 `research_team_config.json` 中配置好两位成员的 CLI，可在新一轮审阅开始时运行
+`bash scripts/run_full_cycle.sh 20260502-m0-r001-topic`。完整脚手架只确定一次轮次，
+检查项目路径、输出目录和运行来源后，将该 ID 交给 `LOCAL_RUNNER` 指定的脚本
+或可执行的 `scripts/run_local.sh`（如有），随后预检其产物。已生成项目中的
+`scripts/run_full_cycle.sh` 需单独对照技能模板更新。
 
 shell 无法调用宿主原生 subagent API。目前正式 `full_access` 路线需要显式选择受支持的
 CLI runners，并提供真实运行观测和可用的 source assessor；可执行示例见
@@ -83,7 +93,7 @@ preflight 成功都不能宣称整个里程碑已通过。
 ```bash
 SKILL_DIR="${SKILL_DIR:-$(for r in "${CLAUDE_CONFIG_DIR:-$HOME/.claude}" "${CODEX_HOME:-$HOME/.codex}" "$HOME/.config/opencode" "$HOME/.kimi-code"; do [ -d "$r/skills/research-team" ] && echo "$r/skills/research-team" && break; done || true)}"
 bash "${SKILL_DIR}/scripts/bin/run_team_cycle.sh" \
-  --tag 20260502T023000Z-m0-topic \
+  --tag 20260502-m0-r001-topic-r1 \
   --notes research_contract.md \
   --out-dir artifacts \
   --member-a-system prompts/_system_member_a.txt \
@@ -91,7 +101,7 @@ bash "${SKILL_DIR}/scripts/bin/run_team_cycle.sh" \
   --preflight-only
 ```
 
-若确定性 gate 失败：先修复最小根因（文档/产物/配置），在同一 run 内用 `--preflight-only` 反复重跑直到确定性 gate 通过——这属于开发迭代，不是评审周期。只有携带新候选重新进入评审收敛周期时，才铸造新 tag（例如 `20260502T023000Z-m0-topic-r2`）；见 SKILL.md 的重试双轨与验证粒度契约。
+若确定性 gate 失败：先修复最小根因（文档/产物/配置），在同一 run 内用 `--preflight-only` 反复重跑直到确定性 gate 通过——这属于开发迭代，不是评审周期。只有携带新候选重新进入评审收敛周期时，才铸造新 tag（例如 `20260502-m0-r001-topic-r2`）；见 SKILL.md 的重试双轨与验证粒度契约。
 `--out-dir` 也应留在真实项目侧，不要把真实项目的 `team/` 产物再写回开发仓。
 
 ## review_access_mode（packet_only vs full_access）

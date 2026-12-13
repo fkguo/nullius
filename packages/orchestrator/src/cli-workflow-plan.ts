@@ -11,8 +11,11 @@ import {
 } from '@nullius/shared';
 import type { CliIo } from './cli-lifecycle.js';
 import { resolveLifecycleProjectRoot } from './cli-project-root.js';
+import { assertRunSelectionAllowed, prepareFreshRun } from './run-admission.js';
+import { writableRunName } from './run-paths.js';
 import { StateManager } from './state-manager.js';
 import { utcNowIso } from './util.js';
+import { digestJson, semanticPlan } from './workflow-acceptance-bindings.js';
 
 export type WorkflowPlanCommandInput = {
   projectRoot: string | null;
@@ -27,7 +30,7 @@ export type WorkflowPlanCommandInput = {
 function derivedRunId(input: WorkflowPlanCommandInput): string {
   const explicit = typeof input.inputs.run_id === 'string' ? input.inputs.run_id.trim() : '';
   const runId = explicit || [input.recipeId, input.phase ?? 'plan'].join('-');
-  if (!/^[A-Za-z0-9._-]+$/.test(runId) || runId === '.' || runId.includes('..')) {
+  if (!writableRunName(runId)) {
     throw new Error(`workflow-plan run_id must be a simple identifier, got: ${runId}`);
   }
   return runId;
@@ -102,7 +105,6 @@ export async function runWorkflowPlanCommand(input: WorkflowPlanCommandInput, io
     ...(input.allowedProviders.length > 0 ? { allowed_providers: input.allowedProviders } : {}),
     ...(input.availableTools.length > 0 ? { available_tools: input.availableTools } : {}),
   } as ResolveWorkflowRequest;
-  const plan = resolveWorkflowRecipe(request);
   const projectRoot = resolveLifecycleProjectRoot(input.projectRoot, io.cwd);
   const manager = new StateManager(projectRoot);
   if (!fs.existsSync(manager.statePath)) {
@@ -111,19 +113,26 @@ export async function runWorkflowPlanCommand(input: WorkflowPlanCommandInput, io
 
   const runId = derivedRunId(input);
   const state = manager.readState();
-  if (!['idle', 'completed', 'failed', 'rejected'].includes(state.run_status)) {
-    throw new Error(`cannot replace workflow plan while run_status=${state.run_status}; finish or reset the current run first`);
+  assertRunSelectionAllowed(manager, runId, input.recipeId);
+  const existing = state.run_id === runId && manager.isTerminal(state);
+  if (!existing) prepareFreshRun(state, runId, input.recipeId, 'workflow plan');
+  const plan = resolveWorkflowRecipe(request);
+  const candidate = buildPersistedPlan(input, plan, runId);
+  if (existing) {
+    // Reuse acceptance's definition of plan identity. A repeated request
+    // can display this plan, but must not reset the execution or its receipts.
+    if (!state.plan || state.workflow_id !== plan.recipe_id
+      || digestJson(semanticPlan(state.plan)) !== digestJson(semanticPlan(candidate))) {
+      throw new Error(`run ${runId} already finished with a different plan; use a distinct run_id`);
+    }
+    io.stdout(`${JSON.stringify(plan, null, 2)}\n`);
+    return;
   }
-
-  state.run_id = runId;
-  state.workflow_id = plan.recipe_id;
-  state.run_status = 'idle';
-  state.current_step = null;
-  state.plan = buildPersistedPlan(input, plan, runId);
-  delete state.workflow_acceptance;
+  state.plan = candidate;
   state.notes = `workflow plan loaded from ${plan.recipe_id}${input.phase ? ` (${input.phase})` : ''}`;
   state.checkpoints.last_checkpoint_at = utcNowIso();
   manager.saveStateWithLedger(state, 'workflow_plan_resolved', {
+    before_commit: () => assertRunSelectionAllowed(manager, runId, plan.recipe_id),
     details: {
       recipe_id: plan.recipe_id,
       phase: input.phase,

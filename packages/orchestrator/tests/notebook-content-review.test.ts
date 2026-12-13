@@ -23,7 +23,11 @@ import * as runtime from '../src/cli-runtime.js';
 const transport = String.raw`#!/usr/bin/env python3
 import hashlib, json, os, re, sys, time
 from pathlib import Path
-packet = sys.stdin.read()
+is_kimi = Path(sys.argv[0]).name == 'kimi'
+if is_kimi and '--version' in sys.argv:
+    print('2.6.0')
+    sys.exit(0)
+packet = sys.argv[sys.argv.index('-p')+1] if is_kimi else sys.stdin.read()
 root = Path(os.environ['NOTEBOOK_CONTRACT_ROOT'])
 embedded = re.search(r'^=== ADDITIONAL CONTEXT: (.+/notebook-scope.json) ===$', packet, re.M)
 scope_path = Path(embedded.group(1)) if embedded else max(root.glob('artifacts/runs/*/inputs/notebook-scope.json'), key=lambda p: p.stat().st_mtime_ns)
@@ -57,6 +61,10 @@ if case == 'navigation-required':
     report['dependency_closure'] = 'incomplete'
     report['coverage_status'] = 'incomplete'
     report['verdict'] = 'FAIL'
+if case == 'reflow':
+    report['verdict'] = ' pass '
+    for row in report['sections']:
+        row['anchors']=[{'quote':' '.join(a['quote'].split())} for a in row['anchors']]
 if case == 'wrong-anchor': report['sections'][0]['anchors'][0]['quote'] = 'absent source bytes'
 if case == 'empty-anchors': report['sections'][0]['anchors'] = []
 if case == 'duplicate': report['sections'].append(sections[0])
@@ -76,13 +84,19 @@ if case == 'mutation': (root / 'research_notebook.md').write_text(source + '\nCh
 if case == 'run-state-mutation':
     with (root / 'artifacts/runs/validity_ledger.jsonl').open('a') as ledger:
         ledger.write((root / 'pending-validity-event.json').read_text())
+if is_kimi:
+    assert 'tools: []' in Path(sys.argv[sys.argv.index('--agent-file') + 1]).read_text()
+    print(json.dumps(dict(role='meta', type='system.version', version='2.6.0')))
+    if case == 'unexpected-tool': print(json.dumps(dict(role='tool', content='unexpected')))
+    print(json.dumps(dict(role='assistant', content=json.dumps(report))))
+    sys.exit(0)
 if Path(sys.argv[0]).name == 'codex':
     Path(sys.argv[sys.argv.index('-o') + 1]).write_text(json.dumps(report))
     print('Deterministic transport only.', flush=True)
     sys.exit(0)
 print(json.dumps({'type': 'system', 'subtype': 'init', 'model': 'contract-fixture-only'}), flush=True)
 if case == 'compacted': print(json.dumps({'type': 'system', 'subtype': 'compact_boundary'}), flush=True)
-print(json.dumps({'type': 'result', 'subtype': 'success', 'is_error': False, 'session_id': 'contract-fixture', 'result': json.dumps(report)}), flush=True)
+print(json.dumps({'type': 'result', 'subtype': 'success', 'is_error': False, 'session_id': 'contract-fixture', 'result': ('~~~JSON\n'+json.dumps(report)+'\n~~~' if case=='reflow' else json.dumps(report))}), flush=True)
 if case == 'nonzero': sys.exit(1)
 `;
 
@@ -123,6 +137,27 @@ beforeEach(async () => {
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); fs.rmSync(root, { recursive: true, force: true }); });
 
 describe('whole-notebook execution and current-version contract', () => {
+  it('requires a complete original Kimi text-only review and refuses a tool record', async () => {
+    write('test-bin/kimi', transport); fs.chmodSync(path.join(root, 'test-bin/kimi'), 0o755);
+    vi.stubEnv('KIMI_BIN', path.join(root, 'test-bin/kimi'));
+    const args = ['notebook', 'review', '--model', 'kimi/contract-fixture', '--timeout-secs', '20', '--json'];
+    const accepted = await cli(args);
+    expect(accepted.code, accepted.stdout + accepted.stderr).toBe(0);
+    expect(checkNotebookContentReview(root).status).toBe('accepted');
+    vi.stubEnv('NOTEBOOK_CONTRACT_CASE', 'unexpected-tool');
+    expect((await cli(args)).code).not.toBe(0);
+    expect(checkNotebookContentReview(root).status).not.toBe('accepted');
+  }, 60000);
+  it('grounds a fenced answer and unambiguous reflowed quotations in the frozen sections', async () => {
+    write('research_notebook.md', notebook.replace('finite real', 'finite    real'));
+    const result = await review('reflow');
+    expect(result.code, result.stdout + result.stderr).toBe(0);
+    const receipt = JSON.parse(fs.readFileSync(path.join(runDir(), 'review_execution.json'), 'utf8'));
+    const bytes = fs.readFileSync(path.join(runDir(), decodeURIComponent(receipt.report_ref.uri.split('/artifact/')[1])));
+    expect(digest(bytes)).toBe(receipt.report_ref.sha256);
+    expect(bytes.toString()).toContain('~~~JSON');
+    expect(bytes.toString()).toContain(' pass ');
+  }, 30000);
   it('reviews explicitly authored navigation on the scientific scaffold without following it into its own review run', async () => {
     expect(scaffoldNotebook).not.toContain('nullius-navigation');
     expect(scaffoldNotebook).not.toContain('NOTEBOOK_CURRENT_STATE_');
@@ -349,6 +384,14 @@ describe('whole-notebook execution and current-version contract', () => {
     expect((await cli(['status', '--json'])).code).toBe(0);
     expect(notebookCloseoutGate(root).decision).toBe('hold');
     expect(fs.readFileSync(path.join(runDir(), 'review_execution.json'))).toEqual(evidence);
+  });
+
+  it('accepts a reviewed title-only section without inventing a body quotation', async () => {
+    write('research_notebook.md', '# Overview\n\n' + notebook);
+    const result = await review('empty-anchors');
+    expect(result.code, result.stdout + result.stderr).toBe(0);
+    expect(result.value).toMatchObject({ status: 'accepted', sections_total: 5, sections_reviewed: 5 });
+    expect(checkNotebookContentReview(root).status).toBe('accepted');
   });
 
   it('preserves a UTF-8 byte-order mark in notebook and dependency anchors', async () => {
@@ -611,14 +654,15 @@ describe('whole-notebook execution and current-version contract', () => {
     } finally { fsDefault.renameSync = rename; fsDefault.openSync = open; syncBuiltinESMExports(); }
   });
 
-  it('rechecks both notebook gates after a historical A5 approval', async () => {
+  it('does not upgrade an unbound historical ticket even with a fresh notebook review', async () => {
     const manager = new StateManager(root); manager.ensureDirs();
     const state = manager.readState(); state.run_id = 'historical-approval'; state.gate_satisfied.A5 = 'A5-historical'; manager.saveState(state);
     let response = await handleOrchRunRequestFinalConclusions({ project_root: root, run_id: state.run_id }) as any;
     expect(response).toMatchObject({ status: 'not_ready', ready_for_final_conclusions: false });
     expect((await review()).code).toBe(0);
     response = await handleOrchRunRequestFinalConclusions({ project_root: root, run_id: state.run_id }) as any;
-    expect(response).toMatchObject({ status: 'already_approved', ready_for_final_conclusions: true });
+    expect(notebookCloseoutGate(root).decision).toBe('pass');
+    expect(response).toMatchObject({ status: 'not_ready', ready_for_final_conclusions: false });
     write('research_notebook.md', notebook + '\nChanged conclusion.\n');
     response = await handleOrchRunRequestFinalConclusions({ project_root: root, run_id: state.run_id }) as any;
     expect(response).toMatchObject({ status: 'not_ready', ready_for_final_conclusions: false });

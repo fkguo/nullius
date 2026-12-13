@@ -12,6 +12,9 @@
     "opencode"
   ],
   "source_path": "skills/idea-posterior/SKILL.md",
+  "depends_on": {
+    "research-team": ">=0.1.3 <0.2.0"
+  },
   "install": {
     "claude_code": "Link into ~/.claude/skills or install via marketplace when available.",
     "codex": "Link into ~/.codex/skills for Codex native discovery.",

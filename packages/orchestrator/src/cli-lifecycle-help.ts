@@ -31,7 +31,9 @@ Options:
 
 Behavior:
   Non-A5 approvals resume the run as before.
-  A generic A5 consumer exists for a future complete-dependency-closure path, but current validation bindings leave A5 unavailable and cannot create that pending approval.
+  For A5, inspect the statement, control records and limits in the packet first.
+  Record applicable checks with nullius integrity-record. Approval binds the same
+  evidence and records a local decision. It does not publish or trigger learning.
 `;
 
 export const PAUSE_HELP = `nullius pause
@@ -42,11 +44,20 @@ Options:
   --note "..."   Record a ledger note with the pause.
 `;
 
+export const ABANDON_HELP = `nullius abandon --run-id <run_id>
+
+Close a paused native computation after its child has returned. Retains
+the paused execution evidence and frees the project for a fresh run.
+Requires the current run id and no pending approval. Local CLI only.
+`;
+
 export const RESUME_HELP = `nullius resume
 
 Resume the current paused run for the current project root.
+A paused approval returns to the original request with its existing deadline.
+A paused native computation cannot continue in place. Use nullius abandon after its child returns.
 
 Options:
   --note "..."   Record a ledger note with the resume.
-  --force        Allow resume from terminal states (idle/completed/failed).
+  --force        Allow idle or terminal workflow recovery. Cannot reopen a terminal native computation.
 `;

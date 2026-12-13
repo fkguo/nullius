@@ -16,6 +16,26 @@ export interface ComputationManifestV1 {
    */
   description?: string;
   /**
+   * For a plan compiled from an idea, bind the exact reviewed method file, the canonical handoff and the materialized code and inputs.
+   */
+  reviewed_method?: {
+    handoff_sha256: string;
+    method_sha256: string;
+    /**
+     * @minItems 1
+     */
+    files: [
+      {
+        path: string;
+        sha256: string;
+      },
+      ...{
+        path: string;
+        sha256: string;
+      }[],
+    ];
+  };
+  /**
    * Primary execution entry point.
    */
   entry_point: {
@@ -237,7 +257,7 @@ export interface ComputationManifestV1 {
    */
   created_at?: string;
   /**
-   * Optional argv template executed BEFORE the launch stamp captures anything; the literal token {entry} is substituted with the resolved entry-point path. A non-zero exit aborts before any ledger event exists, so source that cannot even parse never enters the record. Generic by construction: the project supplies the interpreter/loader command.
+   * Optional argv template executed BEFORE the launch stamp captures anything; the literal token {entry} is substituted with the resolved entry-point path. A non-zero exit records a failed preflight without starting production or publishing a result. Stage file arguments in the workspace and declare additional inputs via dependencies.data_files or external_dependency_refs. The binding covers recognized file arguments and declared inputs, with no guarantee of complete dynamic dependency discovery.
    *
    * @minItems 1
    */

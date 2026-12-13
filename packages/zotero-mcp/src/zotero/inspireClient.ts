@@ -1,4 +1,5 @@
 import { createHash } from 'crypto';
+import { normalizeZoteroDoi, normalizeZoteroArxivId, normalizeZoteroInspireRecid } from './identifiers.js';
 
 import {
   INSPIRE_API_URL,
@@ -14,7 +15,10 @@ import {
 
 type InspireHit = {
   metadata?: {
-    control_number?: number;
+    control_number?: number | string;
+    author_count?: number;
+    document_type?: string[];
+    publication_type?: string[];
     titles?: Array<{ title?: string }>;
     authors?: Array<{ full_name?: string }>;
     earliest_date?: string;
@@ -28,42 +32,87 @@ type InspireHit = {
   id?: string;
 };
 
-function inferPublicationInfo(publicationInfo: Array<Record<string, unknown>> | undefined): PublicationInfo | undefined {
-  const first = publicationInfo?.[0];
-  if (!first) return undefined;
+function journalPublication(record: Record<string, unknown>): PublicationInfo | undefined {
+  const field = (key: string) => {
+    const value = record[key];
+    return typeof value === 'string' ? value.trim() || undefined : undefined;
+  };
+  const journal = field('journal_title') ?? field('journal');
+  if (!journal) return undefined;
+  const start = field('page_start');
+  const end = field('page_end');
+  const year = String(record.year ?? '').trim();
+  return {
+    journal,
+    volume: field('journal_volume') ?? field('volume'),
+    issue: field('journal_issue') ?? field('issue'),
+    pages: field('artid') ?? (start && end ? start + '-' + end : start),
+    year: /^[1-9][0-9]{3}$/.test(year) ? Number(year) : undefined,
+    publisher: field('publisher'),
+  };
+}
 
-  const journal =
-    (typeof (first as any).journal_title === 'string' ? String((first as any).journal_title) : undefined)
-    ?? (typeof (first as any).journal === 'string' ? String((first as any).journal) : undefined);
-  const volume =
-    (typeof (first as any).journal_volume === 'string' ? String((first as any).journal_volume) : undefined)
-    ?? (typeof (first as any).volume === 'string' ? String((first as any).volume) : undefined);
-  const issue =
-    (typeof (first as any).journal_issue === 'string' ? String((first as any).journal_issue) : undefined)
-    ?? (typeof (first as any).issue === 'string' ? String((first as any).issue) : undefined);
-
-  const pageStart = typeof (first as any).page_start === 'string' ? String((first as any).page_start) : undefined;
-  const pageEnd = typeof (first as any).page_end === 'string' ? String((first as any).page_end) : undefined;
-  const artid = typeof (first as any).artid === 'string' ? String((first as any).artid) : undefined;
-  const pages = artid ?? (pageStart ? (pageEnd ? `${pageStart}-${pageEnd}` : pageStart) : undefined);
-
-  const year = typeof (first as any).year === 'number' && Number.isFinite((first as any).year) ? (first as any).year : undefined;
-  const publisher = typeof (first as any).publisher === 'string' ? String((first as any).publisher) : undefined;
-
-  if (!journal && !volume && !issue && !pages && !year && !publisher) return undefined;
-  return { journal, volume, issue, pages, year, publisher };
+function uniqueIdentifier(
+  entries: Array<{ value?: string }> | undefined,
+  normalize: (value: string) => string | undefined,
+  field: string
+): string | undefined {
+  const values = new Map<string, string>();
+  for (const entry of entries ?? []) {
+    const value = typeof entry?.value === 'string' ? normalize(entry.value) : undefined;
+    if (!value) throw invalidParams('Malformed INSPIRE ' + field + ' metadata');
+    values.set(value.toLowerCase(), value);
+  }
+  if (values.size > 1) {
+    throw invalidParams('Multiple INSPIRE ' + field + ' values. Choose the intended identifier with source.type=item.', {
+      values: [...values.values()],
+    });
+  }
+  return values.values().next().value;
 }
 
 function extractPaper(hit: InspireHit): Paper {
   const meta = hit.metadata ?? {};
-  const recid = String(meta.control_number ?? hit.id ?? '').trim();
-  const arxiv_id = meta.arxiv_eprints?.[0]?.value;
-  const doi = meta.dois?.[0]?.value;
+  const recid = normalizeZoteroInspireRecid(meta.control_number ?? hit.id);
+  if ((meta.control_number !== undefined || hit.id !== undefined) &&
+      (!recid || (hit.id !== undefined && normalizeZoteroInspireRecid(hit.id) !== recid))) {
+    throw invalidParams('Invalid or inconsistent INSPIRE record number in response');
+  }
+  const arxiv_id = uniqueIdentifier(meta.arxiv_eprints, normalizeZoteroArxivId, 'arXiv');
+  const doi = uniqueIdentifier(meta.dois, normalizeZoteroDoi, 'DOI');
 
   const titleRaw = meta.titles?.[0]?.title ?? '';
   const title = cleanMathTitle(titleRaw) || 'Untitled';
-  const authors = Array.isArray(meta.authors) ? meta.authors.map(a => a.full_name || '').filter(Boolean).slice(0, 200) : [];
-  const year = meta.earliest_date ? Number.parseInt(meta.earliest_date.slice(0, 4), 10) : undefined;
+  const authors = (meta.authors ?? []).map(a => a.full_name?.trim() ?? '');
+  if (authors.some(name => !name) || (meta.author_count !== undefined && meta.author_count !== authors.length)) {
+    throw invalidParams('Incomplete INSPIRE author list. Check the source before importing.', {
+      author_count: meta.author_count ?? authors.length,
+      named_authors: authors.filter(Boolean).length,
+    });
+  }
+
+  const publications = new Map<string, PublicationInfo>();
+  for (const record of meta.publication_info ?? []) {
+    const entry = journalPublication(record);
+    if (entry) publications.set(JSON.stringify(entry), entry);
+  }
+  if (publications.size > 1) {
+    throw invalidParams('Multiple journal publications. Choose one and preview it with source.type=item.', {
+      publications: Array.from(publications.values()), earliest_date: meta.earliest_date,
+    });
+  }
+  const publication = publications.values().next().value;
+  const types = [...(meta.document_type ?? []), ...(meta.publication_type ?? [])]
+    .map(type => type.trim().toLowerCase());
+  const preprint = types.includes('preprint');
+  if (types.some(type => !['article', 'review', 'preprint'].includes(type))
+    || (publication && preprint)
+    || (!publication && (meta.publication_info?.length || (!arxiv_id && !preprint)))) {
+    throw invalidParams('Choose the Zotero itemType and supply the record with source.type=item.', {
+      recid, document_type: meta.document_type, publication_type: meta.publication_type,
+    });
+  }
+  const earliestYear = meta.earliest_date?.match(/^([1-9][0-9]{3})(?:-|$)/)?.[1];
 
   const paper: Paper = {
     recid: recid || undefined,
@@ -71,7 +120,7 @@ function extractPaper(hit: InspireHit): Paper {
     doi,
     title,
     authors,
-    year: Number.isFinite(year as number) ? year : undefined,
+    year: publication ? publication.year : earliestYear ? Number(earliestYear) : undefined,
     earliest_date: meta.earliest_date,
     inspire_url: recid ? buildInspireUrl(recid) : undefined,
     arxiv_url: arxiv_id ? buildArxivUrl(arxiv_id) : undefined,
@@ -80,7 +129,7 @@ function extractPaper(hit: InspireHit): Paper {
     collaborations: meta.collaborations?.map(c => c.value).filter((v): v is string => typeof v === 'string' && v.trim().length > 0) ?? [],
     keywords: meta.keywords?.map(k => k.value).filter((v): v is string => typeof v === 'string' && v.trim().length > 0) ?? [],
     arxiv_categories: meta.arxiv_eprints?.[0]?.categories ?? [],
-    publication: inferPublicationInfo(meta.publication_info as any),
+    publication,
   };
 
   return paper;
@@ -107,10 +156,12 @@ async function fetchInspireJson(url: string): Promise<InspireHit> {
 }
 
 export async function getPaper(recid: string): Promise<Paper> {
-  const trimmed = recid.trim();
-  if (!/^\d+$/.test(trimmed)) throw invalidParams('recid must be numeric', { recid });
+  const trimmed = normalizeZoteroInspireRecid(recid);
+  if (!trimmed) throw invalidParams('recid must be a positive decimal integer', { recid });
   const url = `${INSPIRE_API_URL}/literature/${encodeURIComponent(trimmed)}`;
-  return extractPaper(await fetchInspireJson(url));
+  const paper = extractPaper(await fetchInspireJson(url));
+  if (paper.recid !== trimmed) throw invalidParams('INSPIRE response does not match the requested record number', { recid });
+  return paper;
 }
 
 export async function getByDoi(doi: string): Promise<Paper> {

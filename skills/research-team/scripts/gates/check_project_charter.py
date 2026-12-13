@@ -34,6 +34,7 @@ from urllib.parse import unquote
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
 
 try:
+    from md_utils import field_parts, without_examples
     from team_config import load_team_config  # type: ignore
 except Exception as exc:  # pragma: no cover - import-time failure
     print(f"ERROR: failed to import team_config: {exc}", file=sys.stderr)
@@ -47,51 +48,6 @@ PLACEHOLDER_TOKENS = (
     "<PROFILE>",
     "<PROJECT_NAME>",
 )
-
-
-def _strip_fenced_code(text: str) -> str:
-    lines = text.splitlines()
-    out: list[str] = []
-    in_fence = False
-    fence_marker = ""
-    for ln in lines:
-        stripped = ln.strip()
-        if stripped.startswith("```") or stripped.startswith("~~~"):
-            marker = "```" if stripped.startswith("```") else "~~~"
-            if not in_fence:
-                in_fence = True
-                fence_marker = marker
-                continue
-            if marker == fence_marker:
-                in_fence = False
-                fence_marker = ""
-                continue
-        if not in_fence:
-            out.append(ln)
-    return "\n".join(out)
-
-
-def _strip_html_comments(text: str) -> str:
-    """
-    Remove hidden content like: <!-- [hidden](knowledge_base/foo.md) -->
-
-    Not a full HTML tokenizer; intentionally simple and defensive:
-    - Strips from each '<!--' to the next '-->'.
-    - If an opening '<!--' is never closed, drop the rest of the document.
-    """
-    out: list[str] = []
-    i = 0
-    while True:
-        start = text.find("<!--", i)
-        if start < 0:
-            out.append(text[i:])
-            break
-        out.append(text[i:start])
-        end = text.find("-->", start + 4)
-        if end < 0:
-            break
-        i = end + 3
-    return "".join(out)
 
 
 def _iter_inline_code_spans(text: str) -> list[str]:
@@ -201,14 +157,11 @@ def _find_charter(notes_path: Path) -> Path | None:
 
 
 def _extract_field(text: str, field: str) -> str:
-    m = re.search(
-        rf"^[ ]{{0,3}}{re.escape(field)}[ \t]*:[ \t]*([^\r\n]*)$",
-        text, flags=re.MULTILINE | re.IGNORECASE,
-    )
-    if not m:
+    values = [value for line in text.splitlines() if not line.expandtabs(4).startswith("    ")
+              for key, value in [field_parts(line)] if key == field.casefold()]
+    if len(values) != 1:
         return ""
-    # Drop inline comments.
-    val = m.group(1).strip()
+    val = values[0]
     # Only treat " # ..." (space-hash-space) as a comment to avoid truncating content like "issue #42".
     val = re.split(r"\s+#\s", val, maxsplit=1)[0].rstrip()
     return val
@@ -237,7 +190,7 @@ def _parse_bullets_after_label(text: str, label: str) -> list[str]:
     lines = text.splitlines()
     start = None
     for i, ln in enumerate(lines):
-        if re.match(rf"^[ ]{{0,3}}{re.escape(label)}[ \t]*:", ln, flags=re.IGNORECASE):
+        if not ln.expandtabs(4).startswith("    ") and field_parts(ln)[0] == label.casefold():
             start = i + 1
             break
     if start is None:
@@ -257,7 +210,9 @@ def _parse_bullets_after_label(text: str, label: str) -> list[str]:
         # A subsequent field owns its own list; it cannot fill this field.
         if re.match(r"^[ ]{0,3}[A-Za-z][^:\n]*:", expanded):
             break
-        m = re.match(r"^[ ]{0,3}[-*+]\s+(.+?)\s*$", expanded)
+        if field_parts(ln)[0] in {"status", "primary goal", "validation goals", "anti-goals", "declared profile"}:
+            break
+        m = re.match(r"^[ ]{0,3}(?:[-*+]|\d+[.)])\s+(.+?)\s*$", expanded)
         if not m:
             # Top-level prose or another label ends this field's list. Do not
             # borrow a later list from a bold or non-English neighboring field.
@@ -442,8 +397,7 @@ def main() -> int:
         return 2
 
     text = raw.replace("\r\n", "\n").replace("\r", "\n")
-    clean = _strip_fenced_code(text)
-    clean = _strip_html_comments(clean)
+    clean = without_examples(text)
 
     refs = _parse_md_reference_definitions(clean)
 
@@ -453,7 +407,7 @@ def main() -> int:
     if not status:
         errors.append("Missing required field: 'Status: ...' (set to APPROVED/ACTIVE/FINAL after review).")
     else:
-        token = re.split(r"\s+", status.strip(), maxsplit=1)[0].upper()
+        token = re.split(r"\s+", status.strip(), maxsplit=1)[0].strip("*_`").upper()
         if token not in ALLOWED_STATUSES:
             errors.append(f"Status must be one of {sorted(ALLOWED_STATUSES)} (found: {status!r}).")
 
@@ -469,7 +423,7 @@ def main() -> int:
     effective_profile = str(cfg.data.get("profile", "")).strip()
     if _is_placeholder(declared_profile):
         errors.append("Declared profile is missing or still a placeholder. Fill 'Declared profile: ...'.")
-    elif declared_profile.strip().lower() != effective_profile.strip().lower():
+    elif declared_profile.strip(" *_`").lower() != effective_profile.strip().lower():
         errors.append(
             f"Declared profile mismatch: project_charter.md has {declared_profile!r} but research_team_config effective profile is {effective_profile!r}. "
             "Fix: update 'Declared profile:' in project_charter.md or set 'profile' in research_team_config.json."

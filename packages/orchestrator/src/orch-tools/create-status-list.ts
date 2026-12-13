@@ -1,94 +1,56 @@
-import { assertWritableRunId } from '../run-paths.js';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import {
-  APPROVAL_GATE_IDS,
   invalidParams,
   writeBytesAtomicDurable,
   writeHarnessInvocationMarker,
 } from '@nullius/shared';
 import { z } from 'zod';
-import type { ExecutionMode } from '../types.js';
+import { assertRunSelectionAllowed, prepareFreshRun } from '../run-admission.js';
 import { createStateManager, requireState } from './common.js';
 import { buildRunStatusView, readRunListView } from './run-read-model.js';
 import { OrchRunCreateSchema, OrchRunListSchema, OrchRunStatusSchema } from './schemas.js';
-
-function approvalSequenceTemplate(): Record<string, number> {
-  return Object.fromEntries(
-    APPROVAL_GATE_IDS.map((gateId) => [gateId, 0] as const),
-  ) as Record<string, number>;
-}
-
-function buildIdleState(runId: string, workflowId?: string) {
-  return {
-    schema_version: 1 as const,
-    run_id: runId,
-    workflow_id: workflowId ?? null,
-    run_status: 'idle' as const,
-    current_step: null,
-    plan: null,
-    plan_md_path: null,
-    checkpoints: { last_checkpoint_at: null, checkpoint_interval_seconds: 900 },
-    pending_approval: null,
-    approval_seq: approvalSequenceTemplate(),
-    gate_satisfied: {},
-    approval_history: [],
-    artifacts: {},
-    workflow_outputs: {},
-    notes: '',
-    execution_mode: null as ExecutionMode | null,
-  };
-}
 
 export async function handleOrchRunCreate(
   params: z.output<typeof OrchRunCreateSchema>,
 ): Promise<unknown> {
   const { manager, projectRoot } = createStateManager(params.project_root);
-  assertWritableRunId(projectRoot, params.run_id);
   const state = manager.readState();
-  manager.ensureDirs();
-  // A declared execution mode is a project-level fact, not a per-run one;
-  // creating a run must not silently erase it.
-  let declaredMode: ExecutionMode | null = null;
-  if (fs.existsSync(manager.statePath)) {
-    const existing = state as unknown as Record<string, unknown>;
-    if (existing.execution_mode === 'engine' || existing.execution_mode === 'file') {
-      declaredMode = existing.execution_mode;
-    }
-    const existingKey = typeof existing.idempotency_key === 'string' ? existing.idempotency_key : undefined;
-    if (params.idempotency_key && existingKey === params.idempotency_key) {
+  if (params.idempotency_key) {
+    const existing = state.idempotency_key === params.idempotency_key
+      ? state
+      : state.previous_run_creations?.find(entry => entry.idempotency_key === params.idempotency_key);
+    if (existing?.run_id) {
       return {
         idempotency_replay: true,
         run_id: existing.run_id,
+        workflow_id: existing.workflow_id,
         run_status: existing.run_status,
         uri: `orch://runs/${existing.run_id}`,
-        message: `Idempotency replay: existing run with key "${params.idempotency_key}"`,
+        message: `Reused run "${existing.run_id}" for this creation key. The submitted parameters were not applied.`,
       };
     }
-    if (params.idempotency_key && existingKey && existingKey !== params.idempotency_key) {
-      throw invalidParams(
-        `idempotency_conflict: existing run has key "${existingKey}", requested "${params.idempotency_key}"`,
-        { existing_key: existingKey, requested_key: params.idempotency_key },
-      );
-    }
   }
-
-  for (const key of Object.keys(state)) delete (state as unknown as Record<string, unknown>)[key];
-  Object.assign(state, buildIdleState(params.run_id, params.workflow_id));
-  state.execution_mode = declaredMode;
-  if (params.idempotency_key) {
-    (state as unknown as Record<string, unknown>).idempotency_key = params.idempotency_key;
+  const checkSelection = () => assertRunSelectionAllowed(manager, params.run_id, params.workflow_id ?? null);
+  checkSelection();
+  if (state.run_id === params.run_id) {
+    throw invalidParams(`run_id ${params.run_id} already exists; use the original creation key or choose a distinct run_id`);
   }
-  manager.saveStateWithLedger(state, 'initialized', { details: { source: 'orch_run_create' } });
+  prepareFreshRun(state, params.run_id, params.workflow_id ?? null);
+  if (params.idempotency_key) state.idempotency_key = params.idempotency_key;
+  manager.ensureDirs();
+  manager.saveStateWithLedger(state, 'initialized', {
+    details: { source: 'orch_run_create' }, before_commit: checkSelection,
+  });
 
   const initializedPath = path.join(path.dirname(manager.statePath), '.initialized');
   if (!fs.existsSync(initializedPath)) {
     writeBytesAtomicDurable(initializedPath, `${new Date().toISOString()}\n`);
   }
 
-
   return {
     run_id: params.run_id,
+    workflow_id: state.workflow_id,
     run_status: 'idle',
     uri: `orch://runs/${params.run_id}`,
     project_root: projectRoot,

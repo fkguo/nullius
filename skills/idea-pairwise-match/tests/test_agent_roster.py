@@ -34,6 +34,7 @@ from test_run_panel_mock import (
     fake_cli_path_env,
     run_panel_cli,
     runner_arg,
+    vote_reply,
     write_roster,
 )
 
@@ -510,14 +511,12 @@ def test_invalid_discovered_roster_is_a_loud_error(tmp_path):
 # Degraded native subagent panel (end to end)
 # ---------------------------------------------------------------------------
 
-VOTE_REPLY = (
-    'Reply of seat %d.\n```json\n{"vote": "%s", "anchored_arguments": [], '
-    '"unanchored_arguments_discarded": 0, "judge_prompt_sha256": "%s"}\n```\n'
-)
+def seat_reply(index, vote, prompt_sha):
+    return '```json\n%s\n```\n' % json.dumps(json.loads(vote_reply(vote, prompt_sha)), indent=index)
 
 
 def write_native_votes(tmp_path, votes, materials):
-    # Each seat's reply carries its own seat marker (independent subagents
+    # Each seat's reply uses different indentation (independent subagents
     # never produce byte-identical replies, and run_panel refuses them) and
     # echoes the judge-prompt body hash for the given materials, as the
     # binding block at the end of judge_prompt.md instructs a real subagent
@@ -528,7 +527,7 @@ def write_native_votes(tmp_path, votes, materials):
     files = []
     for index, vote in enumerate(votes, start=1):
         path = tmp_path / ("native_reply_%d.txt" % index)
-        path.write_text(VOTE_REPLY % (index, vote, prompt_sha), encoding="utf-8")
+        path.write_text(seat_reply(index, vote, prompt_sha), encoding="utf-8")
         files.append(path)
     return files
 
@@ -608,8 +607,7 @@ def test_unusable_requested_family_is_absent_up_front_and_never_invoked(tmp_path
     injected = tmp_path / "native_reply.txt"
     from test_run_panel_mock import compute_prompt_sha
     injected.write_text(
-        '{"vote": "a", "anchored_arguments": [], "unanchored_arguments_discarded": 0, '
-        '"judge_prompt_sha256": "%s"}\n' % compute_prompt_sha(materials),
+        vote_reply("a", compute_prompt_sha(materials)),
         encoding="utf-8",
     )
     empty_bin = tmp_path / "empty_bin"
@@ -801,8 +799,7 @@ def test_native_panel_bad_seat_reply_fails_the_floor(tmp_path):
 
 
 def test_native_panel_seat_without_prompt_echo_fails_that_seat(tmp_path):
-    # The degraded collector implements the echo verification separately
-    # from the cross-family injected seat; this locks that path too. A seat
+    # Exercise echo verification on a degraded panel. A seat
     # whose reply omits the judge_prompt_sha256 echo fails with a recorded
     # reason, exactly like any other malformed reply, and a seat echoing a
     # different rendering's hash fails with the mismatch reason.
@@ -811,13 +808,12 @@ def test_native_panel_seat_without_prompt_echo_fails_that_seat(tmp_path):
     files = write_native_votes(tmp_path, ["a", "a"], materials)
     no_echo = tmp_path / "native_reply_no_echo.txt"
     no_echo.write_text(
-        '{"vote": "a", "anchored_arguments": [], "unanchored_arguments_discarded": 0}\n',
+        vote_reply("a"),
         encoding="utf-8",
     )
     wrong_echo = tmp_path / "native_reply_wrong_echo.txt"
     wrong_echo.write_text(
-        '{"vote": "a", "anchored_arguments": [], "unanchored_arguments_discarded": 0, '
-        '"judge_prompt_sha256": "sha256:%s"}\n' % ("0" * 64),
+        vote_reply("a", "sha256:" + "0" * 64),
         encoding="utf-8",
     )
     result = run_panel_cli(
@@ -856,7 +852,7 @@ def test_native_seat_reply_hash_is_over_raw_bytes(tmp_path):
     from test_run_panel_mock import compute_prompt_sha
     crlf = tmp_path / "native_reply_crlf.txt"
     crlf.write_bytes(
-        (VOTE_REPLY % (3, "tie", compute_prompt_sha(materials)))
+        seat_reply(3, "tie", compute_prompt_sha(materials))
         .replace("\n", "\r\n")
         .encode("utf-8")
     )
@@ -909,7 +905,7 @@ def test_cross_family_native_vote_that_is_not_utf8_is_absent(tmp_path):
     assert result.returncode == 0, result.stderr
     report = json.loads((out_dir / "panel_run_report.json").read_text(encoding="utf-8"))
     reasons = {item["family"]: item["reason"] for item in report["absent"]}
-    assert "as UTF-8 text" in reasons["claude"]
+    assert "not UTF-8 text" in reasons["claude"]
 
 
 def test_native_panel_refuses_reused_reply_file(tmp_path):
@@ -942,59 +938,33 @@ def test_native_panel_refuses_byte_identical_replies(tmp_path):
     assert not (tmp_path / "panel" / "votes").exists()
 
 
-def test_failed_rerun_never_leaves_an_assemblable_hybrid(tmp_path):
-    # A valid degraded panel is run and its report written; later reruns into
-    # the same directory are refused for different reasons at different
-    # points (a duplicated reply's content, the same file given twice, a
-    # roster usage error). Every refused rerun must have invalidated the
-    # earlier report already, so the directory can never present the previous
-    # run's votes under a panel_valid report while the materials may have
-    # changed; assembly then refuses for want of a report.
+def test_failed_rerun_preserves_original_collection_and_cannot_mix_inputs(tmp_path):
     materials, _ = build_materials(tmp_path)
     out_dir = tmp_path / "panel"
     files = write_native_votes(tmp_path, ["a", "a", "tie"], materials)
+    result = run_panel_cli(materials, out_dir, native_vote_args(files))
+    assert result.returncode == 0, result.stderr
 
-    def valid_run():
-        result = run_panel_cli(materials, out_dir, native_vote_args(files))
-        assert result.returncode == 0, result.stderr
-        assert (out_dir / "panel_run_report.json").is_file()
+    def stored():
+        return {p: p.read_bytes() for p in out_dir.rglob("*") if p.is_file()}
 
-    def assert_not_assemblable():
-        campaign = tmp_path / "campaign"
-        if not campaign.is_dir():
-            campaign.mkdir()
-        with pytest.raises(assemble_match.MatchError, match="panel run report not found"):
-            assemble_match.assemble(
-                materials / "commitment.json",
-                out_dir / "votes",
-                campaign,
-                CAMPAIGN_ID,
-                IDEA_A,
-                IDEA_B,
-                materials_dir=materials,
-            )
-
-    # Refusal during reply validation: byte-identical contents.
-    valid_run()
-    clone = tmp_path / "native_reply_clone.txt"
-    clone.write_text(files[0].read_text(encoding="utf-8"), encoding="utf-8")
-    rerun = run_panel_cli(
-        materials, out_dir, native_vote_args([files[0], files[1], clone])
-    )
-    assert rerun.returncode == 1
-    assert "byte-identical" in rerun.stderr
-    assert not (out_dir / "panel_run_report.json").exists()
-    assert_not_assemblable()
-
-    # Refusal at the earlier usage check: the same file given for two seats.
-    valid_run()
-    rerun = run_panel_cli(
-        materials, out_dir, native_vote_args([files[0], files[1], files[0]])
-    )
-    assert rerun.returncode == 1
-    assert "every seat needs its own" in rerun.stderr
-    assert not (out_dir / "panel_run_report.json").exists()
-    assert_not_assemblable()
+    original = stored()
+    statement = materials / "statement_a.md"
+    before = statement.read_bytes()
+    statement.write_bytes(before + b"New weakness.\n")
+    for flags in (["--render-prompt-only"], native_vote_args(files)):
+        rerun = run_panel_cli(materials, out_dir, flags)
+        assert rerun.returncode == 1
+        assert "fresh --out-dir" in rerun.stderr
+        assert stored() == original
+    with pytest.raises(assemble_match.MatchError, match="no longer rebuild"):
+        assemble_match.assemble(
+            materials / "commitment.json", out_dir / "votes", tmp_path / "campaign",
+            CAMPAIGN_ID, IDEA_A, IDEA_B, materials_dir=materials,
+        )
+    statement.write_bytes(before)
+    restored = assemble_collected_panel(tmp_path / "campaign", materials, out_dir)
+    assert restored["outcome"]["winner"] == "a"
 
 
 def test_thin_roster_with_unavailable_native_family_cannot_run(tmp_path):
@@ -1402,49 +1372,19 @@ def test_check_runner_independence_same_runner_different_model_is_not_a_collisio
 # Single-family assembly guards
 # ---------------------------------------------------------------------------
 
-def single_family_setup(tmp_path, votes, seats=None, families_present=None):
-    commitment = commit_criteria.build_commitment(["tension resolution"])
-    commitment_path = tmp_path / "commitment.json"
-    commit_criteria.write_json_atomic(commitment_path, commitment)
-    votes_dir = tmp_path / "votes"
-    votes_dir.mkdir()
-    votes_collected = {}
-    for index, vote in enumerate(votes):
-        seat = (seats or list(range(1, len(votes) + 1)))[index]
-        record = {
-            "reviewer_family": "claude",
-            "model": "claude/host-subagent",
-            "vote": vote,
-            "anchored_arguments": [],
-            "unanchored_arguments_discarded": 0,
-            "commitment_hash": commitment["commitment_hash"],
-            "collected_at": commit_criteria.utc_now_iso(),
-            "seat": seat,
-        }
-        name = "vote_%d.json" % index
-        commit_criteria.write_json_atomic(votes_dir / name, record)
-        votes_collected["vote_%d" % index] = "votes/" + name
-    commit_criteria.write_json_atomic(
-        votes_dir.parent / "panel_run_report.json",
-        {
-            "independent_runners": False,
-            "independence": "single_family",
-            "families_present": families_present or ["claude"],
-            "absent": [],
-            "min_families": 3,
-            "panel_valid": True,
-            "votes_collected": votes_collected,
-            # Placeholder: no caller of single_family_setup passes
-            # materials_dir to assemble(), so the content-binding rebuild-
-            # and-compare never runs; these only need to satisfy the
-            # required-field shape check.
-            "judge_prompt_sha256": "sha256:" + "0" * 64,
-            "word_cap": run_panel.DEFAULT_WORD_CAP,
-        },
-    )
-    campaign = tmp_path / "campaign"
-    campaign.mkdir()
-    return commitment_path, votes_dir, campaign
+def single_family_setup(tmp_path, votes, seats=None):
+    materials, _ = build_materials(tmp_path)
+    out_dir = tmp_path / "panel"
+    replies = write_native_votes(tmp_path, votes, materials)
+    result = run_panel_cli(materials, out_dir, native_vote_args(replies))
+    assert result.returncode == 0, result.stderr
+    votes_dir = out_dir / "votes"
+    if seats:
+        for seat, path in zip(seats, sorted(votes_dir.glob("*.json"))):
+            record = json.loads(path.read_bytes())
+            record["seat"] = seat
+            commit_criteria.write_json_atomic(path, record)
+    return materials / "commitment.json", votes_dir, tmp_path / "campaign"
 
 
 def add_vote_to_report(votes_dir, key, relpath):

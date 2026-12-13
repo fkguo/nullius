@@ -95,6 +95,40 @@ def overwrite_in_place(path: Path, data: bytes) -> None:
 
 # ------------------------------------------------------------------ check
 
+def test_project_root_does_not_adopt_an_enclosing_git_checkout(tmp_path, monkeypatch, capsys):
+    parent = make_repo(tmp_path, {"run_roots": ["child/artifacts/runs"]})
+    child = parent / "child"
+    run = child / "artifacts/runs/first"
+    run.mkdir(parents=True)
+    source = run / "data.bin"
+    source.write_bytes(blob(THRESHOLD + 1))
+    source.chmod(0o600)
+    before = rs.tree_inventory(run), source.stat().st_mode
+    # Even a root with no project markers yet must not inherit the enclosing policy.
+    assert run_main(["check", "--project-root", str(child), "--snapshot"], parent, monkeypatch) == rs.EXIT_ERROR
+    assert "enclosing Git" in capsys.readouterr().err
+    (child / ".nullius").mkdir()
+    for args in (["inventory"], ["install-hook"], ["check", "--snapshot", "--strict"],
+                 ["stow", str(run)], ["stow", str(run), "--project-root", str(parent)],
+                 ["store-put", str(source)]):
+        assert run_main(args, child, monkeypatch) == rs.EXIT_ERROR, args
+    assert not (parent / ".git/hooks/pre-commit").exists()
+    assert not store_of(parent).exists()
+    assert run_main(["store-put", str(source), "--store", str(tmp_path / "external")],
+                    child, monkeypatch) == rs.EXIT_OK
+    assert (rs.tree_inventory(run), source.stat().st_mode) == before
+
+    # An independent checkout in the same directory has its own policy and store.
+    (parent / ".nullius/storage_policy.json").write_text("invalid")
+    sh("git", "init", "-q", cwd=child)
+    (child / ".nullius/storage_policy.json").write_text(json.dumps({
+        "schema": rs.POLICY_SCHEMA, "bulk_threshold_bytes": THRESHOLD,
+    }))
+    assert run_main(["stow", str(run), "--project-root", str(child)], parent, monkeypatch) == rs.EXIT_OK
+    assert store_of(child).is_dir() and not store_of(parent).exists()
+    assert run_main(["verify", str(run)], parent, monkeypatch) == rs.EXIT_OK
+
+
 def test_check_staged_warns_and_strict_blocks(tmp_path, monkeypatch, capsys):
     repo = make_repo(tmp_path)
     run = repo / "artifacts" / "runs" / "r1"
@@ -349,13 +383,21 @@ def test_check_never_counts_the_manifest_or_ignore_file_as_bulk(tmp_path, monkey
             ("artifacts/runs/r2/.gitignore", "bulk_output"), ("artifacts/runs/r2/" + rs.MANIFEST_NAME, "bulk_output")}
 
 
+def saved_entry(repo, directory, name):
+    """Reconstruct a historical record without authorizing a new stow there."""
+    file = directory / name
+    sha, _, _ = rs.store_put(file, store_of(repo))
+    entry = {"path": name, "size": file.stat().st_size, "sha256": sha, "stowed_utc": rs.utc_now()}
+    (directory / rs.MANIFEST_NAME).write_text(json.dumps({"schema": rs.MANIFEST_SCHEMA, "entries": [entry]}))
+    return entry
+
+
 def test_a_path_recorded_by_two_manifests_is_damaged_and_neither_record_hides_the_other(tmp_path, monkeypatch, capsys):
     repo = make_repo(tmp_path)
     outer = repo / "artifacts" / "runs" / "r1"
     (outer / "inner").mkdir(parents=True)
     (outer / "inner" / "a.bin").write_bytes(blob(THRESHOLD, 13))
-    assert run_main(["stow", str(outer / "inner")], repo, monkeypatch) == rs.EXIT_OK
-    inner_entry = json.loads((outer / "inner" / rs.MANIFEST_NAME).read_text())["entries"][0]
+    inner_entry = saved_entry(repo, outer / "inner", "a.bin")
     (outer / rs.MANIFEST_NAME).write_text(json.dumps(  # a second record of the same file, with other bytes
         {"schema": rs.MANIFEST_SCHEMA, "entries": [{**inner_entry, "path": "inner/a.bin", "sha256": "e" * 64}]}))
     capsys.readouterr()
@@ -373,7 +415,11 @@ def test_stow_refuses_a_run_inside_or_around_another_stowed_run(tmp_path, monkey
     (outer / "a.bin").write_bytes(blob(THRESHOLD, 14))
     (outer / "sub" / "b.bin").write_bytes(blob(THRESHOLD, 15))
     first, second = (outer, outer / "sub") if layout == "enclosing" else (outer / "sub", outer)
-    assert run_main(["stow", str(first)], repo, monkeypatch) == rs.EXIT_OK
+    if layout == "nested":
+        saved_entry(repo, first, "b.bin")
+        assert run_main(["verify", str(first)], repo, monkeypatch) == rs.EXIT_OK
+    else:
+        assert run_main(["stow", str(first)], repo, monkeypatch) == rs.EXIT_OK
     before = (first / rs.MANIFEST_NAME).read_text()
     assert run_main(["stow", str(second)], repo, monkeypatch) == rs.EXIT_ERROR
     assert not (second / rs.MANIFEST_NAME).exists() and (first / rs.MANIFEST_NAME).read_text() == before
@@ -544,6 +590,82 @@ def test_stow_leaves_tracked_bulk_alone_and_refuses_outside_run_roots(tmp_path, 
     other = repo / "elsewhere"
     other.mkdir()
     assert run_main(["stow", str(other)], repo, monkeypatch) == rs.EXIT_ERROR
+
+
+@pytest.mark.parametrize(("policy_root", "target"), [
+    ("team/runs", "team/runs/past"),
+    ("TEAM/RUNS", "TEAM/RUNS/past"),
+    ("team/runs/past", "team/runs/past/sub"),
+    ("team", "team/runs"),
+    ("artifacts/runs", "artifacts/runs"),
+    ("artifacts", "artifacts/runs"),
+    ("artifacts/runs", "artifacts/runs/one/sub"),
+    ("artifacts/runs/one", "artifacts/runs/one/sub"),
+    ("outputs", "outputs"),
+])
+def test_storage_refuses_writes_outside_one_run_before_mode_or_record_changes(tmp_path, monkeypatch, policy_root, target):
+    repo = make_repo(tmp_path, {"run_roots": [policy_root]})
+    directory = repo / target
+    for name in ("a", "b"):
+        (directory / name).mkdir(parents=True)
+        f = directory / name / "data"
+        f.write_bytes(blob(THRESHOLD))
+        f.chmod(0o600)
+    (directory / ".gitignore").write_text("# existing rule\n")
+    before = rs.tree_inventory(directory)
+    assert run_main(["stow", str(directory)], repo, monkeypatch) == rs.EXIT_ERROR
+    assert before == rs.tree_inventory(directory)
+    assert not store_of(repo).exists()
+    saved_entry(repo, directory, "a/data")
+    (directory / "a/data").unlink()
+    before = rs.tree_inventory(directory)
+    assert run_main(["materialize", str(directory)], repo, monkeypatch) == rs.EXIT_ERROR
+    assert before == rs.tree_inventory(directory)
+
+
+def test_verify_reads_history_and_only_a_writable_sibling_can_restore(tmp_path, monkeypatch, capsys):
+    repo = make_repo(tmp_path, {"run_roots": ["team/runs", "artifacts/runs", "outputs"]})
+    past = repo / "team/runs/past"
+    past.mkdir(parents=True)
+    data = blob(THRESHOLD)
+    (past / "data").write_bytes(data)
+    saved_entry(repo, past, "data")
+    (past / "data").unlink()
+    before = rs.tree_inventory(past)
+    assert run_main(["verify", str(past)], repo, monkeypatch) == rs.EXIT_OK
+    message = capsys.readouterr().out
+    assert "read-only" in message and "`materialize`" not in message
+    assert run_main(["materialize", str(past)], repo, monkeypatch) == rs.EXIT_ERROR
+    assert run_main(["inventory"], repo, monkeypatch) == rs.EXIT_OK
+    for name in ("artifacts/runs/current", "outputs/custom"):
+        current = repo / name
+        current.mkdir(parents=True)
+        (current / "data").write_bytes(data)
+        assert stow_json(current, repo, monkeypatch, capsys)["stowed"][0]["path"] == "data"
+        (current / "data").unlink()
+        assert run_main(["materialize", str(current)], repo, monkeypatch) == rs.EXIT_OK
+        assert (current / "data").read_bytes() == data
+        assert run_main(["verify", str(current)], repo, monkeypatch) == rs.EXIT_OK
+    assert rs.tree_inventory(past) == before
+    (repo / rs.POLICY_REL).write_text(json.dumps({"schema": rs.POLICY_SCHEMA}))
+    assert run_main(["verify", str(past)], repo, monkeypatch) == rs.EXIT_OK
+
+
+def test_stow_never_changes_permissions_on_a_hard_link_to_historical_evidence(tmp_path, monkeypatch):
+    repo = make_repo(tmp_path)
+    run = repo / "artifacts/runs/current"
+    past = repo / "team/runs/past"
+    run.mkdir()
+    past.mkdir(parents=True)
+    source = past / "data"
+    source.write_bytes(blob(THRESHOLD))
+    source.chmod(0o600)
+    (run / "a").write_bytes(blob(THRESHOLD, 3))
+    (run / "b").hardlink_to(source)
+    before = (rs.tree_inventory(run), rs.tree_inventory(past))
+    assert run_main(["stow", str(run)], repo, monkeypatch) == rs.EXIT_ERROR
+    assert (rs.tree_inventory(run), rs.tree_inventory(past)) == before
+    assert not store_of(repo).exists()
 
 
 def test_stow_refuses_unrecordable_names_before_changing_anything(tmp_path, monkeypatch):
@@ -3461,7 +3583,10 @@ def test_record_exemption_uses_staged_manifest_bytes_not_later_working_bytes(tmp
 
 
 def test_sparse_exclude_bulk_in_linked_worktree(tmp_path, monkeypatch, capsys):
-    repo = make_repo(tmp_path)
+    repo = make_repo(tmp_path, {"run_roots": ["artifacts/runs", "team/runs"]})
+    past = repo / "team/runs/past"
+    past.mkdir(parents=True)
+    (past / "old.bin").write_bytes(blob(THRESHOLD, 22))
     run = repo / "artifacts" / "runs" / "legacy"
     run.mkdir()
     (run / "huge.bin").write_bytes(blob(THRESHOLD * 2, 70))
@@ -3471,7 +3596,12 @@ def test_sparse_exclude_bulk_in_linked_worktree(tmp_path, monkeypatch, capsys):
     assert run_main(["sparse-exclude-bulk"], repo, monkeypatch) == rs.EXIT_ERROR  # main checkout refused
     wt = _worktree(repo, tmp_path, "lane")
     other = _worktree(repo, tmp_path, "other")
+    child = wt / "artifacts"
+    assert run_main(["sparse-exclude-bulk", "--worktree", str(child)], repo, monkeypatch) == rs.EXIT_ERROR
+    assert run_main(["worktree-check", str(child)], repo, monkeypatch) == rs.EXIT_ERROR
+    assert (wt / "artifacts/runs/legacy/huge.bin").read_bytes() == (run / "huge.bin").read_bytes()
     assert run_main(["sparse-exclude-bulk"], wt, monkeypatch) == rs.EXIT_OK
+    assert (wt / "team/runs/past/old.bin").read_bytes() == (past / "old.bin").read_bytes()
     assert not (wt / "artifacts/runs/legacy/huge.bin").exists()
     assert (wt / "artifacts/runs/legacy/notes.txt").exists() and (wt / "README.md").exists()
     assert (run / "huge.bin").exists() and (other / "artifacts/runs/legacy/huge.bin").exists(), \
@@ -3652,3 +3782,18 @@ def test_store_and_digest_refuse_unsafe_destinations(tmp_path, monkeypatch):
     (store / "sha256").symlink_to(redirected, target_is_directory=True)
     assert run_main(["store-put", str(item), "--store", str(store)], repo, monkeypatch) == rs.EXIT_ERROR
     assert not list(redirected.iterdir())
+
+
+@pytest.mark.parametrize("root", ["team/runs", "artifacts/runs"])
+def test_external_store_cannot_write_into_another_projects_run_root(tmp_path, monkeypatch, root):
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "data").write_bytes(blob(THRESHOLD))
+    destination = tmp_path / "other" / root
+    destination.mkdir(parents=True)
+    link = tmp_path / "link"
+    link.symlink_to(destination, target_is_directory=True)
+    assert run_main(["store-put", "data", "--store", str(destination)], source, monkeypatch) == rs.EXIT_ERROR
+    assert run_main(["tree-digest", ".", "--store", str(link / "store")], source, monkeypatch) == rs.EXIT_ERROR
+    assert not list(destination.iterdir())
+    assert run_main(["store-put", "data", "--store", str(tmp_path / "scratch/runs")], source, monkeypatch) == rs.EXIT_OK

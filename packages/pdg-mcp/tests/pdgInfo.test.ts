@@ -1,11 +1,13 @@
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, vi } from 'vitest';
 import * as fs from 'fs';
+import { createHash } from 'crypto';
 import * as os from 'os';
 import * as path from 'path';
 import { spawnSync } from 'child_process';
 import { McpError } from '@nullius/shared';
 
 import { getPdgDbPathFromEnv } from '../src/db/pdgDb.js';
+import * as infoQueries from '../src/db/pdgInfo.js';
 import { readPdgInfoMap } from '../src/db/pdgInfo.js';
 import { handleToolCall } from '../src/tools/index.js';
 
@@ -118,5 +120,76 @@ describe('pdginfo reading (M1)', () => {
 
     const payload = JSON.parse(res.content[0]?.text ?? '{}') as any;
     expect(payload.db?.configured).toBe(false);
+  });
+});
+
+describe('pdg_info snapshot identity', () => {
+  function makeEdition(file: string, year: string) {
+    runSqlite(file, "CREATE TABLE pdginfo(id INTEGER PRIMARY KEY, name TEXT, value TEXT); INSERT INTO pdginfo VALUES(1,'edition','" + year + "');");
+    fs.utimesSync(file, 1700000000, 1700000000);
+    return createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+  }
+
+  async function info() {
+    const res = await handleToolCall('pdg_info', {});
+    return JSON.parse(res.content[0]!.text);
+  }
+
+  it('binds the edition to the actual bytes after equal-size, equal-mtime replacement', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pdg-edition-'));
+    const db = path.join(dir, 'pdg.sqlite');
+    process.env.PDG_DB_PATH = db;
+    const first = makeEdition(db, '2024');
+    const second = makeEdition(db + '.next', '2025');
+    expect(first).not.toBe(second);
+    const original = fs.statSync(db);
+    expect(fs.statSync(db + '.next')).toMatchObject({ size: original.size, mtimeMs: original.mtimeMs });
+    for (let i = 0; i < 2; ++i) {
+      expect((await info()).db).toMatchObject({ edition: '2024', file: { sha256: first } });
+    }
+    fs.renameSync(db + '.next', db);
+    expect((await info()).db).toMatchObject({ edition: '2025', file: { sha256: second } });
+    fs.utimesSync(db, 1700000010, 1700000010);
+    expect((await info()).db).toMatchObject({ edition: '2025', file: { sha256: second } });
+  });
+
+  it('rejects a replacement during the query and can read the next stable version', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pdg-change-'));
+    const db = path.join(dir, 'pdg.sqlite');
+    process.env.PDG_DB_PATH = db;
+    makeEdition(db, '2024');
+    const second = makeEdition(db + '.next', '2025');
+    const query = infoQueries.readPdgInfoMap;
+    const spy = vi.spyOn(infoQueries, 'readPdgInfoMap').mockImplementationOnce(async file => {
+      const rows = await query(file);
+      fs.renameSync(db + '.next', db);
+      return rows;
+    });
+    try {
+      const result = await info();
+      expect(spy).toHaveBeenCalledOnce();
+      const snapshot = spy.mock.calls[0]![0];
+      expect(snapshot).not.toBe(db);
+      expect(fs.existsSync(snapshot)).toBe(false);
+      expect(result.db).toBeUndefined();
+      expect(result.error.message).toMatch(/changed/);
+    } finally {
+      spy.mockRestore();
+    }
+    expect((await info()).db).toMatchObject({ edition: '2025', file: { sha256: second } });
+  });
+
+  it('refuses a live journal and resumes with a standalone snapshot', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pdg-sidecar-'));
+    const db = path.join(dir, 'pdg.sqlite');
+    process.env.PDG_DB_PATH = db;
+    const digest = makeEdition(db, '2025');
+    for (const suffix of ['-wal', '-journal']) {
+      fs.writeFileSync(db + suffix, 'external journal');
+      expect((await info()).error.code).toBe('INVALID_PARAMS');
+      expect(fs.readFileSync(db + suffix, 'utf8')).toBe('external journal');
+      fs.unlinkSync(db + suffix);
+    }
+    expect((await info()).db.file.sha256).toBe(digest);
   });
 });

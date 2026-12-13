@@ -142,6 +142,105 @@ class IdentifierParsingTests(unittest.TestCase):
             MOD.parse_identifier("inspire:not-digits")
 
 
+class OverwriteTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.out = self.root / "out"
+        self.args = ["--id", f"doi:{DOI}", "--out-dir", str(self.out), "--providers", "crossref,openalex"]
+
+    def assert_protected(self):
+        before = _snapshot(self.out)
+        fetcher = FakeFetcher()
+        self.assertEqual(_run(self.args + ["--overwrite"], fetcher), MOD.EXIT_INVALID_INPUT)
+        self.assertEqual(fetcher.urls, [])
+        self.assertEqual(_snapshot(self.out), before)
+
+    def test_report_name_without_tool_record_does_not_authorize_cleanup(self):
+        old = self.out / "old-report"
+        old.mkdir(parents=True)
+        (old / "report.md").write_bytes(b"original report")
+        (old / "science.txt").write_bytes(b"notes")
+        self.assert_protected()
+        (self.out / "fetch_log.json").write_text('{"fetch_log_version": 1}')
+        self.assert_protected()
+
+    def test_unrelated_files_allow_fresh_writes_but_are_never_owned(self):
+        self.out.mkdir()
+        note = self.out / "notes.txt"
+        note.write_bytes(b"observations")
+        self.assertEqual(_run(self.args, FakeFetcher()), MOD.EXIT_CONSISTENT)
+        self.assertEqual(note.read_bytes(), b"observations")
+        self.assert_protected()
+
+    def test_changed_missing_or_unrecorded_outputs_and_links_block_replacement(self):
+        self.assertEqual(_run(self.args, FakeFetcher()), MOD.EXIT_CONSISTENT)
+        log = self.out / "fetch_log.json"
+        saved = log.read_bytes()
+        record = json.loads(saved)
+        del record["generation_sha256"]
+        log.write_text(json.dumps(record))
+        self.assert_protected()
+        log.write_bytes(saved)
+        for name in ("report.md", "blocks.json", "fetch_log.json", "raw/crossref.json", "raw/openalex.meta.json"):
+            with self.subTest(name=name):
+                path = self.out / name
+                original = path.read_bytes()
+                path.write_bytes(original + b"\n")
+                self.assert_protected()
+                path.unlink()
+                self.assert_protected()
+                path.write_bytes(original)
+        extra = self.out / "raw" / "notes.md"
+        extra.write_bytes(b"analysis")
+        self.assert_protected()
+        extra.unlink()
+        raw = self.out / "raw"
+        raw.rename(self.root / "archive")
+        raw.symlink_to(self.root / "archive", target_is_directory=True)
+        self.assert_protected()
+        self.assertTrue(raw.is_symlink())
+        raw.unlink()
+        (self.root / "archive").rename(raw)
+        report = self.out / "report.json"
+        outside = self.root / "elsewhere"
+        report.rename(outside)
+        report.symlink_to(outside)
+        self.assert_protected()
+        self.assertTrue(report.is_symlink())
+        report.unlink()
+        os.link(outside, report)
+        self.assert_protected()
+        self.assertTrue(os.path.samefile(outside, report))
+
+    def test_complete_run_copied_to_another_location_is_read_only(self):
+        source = self.root / "source"
+        args = [str(source) if arg == str(self.out) else arg for arg in self.args]
+        self.assertEqual(_run(args, FakeFetcher()), MOD.EXIT_CONSISTENT)
+        shutil.copytree(source, self.out)
+        self.assert_protected()
+
+    def test_manifest_checks_the_last_child_before_touching_the_first(self):
+        manifest = self.root / "inputs.jsonl"
+        manifest.write_text("".join(json.dumps({"citation_key": key, "identifiers": [f"doi:{DOI}"]}) + "\n"
+                                    for key in ("first", "last")))
+        args = ["--manifest", str(manifest), "--out-dir", str(self.out), "--providers", "crossref,openalex"]
+        self.assertEqual(_run(args, FakeFetcher()), MOD.EXIT_CONSISTENT)
+        note = self.out / "last" / "science.txt"
+        note.write_bytes(b"notes")
+        self.assert_protected()
+        note.unlink()
+        report = self.out / "last" / "report.md"
+        original = report.read_bytes()
+        report.write_bytes(b"human revision")
+        self.assert_protected()
+        report.write_bytes(original)
+        self.assertEqual(_run(self.args + ["--overwrite"], FakeFetcher()), MOD.EXIT_CONSISTENT)
+        self.assertFalse((self.out / "first").exists())
+        self.assertTrue((self.out / "fetch_log.json").is_file())
+
+
 class SingleCitationTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

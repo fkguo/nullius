@@ -43,14 +43,17 @@ import math
 import os
 import re
 import sys
+import tempfile
 import textwrap
 from html.parser import HTMLParser
 from pathlib import Path
 
 from idea_package_contract import (
+    checked_beliefs,
     observation_rationale_parts,
     reader_rationale_text,
-    require_idea_specific_reasoning_claims,
+    split_rationale,
+    check_display_claims,
     require_unique_exported_root,
 )
 from render_detailed_reasoning import (
@@ -239,14 +242,16 @@ def pretty(label: str) -> str:
     return text or "(unnamed)"
 
 
+def _anchor_refs(text: str) -> list[str]:
+    """A semicolon inside an identifier is part of its destination."""
+    return [ref.strip() for ref in re.split(r";\s+", text) if ref.strip()]
+
+
 def split_anchors(rationale: str) -> tuple[str, list[str]]:
     """Split an authored rationale into prose and its 'anchor:' references."""
-    marker = rationale.find("anchor:")
-    if marker == -1:
-        return reader_rationale_text(rationale), []
-    prose = reader_rationale_text(rationale[:marker])
-    refs = [a.strip() for a in rationale[marker + len("anchor:") :].split(";")]
-    return prose, [a for a in refs if a]
+    statement, anchor = split_rationale(rationale)
+    prose = reader_rationale_text(statement)
+    return prose, _anchor_refs(anchor)
 
 
 def classify_anchor(
@@ -268,7 +273,7 @@ def classify_anchor(
     any other URI scheme (javascript:, file:, data:) can never become a
     link because it matches neither shape.
     """
-    text = anchor.strip()
+    text = re.sub(r"^(?:claim_grounding|artifact)\s+", "", anchor.strip())
     lowered = text.lower()
     if lowered.startswith(("http://", "https://")):
         return {"text": text, "href": text}
@@ -379,12 +384,10 @@ class Node:
             _family, _model, self.obs_prose, anchor_text = (
                 observation_rationale_parts(obs_rationale)
             )
-            self.obs_anchors = [
-                anchor.strip() for anchor in anchor_text.split(";") if anchor.strip()
-            ]
+            self.obs_anchors = _anchor_refs(anchor_text)
         else:
             self.obs_prose, self.obs_anchors = "", []
-        self.is_root = False
+        self.is_root = knowledge.get("exported") is True
         self.junction = False
         # Layout slots, filled later.
         self.layer = 0
@@ -523,13 +526,8 @@ def build_model(ir: dict, beliefs_by_id: dict[str, float]) -> tuple[dict[str, No
 
 def assign_layers(nodes: dict[str, Node], edges: list[Edge]) -> None:
     successors: dict[str, list[str]] = {node_id: [] for node_id in nodes}
-    incoming: dict[str, int] = {node_id: 0 for node_id in nodes}
     for edge in edges:
         successors[edge.source].append(edge.target)
-        incoming[edge.target] += 1
-
-    for node in nodes.values():
-        node.is_root = bool(not successors[node.id] and incoming[node.id])
 
     order: list[str] = []
     out_degree = {node_id: len(successors[node_id]) for node_id in nodes}
@@ -564,7 +562,7 @@ def assign_layers(nodes: dict[str, Node], edges: list[Edge]) -> None:
         node.layer = layer_of[node_id]
         # Observed source nodes all share the leftmost column, so every piece
         # of entered evidence lines up regardless of how deep its target sits.
-        if node.observed and incoming[node_id] == 0 and max_layer > 0:
+        if node.observed and not reverse[node_id] and max_layer > 0:
             node.layer = max_layer
         node.column = max_layer - node.layer
 
@@ -1361,15 +1359,14 @@ def render_page(
     anchor_context: dict | None = None,
 ) -> str:
     canvas_w, canvas_h = canvas
-    roots = [n for n in nodes.values() if n.is_root and not n.junction]
+    # Other components can have sinks with larger beliefs than the export.
+    root = next((n for n in nodes.values() if n.is_root and not n.junction), None)
     root_chip = ""
-    if roots:
-        best = max(roots, key=lambda n: (n.belief is not None, n.belief or 0.0))
-        if best.belief is not None:
-            root_chip = (
-                f'<span class="posterior-pill">{esc(pretty(best.label))} '
-                f"{format_probability(best.belief)}</span>"
-            )
+    if root is not None and root.belief is not None:
+        root_chip = (
+            f'<span class="posterior-pill">{esc(pretty(root.label))} '
+            f"{format_probability(root.belief)}</span>"
+        )
     n_claims = sum(1 for n in nodes.values() if not n.junction and not n.observed)
     n_evidence = sum(1 for n in nodes.values() if n.observed)
     updates = [e for e in edges if e.kind == "update"]
@@ -1529,8 +1526,8 @@ def main() -> None:
             )
     ir = load_json(package_dir / ".gaia" / "ir.json", "compiled IR")
     try:
-        require_unique_exported_root(ir)
-        require_idea_specific_reasoning_claims(ir)
+        root = require_unique_exported_root(ir)
+        assessment_notice = check_display_claims(ir)
     except ValueError as exc:
         raise fail(str(exc))
     beliefs_doc = load_json(
@@ -1538,16 +1535,24 @@ def main() -> None:
     )
     metadata_path = package_dir / ".gaia" / "compile_metadata.json"
     compile_metadata = (
-        json.loads(metadata_path.read_text(encoding="utf-8"))
+        load_json(metadata_path, "compile metadata")
         if metadata_path.is_file()
         else {}
     )
 
-    beliefs_by_id = {
-        entry["knowledge_id"]: float(entry["belief"])
-        for entry in beliefs_doc.get("beliefs", [])
-        if "knowledge_id" in entry and entry.get("belief") is not None
-    }
+    if not isinstance(compile_metadata, dict):
+        raise fail("compile_metadata.json must be an object")
+    if ("ir_hash" in compile_metadata and "ir_hash" in ir
+            and compile_metadata["ir_hash"] != ir["ir_hash"]):
+        raise fail("compile_metadata.json refers to a different ir_hash")
+    try:
+        _, beliefs_by_id = checked_beliefs(
+            beliefs_doc, "worth", root_id=root["id"],
+            ir_hash=ir.get("ir_hash") or compile_metadata.get("ir_hash"),
+            historical_display=bool(assessment_notice),
+        )
+    except ValueError as exc:
+        raise fail(str(exc))
 
     nodes, edges = build_model(ir, beliefs_by_id)
     if not nodes:
@@ -1578,6 +1583,8 @@ def main() -> None:
         else ""
     )
     meta_line = f"{package_name}{version_note}{compiled_note}{hash_note}"
+    if assessment_notice:
+        meta_line = f"{assessment_notice} · {meta_line}"
 
     # Deep-dive links: when the package carries the rendered
     # detailed-reasoning HTML plus its exact four-hash binding, each card's
@@ -1617,9 +1624,17 @@ def main() -> None:
         raise fail(
             f"refusing to persist argument-graph.html containing a {nonportable}"
         )
-    tmp_path = out_path.with_suffix(out_path.suffix + ".part")
-    tmp_path.write_text(page, encoding="utf-8")
-    tmp_path.replace(out_path)
+    with tempfile.TemporaryDirectory(dir=out_path.parent) as stage:
+        tmp_path = Path(stage) / "graph.html"
+        tmp_path.write_text(page, encoding="utf-8")
+        if assessment_notice:
+            # Neither the default path nor an explicit --out may replace history.
+            try:
+                os.link(tmp_path, out_path)
+            except FileExistsError:
+                raise fail("historical output already exists. Use --out with a fresh path")
+        else:
+            tmp_path.replace(out_path)
     sys.stderr.write(f"ok: argument graph -> {out_path}\n")
 
 

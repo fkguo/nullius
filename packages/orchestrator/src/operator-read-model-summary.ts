@@ -119,12 +119,14 @@ export function deriveLedgerStatusFromOperatorEvent(
   previous: string,
 ): { status: string; unmappedEvent: string | null } {
   if (eventType === 'initialized') return { status: 'idle', unmappedEvent: null };
-  if (eventType === 'run_started' || eventType === 'resumed' || eventType === 'planning_started') {
+  if (eventType === 'resumed' && typeof details.to === 'string') return { status: details.to, unmappedEvent: null };
+  if (eventType === 'run_started' || eventType === 'resumed' || eventType === 'planning_started' || eventType === 'native_retry_requested') {
     return { status: 'running', unmappedEvent: null };
   }
   // Bounded-computation terminal events (computation/runner.ts, native-control.ts).
   if (eventType === 'execution_completed') return { status: 'completed', unmappedEvent: null };
-  if (eventType === 'execution_failed') return { status: 'failed', unmappedEvent: null };
+  if (eventType === 'native_execution_abandoned') return { status: 'rejected', unmappedEvent: null };
+  if (eventType === 'execution_failed' || eventType === 'native_preflight_failed') return { status: 'failed', unmappedEvent: null };
   if (eventType === 'approval_approved') {
     return {
       status: details.category === 'A5' ? 'completed' : 'running',
@@ -132,6 +134,11 @@ export function deriveLedgerStatusFromOperatorEvent(
     };
   }
   if (eventType === 'approval_requested') return { status: 'awaiting_approval', unmappedEvent: null };
+  if (details.category === 'A5' && details.to === 'completed'
+    && (eventType === 'approval_rejected' || (eventType === 'approval_timeout' && details.policy_action === 'reject'))) {
+    return { status: 'completed', unmappedEvent: null };
+  }
+  if (eventType === 'approval_rejected' && details.terminal === true) return { status: 'rejected', unmappedEvent: null };
   if (eventType === 'approval_rejected' || eventType === 'paused') return { status: 'paused', unmappedEvent: null };
   if (eventType === 'approval_budget_exhausted') return { status: 'blocked', unmappedEvent: null };
   if (eventType === 'workflow_step_started') return { status: 'running', unmappedEvent: null };
@@ -145,7 +152,9 @@ export function deriveLedgerStatusFromOperatorEvent(
     return { status: 'failed', unmappedEvent: null };
   }
   if (eventType === 'workflow_plan_completed') return { status: 'completed', unmappedEvent: null };
-  if (eventType === 'workflow_acceptance_checked') return { status: previous, unmappedEvent: null };
+  if (['workflow_acceptance_checked', 'verification_recorded', 'proposal_decision_recorded', 'proposal_suppressed',
+    'skill_proposal_generated', 'repair_mutation_proposed', 'opportunity_proposals_recorded',
+    'computation_derivation_incomplete'].includes(eventType)) return { status: previous, unmappedEvent: null };
   if (eventType === 'approval_timeout') {
     const policyAction = typeof details.policy_action === 'string' ? details.policy_action : '';
     if (policyAction === 'reject') return { status: 'rejected', unmappedEvent: null };

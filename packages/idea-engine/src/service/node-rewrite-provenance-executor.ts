@@ -5,8 +5,8 @@ import { NodeLogCorruptionError } from '../store/node-log-store.js';
 import { budgetSnapshot } from './budget-snapshot.js';
 import { recordOrReplay, responseIdempotency, storeIdempotency } from './idempotency.js';
 import { RpcError } from './errors.js';
-import { NOVELTY_DELTA_CLAIM_DELIMITER, NOVELTY_DELTA_CLAIM_PREFIX, ensureNodeInCampaign } from './node-shared.js';
-import { ensureCampaignNotCompleted, loadCampaignOrError } from './campaign-state.js';
+import { NOVELTY_DELTA_CLAIM_DELIMITER, NOVELTY_DELTA_CLAIM_PREFIX, ensureNodeInCampaign, invalidateCardAssessments, nodeLifecycleState } from './node-shared.js';
+import { ensureCampaignNotCompleted, loadCampaignWithNodes } from './campaign-state.js';
 import { toSchemaError } from './service-contract-error.js';
 
 const EVIDENCE_REQUIRED_SUPPORT_TYPES = new Set([
@@ -170,6 +170,29 @@ function hasRecordedReservedClaimWithdrawal(options: {
   return true;
 }
 
+/** Accept a key/URI spelling correction only for a unique receipt in both
+ * directions. The same host, similar labels, or a free-text reason are not
+ * evidence that two identifiers refer to the same scientific source. */
+function isSurveyAlias(
+  from: string,
+  to: string,
+  receipts: unknown,
+  evidence: unknown,
+): boolean {
+  const [uri, key] = from.includes('://') ? [from, to] : [to, from];
+  if (!uri.includes('://') || key.includes('://') || !Array.isArray(receipts)
+      || !Array.isArray(evidence) || !evidence.includes(uri)) return false;
+  const source = `literature_survey_v1#papers/${key}`;
+  let matched = false;
+  for (const item of receipts) {
+    const record = asRecord(item);
+    if (!record || (record.uri !== uri && record.source !== source)) continue;
+    if (record.uri !== uri || record.source !== source) return false;
+    matched = true;
+  }
+  return matched;
+}
+
 /** Retrieval-receipt URIs recorded in the node's own operator trace. */
 function traceReceiptUris(traceInputs: Record<string, unknown>): Set<string> {
   const receipts = new Set<string>();
@@ -230,10 +253,9 @@ export function executeNodeRewriteProvenance(options: {
       return replay.payload;
     }
 
-    const campaign = loadCampaignOrError(options.store, campaignId);
+    const { campaign, nodes } = loadCampaignWithNodes(options.store, campaignId);
     ensureCampaignNotCompleted(campaign);
 
-    const nodes = options.store.loadNodes<Record<string, unknown>>(campaignId);
     const node = ensureNodeInCampaign({
       campaignId,
       contracts: options.contracts,
@@ -403,13 +425,20 @@ export function executeNodeRewriteProvenance(options: {
       claimRecord.evidence_uris = nextEvidenceUris;
     }
 
-    // When the active novelty-delta claim changes, any grounding_audit covered
-    // the prior text and must be reset. If the recorded card revision had already
-    // withdrawn that claim, only the current provenance trace changes and the
-    // card-grounding result remains about the same scientific claims.
-    const groundingAuditReset = deltaClaimUpdated && updatedNode.grounding_audit != null;
-    if (groundingAuditReset) {
-      updatedNode.grounding_audit = null;
+    // A campaign handle colliding with a survey key makes the old identity ambiguous.
+    const invalidate = deltaClaimUpdated && (handleIds.has(previousValue) || !isSurveyAlias(
+      previousValue, newValue, traceInputs?.retrieval_receipts, operatorTrace?.evidence_uris_used,
+    ));
+    const groundingAuditReset = invalidate && updatedNode.grounding_audit != null;
+    if (invalidate) {
+      invalidateCardAssessments(updatedNode);
+      // A correction can invalidate an assessment but cannot lift a hold.
+      const state = nodeLifecycleState(node);
+      if (state === 'admitted' || state === 'admission_review' || state === 'needs_refresh') {
+        updatedNode.lifecycle_state = 'candidate';
+        updatedNode.lifecycle_reason = 'closest_prior_changed';
+        updatedNode.activation_condition = null;
+      }
     }
 
     // Each entry records the idempotency_key of the request that produced it so
@@ -470,6 +499,7 @@ export function executeNodeRewriteProvenance(options: {
 
     options.store.saveNodes(campaignId, nodes);
     options.store.appendNodeLog(campaignId, updatedNode, 'rewrite_provenance', {
+      ...(invalidate ? { before_node: node } : {}),
       delta_claim_updated: deltaClaimUpdated,
       field,
       grounding_audit_reset: groundingAuditReset,

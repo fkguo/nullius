@@ -1,5 +1,6 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { loadVerifiedRunJson } from '../src/orch-tools/validation-chain-binding.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ComputationResultV1 } from '@nullius/shared';
 import {
@@ -67,30 +68,40 @@ function delegatedComputationResult(
   const declarationPath = path.join(runDir, 'outputs', 'research_feedback.json');
   writeJson(declarationPath, { feedback_signal: 'success' });
   const declarationRef = createRunArtifactRef(runId, runDir, declarationPath, 'research_feedback');
-  return {
-    schema_version: 'computation_result_v1',
-    manifest_sha256: 'sha256-test',
-    run_id: runId,
-    project_id: 'proj-test',
-    status: 'completed',
-    started_at: '2026-03-13T00:00:00Z',
-    completed_at: '2026-03-13T00:00:01Z',
-    steps: [],
-    outputs: [],
-    execution_status: 'completed',
-    produced_artifact_refs: [declarationRef],
+  const manifestPath = path.join(runDir, 'computation', 'manifest.json');
+  writeJson(manifestPath, { schema_version: 1 });
+  const bridge = path.join(runDir, 'artifacts/review_followup_bridge_v1.json');
+  const verification = fs.existsSync(bridge) ? JSON.parse(fs.readFileSync(bridge, 'utf8')).verification_refs : undefined;
+  const now = '2026-03-13T00:00:01Z';
+  const result: ComputationResultV1 = {
+    schema_version: 1, objective_title: 'Draft update', summary: 'Updated draft', run_id: runId,
+    manifest_ref: createRunArtifactRef(runId, runDir, manifestPath, 'computation_manifest'),
+    started_at: now, finished_at: now, execution_status: 'completed',
+    produced_artifact_refs: [declarationRef], next_actions: [],
+    verification_refs: verification,
+    executor_provenance: {
+      orchestrator_component: 'fixture', execution_surface: 'draft', approval_gate: 'A3', step_ids: [], step_tools: [],
+    },
     feedback_lowering: {
       basis: 'producer_declaration', declaration_ref: declarationRef,
       signal: 'success', decision_kind: 'capture_finding', priority_change: 'raise',
       prune_candidate: false, target_task_kind: 'finding', target_node_id: 'finding:test',
     },
-    followup_bridge_refs: followupBridgeRefs,
+    followup_bridge_refs: followupBridgeRefs.map(() => createRunArtifactRef(runId, runDir, bridge, 'writing_review_bridge')),
     workspace_feedback: {
-      notes: [],
-      tasks: tasks as ComputationResultV1['workspace_feedback']['tasks'],
-      handoffs: [],
+      policy_mode: 'interactive', events: [], active_task_ids: [], handoffs: [],
+      workspace: {
+        schema_version: 1, workspace_id: 'workspace:test', primary_question_id: 'question:test',
+        nodes: [], edges: [], created_at: now, updated_at: now,
+      },
+      tasks: tasks.map(task => ({
+        ...task, target_node_id: task.target_node_id ?? 'node:draft', source: 'system', actor_id: null,
+        created_at: now, updated_at: now,
+      })) as ComputationResultV1['workspace_feedback']['tasks'],
     },
   };
+  writeJson(path.join(runDir, 'artifacts/computation_result_v1.json'), result);
+  return result;
 }
 
 describe('delegated followup progression', () => {
@@ -421,8 +432,8 @@ describe('delegated followup progression', () => {
       task_id: 'review-1',
       task_kind: 'review',
     });
-    const refreshedBridge = JSON.parse(
-      fs.readFileSync(path.join(runDir, 'artifacts', 'review_followup_bridge_v1.json'), 'utf-8'),
+    const refreshedBridge = loadVerifiedRunJson(
+      runDir, runId, computationResult.followup_bridge_refs[0]!, 'review bridge',
     ) as {
       target: {
         target_node_id: string;
@@ -442,7 +453,9 @@ describe('delegated followup progression', () => {
     expect(refreshedBridge.handoff.target_node_id).toBe('review-node');
     expect(refreshedBridge.handoff.payload.issue_node_id).toBe('review-node');
     expect(refreshedBridge.handoff.payload.target_draft_node_id).toBe('draft-node');
-    expect(computationResult.followup_bridge_refs[0]?.sha256).not.toBe('old-review-bridge');
+    expect(computationResult.followup_bridge_refs[0]?.uri).not.toBe(reviewBridgeUri);
+    expect(computationResult.workspace_feedback.tasks.find(task => task.kind === 'review')?.metadata?.bridge_uri)
+      .toBe(computationResult.followup_bridge_refs[0]?.uri);
   });
 
   it('fails closed when the upstream draft completes without a matching task-scoped staged output', async () => {
@@ -503,7 +516,7 @@ describe('delegated followup progression', () => {
     });
   });
 
-  it('blocks review launch when refreshed review verification truth is decisively failed', async () => {
+  it('blocks a claimed failure with no bound check as unavailable', async () => {
     const projectRoot = makeTmpDir('orch-followup-progression-');
     registerCleanup(projectRoot);
     const runId = 'run-review-gate-blocked';
@@ -511,9 +524,7 @@ describe('delegated followup progression', () => {
     fs.mkdirSync(path.join(runDir, 'artifacts'), { recursive: true });
 
     const reviewBridgeUri = makeRunArtifactUri(runId, 'artifacts/review_followup_bridge_v1.json');
-    const subjectUri = makeRunArtifactUri(runId, 'artifacts/verification_subject_computation_result_v1.json');
-    const verdictUri = makeRunArtifactUri(runId, 'artifacts/verification_subject_verdict_computation_result_v1.json');
-    const coverageUri = makeRunArtifactUri(runId, 'artifacts/verification_coverage_v1.json');
+    const refFor = (name: string) => createRunArtifactRef(runId, runDir, path.join(runDir, 'artifacts', name), 'verification');
 
     writeJson(path.join(runDir, 'artifacts', 'verification_subject_computation_result_v1.json'), {
       schema_version: 1,
@@ -528,7 +539,7 @@ describe('delegated followup progression', () => {
       verdict_id: `verdict:${runId}:computation_result`,
       run_id: runId,
       subject_id: `result:${runId}:computation_result`,
-      subject_ref: { uri: subjectUri, sha256: 'b'.repeat(64) },
+      subject_ref: refFor('verification_subject_computation_result_v1.json'),
       status: 'failed',
       summary: 'Decisive verification found a mismatch.',
       check_run_refs: [{ uri: makeRunArtifactUri(runId, 'artifacts/verification_check_run_result.json'), sha256: 'c'.repeat(64) }],
@@ -539,8 +550,8 @@ describe('delegated followup progression', () => {
       coverage_id: `coverage:${runId}:computation_result`,
       run_id: runId,
       generated_at: '2026-03-13T00:00:20Z',
-      subject_refs: [{ uri: subjectUri, sha256: 'b'.repeat(64) }],
-      subject_verdict_refs: [{ uri: verdictUri, sha256: 'd'.repeat(64) }],
+      subject_refs: [refFor('verification_subject_computation_result_v1.json')],
+      subject_verdict_refs: [refFor('verification_subject_verdict_computation_result_v1.json')],
       summary: {
         subjects_total: 1,
         subjects_verified: 0,
@@ -563,9 +574,9 @@ describe('delegated followup progression', () => {
       manifest_ref: { uri: makeRunArtifactUri(runId, 'computation/manifest.json'), sha256: 'e'.repeat(64) },
       produced_artifact_refs: [{ uri: makeRunArtifactUri(runId, 'artifacts/out.json'), sha256: 'f'.repeat(64) }],
       verification_refs: {
-        subject_refs: [{ uri: subjectUri, sha256: 'b'.repeat(64) }],
-        subject_verdict_refs: [{ uri: verdictUri, sha256: 'd'.repeat(64) }],
-        coverage_refs: [{ uri: coverageUri, sha256: 'g'.repeat(64) }],
+        subject_refs: [refFor('verification_subject_computation_result_v1.json')],
+        subject_verdict_refs: [refFor('verification_subject_verdict_computation_result_v1.json')],
+        coverage_refs: [refFor('verification_coverage_v1.json')],
       },
       target: {
         task_kind: 'review',
@@ -648,6 +659,6 @@ describe('delegated followup progression', () => {
       task_id: 'review-1',
       task_kind: 'review',
     });
-    expect(String(launched.error)).toContain('Decisive verification found a mismatch');
+    expect(String(launched.error)).toContain('Verification index does not bind');
   });
 });

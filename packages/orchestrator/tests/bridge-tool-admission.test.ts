@@ -1,12 +1,15 @@
+import { sha256File } from '../src/computation/io.js';
 import { execFileSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { buildFollowupRuntimePrompt } from '../src/computation/followup-runtime.js';
-import { planComputationFromRunDir } from '../src/computation/index.js';
+import { executeComputationManifest, planComputationFromRunDir } from '../src/computation/index.js';
+import { createManifest, createPythonStep, initRunState } from './executeManifestTestUtils.js';
 import { sanitizeRelativePath } from '../src/computation/path-safety.js';
 import { handleToolCall } from '../src/tooling.js';
+import { assumptionClaim, writeReviewedMethod } from './reviewedMethodFixture.js';
 
 /** The computation bridge tools admit project_root as every other front door
  *  does, and write a method's files only into the run directory. Each project
@@ -46,35 +49,39 @@ async function call(name: string, args: Record<string, unknown>): Promise<{ isEr
 
 const WRITE_VALUE = "from pathlib import Path\nPath('outputs').mkdir(exist_ok=True)\nPath('outputs/value.txt').write_text('5\\n')\n";
 
-function handoff(files: Array<{ path: string; content: string }>, script: string, outputs: string[]): Record<string, unknown> {
+function handoff() {
   return {
     campaign_id: 'cccccc01', node_id: 'nnnnnn02', idea_id: 'dddddd03', promoted_at: '2026-03-13T00:00:00Z',
     grounding_audit: { status: 'pass', folklore_risk_score: 0.1, failures: [], timestamp: '2026-03-13T00:00:00Z' },
     idea_card: {
       thesis_statement: 'Evaluate a supplied operation.',
-      claims: [{ claim_text: 'The operation has a declared output.' }, { claim_text: 'The input is supplied explicitly.' }],
+      claims: [assumptionClaim('The operation has a declared output.'), assumptionClaim('The input is supplied explicitly.')],
       testable_hypotheses: ['The declared sum equals five.'],
       required_observables: ['sum'],
-      minimal_compute_plan: [{ step: 'Evaluate the sum', method: 'Python', estimated_difficulty: 'low' }],
-      method_spec: {
-        files,
-        run_card: {
-          schema_version: 2, workflow_id: 'computation', title: 'Evaluate a supplied operation',
-          phases: [{ phase_id: 'task_001', backend: { kind: 'shell', argv: ['python3', script], cwd: '.', timeout_seconds: 10 }, outputs }],
-        },
-      },
+      minimal_compute_plan: [{ step: 'Evaluate the sum', method: 'Python', estimated_difficulty: 'straightforward' }],
     },
   };
 }
 
-/** A run directory under the project's run root, spelled through the alias, with `idea` staged into it. */
-async function stagedRun(project: { parent: string; alias: string }, runId: string, idea: Record<string, unknown>): Promise<string> {
+function operation(files: Array<{ path: string; content: string }>, script: string, outputs: string[]) {
+  return {
+    files,
+    run_card: {
+      schema_version: 2, workflow_id: 'computation', title: 'Evaluate a supplied operation',
+      phases: [{ phase_id: 'task_001', backend: { kind: 'shell', argv: ['python3', script], cwd: '.', timeout_seconds: 10 }, outputs }],
+    },
+  };
+}
+
+/** Stage through the project alias. The reviewed method is outside the run. */
+async function stagedRun(project: { parent: string; root: string; alias: string }, runId: string, method: Record<string, unknown>) {
   const runDir = path.join(project.alias, 'artifacts', 'runs', runId);
   const handoffPath = path.join(project.parent, `${runId}-handoff.json`);
+  const idea = handoff();
   writeJson(handoffPath, idea);
-  const staged = await call('orch_run_stage_idea', { project_root: project.alias, run_id: runId, run_dir: runDir, handoff_path: handoffPath });
+  const staged = await call('orch_run_stage_idea', { project_root: project.alias, run_id: runId, run_dir: runDir, handoff_path: handoffPath, external_handoff_sha256: sha256File(handoffPath) });
   expect(staged.isError, JSON.stringify(staged.payload)).toBe(false);
-  return runDir;
+  return { runDir, reviewed: writeReviewedMethod(project.root, idea, method) };
 }
 
 describe('computation bridge tools admit project_root like every other front door', () => {
@@ -95,7 +102,7 @@ describe('computation bridge tools admit project_root like every other front doo
   it.each([
     ['orch_run_stage_idea', { handoff_path: '/nonexistent/handoff.json' }],
     ['orch_run_stage_content', { content_type: 'section_output', content: '{"title":"Draft"}' }],
-    ['orch_run_plan_computation', { dry_run: true }],
+    ['orch_run_plan_computation', { dry_run: true, method_path: '/nonexistent/method.json', method_sha256: 'a'.repeat(64) }],
     ['orch_run_execute_manifest', { _confirm: true, manifest_path: 'computation/manifest.json', dry_run: true }],
     ['orch_run_progress_followups', { _confirm: true }],
   ])('%s refuses a project root inside a nullius checkout, named through an alias', async (tool, extra) => {
@@ -113,8 +120,8 @@ describe('computation bridge tools admit project_root like every other front doo
 
   it('plans and validates a run spelled through the alias of an admitted project root', async () => {
     const project = aliasedProject();
-    const runDir = await stagedRun(project, 'r-alias', handoff([{ path: 'scripts/run.py', content: WRITE_VALUE }], 'scripts/run.py', ['outputs/value.txt']));
-    const planned = await call('orch_run_plan_computation', { project_root: project.alias, run_id: 'r-alias', run_dir: runDir, dry_run: true });
+    const { runDir, reviewed } = await stagedRun(project, 'r-alias', operation([{ path: 'scripts/run.py', content: WRITE_VALUE }], 'scripts/run.py', ['outputs/value.txt']));
+    const planned = await call('orch_run_plan_computation', { ...reviewed, project_root: project.alias, run_id: 'r-alias', run_dir: runDir, dry_run: true });
     expect(planned.payload.status, JSON.stringify(planned.payload)).toBe('dry_run');
     const executed = await call('orch_run_execute_manifest', {
       _confirm: true, project_root: project.alias, run_id: 'r-alias', run_dir: runDir, manifest_path: 'computation/manifest.json', dry_run: true,
@@ -128,9 +135,12 @@ describe('the computation bridge tools work only in a run directory inside the a
   function argsFor(tool: string, projectRoot: string, runDir: string, handoffPath: string): Record<string, unknown> {
     const base = { project_root: projectRoot, run_id: 'r1', run_dir: runDir };
     switch (tool) {
-      case 'orch_run_stage_idea': return { ...base, handoff_path: handoffPath };
+      case 'orch_run_stage_idea': return { ...base, handoff_path: handoffPath, external_handoff_sha256: sha256File(handoffPath) };
       case 'orch_run_stage_content': return { ...base, content_type: 'section_output', content: '{"title":"Draft"}' };
-      case 'orch_run_plan_computation': return { ...base, dry_run: true };
+      case 'orch_run_plan_computation': return {
+        ...base, dry_run: true,
+        ...writeReviewedMethod(projectRoot, handoff(), operation([{ path: 'scripts/run.py', content: WRITE_VALUE }], 'scripts/run.py', ['outputs/value.txt'])),
+      };
       case 'orch_run_execute_manifest': return { ...base, _confirm: true, manifest_path: 'computation/manifest.json', dry_run: true };
       default: return { ...base, _confirm: true };
     }
@@ -140,7 +150,7 @@ describe('the computation bridge tools work only in a run directory inside the a
   function projectWithHandoff(): { parent: string; root: string; alias: string; handoffPath: string } {
     const project = aliasedProject();
     const handoffPath = path.join(project.parent, 'handoff.json');
-    writeJson(handoffPath, handoff([{ path: 'scripts/run.py', content: WRITE_VALUE }], 'scripts/run.py', ['outputs/value.txt']));
+    writeJson(handoffPath, handoff());
     return { ...project, handoffPath };
   }
 
@@ -371,8 +381,8 @@ describe('a computation run through an alias of the project root', () => {
     const project = aliasedProject();
     expect((await call('orch_run_create', { project_root: project.alias, run_id: 'r-full', workflow_id: 'computation' })).isError).toBe(false);
     writeJson(path.join(project.root, '.nullius', 'approval_policy.json'), { require_approval_for: { compute_runs: false } });
-    const runDir = await stagedRun(project, 'r-full', handoff([{ path: 'scripts/run.py', content: WRITE_VALUE }], 'scripts/run.py', ['outputs/value.txt']));
-    const planned = await call('orch_run_plan_computation', { project_root: project.alias, run_id: 'r-full', run_dir: runDir });
+    const { runDir, reviewed } = await stagedRun(project, 'r-full', operation([{ path: 'scripts/run.py', content: WRITE_VALUE }], 'scripts/run.py', ['outputs/value.txt']));
+    const planned = await call('orch_run_plan_computation', { ...reviewed, project_root: project.alias, run_id: 'r-full', run_dir: runDir });
     expect(planned.payload.status, JSON.stringify(planned.payload)).toBe('planned');
     const executed = await call('orch_run_execute_manifest', {
       _confirm: true, project_root: project.alias, run_id: 'r-full', run_dir: runDir, manifest_path: String(planned.payload.manifest_path),
@@ -390,8 +400,8 @@ describe('a computation run through an alias of the project root', () => {
     const project = aliasedProject();
     expect((await call('orch_run_create', { project_root: project.alias, run_id: 'r-a3', workflow_id: 'computation' })).isError).toBe(false);
     writeJson(path.join(project.root, '.nullius', 'approval_policy.json'), { require_approval_for: { compute_runs: true } });
-    const runDir = await stagedRun(project, 'r-a3', handoff([{ path: 'scripts/run.py', content: WRITE_VALUE }], 'scripts/run.py', ['outputs/value.txt']));
-    const planned = await call('orch_run_plan_computation', { project_root: project.alias, run_id: 'r-a3', run_dir: runDir });
+    const { runDir, reviewed } = await stagedRun(project, 'r-a3', operation([{ path: 'scripts/run.py', content: WRITE_VALUE }], 'scripts/run.py', ['outputs/value.txt']));
+    const planned = await call('orch_run_plan_computation', { ...reviewed, project_root: project.alias, run_id: 'r-a3', run_dir: runDir });
     expect(planned.payload.status, JSON.stringify(planned.payload)).toBe('requires_approval');
     const canonicalRun = path.join(project.root, 'artifacts', 'runs', 'r-a3');
     expect(fs.existsSync(path.join(canonicalRun, 'approvals', String(planned.payload.approval_id)))).toBe(true);
@@ -426,8 +436,8 @@ describe('workspace paths are refused by segment, not by substring', () => {
   it('plans and validates a method whose script and output names begin with two dots', async () => {
     const project = aliasedProject();
     const script = "from pathlib import Path\nPath('outputs').mkdir(exist_ok=True)\nPath('outputs/..value.txt').write_text('5\\n')\n";
-    const runDir = await stagedRun(project, 'r-dots', handoff([{ path: 'scripts/..run.py', content: script }], 'scripts/..run.py', ['outputs/..value.txt']));
-    const planned = await call('orch_run_plan_computation', { project_root: project.alias, run_id: 'r-dots', run_dir: runDir, dry_run: true });
+    const { runDir, reviewed } = await stagedRun(project, 'r-dots', operation([{ path: 'scripts/..run.py', content: script }], 'scripts/..run.py', ['outputs/..value.txt']));
+    const planned = await call('orch_run_plan_computation', { ...reviewed, project_root: project.alias, run_id: 'r-dots', run_dir: runDir, dry_run: true });
     expect(planned.payload.status, JSON.stringify(planned.payload)).toBe('dry_run');
     const manifest = JSON.parse(fs.readFileSync(path.join(runDir, 'computation', 'manifest.json'), 'utf-8')) as { steps: Array<{ script: string; expected_outputs: string[] }> };
     expect(manifest.steps[0]).toMatchObject({ script: 'scripts/..run.py', expected_outputs: ['outputs/..value.txt'] });
@@ -440,8 +450,8 @@ describe('workspace paths are refused by segment, not by substring', () => {
 
   it('still refuses a method file path with a .. segment before writing anything', async () => {
     const project = aliasedProject();
-    const runDir = await stagedRun(project, 'r-up', handoff([{ path: 'scripts/../../escape.py', content: WRITE_VALUE }], 'scripts/run.py', ['outputs/value.txt']));
-    const planned = await call('orch_run_plan_computation', { project_root: project.alias, run_id: 'r-up', run_dir: runDir, dry_run: true });
+    const { runDir, reviewed } = await stagedRun(project, 'r-up', operation([{ path: 'scripts/../../escape.py', content: WRITE_VALUE }], 'scripts/run.py', ['outputs/value.txt']));
+    const planned = await call('orch_run_plan_computation', { ...reviewed, project_root: project.alias, run_id: 'r-up', run_dir: runDir, dry_run: true });
     expect(planned.isError).toBe(true);
     expect(planned.payload.error.message).toMatch(/unsafe path traversal/);
     expect(fs.existsSync(path.join(runDir, 'computation'))).toBe(false);
@@ -451,66 +461,100 @@ describe('workspace paths are refused by segment, not by substring', () => {
 
 describe('a method is written only into the run directory', () => {
   /** Planning called directly, as the command line does, past the bridge tools' admission. */
-  async function planDirectly(project: { root: string }, runId: string): Promise<string> {
+  async function planDirectly(project: { root: string }, runId: string, reviewed: ReturnType<typeof writeReviewedMethod>): Promise<string> {
     try {
-      await planComputationFromRunDir({ projectRoot: project.root, runId, runDir: path.join(project.root, 'artifacts', 'runs', runId), dryRun: true });
+      await planComputationFromRunDir({
+        projectRoot: project.root, runId, runDir: path.join(project.root, 'artifacts', 'runs', runId), dryRun: true,
+        methodPath: reviewed.method_path, methodSha256: reviewed.method_sha256,
+      });
       return 'planned';
     } catch (error) {
       return error instanceof Error ? error.message : String(error);
     }
   }
 
+  it.each(['status', 'log'])('refuses a method targeting a failed preflight %s before rewriting any script', async target => {
+    const project = aliasedProject();
+    const runId = 'repair';
+    const runDir = path.join(project.root, 'artifacts/runs', runId);
+    initRunState(project.root, runId);
+    const file = (name: string) => path.join(runDir, 'computation', name);
+    createPythonStep(runDir, 'scripts/run.py', 'pass\n');
+    const manifestPath = createManifest(runDir, {
+      schema_version: 1, preflight: ['python3', '-c', 'raise SystemExit(1)'],
+      entry_point: { script: 'scripts/run.py', tool: 'python' },
+      steps: [{ id: 'first', script: 'scripts/run.py', tool: 'python', expected_outputs: ['outputs/value.txt'] }],
+      environment: {}, dependencies: {},
+    });
+    await expect(executeComputationManifest({ projectRoot: project.root, runDir, runId, manifestPath }))
+      .rejects.toThrow(/preflight refused/);
+    const status = file('execution_status.json');
+    const log = JSON.parse(fs.readFileSync(status, 'utf8')).preflight_failure.log_dir + '/meta.json';
+    const snapshot = () => [manifestPath, file('scripts/run.py'), status, file(log)].map(p => fs.readFileSync(p, 'utf8'));
+    const before = snapshot();
+    const script = { path: 'scripts/run.py', content: WRITE_VALUE };
+    const unsafe = await stagedRun(project, runId, operation([script, {
+      path: target === 'status' ? './execution_status.json' : log, content: 'changed',
+    }], script.path, ['outputs/value.txt']));
+    expect.soft(await planDirectly(project, runId, unsafe.reviewed)).toMatch(/runtime-owned/);
+    expect(snapshot()).toEqual(before);
+    const corrected = await stagedRun(project, runId, operation([script, { path: 'inputs/data', content: '5' }], script.path, ['outputs/value.txt']));
+    expect(await planDirectly(project, runId, corrected.reviewed)).toBe('planned');
+    expect(fs.readFileSync(file('inputs/data'), 'utf8')).toBe('5');
+    expect(snapshot().slice(2)).toEqual(before.slice(2));
+  });
+
   it('refuses a method directory in the run that is a symbolic link, at admission and when planning directly', async () => {
     const project = aliasedProject();
-    const runDir = await stagedRun(project, 'r-link', handoff([{ path: 'scripts/run.py', content: WRITE_VALUE }], 'scripts/run.py', ['outputs/value.txt']));
+    const { runDir, reviewed } = await stagedRun(project, 'r-link', operation([{ path: 'scripts/run.py', content: WRITE_VALUE }], 'scripts/run.py', ['outputs/value.txt']));
     const outside = path.join(project.parent, 'outside');
     fs.mkdirSync(outside);
     fs.mkdirSync(path.join(runDir, 'computation'));
     fs.symlinkSync(outside, path.join(runDir, 'computation', 'scripts'), 'dir');
-    const planned = await call('orch_run_plan_computation', { project_root: project.alias, run_id: 'r-link', run_dir: runDir, dry_run: true });
+    const planned = await call('orch_run_plan_computation', { ...reviewed, project_root: project.alias, run_id: 'r-link', run_dir: runDir, dry_run: true });
     expect(planned.payload.error.message).toBe('run_dir/computation/scripts must not be a symbolic link');
-    expect(await planDirectly(project, 'r-link')).toBe('method_spec.files[0].path must not traverse a symbolic link');
+    expect(await planDirectly(project, 'r-link', reviewed)).toBe('method_spec.files[0].path must not traverse a symbolic link');
     expect(fs.readdirSync(outside)).toEqual([]);
     expect(fs.readdirSync(path.join(runDir, 'computation'))).toEqual(['scripts']);
   });
 
   it('refuses a method file whose own target is a symbolic link, leaving its target untouched', async () => {
     const project = aliasedProject();
-    const runDir = await stagedRun(project, 'r-leaf', handoff([{ path: 'scripts/run.py', content: WRITE_VALUE }], 'scripts/run.py', ['outputs/value.txt']));
+    const { runDir, reviewed } = await stagedRun(project, 'r-leaf', operation([{ path: 'scripts/run.py', content: WRITE_VALUE }], 'scripts/run.py', ['outputs/value.txt']));
     const outsideFile = path.join(project.parent, 'outside.py');
     fs.writeFileSync(outsideFile, 'original\n');
     fs.mkdirSync(path.join(runDir, 'computation', 'scripts'), { recursive: true });
     fs.symlinkSync(outsideFile, path.join(runDir, 'computation', 'scripts', 'run.py'));
     // The method's workspace files are checked when the manifest is materialized.
-    const planned = await call('orch_run_plan_computation', { project_root: project.alias, run_id: 'r-leaf', run_dir: runDir, dry_run: true });
+    const planned = await call('orch_run_plan_computation', { ...reviewed, project_root: project.alias, run_id: 'r-leaf', run_dir: runDir, dry_run: true });
     expect(planned.payload.error.message).toBe('method_spec.files[0].path must not traverse a symbolic link');
     expect(fs.readFileSync(outsideFile, 'utf-8')).toBe('original\n');
   });
 
   it.each(['manifest.json', 'execution_plan_v1.json'])('refuses a planning output whose own target %s is a symbolic link, at admission and when planning directly', async (name) => {
     const project = aliasedProject();
-    const runDir = await stagedRun(project, 'r-out', handoff([{ path: 'scripts/run.py', content: WRITE_VALUE }], 'scripts/run.py', ['outputs/value.txt']));
+    const { runDir, reviewed } = await stagedRun(project, 'r-out', operation([{ path: 'scripts/run.py', content: WRITE_VALUE }], 'scripts/run.py', ['outputs/value.txt']));
     const outsideFile = path.join(project.parent, 'outside.json');
     fs.writeFileSync(outsideFile, '{}\n');
     fs.mkdirSync(path.join(runDir, 'computation'), { recursive: true });
     fs.symlinkSync(outsideFile, path.join(runDir, 'computation', name));
-    const planned = await call('orch_run_plan_computation', { project_root: project.alias, run_id: 'r-out', run_dir: runDir, dry_run: true });
+    const planned = await call('orch_run_plan_computation', { ...reviewed, project_root: project.alias, run_id: 'r-out', run_dir: runDir, dry_run: true });
     expect(planned.payload.error.message).toBe(`run_dir/computation/${name} must not be a symbolic link`);
-    expect(await planDirectly(project, 'r-out')).toBe(`computation/${name} must not traverse a symbolic link`);
+    expect(await planDirectly(project, 'r-out', reviewed)).toBe(`computation/${name} must not traverse a symbolic link`);
     expect(fs.readFileSync(outsideFile, 'utf-8')).toBe('{}\n');
     expect(fs.readdirSync(path.join(runDir, 'computation'))).toEqual([name]);
   });
 
   it('refuses a computation directory that is a symbolic link, also when planning directly a method with no files', async () => {
     const project = aliasedProject();
-    const runDir = await stagedRun(project, 'r-dir', handoff([], 'scripts/run.py', ['outputs/value.txt']));
+    const { runDir, reviewed } = await stagedRun(project, 'r-dir', operation([], 'scripts/run.py', ['outputs/value.txt']));
     const outside = path.join(project.parent, 'outside');
     fs.mkdirSync(outside);
     fs.symlinkSync(outside, path.join(runDir, 'computation'), 'dir');
-    const planned = await call('orch_run_plan_computation', { project_root: project.alias, run_id: 'r-dir', run_dir: runDir, dry_run: true });
+    const planned = await call('orch_run_plan_computation', { ...reviewed, project_root: project.alias, run_id: 'r-dir', run_dir: runDir, dry_run: true });
     expect(planned.payload.error.message).toBe('run_dir/computation must not be a symbolic link');
     // Planning checks the plan file's path, through computation/, before writing anything.
-    expect(await planDirectly(project, 'r-dir')).toBe('computation/execution_plan_v1.json must not traverse a symbolic link');
+    expect(await planDirectly(project, 'r-dir', reviewed)).toBe('computation/execution_plan_v1.json must not traverse a symbolic link');
     expect(fs.readdirSync(outside)).toEqual([]);
   });
 });

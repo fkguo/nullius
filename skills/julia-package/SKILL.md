@@ -33,6 +33,15 @@ change merely to satisfy a checklist.
 - **Separate input, algorithm, mutable workspace and result when useful.** A
   small direct function need not become a problem/solution framework. Keep model
   parameters separate from solver tolerances and mutable caches.
+- **Separate reusable methods from application instances.** Name a method for
+  the operation and its assumptions, not its first use. Keep instance-specific
+  data, defaults and workflows in caller code, examples, tests or benchmarks.
+  These may call the library; the library must neither load nor embed them.
+  Trace dispatch and helpers, not just exports. Distinguish constants and
+  specializations required by the method from choices made for one case.
+  Before promoting an implementation, vary such a choice within the claimed
+  domain and check that the result follows the supplied input without source
+  edits. A rename or a configurable scale alone does not establish reuse.
 - **Make the public contract explicit.** Document argument meaning, units when
   relevant, shape/axes, mutation and aliasing, supported scalar types, return
   values, failure behavior and numerical validity. Export deliberately; use

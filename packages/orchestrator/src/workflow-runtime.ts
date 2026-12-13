@@ -4,7 +4,9 @@ import {
   type McpToolResult,
   type ToolCaller,
 } from './mcp-client.js';
-import * as path from 'node:path';
+import { ConnectionsResultSchema } from '@nullius/shared';
+import { createToolAttemptIdentity, type RunManifestManager } from './run-manifest.js';
+import { workflowStepArtifactPath } from './workflow-paths.js';
 import { writeJsonAtomic } from './computation/io.js';
 import { resolveToolExecutionPolicy } from './tool-execution-policy.js';
 
@@ -143,8 +145,7 @@ function skippedConnectionScanArtifact(request: WorkflowRuntimeRequest): {
   payload: Record<string, unknown>;
   artifact_uri: string;
 } {
-  const relativeArtifactPath = ['artifacts', 'runs', request.run_id, 'workflow_steps', `${request.step_id}.json`].join('/');
-  const artifactPath = path.join(request.project_root, ...relativeArtifactPath.split('/'));
+  const artifactPath = workflowStepArtifactPath(request.project_root, request.run_id, request.step_id);
   const payload = {
     schema_version: 1,
     workflow_id: request.workflow_id,
@@ -335,7 +336,10 @@ export function compileWorkflowRuntimeRequest(params: {
     tool: execution.tool,
     provider: execution.provider,
     action: execution.action,
-    params: { ...execution.params },
+    params: {
+      ...execution.params,
+      ...(execution.action === 'analyze.paper_connections' && params.projectRoot ? { project_root: params.projectRoot } : {}),
+    },
     depends_on: [...execution.depends_on],
     required_capabilities: [...execution.required_capabilities],
     degrade_mode: normalizeDegradeMode(execution.degrade_mode),
@@ -345,10 +349,77 @@ export function compileWorkflowRuntimeRequest(params: {
   };
 }
 
+function errorDetails(result: McpToolResult) {
+  const error = isRecord(result.json) && isRecord(result.json.error) ? result.json.error : null;
+  return error && isRecord(error.data) ? error.data : null;
+}
+
+// Resolve the same immutable chain for execution and acceptance. A child is
+// authorized by a committed incomplete query only, never by a projected view.
+export function resolveWorkflowAttempt(journal: RunManifestManager, original: WorkflowRuntimeRequest, retry = false) {
+  const classify = (stepId: string, request: WorkflowRuntimeRequest) => {
+    const attempt = createToolAttemptIdentity({ stepId, toolName: request.tool, input: request });
+    return { request, attempt, classification: journal.classifyToolAttempt(original.run_id, attempt) };
+  };
+  let current = classify(original.step_id, original);
+  if (original.action !== 'analyze.paper_connections') return current;
+  const seen = new Set<string>();
+  while (current.classification.state === 'committed') {
+    const { result, result_sha256 } = current.classification;
+    const data = errorDetails(result);
+    const token = data?.resume_sha256;
+    if (!result.isError || data?.reason !== 'incomplete_connections' || data.complete !== false
+      || typeof token !== 'string' || !/^[a-f0-9]{64}$/.test(token)) break;
+    if (seen.has(token)) throw new Error('Repeated connection recovery token');
+    seen.add(token);
+    const next = classify(original.step_id + '.resume-' + result_sha256, {
+      ...original, params: { ...original.params, resume_sha256: token },
+    });
+    if (!retry && next.classification.state === 'missing') break;
+    current = next;
+  }
+  return current;
+}
+
+function coversConnectionInputs(request: WorkflowRuntimeRequest, value: unknown) {
+  const parsed = ConnectionsResultSchema.safeParse(value);
+  if (!parsed.success || !parsed.data.complete || parsed.data.unknown_papers.length) return false;
+  const rows = parsed.data.reference_lookups;
+  if (rows.some(row => row.status !== 'returned' || row.unresolved_count || row.truncated_by_limit || row.error != null)) return false;
+  const checked = new Set(rows.map(row => row.recid));
+  return checked.size === rows.length && Array.isArray(request.params.recids)
+    && request.params.recids.every(id => checked.has(String(id).trim().replace(/^0+(?=\d)/, '')));
+}
+
 export function normalizeWorkflowRuntimeResult(
   request: WorkflowRuntimeRequest,
   toolResult: McpToolResult,
 ): WorkflowRuntimeResult {
+  const details = errorDetails(toolResult);
+  const connections = request.action === 'analyze.paper_connections';
+  const missingCoverage = connections && toolResult.ok && !toolResult.isError
+    && !coversConnectionInputs(request, toolResult.json);
+  if (missingCoverage || (connections && toolResult.isError && details?.reason === 'incomplete_connections')) {
+    const message = missingCoverage ? 'Missing complete reference coverage' : toolMessage(toolResult, request.tool);
+    return {
+      status: 'failed', payload: null, raw_text: toolResult.rawText, summary_text: message,
+      canonical_artifact_uri: null, additional_artifact_uris: [],
+      diagnostics: [{ code: missingCoverage ? 'malformed_tool_result' : 'tool_call_failed', message,
+        ...(details && !missingCoverage ? { details } : {}) }],
+    };
+  }
+  const empty = toolResult.ok && !toolResult.isError && toolResult.json === null
+    && !!request.action && !toolResult.rawText.trim();
+  const truncated = toolResult.json === null && /^\s*[[{]/.test(toolResult.rawText)
+    && ((request.action && request.params.format !== 'markdown') || /\n\.\.\. \[TRUNCATED, original: \d+ bytes\]\s*$/.test(toolResult.rawText));
+  if (empty || truncated || toolResult.errorCode === 'INVALID_STRUCTURED_RESULT' || (toolResult.isError && details?.reason === 'result_too_large')) {
+    const message = empty ? 'Missing workflow tool response' : truncated ? 'Incomplete JSON from workflow tool' : toolMessage(toolResult, request.tool);
+    return {
+      status: 'failed', payload: null, raw_text: toolResult.rawText, summary_text: message,
+      canonical_artifact_uri: null, additional_artifact_uris: [],
+      diagnostics: [{ code: 'malformed_tool_result', message, ...(details ? { details } : {}) }],
+    };
+  }
   if (!toolResult.ok || toolResult.isError) {
     const message = toolMessage(toolResult, request.tool);
     const code: WorkflowRuntimeDiagnosticCode = /unsupported|not available|not found/i.test(message)

@@ -9,7 +9,11 @@
 > 参数名以当前 Zod schema 为准；请始终以 MCP tool `inputSchema` 为最终准据。
 
 
-原生计算将启用的 A3 审批绑定到当前 manifest、脚本、声明的输入与依赖文件、解析后的可执行文件字节、生产环境和审批策略。packet 缺失、历史审批没有内容绑定或输入发生变化时，必须在派发前重新审批。暂停请求允许当前直接子进程返回，保留该步骤证据，并将整体运行保持为 paused；最后一步也适用。原生计算不支持原地续行：同一运行重入和 `resume --force` 均在修改暂停产物前拒绝；另行审批的新运行是独立执行。`execution_status.json` 持久化一个覆盖 preflight、后续直接子进程与最终收尾的绝对截止时间，重试不重置，每个子进程使用剩余总预算与步骤上限的较小值。硬 CPU、内存和磁盘约束在 preparation 阶段拒绝；这些限制不负责任意后代进程或远程作业。规范状态写入在短独占锁内比较调用者的读取快照，比较通过后才追加组合事件；过期快照拒绝，过期锁须在写入者停止后人工修复。CLI 与项目传输共用外部根目录准入，并解析未创建路径的已存在软链接祖先。
+已有项目再次初始化时，省略模式会保留原声明。新项目用 `project_cli` 完整初始化时默认 `file`，命令行 `nullius init` 省略模式时保留未声明状态。需要引擎执行时显式选择 `--mode=engine`。
+
+原生计算将启用的 A3 审批绑定到当前 manifest、预检程序和识别出的文件参数、脚本、声明的输入与依赖文件、解析后的可执行文件字节、生产环境和审批策略。packet 缺失、历史审批没有内容绑定或输入发生变化时，必须在派发前重新审批。暂停请求允许当前直接子进程返回，保留该步骤证据，并将整体运行保持为 paused；最后一步也适用。原生计算不支持原地续行：同一运行重入和 `resume --force` 均在修改暂停产物前拒绝；待子进程返回，在本地执行 `nullius abandon --run-id <run_id>`，保留暂停证据后另用新号。若暂停前在等审批，用 `nullius resume` 回到原请求，仍按原期限和策略处理。`execution_status.json` 持久化一个覆盖 preflight、后续直接子进程与最终收尾的绝对截止时间，重试不重置，每个子进程使用剩余总预算与步骤上限的较小值。硬 CPU、内存和磁盘约束在 preparation 阶段拒绝；这些限制不负责任意后代进程或远程作业。规范状态写入在短独占锁内比较调用者的读取快照，比较通过后才追加组合事件；过期快照拒绝，过期锁须在写入者停止后人工修复。CLI 与项目传输共用外部根目录准入，并解析未创建路径的已存在软链接祖先。
+
+用 `nullius status --json` 核对 `learning_summary.execution_history`。如显示 `verification_index_errors`，先核对当前验证索引与最近的发布记录。如显示 `manual_review_required`，先检查原决定和已失效的来源。使用 `proposal-decision` 只记录本地意见。
 
 运行时复制或移动到其它位置后，原开发仓及其它 Nullius 开发仓副本仍不能作为真实研究项目根。
 
@@ -105,6 +109,8 @@ completed。先按 `findings` 补齐当前运行的检索记录、饱和证据�
 再用返回的 `identity.plan_sha256` 与 `identity.outputs_sha256` 绑定饱和文件。具体格式见
 [文献工作流契约](../packages/literature-workflows/README.md#workflow-evidence-acceptance)。
 
+`literature_gap_analysis` 的分析步骤需 `--analysis-seed`。只查第一批文献可选 `--phase discover`，只做分析可选 `--phase analyze`。若引用查询返回 `incomplete_connections`，请在原项目用 `nullius run --retry-incomplete` 补查。更换检索输入时用新的运行号。定点查证一篇文献不要求提交领域饱和结论。
+
 对同一已完成计划再次运行 `nullius run` 会重新验收，不重复检索。`nullius status --json`
 只读核对验收记录是否仍然有效。旧课题不会自动获得通过记录；旧证据应保留原字节，
 在当前运行另行建立证据文件和绑定，不能把旧运行改称本次执行。已有课题的定制指令不变。
@@ -117,6 +123,7 @@ completed。先按 `findings` 补齐当前运行的检索记录、饱和证据�
 ```bash
 pnpm install --frozen-lockfile
 pnpm -r build
+./packages/project-mcp/node_modules/.bin/nullius --help
 mkdir -p "$HOME/.local/bin"
 ln -sf "$(pwd)/packages/orchestrator/dist/cli.js" "$HOME/.local/bin/nullius"
 chmod +x "$HOME/.local/bin/nullius"
@@ -237,6 +244,10 @@ via: nullius decision list) until resolved.
 2) `nullius status --project-root /absolute/path/to/external-project`
 - 确认 lifecycle state、审批与后续 workflow-plan / computation 入口可见。
 
+预检程序使用的文件应随工作区一起提供，额外输入通过 `dependencies.data_files` 或 `external_dependency_refs` 声明。预检失败时查看 `native_execution.preflight_failure`。未开始生产的失败不会产生正式结果。计算审批默认关闭，结果中的 `executor_provenance.approval` 区分无需审批、未获批准和已有批准。历史记录缺失时显示未知。审批通过仅授权执行。
+
+原生计算已经执行部分步骤时，若后续输入或执行授权变化，保留已执行步骤并停止。核对已经产生的影响后再用新号。已完成或失败的计算不能靠 `resume --force` 变回运行中。修正预检失败的输入后，可在原期限内对仍选中的运行重新请求审批。拒绝这次重试或切换到另一运行后，应使用新号。工作流使用已有审批时，返回的审批包摘要须与项目中的实际批准相符。
+
 恢复 `nullius run` 时，未知副作用会停止等待核对，已提交响应可回放而不重调。暂停阻止下一步；审批请求保留未完成步骤，必须由宿主实际批准后才能继续。不要把未知结果的中断当作普通失败反复重派。
 
 3) `nullius workflow-plan --recipe literature_landscape`
@@ -245,7 +256,7 @@ via: nullius decision list) until resolved.
 如果你只想先把一个研究题目收敛成后续 handoff contract，而不启动重流程，可以使用 `research_brainstorm` durable harness：
 
 ```bash
-nullius workflow-plan --recipe research_brainstorm --run-id 20260502T023000Z-m0-topic-r1 --topic "<topic>"
+nullius workflow-plan --recipe research_brainstorm --run-id 20260502-m0-r001-topic-r1 --topic "<topic>"
 ```
 
 它会持久化 `.nullius/state.json#/plan` 并派生 `.nullius/plan.md` read model，记录五个 planning-only 步骤及 `next_contract` 等 artifact hints。解析命令不会撰写候选方向、筛选结论或 handoff 正文；这些内容由宿主完成，`research_brainstorm.*` 没有内置执行工具。宿主形成的 `next_contract` 可建议后续 `literature_landscape` 或 `literature_gap_analysis`，但不会自动启动这些 recipe。
@@ -256,9 +267,17 @@ nullius workflow-plan --recipe research_brainstorm --run-id 20260502T023000Z-m0-
 
 `research-team` 的新 team/draft cycle 使用 `artifacts/runs/<run_id>/research_team/` 保存 packet、日志、检查点与成员工作区；来源记录盖章在父 run 上。它们可被证据引用，但完整结论仍须写入新的不可变报告，并通过 `project_index.md#Main research report` 切换入口。
 
+### 接续与复验
+
+- 计算完成后，改输入或重算要用新运行号。若回执有 `derivation_warnings`，先核对所列的派生记录和损坏文件，保留已提交的计算和原始历史。不要因生成提议失败而重跑计算。
+- 新增检查保留已有判词。预填状态与实测不符时命令报错。证据有效的失败或阻断会立即计入判定，预期外的通过不会发布。确需更正同一问题的旧检查时，在完整的 `nullius verify` 命令后加 `--supersedes-check-run-uri <旧检查 URI> --supersession-reason "更正依据"`。修改检查程序或辅助文件时另存新路径，旧引用须能读回。检查当次的 `status` 和整个对象的 `subject_status`。
+- `nullius result set-current` 登记同一运行的产物无需额外参数。直接引用其他运行的文件时加 `--source <来源运行号>@<文件的完整 SHA-256>`。`--artifact` 用相对项目根目录的原始文件名，含空格请加引号。登记命令会把链接中的空格写成 `%20`，字面的百分号写成 `%25`。手编时只保留一处可见且指向同一文件的链接。来源和当前运行均须有有效印记。更换文件或作废来源会使登记失效。
+
 ## HEP 文献路径
 
 先在外部研究项目执行 `nullius init` 和 `nullius status --json`，并在每次持久 HEP 调用中传入其绝对 `project_root`。run、审批与通用生命周期只由 orchestrator 管理（`artifacts/runs/<run_id>/`）；`hep-mcp` 没有自己的 run，也不建项目或 evidence catalog。
+
+向 HEP 工具传入 `project_root` 时，HEPData 下载和 OpenAlex 批量检索分别写入项目的 `artifacts/hep-mcp/hepdata/` 和 `artifacts/hep-mcp/openalex/results/`。记录分析采用的文件路径和摘要。OpenAlex 单页检索不生成结果文件。
 
 指定论文的阅读或比较先核对版本、原文位置、定义和所需计算，不自动要求全领域综述。
 讨论文献覆盖、优先权、关系或空白时，再完成相应 provider 与引文图核查。项目已经采用的
@@ -269,6 +288,8 @@ nullius workflow-plan --recipe research_brainstorm --run-id 20260502T023000Z-m0-
 - 返回项目相对路径（`export_path`、`meta_path`、`mapping_path` 等）；导出所用的每次 INSPIRE 请求/响应记录在 `<output_dir>/external_api/`。`inspire_parse_latex` 与 `hep_import_from_zotero` 同样写入 `output_dir`。
 
 2) 读论文原文：`arxiv_paper_source` / `inspire_paper_source`（`mode=content`）取得 LaTeX 源码或 PDF
+- 在 HEP 服务传入 `project_root`，指定原文修订号。将返回的 `content.arxiv_id` 和 `content.manifest_sha256` 分别作为 `inspire_parse_latex` 与 `inspire_validate_bibliography` 的 `identifier` 和 `manifest_sha256`，沿用同一项目。解析产物另选 `output_dir`。原文若自选了存放目录，再传相同的 `source_output_dir`。
+- `resolved_arxiv_id` 为空时，下载响应未独立标明版本。缺少子文件、缺少文末书目、无法使用宿主采样都应保留为未知。
 - 论断是否得到支持须对照原文核对；把核对所用的位置（章节、公式号、页码）记入项目笔记。
 
 3) 需要领域文献综述时：`nullius workflow-plan --recipe literature_landscape`
@@ -296,7 +317,13 @@ hep-mcp 不提供草稿渲染、项目导出或论文打包工具；稿件在项
 
 Existing `PROJECT_INDEX_AUTO` blocks are historical, unmaintained observations; the team helper neither parses nor updates them. Current `RUN_INDEX` navigation and curated result/report registries have separate owners. Do not silently rewrite or delete an old block.
 
+使用 `nullius init --no-git` 可跳过建仓。手工创建运行目录后，在开始前运行 `nullius trace stamp <run_dir>`。只要留下当次来源事件，未使用 Git 也可以登记当前结果。按时间推测的历史关联不能代替当次记录。保留支撑结论的脚本、输入、配置和原始输出。已跟踪文件可复用 Git 快照。新运行可用 `20260502-m2-r003-topic-r1`，中间序号区分实验，末尾轮次可省略。旧名称保留。
+
 Existing `team/runs/<run_id>/` evidence remains readable in place. New execution uses a distinct ID under `artifacts/runs/`. Export a historical run with `nullius export --run-id <id>`; for a duplicate ID, select `--run-root team/runs`. Runtime-only reconnect preserves historical evidence.
+Choose a new `--out` filename outside both run roots. For native computations
+keep `snapshot_sha256` separately and [check the extracted archive offline](RUN_STORAGE.md#export-and-offline-checks).
+To [restore a project without Git](RUN_STORAGE.md#retaining-a-project-without-git),
+keep the entire project, including `.nullius/` and the original sources.
 
 MCP-only hosts use `project_file_write` for the user notebook, then typed `project_cli` actions `notebook_review` and `notebook_check`. The review uses durable delivery; the check is read-only. See [the MCP notebook workflow](../packages/project-mcp/README.md#author-and-review-the-user-notebook-through-mcp).
 
@@ -372,6 +399,13 @@ engine closeout use this same requirement. Automatic tables, formula counts,
 checklists and the writer's self-assessment cannot supply a content verdict.
 Semantic acceptance does not prove scientific truth or replace claim-specific
 validation; see [the notebook check's scope](../packages/orchestrator/README.md#human-notebook-integration).
+
+For a completed computation, `nullius final-conclusions --run-id <id>` reports
+outstanding requirements or a prior decision. Add `--claim claim.json` with
+a project-relative path to request local A5 review of one supported sentence.
+The project MCP transport can request review. Follow the [A5 example](RUN_STORAGE.md#requesting-a5-review)
+to check the packet, record the applicable integrity checks and approve or reject
+the request locally. An offline record alone cannot establish current acceptance.
 
 Converged folds invoke the same unscoped `nullius notebook check --json` required
 for final file closeout. `none` declarations and a missing launcher grant no

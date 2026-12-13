@@ -6,19 +6,32 @@ import { readEvalSetFixture } from './evalSnapshots.js';
 
 type Sem11Input = {
   latex: string;
-  sampling_response: Record<string, unknown> | null;
+  sampling_response: { evaluations: Array<{ candidate_key: string }> } | null;
 };
 
 async function runSem11Case(input: Sem11Input) {
   const ast = parseLatex(input.latex);
+  const fixture = input.sampling_response;
   const result = await identifyKeyEquations(ast, input.latex, {
     max_equations: 6,
-    createMessage: input.sampling_response
-      ? async () => ({
-        model: 'mock-sem11',
-        role: 'assistant',
-        content: [{ type: 'text', text: JSON.stringify(input.sampling_response) }],
-      } as any)
+    createMessage: fixture
+      ? async params => {
+        const block = params.messages[0].content;
+        if (Array.isArray(block) || block.type !== 'text') throw new Error('Expected a text prompt');
+        const candidates: Array<{ label: string; candidate_key: string }> =
+          JSON.parse(block.text.split('CANDIDATES:\n').at(-1)!);
+        // The fixture names the intended source by author label. Echo only keys received on this call.
+        const evaluations = fixture.evaluations.map(item => {
+          const matches = candidates.filter(c => c.label === item.candidate_key);
+          if (matches.length !== 1) throw new Error('Fixture label must resolve to exactly one candidate');
+          return { ...item, candidate_key: matches[0].candidate_key };
+        });
+        return {
+          model: 'mock-sem11',
+          role: 'assistant',
+          content: { type: 'text', text: JSON.stringify({ ...fixture, evaluations }) },
+        };
+      }
       : undefined,
   });
 

@@ -14,6 +14,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 _MOD = Path(__file__).resolve().parent.parent / "scripts" / "bin" / "research_writer_consume_paper_manifest.py"
 _spec = importlib.util.spec_from_file_location("research_writer_consume_paper_manifest", _MOD)
 cm = importlib.util.module_from_spec(_spec)
@@ -126,7 +128,7 @@ def test_bibliography_already_correct_is_left_unchanged(tmp_path):
     assert not (paper / "main.tex.bak").exists()
 
 
-def test_dry_run_writes_no_files_but_traces(tmp_path):
+def test_dry_run_reports_planned_changes_without_writing(tmp_path):
     mpath = _make_paper(tmp_path)
     paper = mpath.parent
     r = _run_cli(["--paper-manifest", str(mpath), "--dry-run"])
@@ -135,10 +137,20 @@ def test_dry_run_writes_no_files_but_traces(tmp_path):
     assert not (paper / "references_manual.bib").exists()
     assert "\\bibliography{references_generated}\n" in (paper / "main.tex").read_text(encoding="utf-8")
     assert not (paper / "export_manifest.json").exists()
-    # but the plan is still recorded in the trace
-    kinds = {e["event"] for e in _trace_events(paper)}
-    assert "manual_bib_missing" in kinds
-    assert "main_tex_bibliography_planned" in kinds
+    assert not (paper / "build_trace.jsonl").exists()
+    assert "manual_bib_missing" in r.stdout
+    assert "main_tex_bibliography_planned" in r.stdout
+    # A preview must not invalidate a previous receipt or append to the trace,
+    # including on error and even when compilation was requested.
+    trace = paper / "build_trace.jsonl"
+    receipt = paper / "export_manifest.json"
+    trace.write_bytes(b"previous trace")
+    receipt.write_bytes(b"previous receipt")
+    failed = _run_cli(["--paper-manifest", str(mpath), "--dry-run", "--compile", "--run-card", str(tmp_path / "absent")])
+    assert failed.returncode == 2
+    assert trace.read_bytes() == b"previous trace"
+    assert receipt.read_bytes() == b"previous receipt"
+    assert not (paper / "main.pdf").exists()
 
 
 # --- unit-level checks on pure helpers ---
@@ -149,7 +161,6 @@ def test_bib_dbname_strips_suffix_and_uses_posix():
 
 
 def test_reject_dotdot_helper():
-    import pytest
     with pytest.raises(ValueError):
         cm._resolve_from_paper_root(Path("/paper"), "../escape.tex")
 
@@ -387,3 +398,200 @@ def test_dependency_mutating_during_bound_recompile_cannot_publish_success(tmp_p
     export = json.loads((paper / "export_manifest.json").read_text())
     assert export["status"] == "failed" and export["compile"]["pdf"] is None
     assert (paper / "main.pdf").read_bytes() == b"Previously published PDF"
+
+
+def _receipt_fixture(tmp_path, monkeypatch, *, consumed="figures/plot.pdf"):
+    import hashlib
+
+    mpath = _make_paper(tmp_path, main_tex=_MAIN_TEX.replace("Hello.", r"\input{sections/body}"))
+    paper = mpath.parent
+    (paper / "sections").mkdir()
+    (paper / "sections/body.tex").write_text(r"\includegraphics{figures/plot.pdf}")
+    (paper / "sections/plot.pdf").write_bytes(b"other")
+    (paper / "figures/plot.pdf").write_bytes(b"declared")
+    (paper / "latexmkrc").write_text("# local config\n")
+    entry = dict(kind="figure", id="fig:p", artifact="figures/plot.pdf", run_id="r", code_rev="c",
+                 env_fingerprint="e", checksum=hashlib.sha256(b"declared").hexdigest())
+    (paper / "traceability_manifest.json").write_text(json.dumps({"version": 1, "entries": [entry]}))
+
+    def compile_fixture(command, **kwargs):
+        out = Path(next(arg.split("=", 1)[1] for arg in command if arg.startswith("-outdir=")))
+        (out / "main.pdf").write_bytes((paper / consumed).read_bytes())
+        (out / "main.fls").write_text(
+            f"PWD {paper}\nINPUT ./main.tex\nINPUT ./sections/body.tex\nINPUT ./{consumed}\nOUTPUT {out}/main.pdf\n")
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(cm, "_have_latexmk", lambda: True)
+        patch.setattr(cm.subprocess, "run", compile_fixture)
+        assert _invoke_build(patch, mpath) == 0
+    return paper
+
+
+def _check_recorded(paper: Path):
+    return subprocess.run(
+        [sys.executable, _MOD.with_name("check_result_traceability.py"), "--root", paper,
+         "--build-receipt", paper / "export_manifest.json"], capture_output=True, text=True,
+    )
+
+
+def test_current_receipt_is_read_only_and_bound_to_source_output_and_config(tmp_path, monkeypatch):
+    paper = _receipt_fixture(tmp_path, monkeypatch)
+    receipt = paper / "export_manifest.json"
+    original = receipt.read_bytes()
+    result = _check_recorded(paper)
+    assert result.returncode == 0 and "compiled figures: verified" in result.stdout, result.stdout + result.stderr
+    for name in ("main.tex", "sections/body.tex", "main.pdf", "main.fls", "latexmkrc", "paper_manifest.json"):
+        path = paper / name
+        before = path.read_bytes()
+        path.write_bytes(before + b"\n% changed")
+        changed = _check_recorded(paper)
+        assert changed.returncode == 2 and "compiled_figure_binding" in changed.stdout
+        assert "compiled figures: pending" in changed.stdout
+        path.write_bytes(before)
+    with monkeypatch.context() as patch:
+        patch.setenv("TEXINPUTS", "sections/:")
+        changed = _check_recorded(paper)
+        assert changed.returncode == 2 and "configuration changed" in changed.stdout
+    assert receipt.read_bytes() == original
+    assert _check_recorded(paper).returncode == 0
+    old = json.loads(original)
+    old["compile"].pop("configuration_sha256")
+    receipt.write_text(json.dumps(old))
+    legacy = _check_recorded(paper)
+    assert legacy.returncode == 2 and "compiled figures: pending" in legacy.stdout
+
+
+def test_recorded_sibling_with_same_basename_is_not_the_registered_figure(tmp_path, monkeypatch):
+    paper = _receipt_fixture(tmp_path, monkeypatch, consumed="sections/plot.pdf")
+    wrong = _check_recorded(paper)
+    assert wrong.returncode == 2 and "recorded graphics differ" in wrong.stdout
+    assert "sections/plot.pdf" in wrong.stdout and "figures/plot.pdf" in wrong.stdout
+
+
+def test_build_rejects_changed_config_before_publishing(tmp_path, monkeypatch):
+    mpath = _make_paper(tmp_path)
+    paper = mpath.parent
+    (paper / "main.pdf").write_bytes(b"previous")
+    monkeypatch.setattr(cm, "_have_latexmk", lambda: True)
+
+    def compiler(command, **kwargs):
+        out = Path(next(arg.split("=", 1)[1] for arg in command if arg.startswith("-outdir=")))
+        (out / "main.pdf").write_bytes(b"different")
+        (out / "main.fls").write_text(f"PWD {paper}\nINPUT ./main.tex\nOUTPUT {out}/main.pdf\n")
+        (paper / ".latexmkrc").write_text("# appears mid-build")
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(cm.subprocess, "run", compiler)
+    assert _invoke_build(monkeypatch, mpath) == 2
+    assert (paper / "main.pdf").read_bytes() == b"previous"
+    assert "configuration changed" in json.loads((paper / "export_manifest.json").read_text())["message"]
+
+
+@pytest.mark.parametrize("slot", ["main.tex", "export_manifest.json", "build_trace.jsonl", "main.tex.bak",
+                                  "references_manual.bib", "run_card.json"])
+@pytest.mark.parametrize("link", ["symlink", "hardlink"])
+def test_consumer_does_not_write_through_aliases(tmp_path, slot, link):
+    mpath = _make_paper(tmp_path)
+    paper = mpath.parent
+    history = paper / "team/runs/test" / slot
+    history.parent.mkdir(parents=True)
+    history.write_text(_MAIN_TEX)
+    target = paper / slot
+    target.unlink(missing_ok=True)
+    (target.symlink_to if link == "symlink" else target.hardlink_to)(history)
+    card = tmp_path / "request.json"
+    card.write_text("{}")
+    r = _run_cli(["--paper-manifest", str(mpath), "--run-card", str(card)])
+    assert r.returncode == 2, (r.stdout, r.stderr)
+    assert history.read_bytes() == _MAIN_TEX.encode()
+    assert target.samefile(history)
+
+
+def test_consumer_refuses_unsafe_destinations_before_failure_reporting(tmp_path):
+    mpath = _make_paper(tmp_path)
+    folder = mpath.parent / "artifacts/runs/record"
+    folder.mkdir(parents=True)
+    receipt = mpath.parent / "export_manifest.json"
+    receipt.symlink_to(folder / "missing")
+    mpath.write_text("{broken")
+    failed = _run_cli(["--paper-manifest", str(mpath)])
+    assert failed.returncode == 2
+    assert receipt.is_symlink() and not receipt.exists()
+    assert not list(folder.iterdir())
+    receipt.unlink()
+    receipt.write_bytes(b"unrelated")
+    failed = _run_cli(["--paper-manifest", str(receipt)])
+    assert failed.returncode == 2 and receipt.read_bytes() == b"unrelated"
+
+
+def test_consumer_rejects_historical_main_and_symlinked_parent(tmp_path):
+    mpath = _make_paper(tmp_path)
+    paper = mpath.parent
+    archive = paper / "artifacts/runs/sample"
+    archive.mkdir(parents=True)
+    old = archive / "archived.tex"
+    old.write_text(_MAIN_TEX)
+    (paper / "section").symlink_to(archive, target_is_directory=True)
+    for main in ["artifacts/runs/sample/archived.tex", "section/archived.tex"]:
+        mpath.write_text(json.dumps({**json.loads(mpath.read_text()), "mainTex": main}))
+        assert _run_cli(["--paper-manifest", str(mpath)]).returncode == 2
+        assert old.read_bytes() == _MAIN_TEX.encode()
+        assert not (archive / "archived.tex.bak").exists()
+
+
+def test_comment_only_bibliography_rejected_and_real_command_preserves_comments(tmp_path):
+    dormant = ("% \\bibliography{ignored}\r\n"
+               "Example \\verb|\\bibliography{ignored}|\r\n"
+               "\\iffalse \\bibliography{ignored}\\fi\r\n"
+               "line break \\\\% \\bibliography{ignored}\r\n"
+               "\\begin{comment}\r\n\\bibliography{ignored}\r\n\\end{comment}\r\n")
+    ignored = "\\end{document}\r\n\\bibliography{ignored}\r\n"
+    mpath = _make_paper(tmp_path, main_tex=dormant + ignored)
+    main = mpath.parent / "main.tex"
+    r = _run_cli(["--paper-manifest", str(mpath)])
+    assert r.returncode == 2 and "bibliography" in r.stderr
+    assert main.read_bytes() == (dormant + ignored).encode()
+    assert not (mpath.parent / "references_manual.bib").exists()
+    active = "5\\% \\bibliography% comment\r\n{references_% split\r\n  generated}"
+    source = (dormant + active + ignored).encode()
+    main.write_bytes(source)
+    ok = _run_cli(["--paper-manifest", str(mpath)])
+    assert ok.returncode == 0, ok.stderr
+    assert main.read_bytes() == source.replace(b"generated}", b"generated,references_manual}")
+    assert (mpath.parent / "main.tex.bak").read_bytes() == source
+    assert [names for _, _, names in cm._bibliographies(main.read_text())] == ["references_generated,references_manual"]
+
+
+def test_report_collision_does_not_depend_on_verification_success(tmp_path, monkeypatch):
+    paper = _receipt_fixture(tmp_path, monkeypatch)
+    receipt = paper / "export_manifest.json"
+    check = _MOD.with_name("check_result_traceability.py")
+    args = [sys.executable, check, "--root", paper, "--build-receipt", receipt]
+    for defect in (None, "main.tex", "figures/plot.pdf", "traceability_manifest.json", "export_manifest.json"):
+        if defect:
+            path = paper / defect
+            previous = path.read_bytes()
+            path.write_bytes(previous + b" stale")
+        dest = paper / "main.pdf"
+        before = dest.read_bytes()
+        failed = subprocess.run([*args, "--report", dest], capture_output=True, text=True)
+        assert failed.returncode == 2 and "report would overwrite" in failed.stderr
+        assert dest.read_bytes() == before
+        if defect:
+            path.write_bytes(previous)
+    assert _check_recorded(paper).returncode == 0
+
+
+def test_verbatim_percent_does_not_hide_real_bibliography():
+    line = r"\verb*|% \bibliography{ignored}| \bibliography{active}"
+    assert [name for _, _, name in cm._bibliographies(line)] == ["active"]
+
+
+def test_nested_disabled_bibliography_needs_manual_selection(tmp_path):
+    line = r"\iffalse \iftrue x\fi \bibliography{generated}\fi"
+    tex = tmp_path / "main.tex"
+    tex.write_text(line)
+    with pytest.raises(ValueError, match="conditional bibliography"):
+        cm._ensure_main_bibliography(tex, gen_db="generated", man_db="manual")
+    assert tex.read_text() == line

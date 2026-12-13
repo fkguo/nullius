@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 import fnmatch
+import hashlib
 import pathlib
 import re
-import shutil
 import subprocess
 from typing import Sequence
 from urllib.parse import unquote
@@ -154,9 +154,53 @@ def collect_payload_files(source_dir: pathlib.Path, include: list[str], exclude:
     return final_files
 
 
-def safe_remove(path: pathlib.Path) -> None:
-    if path.is_symlink() or path.is_file():
-        path.unlink()
-        return
-    if path.is_dir():
-        shutil.rmtree(path)
+def file_digest(path: pathlib.Path) -> str:
+    if path.is_symlink() or not path.is_file():
+        raise RuntimeError(f"not a regular payload file: {path}")
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def check_files(directory: pathlib.Path, expected: dict[str, str]) -> None:
+    for relative, digest in expected.items():
+        if file_digest(directory / relative) != digest:
+            raise RuntimeError(f"installed payload checksum mismatch: {relative}")
+
+
+def reviewed_files(
+    repo: pathlib.Path,
+    source: pathlib.Path,
+    files: list[pathlib.Path],
+    ref: str,
+) -> dict[str, str]:
+    """Require both a clean checkout and exact committed, regular payload bytes."""
+    git = ["git", "--no-optional-locks", "--no-replace-objects", "--literal-pathspecs", "-C", str(repo)]
+    root = run_checked([*git, "rev-parse", "--show-toplevel"]).stdout.rstrip("\n")
+    head = run_checked([*git, "rev-parse", "HEAD"]).stdout.strip()
+    if pathlib.Path(root).resolve() != repo.resolve() or head != ref:
+        raise RuntimeError("auto-safe source root or HEAD does not match the approved checkout")
+    if run_checked([*git, "status", "--porcelain", "--untracked-files=all"]).stdout:
+        raise RuntimeError("auto-safe requires a clean source tree")
+    tracked = run_checked([*git, "ls-files", "-v", "-z"]).stdout.split("\0")
+    if any(item and not item.startswith("H ") for item in tracked):
+        raise RuntimeError("auto-safe requires a fully checked out source tree")
+
+    # Status alone can miss ignored additions and content transformed by
+    # checkout filters. Match raw bytes to the blob IDs in the pinned tree.
+    listing = run_checked([*git, "ls-tree", "-r", "-z", ref, "--", source.relative_to(repo).as_posix()])
+    entries = {}
+    for line in listing.stdout.split("\0"):
+        if line:
+            header, name = line.split("\t", 1)
+            entries[name] = header
+    approved = {}
+    for file in files:
+        relative = file.relative_to(source).as_posix()
+        if file.is_symlink() or not file.is_file():
+            raise RuntimeError(f"auto-safe requires a regular file: {relative}")
+        data = file.read_bytes()
+        oid = hashlib.sha1(f"blob {len(data)}\0".encode() + data).hexdigest()
+        mode = "100755" if file.stat().st_mode & 0o100 else "100644"
+        if entries.get(file.relative_to(repo).as_posix()) != f"{mode} blob {oid}":
+            raise RuntimeError(f"auto-safe payload differs from the approved tree: {relative}")
+        approved[relative] = hashlib.sha256(data).hexdigest()
+    return approved

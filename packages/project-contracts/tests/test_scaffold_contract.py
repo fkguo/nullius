@@ -267,7 +267,7 @@ class TestScaffoldContract(unittest.TestCase):
         self.assertIn("project relevance, limitations, and remaining reading gaps", template)
         self.assertIn('Do not write only "PDF-body read for X"', template)
         self.assertIn("Prefer a safe, sortable, readable shape", template)
-        self.assertIn("<YYYYMMDDTHHMMSSZ>-<milestone>-<short-topic>-rN", template)
+        self.assertIn("<YYYYMMDD>-<milestone>-r<NNN>-<short-topic>[-rK]", template)
         self.assertIn("do not use bare UUIDs, `run_<uuid>`", template)
         self.assertIn("source form read, relevant sections/pages/equations, claims used, limitations, and remaining reading gaps", template)
         self.assertIn("Format arXiv, DOI, PDF, source, library, and project-file references as clickable Markdown links", template)
@@ -619,7 +619,7 @@ class TestScaffoldContract(unittest.TestCase):
             self.assertNotIn(token, rendered)
         self.assertNotIn("artifacts/runs/<TAG>", rendered)
         self.assertIn("artifacts/runs/<run_id>/", rendered)
-        self.assertIn("<YYYYMMDDTHHMMSSZ>-<milestone>-<short-topic>-rN", rendered)
+        self.assertIn("<YYYYMMDD>-<milestone>-r<NNN>-<short-topic>[-rK]", rendered)
 
     def test_research_notebook_template_is_a_user_scientific_outline(self) -> None:
         template = (scaffold_template_dir() / "research_notebook.md").read_text(encoding="utf-8")

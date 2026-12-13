@@ -8,6 +8,7 @@ rows than recorded findings are all refusals.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import subprocess
 import sys
@@ -30,6 +31,7 @@ def _member(minor: int, source_path: str | None = None) -> dict:
     }
     if source_path is not None:
         out["source_path"] = source_path
+        out["source_sha256"] = hashlib.sha256(Path(source_path).read_bytes()).hexdigest()
     return out
 
 
@@ -410,3 +412,21 @@ def test_unreadable_convergence_is_input_error(tmp_path: Path) -> None:
     code, verdict = _run("--convergence-json", str(p))
     assert code == 2
     assert verdict["status"] == "input_error"
+
+
+def test_disposition_bound_to_member_and_original_bytes(tmp_path: Path) -> None:
+    a = _member_report(tmp_path, "a.md", ["Recheck x_d"])
+    b = _member_report(tmp_path, "b.md", [])
+    conv = _convergence(tmp_path, a=1, b=0, source_a=str(a), source_b=str(b))
+
+    def run(row):
+        panel = _adjudication(tmp_path, [row])
+        return _run("--convergence-json", str(conv), "--adjudication", str(panel),
+                    "--member-report", str(b), "--member-report", str(a))[0]
+
+    assert run("Recheck x_d | Member A | **fix now**") == 0
+    assert run("Recheck x_d | B | fix now") == 1
+    assert run("Recheck xd | A | fix now") == 1
+    assert run("Recheck x_d | A | fix now or discard: undecided") == 1
+    a.write_text("## Minor Issues\n- Replacement\n")
+    assert run("Replacement | A | fix now") == 2

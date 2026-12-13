@@ -20,6 +20,7 @@ import { parseCliArgs } from '../src/cli-args.js';
 import { renderHelp } from '../src/cli-help.js';
 import { executeComputationManifest } from '../src/computation/index.js';
 import { handleOrchRunApprove } from '../src/orch-tools/approval.js';
+import { readClaim } from '../src/orch-tools/conclusion-evidence.js';
 import { handleOrchRunExport } from '../src/orch-tools/control.js';
 import { getFrontDoorAuthoritySurface } from '../../../scripts/lib/front-door-authority-map.mjs';
 
@@ -165,7 +166,8 @@ function makeAwaitingApprovalState(): { projectRoot: string; approvalId: string 
   const approvalId = 'A1-0001';
   const packetDir = path.join(projectRoot, 'artifacts', 'runs', 'M1', 'approvals', approvalId);
   fs.mkdirSync(packetDir, { recursive: true });
-  fs.writeFileSync(path.join(packetDir, 'approval_packet_v1.json'), JSON.stringify({ approval_id: approvalId }, null, 2));
+  const packet = JSON.stringify({ approval_id: approvalId, run_id: 'M1', gate_id: 'A1' }, null, 2);
+  fs.writeFileSync(path.join(packetDir, 'approval_packet_v1.json'), packet);
   const state = manager.readState() as RunState;
   state.run_id = 'M1';
   state.workflow_id = 'ingest';
@@ -177,6 +179,7 @@ function makeAwaitingApprovalState(): { projectRoot: string; approvalId: string 
     requested_at: '2026-03-23T00:00:00Z',
     timeout_at: null,
     on_timeout: 'block',
+    packet_sha256: createHash('sha256').update(packet).digest('hex'),
     packet_path: path.join('artifacts', 'runs', 'M1', 'approvals', approvalId, 'packet.md'),
   };
   manager.saveState(state);
@@ -408,41 +411,66 @@ describe('nullius CLI', () => {
     }
   });
 
-  it('locks verify and A5 help to current self-report and incomplete-closure truth', () => {
+  it('distinguishes checker reports, A5 requests and local approval in CLI help', () => {
     const verifyHelp = renderHelp('verify');
     expect(verifyHelp).toContain('Required operator expectation; must exactly match the checker verdict');
     expect(verifyHelp).toContain('Required non-authoritative operator note');
     expect(verifyHelp).toContain('A recorded pass does not prove that the checker actually opened those paths');
-    expect(verifyHelp).toContain('A5 currently remains unavailable');
+    expect(verifyHelp).toContain('A5 requires a supported claim and local human approval');
     const finalHelp = renderHelp('final-conclusions');
     expect(finalHelp).toContain('exactly one canonical subject');
-    expect(finalHelp).toContain('A5 currently returns `unavailable` and creates no approval request');
+    expect(finalHelp).toContain('--claim <path>');
+    expect(finalHelp).toContain('Project-relative JSON');
+    expect(finalHelp).toContain('incomplete dependency/import closure');
+    expect(finalHelp).toContain('nullius reject <approval_id>');
+    expect(renderHelp('approve')).toContain('nullius integrity-record');
+    expect(renderHelp('reject')).toContain('preserves the completed computation');
+    expect(parseCliArgs(['final-conclusions', '--run-id', 'sample', '--claim', 'claim.json']))
+      .toMatchObject({ command: 'final-conclusions', runId: 'sample', claim: 'claim.json' });
+    expect(parseCliArgs(['reject', 'A5-0001', '--note', 'Check the scope.']))
+      .toMatchObject({ command: 'reject', approvalId: 'A5-0001', note: 'Check the scope.' });
   });
 
-  it('locks public verify examples, docs, and schemas to current incomplete-closure truth', () => {
+  it('keeps public verification examples aligned with the A5 claim format and evidence limits', () => {
     const read = (relativePath: string) => fs.readFileSync(path.join(REPO_ROOT, relativePath), 'utf-8');
+    const storage = read('docs/RUN_STORAGE.md');
+    const example = storage.split('## Requesting A5 review')[1]?.match(/```json\n([\s\S]*?)\n```/u)?.[1];
+    expect(example).toBeTruthy();
+    const root = makeTempProjectRoot();
+    fs.writeFileSync(path.join(root, 'claim.json'), example!);
+    const claim = readClaim(root, 'claim.json');
+    const required = claim.requirements[0]!;
+    expect(storage).toContain('nullius result set-current ' + required.result_id);
+    expect(storage).toContain('nullius final-conclusions --run-id sample --claim claim.json');
+    expect(storage).toContain('nullius integrity-record --approval-id');
+    expect(storage).toContain('nullius reject <id>');
+    expect(required.controls[0]!.artifact).toMatch(/^artifacts\/validation-chain\/<attempt>\/checker_std(out|err)\.txt$/u);
     const requiredFlags = [
-      '--quantity-id',
-      '--layer-id',
-      '--reference-provenance-json',
-      '--disputed-dimension',
-      '--required-negative-control-id',
+      '--quantity-id ' + required.quantity_id,
+      '--layer-id ' + required.layer_id,
+      '--reference-provenance-json "$reference"',
+      ...required.disputed_dimensions.map(dimension => '--disputed-dimension ' + dimension),
+      ...required.controls.map(control => '--required-negative-control-id ' + control.id),
     ];
     for (const relativePath of ['README.md', 'docs/README_zh.md']) {
       const text = read(relativePath);
       for (const flag of requiredFlags) expect(text, relativePath).toContain(flag);
-      expect(text, relativePath).toContain('unavailable');
+      expect(text, relativePath).toContain('createHash("sha256")');
+      expect(text, relativePath).not.toContain('0'.repeat(64));
+      expect(text, relativePath).toContain('--claim claim.json');
+      expect(text, relativePath).toContain('requires_approval');
     }
     const status = read('docs/PROJECT_STATUS.md');
     const packageReadme = read('packages/orchestrator/README.md');
     const bindingSchema = read('meta/schemas/validation_chain_binding_v1.schema.json');
     const spec = read('meta/docs/orchestrator-mcp-tools-spec.md');
     const truthTable = [
-      ['README.md', read('README.md'), ['checker self-reports observations', 'literally incomplete', 'returns `unavailable`']],
-      ['docs/README_zh.md', read('docs/README_zh.md'), ['checker 自报', '不完整', '返回 `unavailable`']],
-      ['docs/PROJECT_STATUS.md', status, ['checker self-reports', 'literal incomplete', 'A5 currently returns `unavailable`']],
-      ['packages/orchestrator/README.md', packageReadme, ['checker self-reported', 'literally incomplete', 'currently returns `unavailable`']],
-      ['meta/docs/orchestrator-mcp-tools-spec.md', spec, ['self-reported matching observations', 'literal incomplete', 'A5 `unavailable`']],
+      ['README.md', read('README.md'), ['checker self-reports observations', 'coverage remains incomplete', 'local human review']],
+      ['docs/README_zh.md', read('docs/README_zh.md'), ['程序自报', '不完整', '本地人工审批']],
+      ['docs/PROJECT_STATUS.md', status, ['checker self-reports', 'incomplete_declared_and_locked_not_syscall_traced', 'final_conclusions.current_acceptance']],
+      ['packages/orchestrator/README.md', packageReadme, ['checker self-reported', 'literally incomplete', 'local A5 review']],
+      ['packages/project-mcp/README.md', read('packages/project-mcp/README.md'), ['project-relative', 'Only a local operator can resolve it']],
+      ['meta/docs/orchestrator-mcp-tools-spec.md', spec, ['self-reported matching observations', 'closure remains incomplete', '`requires_approval`']],
       ['meta/schemas/validation_chain_binding_v1.schema.json', bindingSchema, ['checker self-reported matching observations', 'literal incomplete', 'does not prove actual output reads']],
     ] as const;
     for (const [label, text, snippets] of truthTable) {
@@ -453,10 +481,29 @@ describe('nullius CLI', () => {
       'independently captured process evidence',
       'can unlock A5 pass',
       'revalidated and aggregated at A5',
+      'A5 currently returns `unavailable`',
+      'A5 remains unavailable',
+      '不会创建或解锁 A5',
     ]) {
-      expect([read('README.md'), read('docs/README_zh.md'), status, packageReadme, bindingSchema, spec].join('\n'))
+      expect(truthTable.map(([, text]) => text).join('\n'))
         .not.toContain(forbidden);
     }
+  });
+
+  it('separates project recovery without Git from read-only A5 archive checks', () => {
+    const doc = fs.readFileSync(path.join(REPO_ROOT, 'docs/RUN_STORAGE.md'), 'utf8');
+    for (const flag of ['--no-git', '--runtime-only']) {
+      expect(renderHelp('init')).toContain(flag);
+      expect(doc).toContain(flag);
+    }
+    for (const token of ['--check-snapshot', '--snapshot-sha256', 'run-evidence.json', 'EXPORT_PARTIAL']) {
+      expect(renderHelp('export')).toContain(token);
+      expect(doc).toContain(token);
+    }
+    const offline = doc.split('## Export and offline checks')[1]!;
+    expect(offline).toContain('`conclusion_events`');
+    expect(offline).toContain('`integrity_receipt`');
+    expect(offline).toMatch(/cannot establish\s+current acceptance/u);
   });
 
   it('records a proposal decision through the canonical public CLI inventory', async () => {
@@ -464,7 +511,8 @@ describe('nullius CLI', () => {
     const manager = new StateManager(projectRoot);
     manager.ensureDirs();
 
-    for (const runId of ['M-PROP-1', 'M-PROP-2']) {
+    for (const runId of ['occupied-1', 'occupied-2', 'M-PROP-1', 'M-PROP-2']) {
+      const dispatched = runId.startsWith('M-PROP-');
       const state = manager.readState();
       state.run_id = runId;
       state.workflow_id = 'computation';
@@ -475,7 +523,10 @@ describe('nullius CLI', () => {
       const scriptPath = path.join(runDir, 'computation', 'scripts', 'fail.py');
       const manifestPath = path.join(runDir, 'computation', 'manifest.json');
       fs.mkdirSync(path.dirname(scriptPath), { recursive: true });
-      fs.writeFileSync(scriptPath, "raise SystemExit(1)\n", 'utf-8');
+      fs.writeFileSync(path.join(runDir, 'computation', 'requirements.lock'), 'sympy\n');
+      const output = path.join(runDir, 'computation', 'result.txt');
+      if (!dispatched) fs.writeFileSync(output, 'prior');
+      fs.writeFileSync(scriptPath, "from pathlib import Path\nPath('result.txt').write_text('started')\nraise SystemExit(1)\n");
       fs.writeFileSync(
         manifestPath,
         JSON.stringify(
@@ -487,36 +538,55 @@ describe('nullius CLI', () => {
                 id: 'fail_step',
                 tool: 'python',
                 script: 'scripts/fail.py',
-                expected_outputs: [],
+                expected_outputs: ['result.txt'],
               },
             ],
             environment: { python_version: '3.11', platform: 'any' },
-            dependencies: { python_packages: ['sympy'] },
+            dependencies: { python_packages: ['sympy'], lock_files: ['requirements.lock'] },
           },
           null,
           2,
         ) + '\n',
         'utf-8',
       );
+      const call = makeIo(projectRoot);
       await expect(runCli([
         'run',
         '--workflow-id', 'computation',
         '--run-id', runId,
         '--run-dir', runDir,
         '--manifest', manifestPath,
-      ], makeIo(projectRoot).io)).resolves.toBe(1);
+      ], call.io)).resolves.toBe(1);
+      const receiptPath = path.join(runDir, 'artifacts/computation_result_v1.json');
+      const outcome = JSON.parse(fs.readFileSync(receiptPath, 'utf8'));
+      expect(outcome).toMatchObject({
+        execution_status: 'failed',
+        failure_reason: dispatched ? expect.stringMatching(/exited with code 1/) : expect.stringMatching(/expected output existed before spawn/),
+      });
+      expect(fs.readFileSync(output, 'utf8')).toBe(dispatched ? 'started' : 'prior');
+      expect(fs.existsSync(path.join(runDir, 'mutation_proposal_repair_v1.json'))).toBe(runId === 'M-PROP-2');
     }
     const current = manager.readState();
-    current.run_id = 'M-PROP-2';
-    current.workflow_id = 'computation';
-    current.run_status = 'failed';
+    expect(current).toMatchObject({ run_id: 'M-PROP-2', workflow_id: 'computation', run_status: 'failed' });
     const proposalPath = path.join(projectRoot, 'artifacts', 'runs', 'M-PROP-2', 'mutation_proposal_repair_v1.json');
     const proposal = JSON.parse(fs.readFileSync(proposalPath, 'utf-8')) as { proposal_id: string };
-    current.artifacts = {
-      ...current.artifacts,
-      mutation_proposal_repair_v1: path.join('artifacts', 'runs', 'M-PROP-2', 'mutation_proposal_repair_v1.json'),
-    };
-    manager.saveState(current);
+    expect(current.artifacts.mutation_proposal_repair_v1).toBe('artifacts/runs/M-PROP-2/mutation_proposal_repair_v1.json');
+
+    const read = makeIo(projectRoot);
+    await expect(runCli(['status', '--json'], read.io)).resolves.toBe(0);
+    const summary = JSON.parse(read.stdout.join('')).learning_summary;
+    expect(summary.execution_history.failed_executions).toBe(2);
+    expect(summary.execution_history.excluded).toEqual(expect.arrayContaining([
+      expect.objectContaining({ run_id: 'occupied-1', reason: 'no dispatched failure' }),
+      expect.objectContaining({ run_id: 'occupied-2', reason: 'no dispatched failure' }),
+    ]));
+    expect(summary.entries).toMatchObject([{
+      kind: 'repair', observation_count: 2,
+      evidence: { evidence_refs: ['M-PROP-1', 'M-PROP-2'].flatMap(id => [
+        `rep://runs/${id}/artifact/computation%2Fmanifest.json`,
+        `rep://runs/${id}/artifact/artifacts%2Fcomputation_result_v1.json`,
+      ]) },
+    }]);
 
     const { io, stdout } = makeIo(projectRoot);
     const code = await runCli([
@@ -1007,7 +1077,7 @@ describe('nullius CLI', () => {
         task_intent: 'analyze.topic_evolution',
         title: 'Topic Scan',
         description: 'Collect topic chronology and records for the host to interpret',
-        depends_on_task_ids: ['seed_search'],
+        depends_on_task_ids: [],
         required_capabilities: ['analysis.topic_evolution'],
         expected_artifacts: ['topic_analysis'],
         preconditions: [],
@@ -1463,6 +1533,7 @@ describe('nullius CLI', () => {
     state.run_status = 'completed';
     state.workflow_outputs = {
       topic_analysis: {
+        run_id: state.run_id, workflow_id: state.workflow_id,
         step_id: 'topic_scan',
         tool: 'inspire_topic_analysis',
         runtime_status: 'completed',
@@ -1475,6 +1546,7 @@ describe('nullius CLI', () => {
         payload_truncated: false,
       },
       connection_scan: {
+        run_id: state.run_id, workflow_id: state.workflow_id,
         step_id: 'connection_scan',
         tool: 'inspire_find_connections',
         runtime_status: 'skipped' as never,
@@ -2217,7 +2289,7 @@ describe('nullius CLI', () => {
     });
   });
 
-  it('prints a compact recent digest in non-JSON status output', async () => {
+  it('reports an unbound summary as invalid while retaining the rest of the compact status digest', async () => {
     const projectRoot = makeTempProjectRoot();
     const manager = new StateManager(projectRoot);
     manager.ensureDirs();
@@ -2290,7 +2362,10 @@ describe('nullius CLI', () => {
     expect(code).toBe(0);
     const text = stdout.join('');
     expect(text).toContain('recent_digest:');
-    expect(text).toContain('latest_final_conclusions: M-FINAL');
+    expect(text).toContain('PROJECT_RECENT_DIGEST_PARTIAL');
+    expect(text).toContain('FINAL_CONCLUSIONS_INVALID');
+    expect(text).not.toContain('latest_final_conclusions:');
+    expect(text).not.toContain('A5 final conclusions were approved for M-FINAL');
     expect(text).toContain('latest_repair_proposal: M-REPAIR');
     expect(text).toContain('active_team_run: M-TEAM status=running');
   });

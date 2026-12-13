@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'fs';
+import { mkdtempSync, readdirSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -42,6 +42,41 @@ describe('campaign mutation RPC', () => {
     }
   });
 
+  it('checks all seeds against the optional nodes cap before creating a campaign or replay record', () => {
+    const { rootDir, service } = createService('idea-engine-seed-cap-');
+    tempDirs.push(rootDir);
+    const base = initParams();
+    const seeds = [...base.seed_pack.seeds, { content: 'seed-b', seed_type: 'text' }];
+    const request = (budget: Record<string, number>) => ({ ...base, budget, seed_pack: { seeds } });
+    expect(() => service.handle('campaign.init', request({ max_nodes: 1 }))).toThrowError(
+      expect.objectContaining({
+        code: -32001,
+        data: {
+          reason: 'dimension_exhausted',
+          details: { exhausted_dimensions: ['nodes'], max_nodes: 1, nodes_used: 0, requested: 2 },
+        },
+      }),
+    );
+    expect(() => service.handle('campaign.init', request({ max_nodes: 0 }))).toThrowError(
+      expect.objectContaining({ code: -32002, data: expect.objectContaining({ reason: 'schema_invalid' }) }),
+    );
+    const store = service.write.store;
+    expect(readdirSync(store.campaignsRoot)).toEqual([]);
+    expect(readdirSync(store.globalRoot)).toEqual([]);
+
+    const exact = request({ max_nodes: 2 });
+    const first = service.handle('campaign.init', exact);
+    expect(first).toMatchObject({ status: 'running', budget_snapshot: { nodes_used: 2, nodes_remaining: 0 } });
+    expect(service.handle('campaign.init', exact)).toMatchObject({
+      campaign_id: first.campaign_id, idempotency: { is_replay: true },
+    });
+    expect(readdirSync(store.campaignsRoot)).toEqual([first.campaign_id]);
+    expect(store.loadNodeLogEntriesStrict(String(first.campaign_id))).toHaveLength(2);
+    expect(service.handle('campaign.init', { ...request({}), idempotency_key: 'unlimited' })).toMatchObject({
+      status: 'running', budget_snapshot: { nodes_used: 2, nodes_remaining: null },
+    });
+  });
+
   it('pauses, resumes, and completes through the write-side RPC surface', () => {
     const { rootDir, service } = createService('idea-engine-mutation-');
     tempDirs.push(rootDir);
@@ -61,6 +96,12 @@ describe('campaign mutation RPC', () => {
     }) as Record<string, unknown>;
     expect((resumed.transition as Record<string, unknown>).current_status).toBe('running');
 
+    const records = service.write.store.loadIdempotency<any>(campaignId);
+    records['campaign.pause:pause-1'].state = 'prepared';
+    service.write.store.saveIdempotency(campaignId, records);
+    expect(service.handle('campaign.pause', { campaign_id: campaignId, idempotency_key: 'pause-1' }))
+      .toMatchObject({ idempotency: { is_replay: true } });
+    expect(service.handle('campaign.status', { campaign_id: campaignId })).toMatchObject({ status: 'running' });
     const completed = service.handle('campaign.complete', {
       campaign_id: campaignId,
       idempotency_key: 'complete-1',

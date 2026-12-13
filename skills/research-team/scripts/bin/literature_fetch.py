@@ -31,11 +31,12 @@ Examples:
 
   # arXiv search + fetch a record + write KB note
   python3 literature_fetch.py arxiv-search --query "three-body Faddeev" -n 5
-  python3 literature_fetch.py arxiv-get --arxiv-id 0711.1635 --write-note
+  python3 literature_fetch.py arxiv-get --arxiv-id 0711.1635v1 --write-note
 
-  # Download arXiv LaTeX source (no parsing) into references/arxiv_src/<id>/
-  # Note: for old-style ids like hep-ph/0109056, the directory is normalized to hep-ph_0109056.
-  python3 literature_fetch.py arxiv-source --arxiv-id 0711.1635 --out-dir references/arxiv_src
+  # Use the same revision for metadata and source. Old-style ids use "_" in place of "/".
+  # The download, source.json and src/ are published together in references/arxiv_src/<id>/.
+  # Choose a fresh --out-dir for a repeat download. An unversioned URL fixes no revision.
+  python3 literature_fetch.py arxiv-source --arxiv-id 0711.1635v1 --out-dir references/arxiv_src
 
   # GitHub repo discovery + KB note (metadata only; pin commits manually)
   python3 literature_fetch.py github-search --query "faddeev equation julia" -n 5
@@ -50,9 +51,12 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import io
 import json
 import os
 import re
+import shlex
+import stat
 import sys
 import subprocess
 import shutil
@@ -184,6 +188,7 @@ def _curl_get(
 
     headers = headers or []
     cur = url.strip()
+    source_request = re.fullmatch(r"https://arxiv\.org/e-print/(.+)", cur)
     for _ in range(max_redirects + 1):
         _validate_url(cur)
 
@@ -198,6 +203,7 @@ def _curl_get(
             try:
                 cmd = [
                     "curl",
+                    *(["-q"] if source_request else []),  # Enforce manual source redirects.
                     "-sS",
                     "--max-time",
                     str(int(timeout_s)),
@@ -235,6 +241,8 @@ def _curl_get(
             raise RuntimeError(f"unexpected curl http_code output for {cur!r}: {code_s!r}") from exc
 
         if 200 <= http_code < 300:
+            if source_request and http_code != 200:
+                raise ValueError(f"Expected a complete source response, got HTTP {http_code}")
             return body
         if 300 <= http_code < 400:
             # Follow redirect if Location exists.
@@ -245,6 +253,10 @@ def _curl_get(
             if not loc:
                 raise RuntimeError(f"redirect without Location header: {cur!r} (code={http_code})")
             cur = urljoin(cur, loc)
+            if source_request:
+                dest = re.fullmatch(r"https://(?:export\.)?arxiv\.org/(?:src|e-print)/([^?#]+)(?:[?#].*)?", cur)
+                if not dest or not _matches_arxiv_request(source_request.group(1), _arxiv_id(dest.group(1))):
+                    raise ValueError(f"arXiv redirect changed source identity: {cur}")
             continue
 
         # 4xx/5xx: surface a small snippet for debugging.
@@ -760,7 +772,7 @@ def _saturation_add_provider(
     path: Path,
     provider: str,
     status: str,
-    query: str,
+    queries: list[str],
     returned_count: int | None,
     total_count: int | None,
     total_count_unknown: bool,
@@ -779,7 +791,7 @@ def _saturation_add_provider(
         "status": status,
     }
     if status == "queried":
-        rec["queries"] = _split_csv_arg(query) or ([query.strip()] if query.strip() else [])
+        rec["queries"] = queries
         rec["returned_count"] = int(returned_count or 0)
         if total_count is not None:
             rec["total_count"] = total_count
@@ -877,26 +889,21 @@ def _slugify_refkey(s: str) -> str:
     out = re.sub(r"-{2,}", "-", out).strip("-")
     return out or "unknown"
 
-def _sanitize_path_component(s: str) -> str:
-    """
-    Sanitize a single filesystem path component (no slashes).
-    Keep it readable and stable; this is used for folder names / filenames.
-    """
-    s = str(s or "").strip()
-    s = s.replace("/", "_")
-    s = re.sub(r"[^A-Za-z0-9_.:-]+", "_", s)
-    s = re.sub(r"_{2,}", "_", s).strip("_")
-    return s or "unknown"
+
+def _arxiv_id(value: str) -> str:
+    aid = str(value).strip()
+    if not re.fullmatch(
+        r"(?:\d{4}\.\d{4,5}|[a-z][a-z-]*(?:\.[a-z-]+)?/\d{7})(?:v[1-9]\d*)?",
+        aid, flags=re.IGNORECASE | re.ASCII,
+    ):
+        raise ValueError(f"Invalid arXiv ID: {aid!r}")
+    return re.sub(r"V(?=\d+$)", "v", aid)
 
 
-def _arxiv_id_dirname(arxiv_id: str) -> str:
-    """
-    Map arXiv ids to a stable directory name:
-    - new-style: 0711.1635 -> 0711.1635
-    - old-style: hep-ph/0109056 -> hep-ph_0109056
-    """
-    arxiv_id = re.sub(r"v\d+$", "", str(arxiv_id).strip())
-    return _sanitize_path_component(arxiv_id)
+def _matches_arxiv_request(requested: str, actual: str) -> bool:
+    # A supplied revision is binding. An unversioned request can return any
+    # revision of the same work, without pinning future downloads.
+    return requested.lower() in (actual.lower(), re.sub(r"v\d+$", "", actual.lower()))
 
 
 def _format_initials(first_name: str) -> str:
@@ -1034,13 +1041,22 @@ def inspire_search(query: str, max_results: int) -> list[dict[str, Any]]:
 
 
 def inspire_get(recid: str) -> dict[str, Any]:
-    recid = str(recid).strip()
+    def normalize(value: Any) -> str:
+        digits = str(value).strip()
+        if not re.fullmatch(r"0*[1-9][0-9]*", digits):
+            raise ValueError(f"Invalid INSPIRE record number: {value!r}")
+        return digits.lstrip("0")
+
+    recid = normalize(recid)
     url = f"https://inspirehep.net/api/literature/{recid}"
     data = json.loads(_curl_get(url).decode("utf-8", errors="replace"))
-    meta = data.get("metadata", {})
-    if not isinstance(meta, dict):
-        meta = {}
-    return _inspire_parse_record(meta)
+    meta = data.get("metadata") if isinstance(data, dict) else None
+    if not isinstance(meta, dict) or not meta:
+        raise ValueError(f"Missing INSPIRE metadata for record {recid}")
+    numbers = [normalize(obj[key]) for obj, key in ((data, "id"), (meta, "control_number")) if key in obj]
+    if not numbers or any(number != recid for number in numbers):
+        raise ValueError(f"Expected INSPIRE record {recid}, got record numbers {numbers}")
+    return _inspire_parse_record({**meta, "control_number": recid})
 
 
 ARXIV_NS = {"atom": "http://www.w3.org/2005/Atom", "arxiv": "http://arxiv.org/schemas/atom"}
@@ -1052,8 +1068,8 @@ def _arxiv_parse_entry(entry: ET.Element) -> dict[str, Any]:
         return el.text.strip() if el is not None and el.text else ""
 
     id_url = _text("id")
-    arxiv_id = id_url.split("/abs/")[-1].strip()
-    arxiv_id_clean = re.sub(r"v\d+$", "", arxiv_id)
+    link = re.fullmatch(r"https?://(?:export\.)?arxiv\.org/abs/(.+)", id_url, flags=re.IGNORECASE)
+    arxiv_id = _arxiv_id(link.group(1) if link else id_url)
 
     title = " ".join(_text("title").split()) or "Untitled"
 
@@ -1073,14 +1089,14 @@ def _arxiv_parse_entry(entry: ET.Element) -> dict[str, Any]:
     doi = doi_el.text.strip() if doi_el is not None and doi_el.text else ""
 
     return {
-        "refkey": _slugify_refkey(f"arxiv-{arxiv_id_clean}"),
-        "arxiv_id": arxiv_id_clean,
+        "refkey": _slugify_refkey(f"arxiv-{arxiv_id}"),
+        "arxiv_id": arxiv_id,
         "title": title,
         "authors": authors_str,
-        "publication": f"arXiv:{arxiv_id_clean} ({year})" if year else f"arXiv:{arxiv_id_clean}",
+        "publication": f"arXiv:{arxiv_id} ({year})" if year else f"arXiv:{arxiv_id}",
         "year": year,
         "doi": doi,
-        "arxiv_url": f"https://arxiv.org/abs/{arxiv_id_clean}",
+        "arxiv_url": f"https://arxiv.org/abs/{arxiv_id}",
     }
 
 
@@ -1096,72 +1112,117 @@ def arxiv_search(query: str, max_results: int) -> list[dict[str, Any]]:
 
 
 def arxiv_get(arxiv_id: str) -> dict[str, Any]:
-    arxiv_id = re.sub(r"v\d+$", "", str(arxiv_id).strip())
+    arxiv_id = _arxiv_id(arxiv_id)
     params = urlencode({"id_list": arxiv_id})
     url = f"https://export.arxiv.org/api/query?{params}"
     xml_text = _curl_get(url).decode("utf-8", errors="replace")
     root = ET.fromstring(xml_text)
-    entry = root.find("atom:entry", ARXIV_NS)
-    if entry is None:
-        raise ValueError(f"arXiv id not found: {arxiv_id}")
-    return _arxiv_parse_entry(entry)
+    entries = root.findall("atom:entry", ARXIV_NS)
+    if len(entries) != 1:
+        raise ValueError(f"Expected one arXiv record for {arxiv_id}, got {len(entries)}")
+    record = _arxiv_parse_entry(entries[0])
+    actual = record["arxiv_id"]
+    if not _matches_arxiv_request(arxiv_id, actual):
+        raise ValueError(f"Expected arXiv {arxiv_id}, got {actual}")
+    # Keep the requested note key, including any pin. Cite the returned Atom ID.
+    record["refkey"] = _slugify_refkey(f"arxiv-{arxiv_id}")
+    return record
+
+
+def _source_member(root: Path, name: str, directory: bool) -> Path:
+    path = Path(name)
+    if not name or path.anchor or ".." in path.parts or "\\" in name or "\0" in name:
+        raise ValueError(f"Unsafe source member: {name!r}")
+    target = root / path
+    (target if directory else target.parent).mkdir(parents=True, exist_ok=True)
+    return target
+
+
+def _extract_arxiv_archive(body: bytes, root: Path) -> str:
+    """Extract regular files into a fresh directory. Return the actual archive suffix."""
+    raw = io.BytesIO(body)
+    if body.startswith(b"PK\x03\x04"):
+        with zipfile.ZipFile(raw) as archive:
+            for member in archive.infolist():
+                kind = stat.S_IFMT(member.external_attr >> 16)
+                if kind not in (0, stat.S_IFDIR if member.is_dir() else stat.S_IFREG):
+                    raise ValueError(f"Unsupported ZIP member: {member.filename!r}")
+                target = _source_member(root, member.orig_filename, member.is_dir())
+                if not member.is_dir():
+                    with archive.open(member) as source, target.open("xb") as output:
+                        shutil.copyfileobj(source, output)
+        return ".zip"
+
+    compressed = body.startswith(b"\x1f\x8b")
+    with (gzip.GzipFile(fileobj=raw, mode="rb") if compressed else raw) as stream:
+        try:
+            archive = tarfile.open(fileobj=stream, mode="r:")
+        except tarfile.ReadError:
+            # Only a failed first header can indicate a single gzipped TeX file.
+            if not compressed:
+                raise
+            stream.seek(0)
+            with (root / "source.tex").open("xb") as output:
+                shutil.copyfileobj(stream, output)
+            return ".tex.gz"
+
+        with archive:
+            for member in archive:
+                if not (member.isdir() or member.isfile()):
+                    raise ValueError(f"Unsupported tar member: {member.name!r}")
+                target = _source_member(root, member.name, member.isdir())
+                if member.isfile():
+                    with archive.extractfile(member) as source, target.open("xb") as output:
+                        shutil.copyfileobj(source, output)
+
+            # tarfile can silently stop at a damaged later header. Require both
+            # end blocks and consume all padding so gzip verifies its trailer.
+            stream.seek(archive.offset)
+            if stream.read(1024) != bytes(1024):
+                raise ValueError("Missing or damaged tar end blocks")
+            for chunk in iter(lambda: stream.read(65536), b""):
+                if chunk.strip(b"\0") or len(chunk) % 512:
+                    raise ValueError("Invalid tar padding")
+    return ".tar.gz" if compressed else ".tar"
+
+
+def _looks_like_tex(path: Path) -> bool:
+    if path.suffix.lower() not in ("", ".tex", ".ltx") or not path.is_file():
+        return False
+    with path.open("rb") as source:
+        prefix = source.read(65536)
+    if b"\0" in prefix or re.match(rb"\s*(?:%PDF-|<!doctype\s+html|<html\b)", prefix, re.I):
+        return False
+    return bool(re.search(rb"\\[A-Za-z@]+|\$[^$]+\$", prefix))
 
 
 def arxiv_source(arxiv_id: str, out_dir: Path) -> Path:
-    """
-    Download arXiv LaTeX source tarball and extract it (no parsing).
-    Returns the directory that contains extracted files.
-    """
-    arxiv_id = re.sub(r"v\d+$", "", str(arxiv_id).strip())
-    out_dir = out_dir.resolve()
-    out_dir.mkdir(parents=True, exist_ok=True)
-    tar_path = out_dir / f"arXiv-{_sanitize_path_component(arxiv_id)}.tar.gz"
+    """Publish the raw response and its complete extraction together, once."""
+    arxiv_id = _arxiv_id(arxiv_id)
+    if out_dir.is_symlink() or (out_dir.exists() and (not out_dir.is_dir() or any(out_dir.iterdir()))):
+        raise FileExistsError(f"Refusing to replace existing source {out_dir}. Choose a fresh --out-dir.")
     url = f"https://arxiv.org/e-print/{arxiv_id}"
-    tar_path.write_bytes(_curl_get(url, timeout_s=120))
-    # Extract best-effort:
-    # - tar/tar.gz (most common)
-    # - zip (rare)
-    # - single gzipped .tex (common for short submissions)
-    extracted_dir = out_dir / "src"
-    extracted_dir.mkdir(parents=True, exist_ok=True)
-    try:
-        with tarfile.open(tar_path, "r:*") as tf:
-            # Avoid path traversal.
-            for m in tf.getmembers():
-                if m.name.startswith("/") or ".." in Path(m.name).parts:
-                    continue
-                # Avoid symlink/hardlink surprises (defense-in-depth).
-                if m.issym() or m.islnk():
-                    continue
-                tf.extract(m, path=str(extracted_dir))
-    except tarfile.ReadError:
-        # Not a tarball.
-        extracted = False
-        try:
-            with zipfile.ZipFile(tar_path) as zf:
-                for info in zf.infolist():
-                    name = info.filename
-                    if name.startswith("/") or ".." in Path(name).parts:
-                        continue
-                    zf.extract(info, path=str(extracted_dir))
-                extracted = True
-        except Exception:
-            extracted = False
-
-        if not extracted:
-            # Try "single gzipped file" fallback: write the decompressed bytes into src/source.tex.
-            try:
-                out_path = extracted_dir / "source.tex"
-                with gzip.open(tar_path, "rb") as gz, out_path.open("wb") as f:
-                    shutil.copyfileobj(gz, f)
-                extracted = True
-            except Exception:
-                extracted = False
-
-        if not extracted:
-            # Final fallback: keep the raw download only; user can inspect manually.
-            pass
-    return extracted_dir
+    body = _curl_get(url, timeout_s=120)
+    out_dir.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=out_dir.parent, prefix=".arxiv-") as tmp:
+        stage = Path(tmp) / "download"
+        extracted = stage / "src"
+        extracted.mkdir(parents=True)
+        suffix = _extract_arxiv_archive(body, extracted)
+        if not any(_looks_like_tex(path) for path in extracted.rglob("*")):
+            raise ValueError("No recognizable TeX source in the arXiv response")
+        archive = stage / f"arXiv-{arxiv_id.replace('/', '_')}{suffix}"
+        archive.write_bytes(body)
+        revision = re.search(r"v\d+$", arxiv_id)
+        receipt = {
+            "requested_url": url,
+            "requested_revision": revision.group() if revision else None,
+            "archive": archive.name,
+            "sha256": hashlib.sha256(body).hexdigest(),
+        }
+        (stage / "source.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+        stage.rename(out_dir)
+    return (out_dir / "src").resolve()
 
 
 def _github_headers(token: str | None) -> list[str]:
@@ -1421,7 +1482,7 @@ def main() -> int:
     p.add_argument("--write-note", action="store_true")
     p.add_argument("--kb-dir", default="knowledge_base/literature")
     p.add_argument("--force", action="store_true")
-    p.add_argument("--allow-stub", action="store_true", help="If fetch fails, write a stub KB note + reference entry.")
+    p.add_argument("--allow-stub", action="store_true", help="Allow a stub on transport failure. Conflicting records always fail.")
     p.add_argument("--no-trace", action="store_true", help="Do not append to literature query trace log.")
     p.add_argument("--trace-note", default="", help="Optional note for the trace row (Decision/notes column).")
     p.add_argument("--trace-path", default=DEFAULT_TRACE_PATH)
@@ -1445,22 +1506,22 @@ def main() -> int:
     p.add_argument("--write-trace", action="store_true", help="Append a row to the literature query trace log.")
     p.add_argument("--trace-path", default=DEFAULT_TRACE_PATH)
 
-    p = sub.add_parser("arxiv-get", help="Fetch arXiv record by id.")
+    p = sub.add_parser("arxiv-get", help="Fetch arXiv metadata for the requested ID and optional revision.")
     p.add_argument("--arxiv-id", "-a", required=True)
     p.add_argument("--write-note", action="store_true")
     p.add_argument("--kb-dir", default="knowledge_base/literature")
     p.add_argument("--force", action="store_true")
-    p.add_argument("--allow-stub", action="store_true", help="If fetch fails, write a stub KB note + reference entry.")
+    p.add_argument("--allow-stub", action="store_true", help="Allow a stub on transport failure. Conflicting records always fail.")
     p.add_argument("--no-trace", action="store_true", help="Do not append to literature query trace log.")
     p.add_argument("--trace-note", default="", help="Optional note for the trace row (Decision/notes column).")
     p.add_argument("--trace-path", default=DEFAULT_TRACE_PATH)
 
-    p = sub.add_parser("arxiv-source", help="Download arXiv LaTeX source tarball (no parsing).")
+    p = sub.add_parser("arxiv-source", help="Download arXiv TeX sources. Include the revision suffix to request a specific version.")
     p.add_argument("--arxiv-id", "-a", required=True)
     p.add_argument(
         "--out-dir",
         default="references/arxiv_src",
-        help="Base output dir. The script creates a subdir per arXiv id. You may also pass the full target dir.",
+        help="Base directory or full target. The target includes the requested revision and must be absent or empty.",
     )
 
     p = sub.add_parser("github-search", help="Search GitHub repositories (API).")
@@ -1538,7 +1599,10 @@ def main() -> int:
     p = sub.add_parser("saturation-add-provider", help="Record provider discovery coverage in literature_saturation.json.")
     p.add_argument("--provider", required=True, help="Provider namespace recorded in the coverage artifact.")
     p.add_argument("--status", required=True, choices=["queried", "not_applicable", "unavailable"])
-    p.add_argument("--query", default="", help="Comma-separated query variants or one query string.")
+    p.add_argument(
+        "--query", action="append", default=[],
+        help="One complete query, including any commas. Repeat --query for each additional query.",
+    )
     p.add_argument("--returned-count", default="", help="Non-negative integer required when status=queried.")
     p.add_argument("--total-count", default="", help="Non-negative integer, or use --total-count-unknown.")
     p.add_argument("--total-count-unknown", action="store_true")
@@ -1603,6 +1667,8 @@ def main() -> int:
 
     if args.cmd == "saturation-add-provider":
         status = str(getattr(args, "status", "")).strip()
+        if status == "queried" and (not args.query or not all(q.strip() for q in args.query)):
+            ap.error("queried provider coverage requires a nonempty --query for each query")
         returned_count = _parse_int_arg(str(getattr(args, "returned_count", "")), name="--returned-count", allow_empty=True)
         total_count = _parse_int_arg(str(getattr(args, "total_count", "")), name="--total-count", allow_empty=True)
         max_requests = _parse_int_arg(
@@ -1633,7 +1699,7 @@ def main() -> int:
             path=Path(str(getattr(args, "path", DEFAULT_SATURATION_PATH))),
             provider=str(getattr(args, "provider", "")),
             status=status,
-            query=str(getattr(args, "query", "")),
+            queries=args.query,
             returned_count=returned_count,
             total_count=total_count,
             total_count_unknown=bool(getattr(args, "total_count_unknown", False)),
@@ -1733,7 +1799,9 @@ def main() -> int:
     if args.cmd == "inspire-get":
         try:
             rec = inspire_get(args.recid)
-        except Exception as exc:
+        except ValueError as exc:
+            raise SystemExit(f"Invalid INSPIRE record: {exc}") from exc
+        except (RuntimeError, OSError) as exc:
             if not bool(getattr(args, "allow_stub", False)):
                 raise
             rid = str(args.recid).strip()
@@ -1772,7 +1840,9 @@ def main() -> int:
             if rec.get("doi"):
                 links.append(f"[DOI](https://doi.org/{rec.get('doi')})")
             note = str(getattr(args, "trace_note", "") or "").strip()
-            decision = "Accepted (KB note written)" + (f"; {note}" if note else "")
+            decision = "Fetch failed (stub only)" if rec.get("fetch_error") else "Accepted (KB note written)"
+            if note:
+                decision += f"; {note}"
             _append_trace_row(
                 trace_path=trace_path.resolve(),
                 source="INSPIRE",
@@ -1843,10 +1913,12 @@ def main() -> int:
     if args.cmd == "arxiv-get":
         try:
             rec = arxiv_get(args.arxiv_id)
-        except Exception as exc:
+        except (ValueError, ET.ParseError) as exc:
+            raise SystemExit(f"Invalid arXiv record: {exc}") from exc
+        except (RuntimeError, OSError) as exc:
             if not bool(getattr(args, "allow_stub", False)):
                 raise
-            aid = re.sub(r"v\\d+$", "", str(args.arxiv_id).strip())
+            aid = _arxiv_id(args.arxiv_id)
             url = f"https://arxiv.org/abs/{aid}" if aid else ""
             rec = _stub_record(
                 refkey=f"arxiv-{aid or 'unknown'}",
@@ -1879,7 +1951,9 @@ def main() -> int:
             if rec.get("doi"):
                 links.append(f"[DOI](https://doi.org/{rec.get('doi')})")
             note = str(getattr(args, "trace_note", "") or "").strip()
-            decision = "Accepted (KB note written)" + (f"; {note}" if note else "")
+            decision = "Fetch failed (stub only)" if rec.get("fetch_error") else "Accepted (KB note written)"
+            if note:
+                decision += f"; {note}"
             _append_trace_row(
                 trace_path=trace_path.resolve(),
                 source="arXiv",
@@ -1892,24 +1966,29 @@ def main() -> int:
         return 0
 
     if args.cmd == "arxiv-source":
-        arxiv_id = re.sub(r"v\d+$", "", str(args.arxiv_id).strip())
-        safe_dir = _arxiv_id_dirname(arxiv_id)
+        arxiv_id = _arxiv_id(args.arxiv_id)
+        safe_dir = arxiv_id.replace("/", "_")
         base = Path(str(args.out_dir))
 
-        # Backward-/human-error tolerant:
-        # - If user passes the base dir (recommended): references/arxiv_src -> append <safe_dir>
-        # - If user passes a full target dir (ends with <safe_dir>): use it directly
-        # - If user passes an old-style nested path (.../hep-ph/0109056): also use it directly
-        if base.name == safe_dir:
+        # Accept a base or the full target, including old-style nested IDs.
+        # Never create a revision inside another download of the same work.
+        leaf = base.name
+        if "/" in arxiv_id and base.parent.name == arxiv_id.split("/")[0]:
+            leaf = f"{base.parent.name}_{leaf}"
+        if leaf == safe_dir:
             out_dir = base
+        elif re.sub(r"v\d+$", "", leaf) == re.sub(r"v\d+$", "", safe_dir):
+            raise SystemExit(f"--out-dir names a different revision of {arxiv_id}. Use the parent directory.")
         else:
-            raw_parts = [p for p in arxiv_id.split("/") if p]
-            if len(raw_parts) == 2 and tuple(base.parts[-2:]) == tuple(raw_parts):
-                out_dir = base
-            else:
-                out_dir = base / safe_dir
-        extracted = arxiv_source(args.arxiv_id, out_dir=out_dir)
+            out_dir = base / safe_dir
+        try:
+            extracted = arxiv_source(arxiv_id, out_dir=out_dir)
+        except (OSError, ValueError, EOFError, tarfile.TarError, zipfile.BadZipFile, RuntimeError) as exc:
+            raise SystemExit(f"arXiv source download failed: {exc}") from exc
         print("[ok] downloaded arXiv source")
+        requested = arxiv_id if re.search(r"v\d+$", arxiv_id) else f"{arxiv_id} (unversioned)"
+        print(f"- requested: {requested}")
+        print(f"- archive receipt: {out_dir / 'source.json'}")
         print(f"- out_dir: {out_dir}")
         print(f"- extracted_dir: {extracted}")
         print("")
@@ -1923,7 +2002,7 @@ def main() -> int:
                 - Copy the central equations/definitions and assumptions into `knowledge_base/literature/<refkey>.md`.
                 - Record what you did not read, project relevance, normalization choices, suspected typos, and remaining limitations before switching the note to `Evidence readiness: evidence-ready`.
                 - Tool-use logs and download attempts belong in methodology traces or run artifacts, not in the literature note.
-                - If those excerpts use paper macros (\\newcommand), you can batch-discover safe 0-arg macro expansions and merge into your JSON config (run from project root): `python3 "{_SKILL_DIR_HINT}/scripts/bin/discover_latex_zero_arg_macros.py" --root . --update-config`
+                - If those excerpts use paper macros (\\newcommand), you can batch-discover safe 0-arg macro expansions and merge into your JSON config (run from project root): `python3 "{_SKILL_DIR_HINT}/scripts/bin/discover_latex_zero_arg_macros.py" --root . --source-root {shlex.quote(str(extracted))} --update-config`
                 """
             ).rstrip()
         )

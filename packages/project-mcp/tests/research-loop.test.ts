@@ -55,7 +55,7 @@ const CHECKER_SCRIPT = [
   '',
 ].join('\n');
 
-function methodHandoff(corruptOutput = false): Json {
+function methodHandoff(): Json {
   return {
     campaign_id: 'cccccc01', node_id: 'nnnnnn02', idea_id: 'dddddd03',
     promoted_at: '2026-09-24T00:00:00Z',
@@ -67,23 +67,27 @@ function methodHandoff(corruptOutput = false): Json {
       thesis_statement: 'Exercise the real project transport with a bounded arithmetic fixture.',
       testable_hypotheses: ['The first ten positive integers sum to 55.'],
       required_observables: ['integer_sum'],
-      minimal_compute_plan: [{ step: 'Sum ten integers', method: 'finite addition', estimated_difficulty: 'low' }],
-      claims: [{ claim_text: 'This is an integration-test fixture, not a research conclusion.', support_type: 'derivation', evidence_uris: [] }],
-      method_spec: {
-        files: [{
-          path: 'scripts/sum.py',
-          content: corruptOutput ? PRODUCTION_SCRIPT.replace('sum(range(1, 11))', 'sum(range(1, 11)) + 1') : PRODUCTION_SCRIPT,
-        }],
-        run_card: {
-          schema_version: 2, run_id: 'arithmetic-method', workflow_id: 'computation',
-          title: 'Bounded integer summation',
-          phases: [{
-            phase_id: 'sum_integers',
-            backend: { kind: 'shell', argv: ['python3', 'scripts/sum.py'], cwd: '.', timeout_seconds: 30 },
-            outputs: ['results/result.json'],
-          }],
-        },
-      },
+      minimal_compute_plan: [{ step: 'Sum ten integers', method: 'finite addition', estimated_difficulty: 'straightforward' }],
+      claims: [{ claim_text: 'This is an integration-test fixture, not a research conclusion.', support_type: 'assumption', evidence_uris: [], verification_plan: 'Compare with the exact finite sum.' }],
+    },
+  };
+}
+
+function method(handoff_sha256: string, corruptOutput = false): Json {
+  return {
+    handoff_sha256,
+    files: [{
+      path: 'scripts/sum.py',
+      content: corruptOutput ? PRODUCTION_SCRIPT.replace('sum(range(1, 11))', 'sum(range(1, 11)) + 1') : PRODUCTION_SCRIPT,
+    }],
+    run_card: {
+      schema_version: 2, run_id: 'arithmetic-method', workflow_id: 'computation',
+      title: 'Bounded integer summation',
+      phases: [{
+        phase_id: 'sum_integers',
+        backend: { kind: 'shell', argv: ['python3', 'scripts/sum.py'], cwd: '.', timeout_seconds: 30 },
+        outputs: ['results/result.json'],
+      }],
     },
   };
 }
@@ -92,7 +96,10 @@ describe('project MCP research loop over real stdio', () => {
   it.each([
     { corruptOutput: false, scenario: 'registers a checked result without replaying its computation' },
     { corruptOutput: true, scenario: 'rejects an operator pass when the actual production output is wrong' },
-  ])('$scenario', async ({ corruptOutput }) => {
+    { direct: true, engine: false, gate: false, scenario: 'direct upload with no declared mode' },
+    { direct: true, engine: true, gate: false, scenario: 'direct upload in engine mode' },
+    { direct: true, engine: true, gate: true, scenario: 'direct upload waits for A3 and protects the pending run' },
+  ])('$scenario', async scenario => {
     const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'nullius-project-mcp-loop-')));
     const runId = 'arithmetic-run';
     const runRelative = `artifacts/runs/${runId}`;
@@ -136,10 +143,84 @@ describe('project MCP research loop over real stdio', () => {
         expect(sha256(bytes)).toBe(digest);
         return { bytes, sha: digest! };
       };
+      const artifactPath = (uri: string) => {
+        const prefix = `rep://runs/${runId}/artifact/`;
+        expect(uri.startsWith(prefix)).toBe(true);
+        return `${runRelative}/${decodeURIComponent(uri.slice(prefix.length))}`;
+      };
+      const readRef = async (ref: { uri: string; sha256: string }) => {
+        const file = await read(artifactPath(ref.uri));
+        expect(file.sha).toBe(ref.sha256);
+        return JSON.parse(file.bytes.toString());
+      };
       const write = (relativePath: string, content: string, expectedSha256: string | null = null) => call('project_file_write', {
         path: relativePath, content, expected_sha256: expectedSha256,
       });
 
+      if ('direct' in scenario) {
+        const { engine, gate } = scenario;
+        if (engine) await deliver('project_cli', { action: 'init', mode: 'engine' }, 'init-project');
+        await deliver('orch_run_create', { run_id: runId, workflow_id: 'computation' }, 'create-run');
+        if (gate) {
+          // Enabling approval is an operator action, outside the upload API.
+          fs.writeFileSync(path.join(root, '.nullius/approval_policy.json'), JSON.stringify({ require_approval_for: { compute_runs: true } }));
+        }
+        const idle = { run_id: runId, run_status: 'idle', execution_mode: engine ? 'engine' : null };
+        expect(await call('orch_run_status')).toMatchObject(idle);
+        const folder = `${runRelative}/computation`;
+        await write(`${folder}/scripts/sum.py`, PRODUCTION_SCRIPT + "Path('calls').open('a').write('x')\n");
+        await write(`${folder}/manifest.json`, JSON.stringify({
+          schema_version: 1, environment: {}, dependencies: {},
+          entry_point: { script: 'scripts/sum.py', tool: 'python' },
+          steps: [{ id: 'sum', tool: 'python', script: 'scripts/sum.py', expected_outputs: ['results/result.json'] }],
+        }));
+        const name = 'orch_run_execute_manifest';
+        const request = { run_id: runId, run_dir: runDir, manifest_path: 'computation/manifest.json' };
+        const confirmed = { ...request, _confirm: true };
+        for (const args of [request, { ...confirmed, run_id: 'other' }]) {
+          const refused = await client.callTool({ name, arguments: { ...args, delivery_id: 'refused' } });
+          expect(refused.isError, JSON.stringify(refused)).toBe(true);
+        }
+        expect(await deliver(name, { ...confirmed, dry_run: true }, 'validate')).toMatchObject({ status: 'dry_run' });
+        expect(await call('orch_run_status')).toMatchObject(idle);
+        const hasExecution = () => ['computation/execution_status.json', 'computation/results/result.json',
+          'computation/calls', 'artifacts/computation_result_v1.json'].some(file => fs.existsSync(path.join(runDir, file)));
+        expect(hasExecution()).toBe(false);
+        const response = await deliver(name, confirmed, 'execute-direct');
+        expect(await deliver(name, confirmed, 'execute-direct')).toEqual(response);
+        const current = await call('orch_run_status');
+        if (gate) {
+          expect(response).toMatchObject({ status: 'requires_approval', gate_id: 'A3' });
+          expect(current).toMatchObject({ run_status: 'awaiting_approval', pending_approval: { approval_id: response.approval_id } });
+          const digests = () => ['.nullius/state.json', '.nullius/ledger.jsonl', response.packet_json_path]
+            .map(file => sha256(fs.readFileSync(path.join(root, file))));
+          const before = digests();
+          const refused = await deliverRaw('orch_run_create', { run_id: 'another', workflow_id: 'computation' }, 'replace');
+          expect(refused.isError, JSON.stringify(refused)).toBe(true);
+          expect(digests()).toEqual(before);
+          expect(hasExecution()).toBe(false);
+        } else {
+          expect(response).toMatchObject({ run_id: runId, status: 'completed' });
+          expect(current).toMatchObject({ run_id: runId, run_status: 'completed', native_execution: { status: 'completed' } });
+          expect((await read(`${folder}/calls`)).bytes.toString()).toBe('x');
+          expect(JSON.parse((await read(`${folder}/results/result.json`)).bytes.toString())).toEqual({ n: 10, value: 55 });
+          expect(await readRef(response.outcome_ref)).toMatchObject({ run_id: runId, execution_status: 'completed' });
+          await deliver('orch_run_create', { run_id: 'next', workflow_id: 'computation' }, 'next-run');
+          for (const name of ['manifest.json', 'scripts/sum.py']) {
+            const target = `${folder}/${name}`;
+            const original = await read(target);
+            const refused = await client.callTool({ name: 'project_file_write', arguments: {
+              path: target, content: 'revision', expected_sha256: original.sha,
+            } });
+            expect(refused.isError, JSON.stringify(refused)).toBe(true);
+            expect(await read(target)).toEqual(original);
+          }
+          await write(`${runRelative}/verification/check.py`, CHECKER_SCRIPT);
+          await write('artifacts/runs/next/computation/scripts/sum.py', PRODUCTION_SCRIPT);
+        }
+        return;
+      }
+      const { corruptOutput } = scenario;
       // Full init supplies the canonical scaffold and exact Git identity;
       // bypassing it with handwritten .nullius state would miss the contract.
       await deliver('project_cli', { action: 'init', mode: 'engine' }, 'init-project');
@@ -148,11 +229,17 @@ describe('project MCP research loop over real stdio', () => {
       const originalNotebook = await read('research_notebook.md');
       expect(originalNotebook.bytes.toString()).not.toContain('NOTEBOOK_CURRENT_STATE_');
       await deliver('orch_run_create', { run_id: runId, workflow_id: 'computation' }, 'create-run');
-      await write('inputs/method-handoff.json', JSON.stringify(methodHandoff(corruptOutput), null, 2) + '\n');
-      await deliver('orch_run_stage_idea', {
+      const handoff = JSON.stringify(methodHandoff(), null, 2) + '\n';
+      await write('inputs/method-handoff.json', handoff);
+      const staged = await deliver('orch_run_stage_idea', {
+        external_handoff_sha256: sha256(handoff),
         run_id: runId, run_dir: runDir, handoff_path: path.join(root, 'inputs/method-handoff.json'),
       }, 'stage-method');
+      expect(staged.source_kind).toBe('external');
+      const methodBytes = JSON.stringify(method(staged.handoff_sha256, corruptOutput), null, 2) + '\n';
+      await write('inputs/method.json', methodBytes);
       const plan = await deliver('orch_run_plan_computation', {
+        method_path: path.join(root, 'inputs/method.json'), method_sha256: sha256(methodBytes),
         run_id: runId, run_dir: runDir, dry_run: false,
       }, 'plan-method');
       expect(plan).toMatchObject({ status: 'planned', requires_approval: false, manifest_path: 'computation/manifest.json' });
@@ -173,7 +260,7 @@ describe('project MCP research loop over real stdio', () => {
       await write(`${runRelative}/verification/check.py`, CHECKER_SCRIPT);
       const canonicalPaths = ['computation_result_v1.json', 'verification_subject_verdict_computation_result_v1.json', 'verification_coverage_v1.json'];
       const beforeVerification = await Promise.all(canonicalPaths.map(name => read(`${runRelative}/artifacts/${name}`)));
-      const verificationEnvelope = await deliverRaw('orch_run_record_verification', {
+      const verifyArgs = {
         run_id: runId, status: 'passed', summary: 'Check the arithmetic transport fixture.',
         evidence_paths: ['computation/results/result.json'],
         checker_path: 'verification/check.py', checker_runtime: 'python3', checker_helper_paths: [],
@@ -185,36 +272,54 @@ describe('project MCP research loop over real stdio', () => {
         }],
         disputed_dimensions: ['integer-value'], required_negative_control_ids: ['negative-control:shifted-value'],
         confidence_level: 'high',
-      }, 'verify-output');
+      };
+      const verificationEnvelope = await deliverRaw('orch_run_record_verification', verifyArgs, 'verify-output');
       if (corruptOutput) {
         expect(verificationEnvelope.isError).toBe(true);
         expect(verificationEnvelope.content[0].text).toMatch(/cannot replace or upgrade the directly executed checker verdict/);
-        const emitted = JSON.parse((await read(`${runRelative}/artifacts/validation-chain/checker_verdict_v1.json`)).bytes.toString());
+        const emitted = await readRef(JSON.parse(verificationEnvelope.content[0].text).error.data.checker_verdict_ref);
         expect(emitted).toMatchObject({ status: 'fail', summary: 'Arithmetic fixture failed.' });
         expect(emitted.consumed_output_observations).toEqual([expect.objectContaining({ sha256: production.sha })]);
-        // An invalid operator expectation must not rewrite canonical evidence
-        // into a success; the executed checker's failing verdict remains readable.
+        // The operator's pass is refused. The unexpected failure is
+        // effective immediately, without asking the operator to submit it again.
+        const receipt = JSON.parse(verificationEnvelope.content[0].text).error.data;
+        expect(receipt).toMatchObject({ recorded: true, checker_status: 'failed', subject_status: 'failed' });
         const afterVerification = await Promise.all(canonicalPaths.map(name => read(`${runRelative}/artifacts/${name}`)));
-        expect(afterVerification.map(file => file.sha)).toEqual(beforeVerification.map(file => file.sha));
-        expect(JSON.parse(afterVerification[0]!.bytes.toString()).verification_refs.check_run_refs).toBeUndefined();
-        expect(JSON.parse(afterVerification[1]!.bytes.toString()).status).toBe('not_attempted');
-        expect(JSON.parse(afterVerification[2]!.bytes.toString()).summary.subjects_verified).toBe(0);
+        expect(afterVerification.slice(1).map(file => file.sha)).toEqual(beforeVerification.slice(1).map(file => file.sha));
+        const refs = JSON.parse(afterVerification[0]!.bytes.toString()).verification_refs;
+        expect(refs.check_run_refs).toMatchObject([{ uri: receipt.check_run_uri }]);
+        expect((await readRef(refs.subject_verdict_refs[0])).status).toBe('failed');
+        expect((await readRef(refs.coverage_refs[0])).summary.subjects_failed).toBe(1);
         const final = await deliver('orch_run_request_final_conclusions', { run_id: runId }, 'evaluate-final');
-        expect(final).toMatchObject({ gate_id: 'A5', gate_decision: 'unavailable', requires_approval: false, ready_for_final_conclusions: false });
+        expect(final).toMatchObject({ gate_id: 'A5', gate_decision: 'block', requires_approval: false, ready_for_final_conclusions: false });
         const status = await call('orch_run_status');
         expect(status.pending_approval).toBeNull();
         expect(status.traceability.results.current).toEqual([]);
         expect((await read('research_notebook.md')).bytes).toEqual(originalNotebook.bytes);
+        const failure = await deliver('orch_run_record_verification', { ...verifyArgs, status: 'failed' }, 'record-failure');
+        expect(failure).toMatchObject({ status: 'failed', subject_status: 'failed' });
+        const blocked = await deliver('orch_run_request_final_conclusions', { run_id: runId }, 'evaluate-failure');
+        expect(blocked).toMatchObject({ gate_decision: 'block', requires_approval: false, ready_for_final_conclusions: false });
+        expect((await call('orch_run_status')).pending_approval).toBeNull();
+        expect(fs.existsSync(path.join(runDir, 'final_conclusions_v1.json'))).toBe(false);
         return;
       }
       const verification = payload(verificationEnvelope);
       expect(verification.status).toBe('passed');
       const result = JSON.parse((await read(`${runRelative}/artifacts/computation_result_v1.json`)).bytes.toString());
       expect(result.verification_refs.check_run_refs).toEqual([expect.objectContaining({ kind: 'verification_check_run' })]);
-      const check = JSON.parse((await read(`${runRelative}/artifacts/verification_check_run_computation_result_v1.json`)).bytes.toString());
+      const check = await readRef(result.verification_refs.check_run_refs[0]);
       expect(check.summary).toBe('The ten-integer sum is 55 and a shifted value is rejected.');
       const final = await deliver('orch_run_request_final_conclusions', { run_id: runId }, 'evaluate-final');
-      expect(final).toMatchObject({ gate_id: 'A5', gate_decision: 'unavailable', ready_for_final_conclusions: false });
+      expect(final).toMatchObject({ gate_id: 'A5', gate_decision: 'unavailable', ready_for_final_conclusions: false,
+        gate_summary: expect.stringMatching(/closure.*incomplete/i) });
+      const repeat = await deliver('orch_run_record_verification', {
+        ...verifyArgs, supersedes_check_run_uri: verification.check_run_uri, supersession_reason: 'Recheck the same sum.',
+      }, 'repeat-check');
+      expect(repeat.check_run_uri).not.toBe(verification.check_run_uri);
+      const currentRefs = JSON.parse((await read(`${runRelative}/artifacts/computation_result_v1.json`)).bytes.toString()).verification_refs;
+      expect(currentRefs.check_run_refs).toEqual([expect.objectContaining({ uri: repeat.check_run_uri })]);
+      expect(await readRef(result.verification_refs.check_run_refs[0])).toEqual(check);
 
       await deliver('project_cli', {
         action: 'result_set_current', result_id: 'integer-sum', run_id: runId,
@@ -240,7 +345,7 @@ describe('project MCP research loop over real stdio', () => {
         'rounding or statistical uncertainty in this finite arithmetic fixture.',
         `The [computed value](${runRelative}/computation/results/result.json) agrees`,
         'with that expression. The checker also rejects the shifted value 56.',
-        `Its [executed verdict](${runRelative}/artifacts/verification_check_run_computation_result_v1.json)`,
+        `Its [executed verdict](${artifactPath(repeat.check_run_uri)})`,
         'records that check. This exercises the transport and checker contract;',
         'it is not evidence of independent research judgment or broader scientific validity.', '',
       ].join('\n');

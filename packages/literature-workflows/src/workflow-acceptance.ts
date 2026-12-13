@@ -45,7 +45,7 @@ function protectedHints(hints: unknown): Record<string, unknown> {
 }
 
 /** Literature policy stays here; the control plane runs the declared checker only
- * after all selected workflow steps have completed. */
+ * against committed tool outcomes, including failed attempts. */
 export function resolveWorkflowAcceptanceChecks(
   workflowId: string, plan: Record<string, unknown> | null,
 ): WorkflowAcceptanceCheckSpec[] {
@@ -108,4 +108,23 @@ export function resolveWorkflowAcceptanceChecks(
       source_first_reading_required: true,
     },
   }];
+}
+
+
+/** Compare a coverage ledger with the actual discovery call. Only pass the
+ * first-page facts that the checker needs, without duplicating paper data. */
+export function discoveryObservation(
+  request: { action: string | null; params: Record<string, unknown>; provider: string | null; tool: string },
+  payload: unknown,
+) {
+  if (request.action !== 'discover.seed_search') return null;
+  const result = object(payload) ? payload : {};
+  const rows = result.papers ?? result.results ?? result.entries;
+  const total = result.total ?? result.total_count ?? result.total_results;
+  return {
+    action: request.action, provider: request.provider, tool: request.tool, query: request.params.query,
+    returned_count: Array.isArray(rows) ? rows.length : null,
+    total_count: typeof total === 'number' ? total : null,
+    has_more: result.has_more === true || result.coverage_incomplete === true || (Array.isArray(rows) && typeof total === 'number' && total > rows.length),
+  };
 }

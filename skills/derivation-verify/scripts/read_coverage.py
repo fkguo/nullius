@@ -118,6 +118,7 @@ def _numbered_run(text: str) -> list[tuple[int, str]]:
 def observed_session(stream_text: str) -> dict:
     """Tool calls, their returned results, context edits and the final message of one top-level session."""
     calls, results, edits = {}, [], 0
+    returned, invalid_order = set(), False
     final = {"id": None, "text": [], "tool_use": False}
     # Only "\n" ends a captured event: U+2028, U+2029 and U+0085 may stand unescaped inside event JSON.
     for line in stream_text.split("\n"):
@@ -146,15 +147,26 @@ def observed_session(stream_text: str) -> dict:
                     continue
                 if block.get("type") == "tool_use":
                     final["tool_use"] = True
-                    calls[block.get("id")] = {"name": block.get("name"), "input": block.get("input")}
+                    call_id = block.get("id")
+                    if not isinstance(call_id, str) or not call_id or call_id in calls:
+                        invalid_order = True
+                        continue
+                    calls[call_id] = {"name": block.get("name"), "input": block.get("input")}
                 elif block.get("type") == "text" and isinstance(block.get("text"), str):
                     final["text"].append(block["text"])
         elif kind == "user" and isinstance(content, list):
             for block in content:
                 if isinstance(block, dict) and block.get("type") == "tool_result":
-                    results.append({"tool_use_id": block.get("tool_use_id"), "is_error": block.get("is_error") is True,
+                    # A verdict can use only results already present in the session.
+                    final = {"id": None, "text": [], "tool_use": False}
+                    call_id = block.get("tool_use_id")
+                    if not isinstance(call_id, str) or call_id not in calls or call_id in returned:
+                        invalid_order = True
+                        continue
+                    returned.add(call_id)
+                    results.append({"tool_use_id": call_id, "is_error": block.get("is_error") is True,
                                     "texts": _result_texts(block.get("content"))})
-    return {"calls": calls, "results": results, "context_edits": edits, "final_text": "".join(final["text"]),
+    return {"calls": calls, "results": results, "invalid_order": invalid_order, "context_edits": edits, "final_text": "".join(final["text"]),
             "final_has_tool_use": final["tool_use"]}
 
 
@@ -163,6 +175,8 @@ def read_coverage(stream_text: str, frozen: list[dict], working_directory: Path)
     complete is True only when every byte of every file is covered, every returned line of a frozen
     file equals its frozen text, only read-only tools were used, and no context edit removed results."""
     session = observed_session(stream_text)
+    if session["invalid_order"]:
+        return {"complete": False, "reason": NOT_READ + ": invalid tool result order or duplicate tool id", "files": []}
     files = {}
     for f in frozen:
         data = Path(f["path"]).read_bytes()

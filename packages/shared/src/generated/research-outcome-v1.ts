@@ -1,6 +1,6 @@
 /* AUTO-GENERATED — DO NOT EDIT. Source: meta/schemas/ */
 /**
- * A verified research result produced by applying a ResearchStrategy. Content-addressed via SHA-256 of RFC 8785 (JCS) canonical JSON.
+ * A research result produced by applying a ResearchStrategy. Historical assets remain readable. Current RDI scoring additionally requires CurrentRdiCandidate, matching verification evidence and an active reuse decision. Content-addressed via SHA-256 of RFC 8785 (JCS) canonical JSON.
  */
 export interface ResearchOutcomeV1 {
   schema_version: 1;
@@ -21,7 +21,7 @@ export interface ResearchOutcomeV1 {
    */
   strategy_ref: string;
   /**
-   * Verification status. 'verified' means passed RDI gate. 'superseded' means a newer outcome replaced this one.
+   * Recorded status. 'verified' records a prior RDI pass. 'superseded' means a newer outcome replaced this one.
    */
   status: "pending" | "verified" | "rejected" | "superseded";
   /**
@@ -51,7 +51,7 @@ export interface ResearchOutcomeV1 {
     };
   };
   /**
-   * Evidence pointers to computation artifacts (ArtifactRef V1).
+   * Evidence pointers to computation artifacts (ArtifactRef V1). Current RDI scoring requires the complete verified set. Hash the canonical JSON array of [uri, sha256] pairs ordered by URI in UTF-16 code unit order, with one entry per distinct URI. Duplicate URIs are invalid for scoring.
    */
   artifacts: ArtifactRefV1[];
   /**
@@ -71,7 +71,7 @@ export interface ResearchOutcomeV1 {
    */
   confidence?: number;
   /**
-   * RDI (Research Desirability Index) scores. Only populated after RDI evaluation.
+   * Recorded Research Desirability Index (RDI) scores. Prior scores confer no current eligibility.
    */
   rdi_scores?: {
     /**
@@ -120,7 +120,7 @@ export interface ResearchOutcomeV1 {
      */
     agent_id: string;
     /**
-     * Run in which this outcome was produced.
+     * Run in which this outcome was produced. Required for current RDI scoring. Historical assets may lack this field.
      */
     run_id?: string;
     /**
@@ -177,4 +177,25 @@ export interface ArtifactRefV1 {
    * ISO 8601 UTC Z timestamp of artifact creation.
    */
   created_at?: string;
+}
+/**
+ * Additional constraints on an already validated outcome for current scoring. Eligibility also requires a current decision and matching run, outcome ID and verification evidence.
+ *
+ * This interface was referenced by `ResearchOutcomeV1`'s JSON-Schema
+ * via the `definition` "CurrentRdiCandidate".
+ */
+export interface CurrentRdiCandidate {
+  status: "pending" | "verified";
+  produced_by: {
+    run_id: string;
+    [k: string]: unknown;
+  };
+  /**
+   * @minItems 1
+   */
+  artifacts: [unknown, ...unknown[]];
+  reproducibility_status?: {
+    [k: string]: unknown;
+  };
+  [k: string]: unknown;
 }

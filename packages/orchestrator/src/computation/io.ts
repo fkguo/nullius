@@ -6,6 +6,16 @@ import {
   writeJsonAtomicDurable,
 } from '@nullius/shared';
 
+export function readHistoricalJson<T>(filePath: string): T | null {
+  try {
+    return JSON.parse(fs.readFileSync(filePath, 'utf-8')) as T;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    const cause = error instanceof SyntaxError ? 'invalid JSON' : String(error);
+    throw new Error(`Cannot read historical evidence at ${filePath} (${cause})`);
+  }
+}
+
 export function sha256File(filePath: string): string {
   return createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
 }

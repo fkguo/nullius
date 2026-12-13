@@ -1,28 +1,13 @@
-import { resolveEvidencePath } from '../run-directories.js';
-import { resolveUnderRoot } from '../computation/path-safety.js';
-import * as fs from 'node:fs';
+import type { ExecutionHistory } from '../computation/execution-history.js';
 import type { RunState } from '../types.js';
-import type { SkillProposalV2 } from '@nullius/shared';
-import { invalidParams } from '@nullius/shared';
-import { decisionOverlayForFingerprint, skillProposalFingerprint } from '../proposal-decisions.js';
+import { decisionOverlayForFingerprint, readCurrentProposal, skillProposalFingerprint } from '../proposal-decisions.js';
 
 function readSkillProposalPointer(state: RunState): string | null {
   const pointer = state.artifacts?.skill_proposal_v2;
   return typeof pointer === 'string' && pointer.length > 0 ? pointer : null;
 }
 
-function resolveSkillProposalPath(projectRoot: string, pointer: string): string {
-  const resolved = resolveUnderRoot(projectRoot, pointer);
-  if (resolved === null) {
-    throw invalidParams('skill proposal pointer escapes project root.', {
-      project_root: projectRoot,
-      pointer,
-    });
-  }
-  return resolveEvidencePath(projectRoot, resolved);
-}
-
-export function readSkillProposalView(projectRoot: string, state: RunState): {
+export function readSkillProposalView(projectRoot: string, state: RunState, history?: () => ExecutionHistory): {
   skill_proposal: Record<string, unknown> | null;
   skill_proposal_error: Record<string, unknown> | null;
 } {
@@ -31,8 +16,8 @@ export function readSkillProposalView(projectRoot: string, state: RunState): {
     return { skill_proposal: null, skill_proposal_error: null };
   }
   try {
-    const filePath = resolveSkillProposalPath(projectRoot, pointer);
-    if (!fs.existsSync(filePath)) {
+    const current = readCurrentProposal(projectRoot, state, 'skill', history);
+    if (!current) {
       return {
         skill_proposal: null,
         skill_proposal_error: {
@@ -41,10 +26,12 @@ export function readSkillProposalView(projectRoot: string, state: RunState): {
         },
       };
     }
-    const proposal = JSON.parse(fs.readFileSync(filePath, 'utf-8')) as SkillProposalV2;
+    const { proposal } = current;
     const overlay = decisionOverlayForFingerprint({
       projectRoot,
       proposalKind: 'skill',
+      proposalId: proposal.proposal_id,
+      contentHash: current.support?.proposal_sha256,
       proposalFingerprint: skillProposalFingerprint(proposal),
     });
     return {
@@ -56,8 +43,12 @@ export function readSkillProposalView(projectRoot: string, state: RunState): {
         name: proposal.name,
         gate_level: proposal.gate_level,
         status: proposal.status,
+        evidence_status: current.support ? 'current' : 'historical_unbound',
+        observation_count: current.support?.observations.length ?? null,
         trigger: proposal.trigger,
         action: proposal.action,
+        reference_count: proposal.evidence_traces?.length ?? null,
+        referenced_runs: [...new Set(proposal.evidence_traces?.map(trace => trace.run_id) ?? [])],
         created_at: proposal.created_at,
         decision: overlay.decision,
         decision_note: overlay.decision_note,

@@ -32,6 +32,7 @@ from datetime import datetime, timezone
 from html import unescape as _html_unescape
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 _TEAM_LIB = Path(__file__).resolve().parents[3] / "research-team" / "scripts" / "lib"
 sys.path.insert(0, str(_TEAM_LIB))
@@ -59,20 +60,35 @@ def _read_text(path: Path) -> str:
 
 
 def _model_output_ok(path: Path) -> bool:
-    """
-    Best-effort validation: treat empty/garbled outputs as missing so `--mode repair`
-    can re-run them deterministically.
-    """
+    """Check transport completeness for repair. The reader must assess the claims."""
     if not path.is_file():
         return False
     try:
-        if path.stat().st_size < 20:
-            return False
-        with path.open("r", encoding="utf-8", errors="replace") as f:
-            head = f.read(6000)
-    except Exception:
+        lines = path.read_text(encoding="utf-8-sig").splitlines()
+    except (OSError, UnicodeError):
         return False
-    return ("## Moves" in head) and ("## Diagnostics" in head) and ("## Reusable" in head)
+    populated = set()
+    section = fence = ""
+    for line in lines:
+        if fence:
+            if re.fullmatch(r" {0,3}" + fence + fence[0] + r"*\s*", line):
+                fence = ""
+            continue
+        marker = re.match(r" {0,3}(`{3,}|~{3,})", line)
+        if marker:
+            fence = marker[1]
+            continue
+        heading = re.match(r" {0,3}(#{1,6})\s+(.*)", line)
+        if heading:
+            title = " ".join(re.sub(r"\s+#+\s*$", "", heading[2]).lower().split())
+            section = title if heading[1] == "##" else ""
+        elif line.strip() and not line.lstrip().startswith(">"):
+            populated.add(section)
+    return not fence and all(populated.intersection(names) for names in (
+        {"moves", "moves (bullets)"},
+        {"diagnostics", "diagnostics & uncertainties"},
+        {"reusable", "reusable general lessons"},
+    ))
 
 
 def _line_from_index(text: str, idx: int) -> int:
@@ -118,12 +134,12 @@ _RE_MATH_ENV = re.compile(
 
 
 def _mask_citations(text: str) -> str:
-    return _RE_CITE.sub("<CITE>", text)
+    return _RE_CITE.sub(lambda m: "<CITE>" + "\n" * m[0].count("\n"), text)
 
 
 def _mask_math(text: str) -> str:
-    text = _RE_MATH_ENV.sub("<MATH_ENV>", text)
-    text = _RE_DOLLAR_BLOCK.sub("<MATH_BLOCK>", text)
+    text = _RE_MATH_ENV.sub(lambda m: "<MATH_ENV>" + "\n" * m[0].count("\n"), text)
+    text = _RE_DOLLAR_BLOCK.sub(lambda m: "<MATH_BLOCK>" + "\n" * m[0].count("\n"), text)
     text = _RE_DOLLAR_INLINE.sub("<MATH>", text)
     return text
 
@@ -270,7 +286,6 @@ def _nearest_section_title(text: str, idx: int) -> str:
 
 def _build_diagnostic_candidates(
     *,
-    body_text: str,
     body_masked: str,
     evidence_name: str,
     base_line_number: int,
@@ -295,9 +310,9 @@ def _build_diagnostic_candidates(
     ]
     ranked: list[tuple[int, int, int, int, str, str]] = []
     for para_idx, (start, end, paragraph) in enumerate(_iter_paragraphs_with_offsets(body_masked), start=1):
-        if len(paragraph) < 160 or len(paragraph) > 2800:
+        if re.fullmatch(r"\\(?:end\{document\}|section\*?\{[^}]*\})|<(?:CITE|MATH(?:_ENV|_BLOCK)?)>", paragraph):
             continue
-        section_title = _nearest_section_title(body_text, start)
+        section_title = _nearest_section_title(body_masked, start)
         keyword_hits = [word for word in keywords if word in paragraph.lower()]
         hint_score = len(keyword_hits)
         if section_title:
@@ -309,8 +324,8 @@ def _build_diagnostic_candidates(
     ranked.sort(key=lambda item: (item[0], item[1]))
     candidates: list[CandidateRecord] = []
     for fallback_rank, (_, para_idx, start, end, paragraph, section_title) in enumerate(ranked, start=1):
-        start_line = max(1, int(base_line_number) + _line_from_index(body_text, start) - 1)
-        end_line = max(start_line, int(base_line_number) + _line_from_index(body_text, end) - 1)
+        start_line = max(1, int(base_line_number) + _line_from_index(body_masked, start) - 1)
+        end_line = max(start_line, int(base_line_number) + _line_from_index(body_masked, end) - 1)
         keywords_present = [word for word in keywords if word in paragraph.lower()]
         label = section_title or f"Paragraph {para_idx}"
         candidates.append(
@@ -365,13 +380,13 @@ def _extract_segments_text(
         "segments": [],
     }
 
-    def add_seg(name: str, seg_text: str, start_idx_in_raw: int | None, extra_evidence: str = "") -> None:
+    def add_seg(name: str, seg_text: str, start_idx: int | None, extra_evidence: str = "") -> None:
         seg_text = seg_text.strip()
         if not seg_text:
             return
         evidence = evidence_name
-        if start_idx_in_raw is not None:
-            evidence = f"{evidence_name}#L{_line_from_index(raw, start_idx_in_raw)}"
+        if start_idx is not None:
+            evidence = f"{evidence_name}#L{_line_from_index(no_comments, start_idx)}"
         if extra_evidence:
             evidence = f"{evidence} ({extra_evidence})"
         segs.append(Segment(name=name, text=seg_text, evidence=evidence))
@@ -390,12 +405,12 @@ def _extract_segments_text(
     # Introduction opening.
     intro_start = None
     intro_label = ""
-    m_intro_sec = re.search(r"\\section\*?\{Introduction\}", no_comments)
+    m_intro_sec = re.search(r"\\section\*?\{\s*(?i:Introduction)\s*\}", no_comments)
     if m_intro_sec:
         intro_start = m_intro_sec.start()
         intro_label = "\\section{Introduction}"
     else:
-        m_intro_em = re.search(r"\\emph\{Introduction\}", no_comments)
+        m_intro_em = re.search(r"\\emph\{\s*(?i:Introduction)\s*\}", no_comments)
         if m_intro_em:
             intro_start = m_intro_em.start()
             intro_label = "\\emph{Introduction}---"
@@ -411,11 +426,11 @@ def _extract_segments_text(
     conc_start = None
     conc_label = ""
     for pat, label in (
-        (r"\\emph\{Bottom line\}", "\\emph{Bottom line}"),
-        (r"\\section\*?\{Conclusions?\}", "\\section{Conclusions}"),
-        (r"\\emph\{Conclusions?\}", "\\emph{Conclusions}"),
-        (r"\\section\*?\{Summary\}", "\\section{Summary}"),
-        (r"\\emph\{Summary\}", "\\emph{Summary}"),
+        (r"\\emph\{\s*(?i:Bottom\s+line)\s*\}", "\\emph{Bottom line}"),
+        (r"\\section\*?\{\s*(?i:Conclusions?)\s*\}", "\\section{Conclusions}"),
+        (r"\\emph\{\s*(?i:Conclusions?)\s*\}", "\\emph{Conclusions}"),
+        (r"\\section\*?\{\s*(?i:Summary)\s*\}", "\\section{Summary}"),
+        (r"\\emph\{\s*(?i:Summary)\s*\}", "\\emph{Summary}"),
     ):
         m = re.search(pat, no_comments)
         if m:
@@ -438,7 +453,6 @@ def _extract_segments_text(
         add_seg("Bottom line / Conclusions", _clip(conc_txt, max_chars=4500), conc_start, extra_evidence=conc_label)
 
     diagnostic_candidates = _build_diagnostic_candidates(
-        body_text=body,
         body_masked=body_masked,
         evidence_name=evidence_name,
         base_line_number=body_start_line,
@@ -764,8 +778,16 @@ def _run_models_for_pack(
     if run_gemini and not gemini_runner.is_file():
         raise FileNotFoundError(f"gemini runner not found: {gemini_runner}")
 
-    claude_out = out_dir / "claude.md"
-    gemini_out = out_dir / "gemini.md"
+    # Interrupted or unsuccessful attempts must never become resume inputs.
+    attempt = uuid4().hex
+    claude_out = out_dir / f"claude.{attempt}.md"
+    gemini_out = out_dir / f"gemini.{attempt}.md"
+
+    def finish(path: Path, family: str, code: int) -> bool:
+        if code or not _model_output_ok(path):
+            return False
+        path.replace(out_dir / f"{family}.md")
+        return True
 
     out: dict[str, Any] = {"claude_ok": None, "gemini_ok": None}
 
@@ -789,7 +811,7 @@ def _run_models_for_pack(
             code_a = 124
             _append_jsonl(trace, {"ts": _utc_now(), "event": "claude_timeout", "timeout_s": int(claude_timeout_s)})
         _append_jsonl(trace, {"ts": _utc_now(), "event": "claude_end", "exit_code": code_a})
-        out["claude_ok"] = code_a == 0
+        out["claude_ok"] = finish(claude_out, "claude", code_a)
 
     if run_gemini:
         gemini_prompt = out_dir / "gemini_prompt.txt"
@@ -813,7 +835,7 @@ def _run_models_for_pack(
             code_b = 124
             _append_jsonl(trace, {"ts": _utc_now(), "event": "gemini_timeout", "timeout_s": int(gemini_timeout_s)})
         _append_jsonl(trace, {"ts": _utc_now(), "event": "gemini_end", "exit_code": code_b})
-        out["gemini_ok"] = code_b == 0
+        out["gemini_ok"] = finish(gemini_out, "gemini", code_b)
 
     # Additional cli-runner families (codex / opencode / kimi, and claude/gemini
     # when requested beyond the default pair) share the same core-flag contract:
@@ -824,7 +846,7 @@ def _run_models_for_pack(
         family_runner = _find_runner(family)
         if not family_runner.is_file():
             raise FileNotFoundError(f"{family} runner not found: {family_runner}")
-        family_out = out_dir / f"{family}.md"
+        family_out = out_dir / f"{family}.{attempt}.md"
         family_cmd = [
             "bash",
             str(family_runner),
@@ -842,7 +864,7 @@ def _run_models_for_pack(
             code_x = 124
             _append_jsonl(trace, {"ts": _utc_now(), "event": f"{family}_timeout", "timeout_s": int(extra_timeout_s)})
         _append_jsonl(trace, {"ts": _utc_now(), "event": f"{family}_end", "exit_code": code_x})
-        out[f"{family}_ok"] = code_x == 0
+        out[f"{family}_ok"] = finish(family_out, family, code_x)
 
     return out
 
@@ -1330,14 +1352,19 @@ def main() -> int:
         "claude_timeout_s": int(args.claude_timeout_s),
         "gemini_timeout_s": int(args.gemini_timeout_s),
     }
-    _write_json(out_dir / "meta.json", meta)
+    meta_path = out_dir / "meta.json"
+    if meta_path.is_file() and _read_json(meta_path).get("stub_models") != meta["stub_models"]:
+        if any(p.name != "pack.md" for p in packs_dir.glob("*/*.md")):
+            print("ERROR: use separate output directories for stub and live runs.", file=sys.stderr)
+            return 2
+    _write_json(meta_path, meta)
 
     processed = 0
     skipped_existing = 0
     skipped_no_main_tex = 0
     errors = 0
     for pd in paper_dirs:
-        if processed >= max(0, int(args.n)):
+        if processed + errors >= max(0, int(args.n)):
             break
         arxiv_id = pd.name
         pack_dir = packs_dir / arxiv_id
@@ -1435,7 +1462,7 @@ def main() -> int:
             run_gemini_needed = bool(run_gemini) and not _model_output_ok(gemini_out)
             extra_needed = [f for f in extra_families if not _model_output_ok(extra_outs[f])]
             if (run_claude_needed or run_gemini_needed or extra_needed):
-                _run_models_for_pack(
+                results = _run_models_for_pack(
                     out_dir=pack_dir,
                     pack_path=pack_path,
                     system_prompt_path=system_prompt,
@@ -1450,6 +1477,8 @@ def main() -> int:
                     extra_families=extra_needed,
                     extra_timeout_s=int(args.claude_timeout_s),
                 )
+                if any(value is False for value in results.values()):
+                    raise RuntimeError(f"model output incomplete: {results}")
                 if run_gemini_needed:
                     _sanitize_gemini_output(gemini_out)
 
@@ -1475,7 +1504,7 @@ def main() -> int:
         progress_obj = _write_progress(out_dir, corpus_dir=corpus_dir, run_claude=bool(run_claude), run_gemini=bool(run_gemini), trace=trace, extra_families=extra_families)
     except Exception as exc:
         _append_jsonl(trace, {"ts": _utc_now(), "event": "progress_write_error", "error": str(exc)})
-    print("[ok] discussion-logic packs prepared")
+    print(f"[incomplete] {errors} paper errors" if errors else "[ok] discussion-logic packs prepared")
     print(f"- corpus: {corpus_dir}")
     print(f"- out:    {out_dir}")
     print(f"- packs:  {packs_dir}")
@@ -1496,7 +1525,7 @@ def main() -> int:
             print(f"[summary] progress: {out_dir / 'PROGRESS.md'}")
         except Exception:
             pass
-    return 0
+    return 1 if errors else 0
 
 
 if __name__ == "__main__":

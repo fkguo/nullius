@@ -115,13 +115,13 @@ extraction was supplied. These are separate from model-family independence.
 
 ## Required output format
 
-Your reply MUST start with exactly one of these two first lines:
+State exactly one explicit verdict before or after your findings.
 
 VERDICT: READY
 VERDICT: NOT_READY
 
-Then include ALL of the following section headers, each on its own line
-(write "none" under a section rather than omitting it):
+Cover all six topics using headings or labeled values, in any order.
+Say "none" for an empty topic, for example `Blockers: none`.
 
 ## Blockers
 

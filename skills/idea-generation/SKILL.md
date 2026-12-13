@@ -18,8 +18,7 @@ idea-card assembly + the formalization trace) and every store write.
   admission gate → argument graph → `node.set_posterior`). Generated nodes are
   born with `posterior: null` and `grounding_audit: null`; this skill never
   writes either, never ranks its own output, and never emits an LLM novelty
-  score anywhere (LLM judgments of idea novelty run at or below chance and are
-  non-diagnostic; novelty is handled as an auditable claim instead, below).
+  score. Record the closest prior and the falsifiable difference below.
   A generated idea is not allocation-ready, no matter how promising the
   rationale looks. It cannot enter portfolio scoring until `idea-posterior`
   has consumed a close-prior `literature_survey_v1` (or equivalent artifact),
@@ -92,9 +91,10 @@ import validator enforces the checkable parts):
   plainly (no pre-narrowing; admission and decomposition belong to the
   evaluation skills), real `risks[]`, real `kill_criteria[]`, `mechanism`
   where the idea proposes one (any `references[]` you list are evidence URIs
-  and need receipts like everything else); `card_fields` whose FIRST
-  `minimal_compute_plan` step is a bounded, decisive check; claims typed
-  under the card evidence discipline (evidence-typed claims carry receipted
+  and need receipts like everything else). In `card_fields`, start the
+  `minimal_compute_plan` with a decisive observation and the outcome that
+  would refute the claim. Type claims under the card evidence discipline
+  (evidence-typed claims carry receipted
   URIs; the idea's NEW part — the resolution mechanism, the delta — is
   exactly its unanchored part and must be typed `llm_inference` or
   `assumption` WITH a `verification_plan`); and honest `provenance`:
@@ -122,6 +122,19 @@ import validator enforces the checkable parts):
   cluster | not_yet_feasible; `claims[].support_type` ∈ literature | data |
   calculation | llm_inference | assumption | expert_consensus;
   `claims[].verification_status` ∈ verified | unverified | falsified.
+- Record verification costs for the researcher only. For each step of
+  `minimal_compute_plan`, include `required_infrastructure`,
+  `estimated_compute_hours_log10` (base-ten logarithm of compute hours)
+  and `estimate_confidence` when supported. Present these estimates,
+  blockers and any scheduling constraints in a separate planning note.
+  State what is unknown and omit unsupported optional estimates. Keep
+  resource estimates out of the thesis, claims and review material.
+  If only an estimate changes after import, update the planning note.
+  `node.revise_card` rejects resource-only edits as
+  `replacement_idea_card_unchanged`, preserving the existing assessment.
+  Revising the scientific content requires a fresh admission review.
+  An expensive test can be decisive. Do not filter or prioritize ideas,
+  judge testability, break ties or weight allocations by cost.
 - Mandatory validations (before the pack is built): every URI has a receipt;
   the anchor is real (read the survey entry, do not paraphrase one into
   existence); a freshness retrieval checked whether literature AFTER the
@@ -132,7 +145,7 @@ import validator enforces the checkable parts):
   contradiction); "gap" claims that are actually just unread literature;
   proposals whose only delta is a parameter tweak or rewording (declared
   non-novel by construction — `delta_type` values `parameter_tweak` and
-  `rewording` are import-rejected); plans whose first step is unbounded.
+  `rewording` are import-rejected); plans that specify no discriminating outcome.
 
 **FailureRouting (enabled when ledger data exists).** Mines
 `failed_approach_v1` entries (prefer `reuse_potential: high`) or an archived
@@ -151,20 +164,16 @@ mechanism/method and the first check that would falsify the workaround.
 idea derived from ONE existing node records that node as its single parent
 (`parent_node_ids = [parent]`, with the parent's read-time revision in
 `evidence_snapshot.parent_revisions`) — lineage lives in the trace, never
-in prose. Use it for the follow-on burst that previously had to be forced
-through a parentless LiteratureMining candidate: a review verdict, a
-computation result, or an updated survey suggests refining, restricting,
-inverting, or repairing an existing idea. The engine enforces: exactly one
+in prose. Use it when an independently verified argument, a computation
+result or an updated survey suggests refining, restricting, inverting or
+repairing an existing idea. The engine enforces: exactly one
 parent; `trace_inputs.trigger_artifact_ref`, non-blank after trimming,
 naming the artifact that motivated the mutation (with a retrieval receipt
-when URI-shaped); `trace_inputs.parent_delta_statement` — at least 20
-characters after trimming, stating WHAT changed relative to the parent, so
-admission review audits the delta's content rather than just its
-existence; and a card claim typed `llm_inference` or `assumption` whose
-`claim_text` contains that statement (whitespace-collapsed) — the delta
-IS the typed claim; an unrelated inference claim elsewhere on the card
-does not satisfy the discipline, and a mutation born fully
-literature-supported is either not a mutation or mislabeling its inference.
+when URI-shaped); `trace_inputs.parent_delta_statement` describing the change
+relative to the parent, as concisely as the claim permits. Reviewers check
+whether that change is substantive. Include the complete statement in an
+`llm_inference` or `assumption` claim, alone or after a label. Whitespace
+may vary. An unrelated inference elsewhere on the card cannot establish the change.
 `novelty_delta.closest_prior` keeps its literature/artifact meaning: the
 parent is named by `parent_node_ids`, never by `closest_prior`.
 
@@ -210,15 +219,27 @@ see it.
    short-circuit) against every node (every lifecycle state, archived
    included) AND against
    the burst's own earlier candidates — same-anchor twins are the most likely
-   duplicates and a store-only comparison cannot see them: ≥ 0.95 auto-drop,
-   ≥ 0.80 flagged. Flagged candidates import only with an explicit human
-   `--override INDEX=REASON`; the mechanical record (method, nearest
+   duplicates and a store-only comparison cannot see them. At the defaults
+   only identical comparison text, preserving case and folding whitespace,
+   is marked `auto_drop`. Similarity ≥ 0.80 otherwise calls for review
+   (`flagged`), even if the rounded similarity is 1. The `--flag-threshold`
+   option sets sensitivity up to 0.95. Both are excluded unless a human supplies
+   `--override INDEX=REASON`. Compare the actual claims, assumptions and
+   distinguishing predictions, including signs and units. A reviewed
+   exception enters the pack as `flagged` with its reason. The mechanical record (method, nearest
    neighbor — a store node id or an intra-burst candidate index —
-   similarity) travels in the pack either way. The engine additionally
-   refuses exact intra-pack twins and self-contradictory records
-   (decision=unique at ≥ 0.95). This is a near-duplicate filter, not a
-   novelty proof.
-5. **Build the pack** (folds dedup in, moves drops/unoverridden flags to
+   similarity) travels in the pack either way. Each decision carries
+   `candidate_hash` and `nodes_hash`, computed over the candidate and the
+   full campaign node mapping. If a candidate changes or moves, or if
+   another operation changes the stored nodes before submission, rerun
+   the comparison and build a fresh pack. The order matters because each
+   candidate was compared to its predecessors. A human reason can explain
+   a near match. An override cannot duplicate a stored card by changing
+   only the equipment, compute hours, difficulty or confidence in these
+   estimates. The candidate and store hashes still cover these fields.
+   The engine also rejects duplicate assembled scientific cards within a pack
+   and `unique` decisions at or above 0.95. Similarity cannot prove novelty.
+5. **Build the pack** (folds dedup in, moves unreviewed matches to
    `rejected_candidates` with reasons, validates fail-fast):
 
    ```bash
@@ -247,9 +268,9 @@ see it.
    generation provenance as a single `project://...#sha256:<pack_hash>` pack
    reference, and enforces the campaign's `max_nodes` budget batch-atomically.
    The `--project-root` flag is optional when the store root is the project's
-   `idea-store/`, but pass it explicitly in standalone test projects. Retrying
-   an older import through this script also refreshes legacy `file://` pack
-   refs after validating the archived pack and its recorded hash.
+   `idea-store/`, but pass it explicitly in standalone test projects. Keep historical
+   `file://` packs as read-only sources. Do not replay them to update references.
+   A new candidate or a change in the store requires a fresh deduplication check.
 7. **Hand off to evaluation.** Imported nodes enter `idea-posterior`'s
    admission gate like any seed (their `target_admission_route` is a triage
    hint, not authority). Before posterior construction, the evaluator must
@@ -257,8 +278,9 @@ see it.
    core-paper reading, citation-identity triangulation, source-fidelity audit
    of deep-read summaries, and claim-grounded proposition anchors. Nodes that
    fail admission are archived with their gate record — and become
-   FailureRouting inputs later. Allocation's reconnaissance slots are where an
-   admitted node's bounded first check gets scheduled.
+   FailureRouting inputs later. Show the researcher which observation
+   could resolve the remaining uncertainty and report its estimated
+   resource requirements separately.
 
 ## Interfaces to the sibling machinery
 
@@ -266,8 +288,10 @@ see it.
   mines; run it first when the survey is thin.
 - `claim-grounding` verifies the candidate claims downstream — generation
   receipts make its job checkable, not redundant.
-- `idea-posterior` / `idea-pairwise-match` / `idea-allocation` are unchanged
-  consumers: belief, relative merit, and investment stay theirs.
+- `idea-posterior` assesses the evidence for each idea. `idea-pairwise-match`
+  compares ideas using independent investigation and an explicit rubric.
+  A preference or vote cannot supply evidence, change the posterior or
+  earn an extra slot in `idea-allocation`.
 - The engine contract documents every import-rejection reason
   (`node.import_generated` in the OpenRPC file); this skill's `build_pack.py`
   mirrors those checks only to fail fast locally.

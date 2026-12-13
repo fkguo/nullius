@@ -155,6 +155,64 @@ def _run_full_cycle(root: Path, tag: str, stub: Path) -> subprocess.CompletedPro
     return subprocess.run(argv, cwd=root, capture_output=True, text=True)
 
 
+def test_scaffold_cycle_checks_paths_and_uses_one_id_for_local_work_and_review(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SKILL_DIR", str(ROOT))
+    monkeypatch.delenv("LOCAL_RUNNER", raising=False)
+    config_path = project / "research_team_config.json"
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    for member in ("member_a", "member_b"):
+        config.setdefault(member, {})["runner_kind"] = "codex"
+    config_path.write_text(json.dumps(config), encoding="utf-8")
+    _make_stub(project / "scripts", "run_codex.sh", minors=False)
+    launcher = _write(project / ".nullius/bin/nullius", """#!/usr/bin/env bash
+if [[ "$3" == trace && "$4" == stamp ]]; then
+  [[ ! -f deny-stamp ]] || exit 1
+  echo "stamp ${5##*/}" >> calls
+fi
+echo '{}'
+""")
+    launcher.chmod(0o755)
+    local = _write(project / "scripts/run_local.sh", """#!/usr/bin/env bash
+set -eu
+echo "local $1" >> calls
+mv saved.json "artifacts/runs/$1/analysis.json"
+""")
+    local.chmod(0o755)
+    calls = project / "calls"
+    base = DEMO_TAG.removesuffix("-r1")
+
+    def cycle(*args: str):
+        return subprocess.run(
+            ["bash", "scripts/run_full_cycle.sh", *args], cwd=project,
+            capture_output=True, text=True, timeout=90,
+        )
+
+    # The optional local computation must not run for a bad destination,
+    # an invalid id, a historical id, or a refused origin.
+    (project / "team/runs/archived-r1").mkdir(parents=True)
+    for args in [(base, "research_contract.md", "team"), ("bad/id",), ("archived",)]:
+        assert cycle(*args).returncode != 0
+        assert not calls.exists(), args
+    deny = _write(project / "deny-stamp", "")
+    assert cycle(base).returncode != 0
+    assert not calls.exists()
+    deny.unlink()
+
+    run = project / "artifacts/runs" / DEMO_TAG
+    (run / "analysis.json").rename(project / "saved.json")
+    # No --out-dir override. The capsule needs the local output, and both
+    # member scripts must use exactly the id already stamped and passed to it.
+    result = cycle(base)
+    assert result.returncode == 0, result.stderr[-3000:]
+    assert calls.read_text().splitlines() == [f"stamp {DEMO_TAG}", f"local {DEMO_TAG}"]
+    for member in ("member_a", "member_b"):
+        assert (run / "research_team" / f"{DEMO_TAG}_{member}.md").is_file()
+    assert not (project / "artifacts/runs" / base).exists()
+    assert not (project / "team/runs" / DEMO_TAG).exists()
+
+
 def test_converged_with_minors_withholds_fold_and_writes_marker(
     project: Path, tmp_path: Path
 ) -> None:

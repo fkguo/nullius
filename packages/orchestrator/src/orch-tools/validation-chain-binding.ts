@@ -1,6 +1,9 @@
+import { canonicalJson } from '../validity-ledger.js';
+import { StateManager } from '../state-manager.js';
 import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 
 import type {
   ArtifactRefV1,
@@ -13,6 +16,9 @@ import type {
   ValidationCheckerRequestV1,
   ValidationCheckerVerdictV1,
   VerificationCheckRunV1,
+  VerificationCoverageV1,
+  VerificationSubjectV1,
+  VerificationSubjectVerdictV1,
 } from '@nullius/shared';
 import { invalidParams, parseScopedArtifactUri } from '@nullius/shared';
 import Ajv2020 from 'ajv/dist/2020.js';
@@ -21,9 +27,14 @@ import artifactRefSchema from '../../../../meta/schemas/artifact_ref_v1.schema.j
 import validationChainBindingSchema from '../../../../meta/schemas/validation_chain_binding_v1.schema.json' with { type: 'json' };
 import validationCheckerVerdictSchema from '../../../../meta/schemas/validation_checker_verdict_v1.schema.json' with { type: 'json' };
 import verificationCheckRunSchema from '../../../../meta/schemas/verification_check_run_v1.schema.json' with { type: 'json' };
-import { createRunArtifactRef } from '../computation/artifact-refs.js';
+import verificationCoverageSchema from '../../../../meta/schemas/verification_coverage_v1.schema.json' with { type: 'json' };
+import verificationSubjectSchema from '../../../../meta/schemas/verification_subject_v1.schema.json' with { type: 'json' };
+import verificationVerdictSchema from '../../../../meta/schemas/verification_subject_verdict_v1.schema.json' with { type: 'json' };
+import { createRunArtifactRef, makeRunArtifactUri } from '../computation/artifact-refs.js';
 import { assertDeclaredDependencyClosure, assertStepPathArgumentsDeclared, buildProductionEnvironment } from '../computation/dependency-closure.js';
-import { assertComputationManifestValid } from '../computation/manifest.js';
+import { resolvePreflightRuntime } from '../computation/execution-binding.js';
+import { assertComputationManifestValid, prepareManifest } from '../computation/manifest.js';
+import { recordedRunDirectory, recordedWorkspace, stepOutputNames, workspaceOperand } from '../computation/production-evidence.js';
 import { assertNoSymlinkComponents, buildToolCommand, escapesBase, resolveUnderRoot, resolveWithinRoot } from '../computation/path-safety.js';
 import {
   assertNativeRuntimeIdentityLive,
@@ -66,6 +77,9 @@ ajv.addSchema?.(
 );
 const bindingValidator = ajv.compile(validationChainBindingSchema as Record<string, unknown>);
 const checkerVerdictValidator = ajv.compile(validationCheckerVerdictSchema as Record<string, unknown>);
+const subjectValidator = ajv.compile(verificationSubjectSchema);
+const verdictValidator = ajv.compile(verificationVerdictSchema);
+const coverageValidator = ajv.compile(verificationCoverageSchema);
 const checkRunValidator = ajv.compile(verificationCheckRunSchema as Record<string, unknown>);
 
 function validationError(message: string, details: Record<string, unknown> = {}): never {
@@ -148,7 +162,8 @@ export function resolveVerifiedRunArtifact(
   label: string,
 ): { bytes: Buffer; filePath: string } {
   const parsed = parseScopedArtifactUri(ref.uri, { scheme: 'rep', scope: 'runs' });
-  if (!parsed || parsed.scopeId !== runId) {
+  if (!parsed || parsed.scopeId !== runId || path.isAbsolute(parsed.artifactName)
+      || parsed.artifactName.split(/[\\/]/u).includes('..')) {
     validationError(`${label} must be a rep://runs reference for the current run.`, {
       run_id: runId,
       uri: ref.uri,
@@ -184,6 +199,21 @@ export function resolveVerifiedRunArtifact(
     });
   }
   return { bytes, filePath };
+}
+
+/** Only the current run's artifacts have locally checkable bytes. Other
+ * reference identifiers remain declarations, never a reason to fetch data. */
+export function assertRunReferenceProvenance(
+  runDir: string, runId: string, refs: ValidationChainBindingV1['reference_provenance'],
+): void {
+  for (const ref of refs) {
+    const parsed = parseScopedArtifactUri(ref.uri, { scheme: 'rep', scope: 'runs' });
+    if (parsed?.scopeId !== runId && !ref.uri.trim().startsWith(`rep://runs/${encodeURIComponent(runId)}/`)) continue;
+    if (!parsed || ref.uri !== makeRunArtifactUri(runId, parsed.artifactName)) {
+      validationError('Expected a canonical run artifact reference.', { uri: ref.uri });
+    }
+    resolveVerifiedRunArtifact(runDir, runId, ref, 'validation reference');
+  }
 }
 
 export function loadVerifiedRunJson<T>(
@@ -470,6 +500,9 @@ export function buildLiveProductionBinding(params: {
     executionStatusRef,
     'production execution status',
   ), params.runId);
+  if (!isDeepStrictEqual(executionStatus.approval, params.computationResult.executor_provenance.approval)) {
+    validationError('Result approval differs from the production dispatch record.');
+  }
   if (executionStatus.manifest_sha256 !== configRef.sha256) {
     validationError('production execution status and current manifest have different hashes.');
   }
@@ -519,6 +552,40 @@ export function buildLiveProductionBinding(params: {
   const expectedAllOutputs: ArtifactRefV1[] = [];
   const expectedAllLogs: ArtifactRefV1[] = [];
   const workspaceDir = path.dirname(configArtifact.filePath);
+  if (executionStatus.manifest_path !== path.relative(params.runDir, configArtifact.filePath).split(path.sep).join('/')) {
+    validationError('Execution status names a different manifest path.');
+  }
+  const original = recordedWorkspace(params.runDir, executionStatus);
+  if (manifest.preflight?.length) {
+    // Recheck the live interpreter, but never search for workspace operands
+    // at the old absolute paths. Step snapshots below bind their local bytes.
+    const prepared = prepareManifest({
+      projectRoot: params.projectRoot, runDir: params.runDir, runId: params.runId, manifestPath: configArtifact.filePath,
+    });
+    const entry = prepared.steps.find(s => s.scriptPath === prepared.entryPointScriptPath)!;
+    const argv = manifest.preflight.map(part => part.replaceAll('{entry}', path.resolve(original, entry.scriptRelativePath)));
+    const program = workspaceOperand(executionStatus, original, argv[0]!);
+    const local = path.isAbsolute(argv[0]!) && !path.isAbsolute(program);
+    const executable = local ? resolveInside(workspaceDir, program, 'preflight executable') : program;
+    if (local) assertNoSymlinkComponents(workspaceDir, executable, 'preflight executable');
+    const runtime = resolvePreflightRuntime(executable, entry.executionEnvironment.variables.PATH!);
+    argv[0] = local ? path.resolve(original, program) : runtime.path;
+    const preflightLog = (name: string) => {
+      const file = path.join(workspaceDir, 'logs', 'preflight', name);
+      assertNoSymlinkComponents(workspaceDir, file, 'preflight execution log');
+      return createRunArtifactRef(params.runId, params.runDir, file, 'execution_log');
+    };
+    const metaRef = preflightLog('meta.json');
+    const meta = loadVerifiedRunJson<{ command?: string[]; exit_code?: number; error?: unknown }>(
+      params.runDir, params.runId, metaRef, 'preflight execution metadata',
+    );
+    if (!Array.isArray(meta?.command) || !sameStringArray(meta.command, argv)
+      || (executionStatus.workspace_inputs && executionStatus.workspace_inputs.preflight_runtime_sha256 !== runtime.sha256)
+      || meta.exit_code !== 0 || meta.error !== null) {
+      validationError('Preflight metadata does not match the declared command and successful exit.');
+    }
+    expectedAllLogs.push(preflightLog('stdout.txt'), preflightLog('stderr.txt'), metaRef);
+  }
   const productionSteps: ProductionStepBinding[] = executionStatus.steps.map((statusStep) => {
     const manifestStep = manifestStepsById.get(statusStep.id);
     if (!manifestStep) {
@@ -538,7 +605,7 @@ export function buildLiveProductionBinding(params: {
     if (statusStep.script !== manifestStep.script) {
       validationError('execution status step script differs from the manifest step.', { step_id: statusStep.id });
     }
-    const manifestExpectedOutputs = manifestStep.expected_outputs ?? [];
+    const manifestExpectedOutputs = stepOutputNames(manifest, manifestStep);
     if (!sameStringArray(statusStep.expected_outputs, manifestExpectedOutputs)) {
       validationError('execution status expected outputs differ from the manifest.', { step_id: statusStep.id });
     }
@@ -546,7 +613,7 @@ export function buildLiveProductionBinding(params: {
     assertNoSymlinkComponents(workspaceDir, scriptPath, `step ${statusStep.id} script`);
     const expectedCommand = buildToolCommand(
       manifestStep.tool,
-      scriptPath,
+      path.resolve(original, statusStep.script),
       (manifestStep.args ?? []).map(value => String(value)),
       statusStep.runtime_identity.canonical_path,
     );
@@ -635,6 +702,7 @@ export function buildLiveProductionBinding(params: {
       externalRefs: externalDependencyRefs,
       manifest,
       workspaceDir,
+      retainedOperand: arg => workspaceOperand(executionStatus, original, arg),
     });
     const scriptRef = workspaceSnapshotRef({
       entry: preSnapshot.script_ref,
@@ -717,7 +785,7 @@ export function buildLiveProductionBinding(params: {
     validationError('canonical structured outputs do not exactly match all outputs of all executed steps.');
   }
   if (!sameRefSet(expectedAllLogs, executionLogRefs)) {
-    validationError('canonical execution logs do not exactly match stdout, stderr, metadata, and adjacent snapshots for every executed step.');
+    validationError('canonical execution logs do not exactly match the declared preflight and step receipts, including adjacent snapshots.');
   }
   for (const [index, ref] of structuredResultRefs.entries()) {
     resolveVerifiedRunArtifact(params.runDir, params.runId, ref, `structured production output ${index}`);
@@ -809,10 +877,10 @@ function requestProjection(binding: ValidationChainBindingV1, checkKind: string)
   };
 }
 
-export function validateValidationChainBinding(params: {
+function validateValidationChainBinding(params: {
   bindingRef: ArtifactRefV1;
   checkRun: BoundVerificationCheckRunV1;
-  computationResult: ComputationResultV1;
+  live: LiveProductionBinding;
   expectedSubjectId: string;
   projectRoot: string;
   runDir: string;
@@ -830,6 +898,7 @@ export function validateValidationChainBinding(params: {
   if (binding.run_id !== params.runId || binding.subject_id !== params.expectedSubjectId) {
     validationError('validation-chain receipt does not match the current run and verification subject.');
   }
+  assertRunReferenceProvenance(params.runDir, params.runId, binding.reference_provenance);
   if (!sameRef(params.checkRun.validation_chain_binding_ref, params.bindingRef)) {
     validationError('verification check run does not reference the exact validation-chain receipt bytes.');
   }
@@ -841,12 +910,7 @@ export function validateValidationChainBinding(params: {
     validationError('verification check run provenance is not a decisive check of the current subject.');
   }
 
-  const live = buildLiveProductionBinding({
-    computationResult: params.computationResult,
-    projectRoot: params.projectRoot,
-    runDir: params.runDir,
-    runId: params.runId,
-  });
+  const { live } = params;
   if (
     !sameRef(binding.production_entry_ref, live.production_entry_ref)
     || !sameRef(binding.production_config_ref, live.production_config_ref)
@@ -898,6 +962,12 @@ export function validateValidationChainBinding(params: {
     projectRoot: params.projectRoot,
     runDir: params.runDir,
   });
+  // Each verification may have been made after a separate move. Derive its
+  // one recorded run directory from the immutable request, then require all
+  // three generated paths and the optional helper path to use that directory.
+  const originalRun = recordedRunDirectory(params.runDir, binding.execution.command[3]!,
+    path.relative(params.runDir, requestArtifact.filePath));
+  const originalPath = (file: string) => path.join(originalRun, path.relative(params.runDir, file));
   const expectedExecution = prepareDirectCheckerExecution({
     checkerRuntimeToken: binding.checker_runtime.requested_token,
     checkerPath: checkerArtifact.filePath,
@@ -906,7 +976,7 @@ export function validateValidationChainBinding(params: {
     runDir: params.runDir,
     verdictPath: verdictArtifact.filePath,
     pythonHelperSearchPath: binding.checker_helper_refs.length > 0
-      ? path.dirname(checkerArtifact.filePath)
+      ? path.dirname(originalPath(checkerArtifact.filePath))
       : undefined,
   });
   if (
@@ -916,7 +986,8 @@ export function validateValidationChainBinding(params: {
   ) {
     validationError('recorded checker runtime or sanitized environment no longer matches its live identity.');
   }
-  if (!sameStringArray(binding.execution.command, expectedExecution.command)) {
+  const command = expectedExecution.command.map((arg, index) => [1, 3, 5].includes(index) ? originalPath(arg) : arg);
+  if (!sameStringArray(binding.execution.command, command)) {
     validationError('recorded checker command is not the exact direct structured argv executed by Nullius.');
   }
   const expectedCheckOutputs = [
@@ -929,4 +1000,136 @@ export function validateValidationChainBinding(params: {
     validationError('verification check run does not bind all checker request, verdict, and process-log outputs.');
   }
   return binding;
+}
+
+type DecisiveCheck = {
+  ref: ArtifactRefV1;
+  check: BoundVerificationCheckRunV1;
+  binding: ValidationChainBindingV1;
+};
+
+export type VerificationSupersession = {
+  replacement_check_run_id: string;
+  supersedes: ArtifactRefV1;
+  reason: string;
+};
+
+type CheckSurface = Pick<ValidationCheckerRequestV1,
+  'check_kind' | 'quantity_id' | 'layer_id' | 'disputed_dimensions' | 'required_negative_control_ids' | 'reference_provenance'>;
+
+// Both records must already be bound to the same subject and live production.
+// A narrower target, weaker controls or a different reference cannot retire a check.
+export function assertReplacementSurface(prior: DecisiveCheck, next: CheckSurface): void {
+  const old = prior.binding;
+  if (prior.check.check_kind !== next.check_kind || old.quantity_id !== next.quantity_id || old.layer_id !== next.layer_id
+    || !sameStringArray([...old.disputed_dimensions].sort(), [...next.disputed_dimensions].sort())
+    || !old.required_negative_control_ids.every(id => next.required_negative_control_ids.includes(id))
+    || !old.reference_provenance.every(ref => next.reference_provenance.some(item =>
+      item.reference_id === ref.reference_id && sameRef(ref, item)))) {
+    validationError('A replacement must cover the same check kind, quantity, layer and disputed dimensions and retain the previous controls and references.');
+  }
+}
+
+/** Read one immutable generation through the result index. Writers and A5
+ * inspect the same bytes. Rebuild production once per read, never per check. */
+interface VerificationInput {
+  computationResult: ComputationResultV1;
+  projectRoot: string;
+  runDir: string;
+  runId: string;
+}
+
+export function verificationDigest(result: ComputationResultV1): string {
+  return sha256Bytes(Buffer.from(canonicalJson(result.verification_refs ?? null)));
+}
+
+export function assertCurrentVerification(params: VerificationInput, knownHead?: string): void {
+  let head = knownHead;
+  if (head === undefined) {
+    const ledger = new StateManager(params.projectRoot).ledgerPath;
+    for (const line of fs.existsSync(ledger) ? fs.readFileSync(ledger, 'utf8').split('\n') : []) {
+      if (!line.trim()) continue;
+      const entry = JSON.parse(line);
+      if (entry.run_id === params.runId && ['execution_completed', 'verification_recorded'].includes(entry.event_type)) {
+        head = entry.details?.verification_index_sha256;
+      }
+    }
+  }
+  if (!head || head !== verificationDigest(params.computationResult)) {
+    validationError('Verification index is not bound to the latest committed verification for this run. Check for a missing or superseded result.');
+  }
+}
+
+export function readVerificationIndex(params: VerificationInput, knownHead?: string) {
+  const index = inspectVerificationArtifacts(params);
+  assertCurrentVerification(params, knownHead);
+  return index;
+}
+
+// Check the new aggregate before its publication. Readers must also check
+// the committed head, since an older complete aggregate can be internally valid.
+export function inspectVerificationArtifacts(params: VerificationInput) {
+  const { computationResult, runDir, runId } = params;
+  const refs = computationResult.verification_refs;
+  if (refs?.subject_refs?.length !== 1 || refs.subject_verdict_refs?.length !== 1 || refs.coverage_refs?.length !== 1) {
+    validationError('Verification requires exactly one canonical subject, verdict, and run-level coverage artifact.');
+  }
+  const subjectRef = refs.subject_refs[0];
+  const subject = loadVerifiedRunJson<VerificationSubjectV1>(runDir, runId, subjectRef, 'verification subject');
+  const verdict = loadVerifiedRunJson<VerificationSubjectVerdictV1>(runDir, runId, refs.subject_verdict_refs[0], 'verification verdict');
+  const coverage = loadVerifiedRunJson<VerificationCoverageV1>(runDir, runId, refs.coverage_refs[0], 'verification coverage');
+  if (!subjectValidator(subject) || !verdictValidator(verdict) || !coverageValidator(coverage)) {
+    validationError('Invalid verification subject, verdict, or coverage schema.');
+  }
+  if (computationResult.run_id !== runId || computationResult.execution_status !== 'completed'
+    || subject.run_id !== runId || subject.subject_kind !== 'result'
+    || !sameRefSet(subject.source_refs, [computationResult.manifest_ref, ...computationResult.produced_artifact_refs])
+    || verdict.run_id !== runId || verdict.subject_id !== subject.subject_id || !sameRef(verdict.subject_ref, subjectRef)
+    || coverage.run_id !== runId || !sameRefSet(coverage.subject_refs, refs.subject_refs)
+    || !sameRefSet(coverage.subject_verdict_refs, refs.subject_verdict_refs)
+    || !sameRefSet(verdict.check_run_refs, refs.check_run_refs ?? [])) {
+    validationError('Verification index does not bind the same completed production, subject, checks, verdict and coverage.');
+  }
+  const live = buildLiveProductionBinding(params);
+  const seen = new Set<string>();
+  function loadCheck(ref: ArtifactRefV1): DecisiveCheck | null {
+    const check = assertVerificationCheckRunValid(loadVerifiedRunJson<unknown>(runDir, runId, ref, 'verification check run'));
+    if (seen.has(check.check_run_id) || check.run_id !== runId
+      || check.subject_id !== subject.subject_id || !sameRef(check.subject_ref, subjectRef)) {
+      validationError('Verification check run is duplicated or not bound to the current subject.', { check_run_ref: ref.uri });
+    }
+    seen.add(check.check_run_id);
+    if (check.check_role !== 'decisive') return null;
+    const binding = validateValidationChainBinding({
+      bindingRef: check.validation_chain_binding_ref, checkRun: check, live,
+      expectedSubjectId: subject.subject_id, projectRoot: params.projectRoot, runDir, runId,
+    });
+    return { ref, check, binding };
+  }
+
+  const decisive: DecisiveCheck[] = [];
+  const superseded = [];
+  for (const ref of verdict.check_run_refs) {
+    let current = loadCheck(ref);
+    if (!current) continue;
+    decisive.push(current);
+    // Retain superseded executions as content-addressed history, excluded
+    // from the active verdict. A prior check can have only one successor.
+    while (true) {
+      const links = current.check.input_artifact_refs?.filter(item => item.kind === 'verification_supersession') ?? [];
+      if (!links.length) break;
+      const link = loadVerifiedRunJson<VerificationSupersession>(runDir, runId, links[0]!, 'verification supersession');
+      if (links.length !== 1 || link.replacement_check_run_id !== current.check.check_run_id
+        || typeof link.reason !== 'string' || !link.reason.trim() || !link.supersedes?.uri) {
+        validationError('Invalid verification supersession.');
+      }
+      const prior = loadCheck(link.supersedes);
+      if (!prior) validationError('Only decisive checks can be superseded.');
+      assertReplacementSurface(prior, { ...current.binding, check_kind: current.check.check_kind });
+      superseded.push({ check: prior.ref, status: prior.check.status, summary: prior.check.summary,
+        replacement: current.ref, reason: link.reason });
+      current = prior;
+    }
+  }
+  return { subjectRef, subject, verdict, coverage, decisive, superseded, live };
 }

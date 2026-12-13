@@ -12,6 +12,7 @@ review round" placement rule.
 
 from __future__ import annotations
 
+import shlex
 import subprocess
 from pathlib import Path
 
@@ -59,7 +60,7 @@ def _script_text() -> str:
 def _run_extracted(functions: list[str], body: str, *args: str) -> subprocess.CompletedProcess:
     script = _script_text()
     parts = [_shell_function_body(script, name) for name in functions]
-    harness = "#!/bin/bash\nset -u\n" + "\n".join(parts) + f"\n{body}\n"
+    harness = f"#!/bin/bash\nset -u\nSCRIPT_DIR={shlex.quote(str(RUN_TEAM_CYCLE.parent))}\nREQUIRE_SWEEP=1\n" + "\n".join(parts) + f"\n{body}\n"
     return subprocess.run(
         ["bash", "-c", harness, "harness", *args],
         capture_output=True,
@@ -319,3 +320,14 @@ def test_sidecar_reuse_stays_on_nonemptiness() -> None:
     script = _script_text()
     assert 'if [[ "${RESUME}" -eq 1 && -s "${sc_out}" ]]; then' in script
     assert 'member_report_healthy "${sc_out}"' not in script
+
+def test_resume_respects_report_content_and_requested_sweep(tmp_path: Path):
+    report = tmp_path / "review.md"
+    for text, require, expected in [
+        ("### **Verdict**\n- needs revision\n", 0, 0),
+        ("## Verdict\n## Sweep Semantics / Parameter Dependence\n", 1, 1),
+        ("## Verdict\n- ready\n## Sweep Semantics / Parameter Dependence\n", 1, 1),
+    ]:
+        report.write_text(text)
+        result = _run_extracted(["member_report_healthy"], f'REQUIRE_SWEEP={require} member_report_healthy "$1"', str(report))
+        assert result.returncode == expected, result.stderr

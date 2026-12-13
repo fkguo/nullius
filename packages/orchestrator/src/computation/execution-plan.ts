@@ -1,6 +1,7 @@
 import Ajv2020 from 'ajv/dist/2020.js';
 import { invalidParams, type ExecutionPlanV1 } from '@nullius/shared';
 import executionPlanSchema from '../../../../meta/schemas/execution_plan_v1.schema.json' with { type: 'json' };
+import type { ProviderBackedMethodBundle } from './reviewed-method.js';
 import { utcNowIso } from '../util.js';
 
 export interface OutlineSeedInput {
@@ -29,7 +30,8 @@ export interface StagedIdeaHints {
   required_observables?: string[];
   candidate_formalisms?: string[];
   minimal_compute_plan?: MinimalComputePlanHint[];
-  method_spec?: Record<string, unknown> | null;
+  revision?: number;
+  handoff_sha256?: string;
 }
 
 export interface StagedIdeaSurface {
@@ -105,12 +107,23 @@ export function assertExecutionPlanValid(value: unknown): ExecutionPlanV1 {
   return value as ExecutionPlanV1;
 }
 
-export function compileExecutionPlan(runId: string, stagedIdea: StagedIdeaSurface): ExecutionPlanV1 {
+export function compileExecutionPlan(runId: string, stagedIdea: StagedIdeaSurface, method?: ProviderBackedMethodBundle): ExecutionPlanV1 {
   const validated = validateStagedIdeaSurface(stagedIdea);
   const observables = [...(validated.hints?.required_observables ?? [])];
   const methodHints = [...(validated.hints?.minimal_compute_plan ?? [])];
   const claimIndices = validated.outline.claims.map((_, index) => index);
-  const tasks = methodHints.length > 0
+  // The method file declares the work and outputs. Positional alignment
+  // with hypotheses or claims is not evidence of a scientific mapping.
+  const tasks = method ? method.phases.map((phase, index) => ({
+    task_id: phase.phaseId, title: phase.description ?? phase.phaseId,
+    description: phase.script, observables,
+    hypothesis_indices: [], claim_indices: [], method_hint_indices: [],
+    capabilities: taskCapabilities(observables.length, false),
+    ...(phase.dependsOn.length ? { depends_on_task_ids: phase.dependsOn } : {}),
+    expected_artifacts: phase.outputs.map((file, j) => ({
+      artifact_id: `phase_${index + 1}_file_${j + 1}`, kind: 'declared_output', path: file,
+    })),
+  })) : methodHints.length > 0
     ? methodHints.map((hint, index) => ({
       task_id: `task_${String(index + 1).padStart(3, '0')}`,
       title: hint.step,
@@ -159,13 +172,17 @@ export function compileExecutionPlan(runId: string, stagedIdea: StagedIdeaSurfac
     source: {
       outline_seed_path: validated.outline_seed_path,
       source_handoff_uri: validated.outline.source_handoff_uri,
-      ...(validated.hints?.campaign_id ? { campaign_id: validated.hints.campaign_id } : {}),
-      ...(validated.hints?.node_id ? { node_id: validated.hints.node_id } : {}),
-      ...(validated.hints?.idea_id ? { idea_id: validated.hints.idea_id } : {}),
-      ...(validated.hints?.promoted_at ? { promoted_at: validated.hints.promoted_at } : {}),
+      // Only a committed promotion supplies campaign identity to the plan.
+      // An external author's identifiers remain visible in the input snapshot.
+      ...(validated.hints?.revision ? {
+        campaign_id: validated.hints.campaign_id,
+        node_id: validated.hints.node_id,
+        idea_id: validated.hints.idea_id,
+        promoted_at: validated.hints.promoted_at,
+      } : {}),
       ...(observables.length > 0 ? { required_observables: observables } : {}),
       ...(validated.hints?.candidate_formalisms?.length ? { candidate_formalisms: [...validated.hints.candidate_formalisms] } : {}),
-      method_spec_present: Boolean(validated.hints?.method_spec),
+      method_spec_present: Boolean(method),
       method_hint_count: methodHints.length,
     },
     tasks,

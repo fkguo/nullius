@@ -1,11 +1,16 @@
 {
   "name": "@nullius/idea-engine",
-  "version": "0.6.1",
+  "version": "0.7.0",
   "private": true,
   "description": "TS idea campaign runtime and contract authority",
   "type": "module",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
+  "exports": {
+    ".": { "types": "./dist/index.d.ts", "import": "./dist/index.js" },
+    "./handoff": { "types": "./dist/handoff.d.ts", "import": "./dist/handoff.js" },
+    "./package.json": "./package.json"
+  },
   "bin": {
     "idea-rpc": "bin/idea-rpc.mjs"
   },

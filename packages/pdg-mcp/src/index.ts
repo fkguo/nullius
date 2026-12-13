@@ -19,7 +19,7 @@ const TOOL_MODE: ToolExposureMode = process.env.PDG_TOOL_MODE === 'full' ? 'full
 const server = new Server(
   {
     name: 'pdg-mcp',
-    version: '0.6.1',
+    version: '0.7.0',
   },
   {
     capabilities: {

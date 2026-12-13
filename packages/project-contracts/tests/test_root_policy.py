@@ -12,10 +12,18 @@ def _src_root() -> Path:
 
 sys.path.insert(0, str(_src_root()))
 
-from project_contracts.project_policy import assert_project_root_allowed, dev_repo_root
+from project_contracts.project_policy import assert_project_root_allowed, assert_run_id_writable, dev_repo_root
 
 
 class TestRootPolicy(unittest.TestCase):
+    def test_run_name_limits_do_not_require_a_template(self) -> None:
+        with tempfile.TemporaryDirectory() as project:
+            for name in ("topic", "a" * 128, "topic-r10"):
+                assert_run_id_writable(Path(project), name)
+            for name in ("a" * 129, "validity_ledger.jsonl", "validity_ledger.jsonl.lock", "ROUND_CHAIN_PROPOSAL.json", ".gitattributes", "../outside"):
+                with self.assertRaisesRegex(ValueError, "safe path segment"):
+                    assert_run_id_writable(Path(project), name)
+
     def test_real_project_rejects_repo_internal_root(self) -> None:
         repo_root = dev_repo_root()
         with self.assertRaisesRegex(ValueError, "outside the nullius dev repo"):

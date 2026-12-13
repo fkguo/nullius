@@ -46,6 +46,13 @@ regime) and verify the effect persists in the expected direction. If
 the effect comes and goes, the code is the first hypothesis to
 investigate.
 
+For generated inputs, reconstruct the expected coverage, endpoints, indexing and units
+from the problem definition before trusting a replay. A common generator survives a change
+of solver or precision. Follow each path back to the original equations. Separate structural
+degeneracy from elimination error. Report the number of reliable quantities and name any
+unresolved ones. Check the IDs supporting the conclusion with the
+[numerical reliability gate](../../numerical-reliability-gate/SKILL.md) when applicable.
+
 **M5b: precondition_as_validity (no in-cycle exemption).** If the
 result comes from a method whose validity rests on a structural
 property of the operator/method — an operator commuting with a

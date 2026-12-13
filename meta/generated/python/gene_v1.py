@@ -92,7 +92,7 @@ class GeneV1(BaseModel):
     validation: Annotated[
         list[str],
         Field(
-            description="Validation commands to run after applying gene. Only node/npm/npx allowed. At least one command required.",
+            description="Project checks or evidence locations for human review. Historical commands are records, never permission to execute.",
             min_length=1,
         ),
     ]
@@ -113,11 +113,11 @@ class GeneV1(BaseModel):
     confidence: Annotated[
         float | None,
         Field(
-            description="Current confidence score (Laplace-smoothed success rate)",
+            description="Optional model estimate. With no recorded trials this can only be a prior. Never report it as observed success.",
             ge=0.0,
             le=1.0,
         ),
-    ] = 0.5
+    ] = None
     total_uses: Annotated[int | None, Field(ge=0)] = 0
     success_count: Annotated[int | None, Field(ge=0)] = 0
     last_used: AwareDatetime | None = None

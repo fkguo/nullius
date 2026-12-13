@@ -58,3 +58,32 @@ def test_restore_works_after_relocation_and_does_not_read_unselected_sources(tmp
     report = expect(relocated, "restore", status="fresh", code=0)
     assert report["body"].encode() == BODY
     assert report["source_refs"][0]["path"] == "research_plan.md"
+
+
+def test_restore_tracks_both_source_bytes_and_rejects_aliases(tmp_path):
+    import os
+
+    root = project(tmp_path)
+    first, second = "research_plan.md", "inputs/raw sample.bin"
+    capture(root, first, second)
+    path = root / second
+    original = path.read_bytes()
+    info = path.stat()
+    path.write_bytes(original[::-1])
+    os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns))
+    for cause in ("changed", "missing", "restored"):
+        if cause == "missing":
+            path.unlink()
+        if cause == "restored":
+            path.write_bytes(original)
+        fresh = cause == "restored"
+        before = snapshot(root)
+        report = expect(root, "restore", status="fresh" if fresh else "stale", code=0 if fresh else 1)
+        assert [item["path"] for item in report["changes"]] == ([] if fresh else [second])
+        assert report["body"].encode() == BODY
+        assert report["scope"] == "continuity_only"
+        assert report["scientific_acceptance"] == "not_assessed"
+        assert snapshot(root) == before
+    path.unlink()
+    os.link(root / first, path)
+    assert "body" not in expect(root, "restore", status="invalid", code=2)

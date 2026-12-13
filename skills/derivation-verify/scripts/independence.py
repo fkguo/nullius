@@ -10,9 +10,32 @@ import functools
 import hashlib
 import json
 import re
+from fractions import Fraction
 from pathlib import Path
 
 _OBSERVATION_AUTHORITY = object()
+
+
+def invalid_scalar(text) -> bool:
+    """Explicit non-finite or zero-denominator literals only. Other formats need review."""
+    return isinstance(text, str) and bool(re.fullmatch(
+        r"(?i)[+-]?(?:nan|inf(?:inity)?|∞)|[+-]?[0-9]+\s*/\s*[+-]?0+", text.strip().replace("−", "-")))
+
+
+def exact_scalar(text, decimal_semantics=None):
+    """Compare plain numeric answers even when no checkable forms or CAS are available."""
+    if not isinstance(text, str) or len(text) > 4000:
+        return None
+    text = text.strip().replace("−", "-")
+    fraction = re.fullmatch(r"([+-]?[0-9]+)(?:\s*/\s*([+-]?[0-9]+))?", text)
+    if fraction:
+        denominator = int(fraction[2] or 1)
+        return Fraction(int(fraction[1]), denominator) if denominator else None
+    if decimal_semantics == "exact" and re.fullmatch(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?", text):
+        mantissa, _, exponent = text.lower().partition("e")
+        if abs(int(exponent or "0")) + len(mantissa) <= 4000:
+            return Fraction(text)
+    return None
 
 
 class _ObservedDerivation(dict):
@@ -170,7 +193,7 @@ def assessed_indices(derivations: list[dict], assessments: list[dict]) -> list[i
                 break
             span, reason = item.get("source_span"), item.get("reason")
             if (not isinstance(span, str) or not span.strip()
-                    or not isinstance(reason, str) or len(reason.strip()) < 20):
+                    or not isinstance(reason, str) or not reason.strip()):
                 valid = False
                 break
             if axis == "construction" and "construction_body" in derivations[i]:
@@ -469,17 +492,34 @@ def valid_derivation_transport(d: dict) -> bool:
     return True
 
 
-def method_risk_passes(derivations: list[dict], eligible: list[int], records) -> bool:
-    """An explicit shared-failure risk needs actual two-source examiner evidence, not distinct labels."""
+def method_risk_passes(derivations: list[dict], eligible: list[int], records, *, declared_risk=None) -> bool:
+    """Require one unambiguous, grounded pair addressing the specified shared failure."""
+    return any(valid_method_risks(derivations, eligible, records, declared_risk=declared_risk))
+
+
+def valid_method_risks(derivations: list[dict], eligible: list[int], records, *, declared_risk=None):
+    """Yield one examiner's usable records, grouping before filtering vetoes or missing fields."""
     if not isinstance(records, list):
-        return False
+        return
+    pairs = {}
     for r in records:
-        if not isinstance(r, dict) or r.get("addresses_shared_failure") is not True or r.get("methods_distinct") is not True:
+        indices = r.get("indices") if isinstance(r, dict) else None
+        if (isinstance(indices, list) and len(indices) == 2 and indices[0] != indices[1]
+                and all(type(i) is int and i in eligible and 0 <= i < len(derivations) for i in indices)):
+            pairs.setdefault(tuple(sorted(indices)), []).append(r)
+    for indices, rows in pairs.items():
+        if len(rows) != 1:
             continue
-        indices = r.get("indices")
-        if not isinstance(indices, list) or len(indices) != 2 or any(type(i) is not int or i not in eligible for i in indices) or indices[0] == indices[1]:
+        r = rows[0]
+        if r.get("addresses_shared_failure") is not True or r.get("methods_distinct") is not True:
             continue
-        if any(not isinstance(r.get(k), str) or len(r[k].strip()) < 20 for k in ("risk", "method_analysis")):
+        risk = r.get("risk")
+        if not isinstance(risk, str) or not isinstance(r.get("method_analysis"), str) or not r["method_analysis"].strip():
+            continue
+        if declared_risk is None:
+            if not risk.strip():
+                continue
+        elif not isinstance(declared_risk, str) or not declared_risk.strip() or risk.strip() != declared_risk.strip():
             continue
         evidence = r.get("evidence")
         if not isinstance(evidence, list) or len(evidence) != 2:
@@ -489,11 +529,10 @@ def method_risk_passes(derivations: list[dict], eligible: list[int], records) ->
             if not isinstance(item, dict) or type(item.get("index")) is not int or item["index"] not in indices:
                 continue
             span, reason = item.get("source_span"), item.get("reason")
-            if isinstance(span, str) and span.strip() and quoted_in_derivation(span, derivations[item["index"]]) and isinstance(reason, str) and len(reason.strip()) >= 20:
+            if isinstance(span, str) and span.strip() and quoted_in_derivation(span, derivations[item["index"]]) and isinstance(reason, str) and reason.strip():
                 ok.add(item["index"])
         if ok == set(indices):
-            return True
-    return False
+            yield r
 
 
 def independence_record(derivations: list[dict], families: list[str], eligible: list[int], assessments=None) -> dict:

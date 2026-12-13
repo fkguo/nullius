@@ -14,10 +14,11 @@ import {
   type DiscoveryProviderDescriptor,
   optionalBudgetInt,
   notFound,
+  upstreamError,
   toolAnnotationsFor,
 } from '@nullius/shared';
 import { ARXIV_TOOL_HINTS, ARXIV_TOOL_RISK_LEVELS } from './annotations.js';
-import { ARXIV_ID_REGEX, normalizeArxivId } from '../source/arxivSource.js';
+import { normalizeArxivRevision, normalizeArxivId } from '../source/arxivSource.js';
 import { searchArxiv, fetchArxivMetadata } from '../api/searchClient.js';
 import { accessPaperSource } from '../source/paperSource.js';
 
@@ -43,8 +44,8 @@ export interface ToolSpec<TSchema extends z.ZodType<any, any> = z.ZodType<any, a
 // ─────────────────────────────────────────────────────────────────────────────
 
 const ArxivIdSchema = z.string()
-  .regex(ARXIV_ID_REGEX)
-  .describe('arXiv paper ID (e.g. "2301.01234", "hep-ph/0601234", "math.GT/0309136")');
+  .refine(value => normalizeArxivRevision(value) !== null, 'Invalid arXiv ID or URL')
+  .describe('arXiv ID or URL, optionally pinned to a revision (2301.01234v1, hep-ph/0601234v2)');
 
 const ArxivCategorySchema = z.string()
   .regex(/^[a-z-]+(\.[a-zA-Z-]+)?$/)
@@ -85,9 +86,12 @@ const ArxivPaperSourceSchema = z.object({
     .describe('Preferred content format (content mode only)'),
   extract: z.boolean().optional().default(true)
     .describe('Extract tar.gz archive (content mode only)'),
+  refresh: z.boolean().optional().describe('Fetch a fresh snapshot and preserve the earlier files (content mode only)'),
+  manifest_sha256: z.string().regex(/^[0-9a-f]{64}$/).optional()
+    .describe('Read exactly this stored snapshot without downloading or refreshing (content mode only)'),
   check_availability: z.boolean().optional().default(false)
     .describe('Check source availability via HEAD request (urls/auto mode)'),
-});
+}).strict();
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Tool Specs
@@ -135,16 +139,25 @@ export const TOOL_SPECS: ToolSpec[] = [
     description: 'Access arXiv paper source: download URLs, LaTeX/PDF content, or metadata',
     exposure: 'standard',
     zodSchema: ArxivPaperSourceSchema,
-    handler: async (args) => {
-      return accessPaperSource({
+    handler: async (args, ctx) => {
+      const result = await accessPaperSource({
         identifier: args.arxiv_id,
         mode: args.mode,
         options: {
+          output_dir: typeof ctx.output_dir === 'string' ? ctx.output_dir : undefined,
+          refresh: args.refresh,
+          manifest_sha256: args.manifest_sha256,
           prefer: args.prefer,
           extract: args.extract,
           check_availability: args.check_availability,
         },
       });
+      if (result.content && !result.content.success) {
+        throw upstreamError(result.content.error ?? 'No usable arXiv content', {
+          arxiv_id: result.content.arxiv_id, fallback_reason: result.content.fallback_reason,
+        });
+      }
+      return result;
     },
   },
 ];

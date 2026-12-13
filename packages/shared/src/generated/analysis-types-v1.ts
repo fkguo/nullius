@@ -251,7 +251,25 @@ export interface ConnectionsResult {
     connections: number;
   }[];
   isolated_papers: string[];
+  /**
+   * All requested reference lookups returned fully resolved lists within the requested traversal, independently of metadata enrichment.
+   */
+  complete: boolean;
+  unknown_papers: string[];
+  reference_lookups: {
+    recid: string;
+    status: "returned" | "unavailable";
+    returned_count: number;
+    unresolved_count: number;
+    truncated_by_limit: boolean;
+    error?: string;
+    targets?: {
+      recid: string;
+      title: string;
+    }[];
+  }[];
   external_hubs?: PaperSummaryRef[];
+  external_hubs_missing_metadata?: string[];
 }
 /**
  * This interface was referenced by `AnalysisTypesV1`'s JSON-Schema

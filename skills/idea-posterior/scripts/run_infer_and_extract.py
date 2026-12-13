@@ -6,16 +6,19 @@ then parse the produced artifacts:
 
 - ``.gaia/beliefs.json``: the entry whose ``label`` equals the worth label
   (default ``worth``) supplies the posterior value.
-- ``.gaia/ir.json``: the number of observation supports — entries in
-  ``knowledges[*].metadata.supported_by[*]`` with ``pattern == "observation"``
-  — supplies ``evidence_count`` (one count per observe() statement).
+- ``.gaia/ir.json``: ``evidence_count`` counts declared evidence families
+  with a unique likelihood-bearing path to the exported root. Disconnected
+  notes remain in the original graph and the raw diagnostic count.
   The SHA-256 digest of the exact file bytes is embedded into
   ``gaia_package_ref`` so the reference also binds exported-root metadata that
   Gaia 0.5.0a4's internal ``ir_hash`` omits.
 
 Output (stdout, JSON): {"value": float, "evidence_count": int,
-"gaia_package_ref": "project://<project-relative path>#sha256:<exact-ir-digest>"}. The
-reference is machine-portable on purpose: research projects are synced
+"gaia_package_ref": "project://<project-relative path>#sha256:<exact-ir-digest>"}.
+With the campaign, node and revision supplied, a writeable result includes
+``assessment_scope`` and an extraction record whose digest binds that scope.
+Omit all three for a read-only estimate.
+The reference is machine-portable on purpose: research projects are synced
 across machines, so it names the package RELATIVE to the enclosing project
 root (the nearest ancestor directory containing ``.nullius/``, or an
 explicit ``--project-root``) instead of embedding this machine's absolute
@@ -31,21 +34,32 @@ import argparse
 import ast
 import hashlib
 import json
-import re
 import shutil
+import struct
 import subprocess
 import sys
 from pathlib import Path
 from urllib.parse import quote
 
+from posterior_materials import Material
 from idea_package_contract import (
     audit_evidence_families,
+    checked_beliefs,
     compiled_ir_pin,
+    compiled_knowledge_map,
+    count_root_evidence_families,
+    has_domains_clause,
+    has_reader_reasoning,
+    has_resolution_evidence_clause,
     load_compiled_ir,
     parse_evidence_family_rationale,
     require_authored_infer_rationales,
     require_idea_specific_reasoning_claims,
+    require_scientific_inputs,
     require_unique_exported_root,
+    resource_field,
+    split_rationale,
+    unassessed_criteria,
 )
 from render_detailed_reasoning import (
     HTML_NAME as DETAILED_HTML_NAME,
@@ -56,6 +70,7 @@ from render_detailed_reasoning import (
 )
 
 GAIA_PIN = "0.5.0a4"
+ASSESSMENT_SCOPE = "scientific_merit"
 
 # The three likelihood grades (Jeffreys scale) and their reversals. Literal
 # float comparison is exact: 0.90 parses to the same float as 0.9.
@@ -116,50 +131,6 @@ def check_gaia_version(gaia_bin: str) -> None:
         raise SystemExit(2)
 
 
-# A rationale/justification must END with an anchor note: "anchor:" followed
-# by a non-empty reference, as the last thing in the string.
-TRAILING_ANCHOR_RE = re.compile(r"anchor:\s*\S[^\n]*$")
-
-# A raising strong-grade downstream_reach update must carry a domains
-# clause listing >= 3 independently anchored phenomenon domains, separated
-# by ";" or "|", e.g. "domains: first domain; second domain; third domain".
-DOMAINS_CLAUSE_RE = re.compile(r"domains:\s*([^\n]+)")
-RESOLUTION_EVIDENCE_RE = re.compile(
-    r"resolution_evidence:\s*"
-    r"(mechanism|discriminating_test|demonstrated_partial_resolution)\b"
-)
-READER_REASONING_RE = re.compile(r"^\s*reader_reasoning:\s*\S")
-
-
-def has_domains_clause(text: str) -> bool:
-    """True when the text carries a domains clause with >= 3 entries.
-
-    The domains clause must sit BEFORE the trailing anchor note, as SKILL.md
-    requires. Everything from the first "anchor:" onward is the anchor note
-    (a reference, which may itself contain the word "domains"), so it is cut
-    away before the clause is located. Consequences: "domains: one; two;
-    anchor: ref" counts two entries, not three; and "anchor: ref; domains:
-    one; two; three" carries NO valid clause at all, because its "domains:"
-    lives inside the anchor note, not before it.
-    """
-    before_anchor = re.split(r"anchor:", text, maxsplit=1)[0]
-    match = DOMAINS_CLAUSE_RE.search(before_anchor)
-    if not match:
-        return False
-    entries = [
-        entry.strip()
-        for entry in re.split(r"[;|]", match.group(1))
-        if entry.strip()
-    ]
-    return len(entries) >= 3
-
-
-def has_resolution_evidence_clause(text: str) -> bool:
-    """True when a pre-anchor clause classifies idea-specific resolution evidence."""
-    before_anchor = re.split(r"anchor:", text, maxsplit=1)[0]
-    return RESOLUTION_EVIDENCE_RE.search(before_anchor) is not None
-
-
 def scan_discipline(source: str) -> tuple[list[str], list[str]]:
     """Static scan for the grade and anchor discipline.
 
@@ -167,7 +138,7 @@ def scan_discipline(source: str) -> tuple[list[str], list[str]]:
     when the scan can PROVE it follows the discipline. Literal probability
     pairs must sit in the three grades; literal rationales/justifications
     must end (last line) with an "anchor: <reference>" note; a raising
-    strong-grade update of `downstream_reach` must list three or more
+    strong-grade update of `generality` must list three or more
     domains in a "domains:" clause. Anything the scan cannot prove —
     non-literal probabilities or notes, aliased statement names it can
     still resolve but whose arguments it cannot read — is a violation, not
@@ -180,8 +151,8 @@ def scan_discipline(source: str) -> tuple[list[str], list[str]]:
     (`from gaia.engine.lang import infer as i`, `import gaia.engine.lang
     as g; g.infer(...)`), and re-binding a statement outside a direct call
     is itself a violation whether the reference is a bare name (`i = infer`)
-    or a module attribute (`i = lang.infer`). A `downstream_reach` update is
-    identified by the claim's `title="downstream_reach"`, not merely by the
+    or a module attribute (`i = lang.infer`). A `generality` update is
+    identified by the claim's `title="generality"`, not merely by the
     variable name, so renaming the variable does not skip the domain gate.
     Wrapper functions that forward arguments are caught by the literality
     rule: the forwarded arguments inside the wrapper are non-literal.
@@ -226,8 +197,8 @@ def scan_discipline(source: str) -> tuple[list[str], list[str]]:
         return None
 
     # Map each plain variable that a claim() call binds to the title it
-    # declares, so a downstream_reach identity can be recognised by its
-    # claim title (`reach = claim(..., title="downstream_reach")`) and not
+    # declares, so a generality identity can be recognised by its
+    # claim title (`reach = claim(..., title="generality")`) and not
     # only by the variable name. Reassignment makes the identity ambiguous;
     # record that so the reach check stays conservative.
     claim_title_by_var: dict[str, str] = {}
@@ -309,9 +280,9 @@ def scan_discipline(source: str) -> tuple[list[str], list[str]]:
         """True when the hypothesis variable is the claim with ``title``.
 
         Identity is the claim's title, not the variable spelling: a claim
-        bound as `reach = claim(..., title="downstream_reach")` is the reach
+        bound as `reach = claim(..., title="generality")` is the reach
         claim even under a different variable name. The variable name
-        `downstream_reach` is also honoured directly, covering the ordinary
+        `generality` is also honoured directly, covering the ordinary
         case where the variable and the title coincide.
         """
         return hyp.id == title or claim_title_by_var.get(hyp.id) == title
@@ -323,6 +294,14 @@ def scan_discipline(source: str) -> tuple[list[str], list[str]]:
         if name is None:
             continue
         kwargs = {kw.arg: kw.value for kw in node.keywords if kw.arg}
+        subject = node.args[0] if node.args else (
+            kwargs.get("evidence") if name == "infer" else kwargs.get("claim")
+        )
+        if isinstance(subject, ast.Name) and is_claim_title(subject, "worth"):
+            violations.append(
+                f"line {node.lineno}: worth may only be the hypothesis of infer, "
+                "never an observation, a prior target or evidence for another claim"
+            )
         if name == "infer":
             h = kwargs.get("p_e_given_h")
             nh = kwargs.get("p_e_given_not_h")
@@ -336,7 +315,7 @@ def scan_discipline(source: str) -> tuple[list[str], list[str]]:
                     )
                 elif pair == (0.9, 0.03):
                     # Raising strong-grade update: if it targets
-                    # downstream_reach it must list >= 3 domains; and its
+                    # generality it must list >= 3 domains; and its
                     # hypothesis must be a plain claim variable so the
                     # target is auditable at all.
                     hyp = kwargs.get("hypothesis")
@@ -348,7 +327,7 @@ def scan_discipline(source: str) -> tuple[list[str], list[str]]:
                             "claim variable; anything less is not "
                             "auditable at the strongest grade"
                         )
-                    elif is_claim_title(hyp, "downstream_reach"):
+                    elif is_claim_title(hyp, "generality"):
                         note_text = (
                             note.value
                             if isinstance(note, ast.Constant)
@@ -358,9 +337,9 @@ def scan_discipline(source: str) -> tuple[list[str], list[str]]:
                         if not has_domains_clause(note_text):
                             violations.append(
                                 f"line {node.lineno}: strong-grade "
-                                "downstream_reach update without a "
+                                "generality update without a "
                                 "'domains: <one>; <two>; <three>' clause "
-                                "naming at least three independently "
+                                "naming at least three distinct, independently "
                                 "anchored phenomenon domains"
                             )
             else:
@@ -420,14 +399,13 @@ def scan_discipline(source: str) -> tuple[list[str], list[str]]:
         if note is None:
             violations.append(f"line {node.lineno}: {name} has no {note_name}")
         elif isinstance(note, ast.Constant) and isinstance(note.value, str):
-            if not TRAILING_ANCHOR_RE.search(note.value.rstrip()):
+            if not split_rationale(note.value)[1]:
                 violations.append(
                     f"line {node.lineno}: {name} {note_name} does not end "
                     "with an 'anchor: <reference>' note"
                 )
             elif name == "infer":
-                before_anchor = note.value.split("anchor:", 1)[0].strip()
-                if READER_REASONING_RE.search(before_anchor) is None:
+                if not has_reader_reasoning(note.value):
                     violations.append(
                         f"line {node.lineno}: infer rationale must declare an "
                         "authored likelihood explanation before its trailing "
@@ -476,10 +454,28 @@ def scan_package_discipline(package_dir: Path) -> tuple[list[str], list[str]]:
     if not src.is_dir():
         return violations, review_flags
     for module in sorted(src.rglob("*.py")):
-        got_violations, got_flags = scan_discipline(
-            module.read_text(encoding="utf-8")
-        )
+        source = module.read_text(encoding="utf-8")
         rel = module.relative_to(package_dir)
+        # A compile may overwrite an earlier graph. Catch named planning
+        # axes before compiling, even in exploratory mode. The compiled
+        # checks are still authoritative for dynamically created claims.
+        try:
+            tree = ast.parse(source)
+        except SyntaxError:
+            pass  # scan_discipline reports the syntax error.
+        else:
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+                    field = resource_field(node.id)
+                elif (isinstance(node, ast.keyword) and node.arg == "title"
+                      and isinstance(node.value, ast.Constant)):
+                    field = resource_field(node.value.value)
+                else:
+                    continue
+                if field:
+                    raise ValueError(f"{rel}:{node.lineno}: {field} is for planning only. "
+                                     "Preserve this package and assess scientific merit separately")
+        got_violations, got_flags = scan_discipline(source)
         violations.extend(f"{rel}: {v}" for v in got_violations)
         review_flags.extend(f"{rel}: {f}" for f in got_flags)
     return violations, review_flags
@@ -769,29 +765,18 @@ def render_graph(
         "figure -> starmap.svg (needs graphviz)",
         timeout,
     )
-def extract_worth_belief(beliefs: dict, worth_label: str) -> float:
-    """Pick the belief whose label equals worth_label; list labels on miss."""
-    entries = beliefs.get("beliefs", [])
-    matches = [e for e in entries if e.get("label") == worth_label]
-    if len(matches) != 1:
-        labels = sorted({e.get("label") for e in entries if e.get("label")})
-        raise ValueError(
-            f"expected exactly one belief labelled {worth_label!r}, found "
-            f"{len(matches)}. Labels present: {labels!r}. The top-level claim "
-            f"must be bound to a module variable named {worth_label!r}."
-        )
-    value = matches[0].get("belief")
-    if (
-        isinstance(value, bool)
-        or not isinstance(value, (int, float))
-        or not 0.0 <= float(value) <= 1.0
-    ):
-        raise ValueError(f"belief for {worth_label!r} is not in [0, 1]: {value!r}")
-    return float(value)
+
+
+def extract_worth_belief(
+    beliefs: dict, worth_label: str, *, root_id: str | None = None, ir_hash: str | None = None,
+) -> float:
+    """Read the same root probability used by the graph and detailed page."""
+    value, _ = checked_beliefs(beliefs, worth_label, root_id=root_id, ir_hash=ir_hash)
+    return value
 
 
 def count_observations(ir: dict) -> int:
-    """Count observation supports: one per observe() statement in the graph."""
+    """Raw diagnostic only, including disconnected observation supports."""
     count = 0
     for knowledge in ir.get("knowledges", []):
         metadata = knowledge.get("metadata") or {}
@@ -842,39 +827,90 @@ def package_ref(package_dir: Path, project_root: Path, ir_pin: str) -> str:
     return f"project://{quote(rel.as_posix(), safe='/')}#{ir_pin}"
 
 
-def extract_posterior(
-    package_dir: Path, worth_label: str, project_root: Path
-) -> dict:
-    """Parse .gaia artifacts into the posterior payload."""
-    gaia_dir = package_dir / ".gaia"
-    beliefs_path = gaia_dir / "beliefs.json"
-    ir_path = gaia_dir / "ir.json"
-    for path in (beliefs_path, ir_path):
-        if not path.is_file():
-            raise FileNotFoundError(
-                f"missing {path}; run the inference stages first"
-            )
-    beliefs = json.loads(beliefs_path.read_text(encoding="utf-8"))
-    ir_bytes = ir_path.read_bytes()
-    ir = load_compiled_ir(ir_bytes)
+def extraction_digest(posterior: dict) -> str:
+    """Bind the declared scope, or reproduce an unscoped historical digest."""
+    # Preserve every bit even where Python and JavaScript format numbers differently.
+    basis = {
+        **{k: v for k, v in posterior["extraction"].items() if k != "digest"},
+        "gaia_package_ref": posterior["gaia_package_ref"],
+        "evidence_count": posterior["evidence_count"],
+        "value_hex": struct.pack(">d", posterior["value"]).hex(),
+    }
+    if "assessment_scope" in posterior:
+        basis["assessment_scope"] = posterior["assessment_scope"]
+    encoded = json.dumps(basis, sort_keys=True, separators=(",", ":")).encode()
+    return "sha256:" + hashlib.sha256(encoded).hexdigest()
 
-    require_unique_exported_root(ir, worth_label)
+
+def extract_posterior(
+    package_dir: Path, worth_label: str, project_root: Path,
+    *, campaign_id: str | None = None, node_id: str | None = None,
+    revision: int | None = None,
+    materials: dict[str, Material] | None = None,
+) -> dict:
+    """Extract both quantities from a single pair of graph and belief files."""
+    gaia_dir = package_dir / ".gaia"
+    graph = {}
+    for key, name in (("ir_ref", "ir.json"), ("beliefs_ref", "beliefs.json")):
+        path = gaia_dir / name
+        if not path.is_file():
+            raise FileNotFoundError(f"missing {path}; run the inference stages first")
+        if not path.resolve().is_relative_to(package_dir.resolve()):
+            raise ValueError(f"{name} escapes the graph package")
+        graph[key] = Material(path, project_root, name)
+    ir_bytes = graph["ir_ref"].data
+    ir = load_compiled_ir(ir_bytes)
+    root = require_unique_exported_root(ir, worth_label)
     require_idea_specific_reasoning_claims(ir)
     require_authored_infer_rationales(ir)
-    audit_evidence_families(ir, worth_label)
-    value = extract_worth_belief(beliefs, worth_label)
-    evidence_count = count_observations(ir)
-    return {
+    records = audit_evidence_families(ir, worth_label)
+    if missing := unassessed_criteria(records):
+        sys.stderr.write(
+            f"Unknown from the recorded observations: {', '.join(missing)}. "
+            "Missing evidence carries no penalty.\n"
+        )
+    evidence_count = count_root_evidence_families(records)
+    if len(records) != evidence_count:
+        sys.stderr.write(
+            f"raw_observation_count={len(records)}, evidence_count={evidence_count}. "
+            "Only families with a unique path to the exported root count for ranking.\n"
+        )
+    beliefs = json.loads(graph["beliefs_ref"].data)
+    if isinstance(beliefs, dict) and isinstance(beliefs.get("beliefs"), list):
+        for item in beliefs["beliefs"]:
+            if isinstance(item, dict) and any(
+                resource_field(item.get(key)) for key in ("knowledge_id", "label", "title")
+            ):
+                raise ValueError("beliefs.json includes historical planning criteria. "
+                                 "Recompute the scientific graph in a separate package")
+    value = extract_worth_belief(beliefs, worth_label, root_id=root["id"], ir_hash=ir["ir_hash"])
+    posterior = {
         "value": value,
         "evidence_count": evidence_count,
         "gaia_package_ref": package_ref(
             package_dir, project_root, compiled_ir_pin(ir_bytes)
         ),
     }
+    if any(v is not None for v in (campaign_id, node_id, revision)):
+        if (not campaign_id or not node_id or type(revision) is not int or revision < 1):
+            raise ValueError("writeback needs --campaign-id, --node-id and a positive --revision together")
+        posterior["assessment_scope"] = ASSESSMENT_SCOPE
+        posterior["extraction"] = {
+            "campaign_id": campaign_id, "node_id": node_id, "revision": revision,
+            "root_label": worth_label, "version": 1,
+            **{key: item.ref for key, item in graph.items()},
+        }
+        posterior["extraction"]["digest"] = extraction_digest(posterior)
+    if materials is not None:
+        materials.update(graph)
+    return posterior
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--campaign-id", help="campaign receiving this posterior")
+    parser.add_argument("--node-id", help="node receiving this posterior")
+    parser.add_argument("--revision", type=int, help="node revision reviewed for this extraction")
     parser.add_argument(
         "--package", required=True, help="path to the Gaia package directory"
     )
@@ -920,6 +956,9 @@ def main(argv: list[str] | None = None) -> int:
         "finishes in seconds and an optional graph must not delay the posterior",
     )
     args = parser.parse_args(argv)
+    if any(v is not None for v in (args.campaign_id, args.node_id, args.revision)):
+        if not args.campaign_id or not args.node_id or not args.revision or args.revision < 1:
+            parser.error("provide --campaign-id, --node-id and a positive --revision together")
 
     package_dir = Path(args.package).resolve()
     if not package_dir.is_dir():
@@ -945,10 +984,26 @@ def main(argv: list[str] | None = None) -> int:
             )
             return 2
 
+    # Gaia writes compiled artifacts. Reject a misplaced package before any build.
+    if project_root not in package_dir.parents:
+        sys.stderr.write("error: the package must be a subdirectory of the project root\n")
+        return 2
+
+    try:
+        # A revised module inside a historical package must not silently
+        # replace its original compiled graph or beliefs.
+        previous_ir = package_dir / ".gaia" / "ir.json"
+        if previous_ir.is_file():
+            if not previous_ir.resolve().is_relative_to(package_dir):
+                raise ValueError("ir.json escapes the graph package")
+            prior = load_compiled_ir(previous_ir.read_bytes())
+            require_scientific_inputs(compiled_knowledge_map(prior))
+        violations, review_flags = scan_package_discipline(package_dir)
+    except (OSError, ValueError) as exc:
+        sys.stderr.write(f"error: {exc}\n")
+        return 2
     gaia_bin = resolve_gaia_bin(args.gaia_bin)
     check_gaia_version(gaia_bin)
-
-    violations, review_flags = scan_package_discipline(package_dir)
     for finding in review_flags:
         sys.stderr.write(f"discipline review flag: {finding}\n")
     for finding in violations:
@@ -971,9 +1026,8 @@ def main(argv: list[str] | None = None) -> int:
 
     run_stage(gaia_bin, ["build", "compile"], package_dir)
     try:
-        compiled_ir = load_compiled_ir(
-            (package_dir / ".gaia" / "ir.json").read_bytes()
-        )
+        compiled_bytes = (package_dir / ".gaia" / "ir.json").read_bytes()
+        compiled_ir = load_compiled_ir(compiled_bytes)
         require_unique_exported_root(compiled_ir)
         require_idea_specific_reasoning_claims(compiled_ir)
         require_authored_infer_rationales(compiled_ir)
@@ -982,20 +1036,38 @@ def main(argv: list[str] | None = None) -> int:
         sys.stderr.write(f"error: {exc}\n")
         return 2
     run_stage(gaia_bin, ["build", "check"], package_dir)
-    run_stage(gaia_bin, ["run", "infer"], package_dir)
+    beliefs_path = package_dir / ".gaia" / "beliefs.json"
+    try:
+        previous = beliefs_path.stat() if beliefs_path.is_file() else None
+        run_stage(gaia_bin, ["run", "infer"], package_dir)
+        current = beliefs_path.stat()
+        if (previous is not None and previous.st_ino == current.st_ino
+                and previous.st_mtime_ns == current.st_mtime_ns
+                and previous.st_ctime_ns == current.st_ctime_ns):
+            raise ValueError("inference did not refresh beliefs.json")
+        materials = {}
+        posterior = extract_posterior(
+            package_dir, "worth", project_root,
+            campaign_id=args.campaign_id, node_id=args.node_id, revision=args.revision,
+            materials=materials,
+        )
+        if posterior["gaia_package_ref"] != package_ref(package_dir, project_root, compiled_ir_pin(compiled_bytes)):
+            raise ValueError("compiled graph changed during inference")
+        if "extraction" in posterior and not violations:
+            for item in materials.values():
+                item.preserve()
+    except (OSError, ValueError) as exc:
+        sys.stderr.write(f"error: {exc}\n")
+        return 2
 
     if not args.no_render:
         render_graph(gaia_bin, package_dir, project_root, args.render_timeout)
 
-    try:
-        posterior = extract_posterior(package_dir, "worth", project_root)
-    except (FileNotFoundError, ValueError, json.JSONDecodeError) as exc:
-        sys.stderr.write(f"error: {exc}\n")
-        return 2
-
     if violations:
         # A posterior extracted over allowed violations is exploration
         # material: mark the reference so the writeback contract refuses it.
+        posterior.pop("extraction", None)
+        posterior.pop("assessment_scope", None)
         posterior["gaia_package_ref"] = (
             "exploration-only:" + posterior["gaia_package_ref"]
         )

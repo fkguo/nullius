@@ -766,3 +766,146 @@ def test_not_ready_report_written_atomically(tmp_path):
     assert "manifest_missing" in text
     leftovers = [p for p in tmp_path.iterdir() if p.name.startswith("report.md.tmp")]
     assert leftovers == []
+
+
+def _figure_entry(paper: Path, name: str) -> dict:
+    return {"id": "fig:plot", "kind": "figure", "artifact": name,
+            "run_id": "r", "code_rev": "c", "env_fingerprint": "e", "checksum": _sha256(paper / name)}
+
+
+def test_literal_spaces_and_ordinary_linebreaks_do_not_join_names(tmp_path):
+    paper = _paper(tmp_path, "")
+    (paper / "plot.pdf").write_bytes(b"first")
+    (paper / "pl ot.pdf").write_bytes(b"second")
+    for argument in ("pl ot.pdf", "pl\n  ot.pdf", "pl % text\n ot.pdf"):
+        (paper / "main.tex").write_text("% header\n% second\n\\includegraphics{" + argument + "}\n")
+        _write_manifest(paper, [_figure_entry(paper, "plot.pdf")])
+        wrong = _run_cli(["--root", str(paper)])
+        assert wrong.returncode == 2
+        assert "unbound_figure" in wrong.stdout and "main.tex:3" in wrong.stdout
+        _write_manifest(paper, [_figure_entry(paper, "pl ot.pdf")])
+        right = _run_cli(["--root", str(paper)])
+        assert right.returncode == 0 and "compiled figures: pending" in right.stdout
+
+
+def test_comment_joins_only_the_filename_and_preserves_physical_lines(tmp_path):
+    tex = tmp_path / "article.tex"
+    tex.write_text("A 5\\% change.\n\\includegraphics{pl% text\n % skip\n ot.pdf}\n"
+                   "% ignored\n\\includegraphics{unbound.pdf} % origin: sum\n")
+    refs, anchors = cpb.scan_tex_file(tex)
+    assert [(ref.path_as_written, ref.line) for ref in refs] == [("plot.pdf", 2), ("unbound.pdf", 6)]
+    assert [(ref.anchor_id, ref.line) for ref in anchors] == [("sum", 6)]
+
+
+def test_macro_name_does_not_become_a_literal_path(tmp_path):
+    paper = _paper(tmp_path, r"\includegraphics{figures\name.pdf}")
+    (paper / "figures/name.pdf").write_bytes(b"a")
+    _write_manifest(paper, [_figure_entry(paper, "figures/name.pdf")])
+    result = _run_cli(["--root", str(paper)])
+    assert result.returncode == 2 and "unresolved_figure" in result.stdout
+    assert "compiled figures: pending" in result.stdout
+
+
+def test_extensionless_lookup_checks_disk_and_literal_search_directories(tmp_path):
+    paper = _paper(tmp_path, "")
+    (paper / "figures/plot.pdf").write_bytes(b"pdf")
+    (paper / "figures/plot.png").write_bytes(b"png")
+    (paper / "figures/plot.csv").write_bytes(b"data")
+    for order in (".png,.pdf", ".pdf,.png"):
+        (paper / "main.tex").write_text(
+            r"\graphicspath{{figures/}}\DeclareGraphicsExtensions{" + order + r"}\includegraphics{plot}")
+        for ext in (".pdf", ".png"):
+            _write_manifest(paper, [_figure_entry(paper, "figures/plot" + ext)])
+            result = _run_cli(["--root", str(paper)])
+            assert result.returncode == 2 and "ambiguous_figure_binding" in result.stdout
+    (paper / "figures/plot.pdf").unlink()
+    assert _run_cli(["--root", str(paper)]).returncode == 0
+    (paper / "plot.png").write_bytes(b"another png")
+    assert _run_cli(["--root", str(paper)]).returncode == 2
+    (paper / "main.tex").write_text(r"\includegraphics{figures/plot.png}")
+    assert _run_cli(["--root", str(paper)]).returncode == 0
+
+
+def test_static_scan_needs_no_build_and_distinguishes_missing_checksums(tmp_path):
+    paper = _paper(tmp_path, r"\includegraphics{figure.pdf}")
+    (paper / "figure.pdf").write_bytes(b"figure")
+    entry = _figure_entry(paper, "figure.pdf")
+    del entry["checksum"]
+    _write_manifest(paper, [entry])
+    result = _run_cli(["--root", str(paper)])
+    assert result.returncode == 0 and "compiled figures: pending" in result.stdout
+    checked = _run_cli(["--root", str(paper), "--compile", "main.tex"])
+    assert checked.returncode == 2 and "require checksums" in checked.stdout
+    (paper / "main.tex").write_text("A prediction.\n")
+    _write_manifest(paper, [])
+    draft = _run_cli(["--root", str(paper)])
+    assert draft.returncode == 0 and "compiled figures: not_applicable" in draft.stdout
+    assert not (paper / "main.pdf").exists()
+
+
+def test_ordinary_paper_build_checks_actual_recorded_bytes(tmp_path):
+    import shutil
+    import pytest
+
+    if not all(shutil.which(cmd) for cmd in ("latexmk", "pdflatex", "pdftotext")):
+        pytest.skip("requires latexmk, pdfLaTeX and pdftotext")
+    for name, label in (("a b", "SELECTED"), ("ab", "DECOY")):
+        (tmp_path / f"{name}.tex").write_text(
+            r"\documentclass{article}\pagestyle{empty}\begin{document}" + label + r"\end{document}")
+        subprocess.run(["pdflatex", "-no-shell-escape", "-halt-on-error", "-interaction=batchmode",
+                        f"{name}.tex"], cwd=tmp_path, check=True)
+    paper = _paper(tmp_path, "\\documentclass{article}\\usepackage{graphicx}\\begin{document}\n"
+                             "\\includegraphics[width=200pt]{figures/a\n b.pdf}\\end{document}\n")
+    for name in ("a b.pdf", "ab.pdf"):
+        (tmp_path / name).rename(paper / "figures" / name)
+    _write_manifest(paper, [_figure_entry(paper, "figures/a b.pdf")])
+    result = _run_cli(["--root", str(paper), "--compile", "main.tex"])
+    assert result.returncode == 0 and "compiled figures: verified" in result.stdout, result.stdout + result.stderr
+    text = subprocess.check_output(["pdftotext", paper / "main.pdf", "-"], text=True)
+    assert "SELECTED" in text and "DECOY" not in text
+    assert "figures/a b.pdf" in (paper / "main.fls").read_text()
+    assert not (paper / "paper_manifest.json").exists()
+    assert not (paper / "export_manifest.json").exists()
+
+
+def test_report_may_refresh_its_own_output_but_never_overwrite_evidence(tmp_path):
+    paper, manifest = _green_paper(tmp_path)
+    report = paper / "check.md"
+    args = ["--root", str(paper), "--report"]
+    assert _run_cli([*args, str(report)]).returncode == 0
+    original = report.read_bytes()
+    manifest.write_text("{invalid")
+    unrelated = paper / "notes.md"
+    unrelated.write_bytes(b"earlier observation")
+    symlink = paper / "linked.md"
+    symlink.symlink_to(unrelated)
+    for target in (unrelated, symlink, paper / "main.pdf", paper / "artifacts/runs/old/check.md"):
+        r = _run_cli([*args, str(target)])
+        assert r.returncode == 2
+    assert unrelated.read_bytes() == b"earlier observation" and symlink.is_symlink()
+    assert not (paper / "main.pdf").exists() and not (paper / "artifacts").exists()
+    assert report.read_bytes() == original
+    # A previous report can itself be the input of a (now stale) build.
+    receipt = paper / "export_manifest.json"
+    receipt.write_text(json.dumps({"input_hashes": {report.name: _sha256(report)}}))
+    assert _run_cli([*args, str(report)]).returncode == 2
+    assert report.read_bytes() == original
+    receipt.unlink()
+    assert _run_cli([*args, str(report)]).returncode == 2
+    assert "NOT_READY" in report.read_text() and "manifest_invalid" in report.read_text()
+
+
+def test_origin_marker_spacing_cannot_hide_a_number(tmp_path):
+    paper = _paper(tmp_path, "Result 3 % origin : num:k\n")
+    _write_manifest(paper, [])
+    assert _run_cli(["--root", str(paper)]).returncode != 0
+    _, anchors = cpb.scan_tex_file(paper / "main.tex")
+    assert [a.anchor_id for a in anchors] == ["num:k"]
+
+
+def test_conflicting_run_ids_are_not_last_one_wins(tmp_path):
+    paper, manifest = _green_paper(tmp_path)
+    assert _run_cli(["--root", str(paper)]).returncode == 0
+    raw = manifest.read_text()
+    manifest.write_text(raw.replace('"run_id":', '"run_id":"other","run_id":', 1))
+    assert _run_cli(["--root", str(paper)]).returncode == 2

@@ -9,11 +9,11 @@
  * - Redirect limit enforcement
  */
 
-import { randomBytes } from 'crypto';
+import { randomBytes, createHash } from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
 import type { z } from 'zod';
-import { commitStagedDurable, fileIdentityOfFd, invalidParams, unlinkIfSameFile, upstreamError } from '@nullius/shared';
+import { fsyncParentDirectoryDurable, commitStagedDurable, fileIdentityOfFd, invalidParams, unlinkIfSameFile, upstreamError } from '@nullius/shared';
 import type { FileIdentity } from '@nullius/shared';
 import type { OpenAlexContentSchema } from '../tools/schemas.js';
 import { openalexFetchFullUrl, getCostSummary, getResponseMeta } from './rateLimiter.js';
@@ -41,11 +41,13 @@ function normalizeWorkId(rawId: string): string {
 
 export async function handleContent(
   args: z.output<typeof OpenAlexContentSchema>,
+  projectDataDir?: () => string,
 ): Promise<{
   work_id: string;
   type: string;
   file_path: string;
   file_size: number;
+  sha256: string;
   mime_type: string;
   uri: string;
   cost: ReturnType<typeof getCostSummary>;
@@ -58,15 +60,22 @@ export async function handleContent(
 
   // Resolve output directory; the default one is held to the data dir too, so
   // a `content` link that leads out of it is refused like an out_dir would be.
+  const base = projectDataDir?.() ?? getDataDir();
   const outDirResolved = args.out_dir
-    ? guardPath(getDataDir(), path.resolve(args.out_dir), 'out_dir')
-    : guardPath(getDataDir(), path.join(getDataDir(), 'content'), 'content dir');
+    ? guardPath(base, path.resolve(args.out_dir), 'out_dir')
+    : guardPath(base, path.join(base, 'content'), 'content dir');
   ensureDir(outDirResolved);
+  const realDir = fs.realpathSync(outDirResolved);
+  const checkRoot = () => {
+    if ((projectDataDir && projectDataDir() !== base) || fs.realpathSync(outDirResolved) !== realDir) {
+      throw invalidParams('OpenAlex content directory changed during download');
+    }
+  };
 
   // Safe filename: workId with non-alphanumeric chars replaced
   const safeId = workId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 100);
-  const fileName = `${safeId}.${ext}`;
-  const destPath = guardPath(outDirResolved, path.join(outDirResolved, fileName), 'output file');
+  let fileName = `${safeId}.${ext}`;
+  let destPath = guardPath(outDirResolved, path.join(outDirResolved, fileName), 'output file');
   // Fresh staging name beside the destination, so the rename stays within one
   // directory and no entry left at a predictable name is reused.
   const tmpPath = `${destPath}.${process.pid}.${randomBytes(8).toString('hex')}.tmp`;
@@ -107,11 +116,16 @@ export async function handleContent(
   // 'wx' is O_CREAT|O_EXCL: the open fails on any existing entry at tmpPath,
   // a symlink included (whatever it points to), so the bytes can only land in
   // a file created here.
+  checkRoot();
+  const hash = createHash('sha256');
   const fd = fs.openSync(tmpPath, 'wx');
   // Cleanup removes tmpPath only while it still names the file created here
   // (same device and inode); an entry someone else put at that name stays.
   let staged: FileIdentity | undefined;
-  const removeStaged = (): void => unlinkIfSameFile(tmpPath, staged);
+  const removeStaged = () => {
+    try { checkRoot(); } catch { return; }
+    unlinkIfSameFile(tmpPath, staged);
+  };
   let totalBytes = 0;
   const limitBytes = args.max_size_mb * 1024 * 1024;
   try {
@@ -127,9 +141,11 @@ export async function handleContent(
             `Download exceeded max_size_mb (${args.max_size_mb}): stopped at ${(totalBytes / 1024 / 1024).toFixed(1)} MB`,
           );
         }
-        fs.writeSync(fd, Buffer.from(value));
+        fs.writeFileSync(fd, value);
+        hash.update(value);
       }
     }
+    if (!totalBytes) throw upstreamError('Empty OpenAlex content response');
     fs.fsyncSync(fd);
   } catch (err) {
     try { fs.closeSync(fd); } catch { /* best-effort */ }
@@ -144,11 +160,37 @@ export async function handleContent(
     throw err;
   }
 
-  // Commit: rename, then fsync the parent directory. A staging file whose
-  // rename failed is removed, since each attempt has its own name and none is
-  // reused. Once the rename has returned, the staging name is never touched
-  // again, whatever the directory fsync does.
-  commitStagedDurable(tmpPath, destPath, removeStaged);
+  const sha256 = hash.digest('hex');
+  try {
+    checkRoot();
+    const entry = fs.lstatSync(tmpPath, { bigint: true });
+    if (!entry.isFile() || entry.dev !== staged.dev || entry.ino !== staged.ino || entry.size !== BigInt(totalBytes)) {
+      throw invalidParams('OpenAlex content staging file changed during download');
+    }
+    if (projectDataDir) {
+      fileName = safeId + '-' + sha256 + '.' + ext;
+      destPath = path.join(outDirResolved, fileName);
+      try {
+        fs.linkSync(tmpPath, destPath);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+        const prior = fs.lstatSync(destPath);
+        if (!prior.isFile() || prior.size !== totalBytes ||
+            createHash('sha256').update(fs.readFileSync(destPath)).digest('hex') !== sha256) {
+          throw invalidParams('OpenAlex content already exists with different bytes');
+        }
+      }
+    }
+  } catch (error) {
+    removeStaged();
+    throw error;
+  }
+  if (projectDataDir) {
+    removeStaged();
+    fsyncParentDirectoryDurable(destPath);
+  } else {
+    commitStagedDurable(tmpPath, destPath, removeStaged);
+  }
 
   const uri = `openalex://content/${workId}/${fileName}`;
 
@@ -157,6 +199,7 @@ export async function handleContent(
     type: args.type,
     file_path: destPath,
     file_size: totalBytes,
+    sha256,
     mime_type: mimeBase,
     uri,
     cost: getCostSummary(),

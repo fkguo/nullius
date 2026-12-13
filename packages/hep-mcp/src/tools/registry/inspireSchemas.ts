@@ -7,12 +7,13 @@ import {
   TopicAnalysisToolSchema,
   TraceOriginalSourceToolSchema,
 } from '../research/schemas.js';
-import { OutputDirSchema, SafePathSegmentSchema, SearchExportFormatSchema, strictBudgetInt } from './projectSchemas.js';
+import { OutputDirSchema, SafePathSegmentSchema, SearchCacheOptions, SearchExportFormatSchema, strictBudgetInt } from './projectSchemas.js';
 
 const SortSchema = z.enum(['mostrecent', 'mostcited']);
 const JsonMarkdownSchema = z.enum(['json', 'markdown']);
 
 export const InspireSearchToolSchema = z.object({
+  ...SearchCacheOptions,
   query: z.string().min(1),
   sort: SortSchema.optional(),
   size: strictBudgetInt({ min: 1, max: 1000 }).default(25).describe(
@@ -36,6 +37,8 @@ export const InspireSearchNextToolSchema = z.object({
 });
 
 export const FindConnectionsToolSchema = FindConnectionsParamsSchema.extend({
+  resume_sha256: z.string().regex(/^[a-f0-9]{64}$/).optional()
+    .describe('Retry missing lookups using a failed query digest with the same project and parameters.'),
   recids: z.array(InspireRecidSchema).min(1),
 }).strict();
 
@@ -183,6 +186,13 @@ export const InspireResolveCitekeyToolSchema = z
     }
   });
 
+const manifestDigest = z.string().regex(/^[0-9a-f]{64}$/).optional()
+  .describe('Read an existing verified snapshot by manifest digest. Never fetch a replacement.');
+const sourceSelection = {
+  manifest_sha256: manifestDigest,
+  source_output_dir: z.string().min(1).optional().describe('Same data-root subdirectory as inspire_paper_source options.output_dir, if set.'),
+};
+
 export const PaperSourceToolSchema = z.object({
   identifier: z.string().min(1),
   mode: z.enum(['urls', 'content', 'metadata', 'auto']),
@@ -190,14 +200,17 @@ export const PaperSourceToolSchema = z.object({
     .object({
       prefer: z.enum(['latex', 'pdf', 'auto']).optional(),
       extract: z.boolean().optional(),
-      auto_cleanup: z.boolean().optional(),
+      auto_cleanup: z.literal(false).optional().describe('Source snapshots are retained.'),
+      manifest_sha256: manifestDigest,
+      refresh: z.boolean().optional(),
       check_availability: z.boolean().optional(),
-      output_dir: z.string().optional(),
-    })
+      output_dir: z.string().min(1).optional(),
+    }).strict()
     .optional(),
-});
+}).strict();
 
 export const InspireParseLatexToolSchema = z.object({
+  ...sourceSelection,
   output_dir: OutputDirSchema,
   identifier: z.string().min(1),
   components: z
@@ -237,13 +250,14 @@ export const CleanupDownloadsToolSchema = z.object({
 });
 
 export const ValidateBibliographyToolSchema = z.object({
+  ...sourceSelection,
   identifier: z.string().min(1),
   scope: z.enum(['manual_only', 'all']).optional().default('manual_only'),
   check_discrepancies: z.boolean().optional().default(true),
   validate_against_inspire: z.boolean().optional().default(false),
   require_locatable: z.boolean().optional().default(true),
   max_entries: optionalBudgetInt({ min: 0 }),
-});
+}).strict();
 
 let classifyPapersCache: ((papers: any[]) => any[]) | null = null;
 
@@ -284,10 +298,12 @@ export function hashParseLatexRequest(params: {
   identifier: string;
   components: string[];
   options?: unknown;
+  manifest_sha256: string;
 }): string {
   const material = stableStringify({
     identifier: params.identifier,
     components: params.components,
+    manifest_sha256: params.manifest_sha256,
     options: params.options ?? null,
   });
   return createHash('sha256').update(material, 'utf8').digest('hex').slice(0, 16);

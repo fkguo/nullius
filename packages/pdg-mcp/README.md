@@ -33,6 +33,8 @@ Design principles:
 
 Large outputs are written under `$PDG_DATA_DIR/artifacts`. `pdg_info` reports `data_dir` and `artifacts_dir`; artifact-producing tools may return a `pdg://artifacts/<name>` identifier as a local pointer, but the file content remains in that directory.
 
+Default filenames include the SHA-256 digest of the saved bytes. An existing file can be reused only for identical content. If an explicit `artifact_name` conflicts, choose a different name or omit it. Publication requires a local filesystem with hard links. Reuse leaves the original expiry time unchanged. For long-term use, save the file and its digest outside the cache before expiry.
+
 ## Tools (`pdg_*`)
 
 ### 1) `pdg_info`
@@ -44,8 +46,10 @@ Input: `{}`
 Key outputs:
 
 - `db.configured`: whether `PDG_DB_PATH` is configured
-- if configured: `db.file.sha256`, `db.edition`, `db.license`, `db.citation`, etc. (from `pdginfo`)
+- if configured: `db.file.sha256` and the `pdginfo` fields such as `db.edition`, `db.license` and `db.citation`
 - `data_dir` / `artifacts_dir`
+
+`pdg_info` reads the edition and computes `db.file.sha256` from the same database image. Each call needs temporary space for one private, read-only copy. Use a standalone SQLite snapshot without a `-wal` or `-journal` file. If the database changes during the read, retry with a stable snapshot. The fingerprint applies to this call. Keep `PDG_DB_PATH` fixed throughout a series of queries.
 
 ### 2) `pdg_find_particle`
 
@@ -95,7 +99,7 @@ Source-value boundary:
 - `allow_derived` has been retired and is rejected as an unknown parameter. If a research question requires a derived quantity, the host reads the relevant source records and performs the calculation in the research project, recording its assumptions, formula, units, uncertainties and source locators.
 - The quick result is a database-ordered preview: properties with a `D` flag prefix come first, then `sort` and identifier; value rows put Summary Table records first, then `sort` and row identifier. This ordering does not establish a unique physical interpretation. `alternatives` reports other candidate properties (within the quick lookup's first 10) and the row count.
 - Use `pdg_get` on the returned property identifier to inspect every stored value row for the selected edition, including limits, confidence levels, comments and asymmetric or missing uncertainties. `pdg_get` on the particle identifier lists its property children (up to 50 in the preview, with the total count).
-- Existing saved derived results remain historical files with their original bytes and provenance; they are not regenerated or reclassified. Artifact-cache retention is unchanged, so retain research evidence in the research project rather than relying on the cache TTL.
+- Existing saved derived results remain historical files with their original bytes and provenance; they are not regenerated or reclassified. Automatic expiry is limited to cache names of the form `pdg_…_<sha256>.json[l]`. Use a separate descriptive name for a retained file. Cleanup refuses linked artifact directories. Preserve research evidence in the project.
 
 ### 4) `pdg_get`
 
@@ -188,20 +192,17 @@ This tool also supports a **particle-mode** entry point:
 - you can pass a `particle` selector (`name | mcid | pdgid`), or
 - pass a numeric `pdgid` string as a convenience shorthand for **MCID** (e.g. `111` for `pi0`).
 
-If the particle maps to **multiple measurement series** (multiple child PDG identifiers under the particle), the tool returns a **JSON artifact** with series options instead of measurement JSONL.
+With no property specified, a single measured series is selected automatically. Multiple series or no measured series return a JSON file with the available choices.
 
-Input:
+Supply one of the following inputs.
 
-Exactly one of (or use property_pdgid directly):
-
-- `pdgid: string` (PDG identifier like `S009T`; numeric strings are treated as MCID/PDG code)
+- `pdgid: string` for a particle or a property such as `S009T`. Numeric strings can select an MCID.
 - `particle: { name | mcid | pdgid, case_sensitive?: boolean = false }`
-- `property_pdgid: string` (can be used alone to directly query a specific PDG identifier like `S009R1`)
+- `property_pdgid: string` alone for a property such as `S009R1`
 
-Optional disambiguation (when using `particle` or numeric `pdgid`):
+With `pdgid` or `particle`, you may add either `property_pdgid` to specify a child series or `data_type` to select a unique type such as `T`, `M` or `BR`. If the identifier already specifies a property, the extra selector must agree with it. A conflict returns `INVALID_PARAMS` before any artifact is written.
 
-- `property_pdgid?: string` (choose a specific child series under the particle, e.g. `S009T`)
-- `data_type?: string` (choose by PDGID.DATA_TYPE, e.g. `T`, `M`, `BR`)
+Other options
 
 - `case_sensitive?: boolean = false`
 - `start?: int = 0`
@@ -225,10 +226,9 @@ Key outputs:
     - `footnotes[]`: from `pdgmeasurement_footnote` + `pdgfootnote` (if enabled)
 - Series-options mode (JSON):
   - `summary.kind = 'series_options'`
-  - `summary.requires_selection = true` (indicates you must stop and select a series)
-  - `summary.stop_here = true` (**CRITICAL**: do NOT call again with the same particle/pdgid)
-  - the artifact lists candidate series under the particle (with `measurement_count`) and hints for the next call
-  - **CRITICAL**: When you receive `series_options` or `stop_here=true`, you MUST STOP querying immediately. Do NOT call `pdg_get_measurements` again with the same particle/pdgid - this causes infinite loops. Instead, use one of the `example_next_calls` with `property_pdgid` or `data_type` to select a specific series.
+  - `summary.stop_here = true` means stop and avoid repeating the same query.
+  - When `summary.requires_selection` is true, inspect the JSON file for up to 100 series and their measurement counts. `summary.example_next_calls` gives up to three examples using a unique `data_type` or an explicit `property_pdgid`.
+  - When no series has measurements, `summary.requires_selection` is false and `summary.example_next_calls` is empty.
 
 ### 9) `pdg_batch`
 
@@ -259,6 +259,7 @@ Key outputs:
 - `uri: pdg://artifacts/<name>`
 - `summary.ok/errors/skipped` + `preview`
 - artifact stores the full call log (`duration_ms`, per-call errors/results) for audit and reproducibility
+- Before publishing the batch log, the server rechecks each successful artifact URI against its recorded size and SHA-256. A missing or changed artifact stops publication even with `continue_on_error=true`. Previously written files remain in the cache.
 
 ## Bridge to `hep-mcp` (Reference workflow)
 

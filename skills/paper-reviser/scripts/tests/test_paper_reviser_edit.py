@@ -114,23 +114,42 @@ class PaperReviserEditTests(unittest.TestCase):
         )
         self.assertFalse(ok)
 
-    def test_detect_revision_context_identifies_referee_response_without_filename_hint(self) -> None:
-        tex = textwrap.dedent(
-            r"""
-            \section*{Response to Referee A}
-            \subsection*{Comment 1}
-            The referee asks about the novelty claim.
+    def test_revision_scope_comes_from_reading_instead_of_headings(self) -> None:
+        for mode in ("referee_response", "paper_revision"):
+            read = f"document_mode : {mode.upper()}\nThe text discusses replies to referees."
+            ctx = paper_reviser_edit._detect_revision_context(readthrough_md=read)
+            self.assertEqual(ctx["mode"], mode)
+        for read in ("Referee reply", "DOCUMENT_MODE: UNCERTAIN",
+                     "DOCUMENT_MODE: referee_response\nDOCUMENT_MODE: paper_revision"):
+            with self.assertRaises(ValueError):
+                paper_reviser_edit._detect_revision_context(readthrough_md=read)
 
-            \subsection*{Response}
-            We clarified the comparison and revised the manuscript accordingly.
+    def test_complete_single_verdict_required(self) -> None:
+        parse = paper_reviser_edit._parse_verdict
+        self.assertEqual(parse("\ufeff verdict : Ready\n"), "READY")
+        self.assertEqual(parse("verdict： not_ready"), "NOT_READY")
+        for text in ("READY|NOT_READY", "READYish", "READY unless corrected",
+                     "READY\nVERDICT: NOT_READY", "READY\n- verdict: READY"):
+            with self.assertRaises(ValueError):
+                parse("VERDICT: " + text)
 
-            \section*{Revised manuscript text}
-            \section{Introduction}
-            """
-        ).strip() + "\n"
-        ctx = paper_reviser_edit._detect_revision_context(tex=tex, extra_context="", readthrough_md="")
-        self.assertEqual(ctx["mode"], "referee_response")
-        self.assertGreaterEqual(len(ctx["signals"]), 2)
+    def test_response_localization_reads_auditor_mapping_and_preserves_it(self) -> None:
+        base = "VERDICT: READY\nclaim_strength : pass\nnovelty_support: na\ncorrection_convergence: Pass\n"
+        evidence = "作者回复第二段 → 第三节末段"
+        declaration = "response_localization: verified\nlocalization_evidence: " + evidence
+        for fields, accepted in [(declaration, True), ("Section 1 revised", False),
+                                 ("RESPONSE_LOCALIZATION: VERIFIED", False),
+                                 ("~~~example\n" + declaration + "\n~~~", False),
+                                 (declaration + "\nRESPONSE_LOCALIZATION: NOT_VERIFIED", False),
+                                 (declaration + "\n- CLAIM_STRENGTH: FAIL", False)]:
+            audit = base + fields
+            response = paper_reviser_edit._build_response_localization_audit(
+                document_mode="referee_response", audit_md=audit, clean_tex="作者回复", tracked_tex="")
+            blockers = paper_reviser_edit._collect_contract_blockers(
+                document_mode="referee_response", audit_md=audit, response_revision_audit_md=response, tracked_delivery={})
+            self.assertEqual(not blockers, accepted, fields)
+            if accepted:
+                self.assertIn(evidence, response)
 
     def test_writer_prompt_in_referee_mode_makes_comments_read_only_and_demands_localization(self) -> None:
         prompt = paper_reviser_edit._system_prompt_writer(
@@ -284,7 +303,7 @@ class PaperReviserEditTests(unittest.TestCase):
     def test_response_localization_audit_marks_missing_anchor_as_not_verified(self) -> None:
         audit_md = paper_reviser_edit._build_response_localization_audit(
             document_mode="referee_response",
-            changes_md="# Changes\n- Revised the response.\n",
+            audit_md="# Changes\n- Revised the response in Section 1.\n",
             clean_tex="\\section{Intro}\nText.\n",
             tracked_tex="\\section{Intro}\nText.\n",
         )
@@ -394,6 +413,42 @@ class PaperReviserEditTests(unittest.TestCase):
         self.assertIn("claim_strength", joined)
         self.assertIn("novelty_support", joined)
         self.assertIn("correction_convergence", joined)
+
+    def test_shorter_candidate_and_nonzero_auditor_are_not_silent_successes(self) -> None:
+        def block(name, value):
+            return f"%%__CODEX_BLOCK__{name}__BEGIN__\n{value}\n%%__CODEX_BLOCK__{name}__END__\n"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            draft = root / "input.tex"
+            draft.write_text("A repeated sentence. " * 5 + "\n")
+            runner = root / "unused.sh"
+            self._write_stub_runner(runner)
+            for name, exit_code, expected in (("reviewed", 0, 0), ("unreviewed", 0, 1), ("failed", 1, 2)):
+                out = root / name
+                argv = ["reviser", "--in", str(draft), "--out-dir", str(out), "--run-models", "--mode", "fast",
+                        "--max-rounds", "1", "--writer-model", "mock", "--auditor-model", "mock",
+                        "--claude-runner", str(runner), "--gemini-runner", str(runner)]
+
+                def backend(*, stage, out_file, **kwargs):
+                    if stage == "readthrough":
+                        body = block("READTHROUGH_MD", "DOCUMENT_MODE: paper_revision") + block("RISK_FLAGS_MD", "None") + block("GLOBAL_STYLE_NOTES_MD", "None")
+                    elif stage == "writer" or stage.startswith("repair_"):
+                        body = block("CHANGES_MD", "Removed repetition.") + block("OPEN_QUESTIONS_MD", "None") + block("CLEAN_TEX", "A repeated sentence.")
+                    else:
+                        self.assertTrue(stage.startswith("auditor"))
+                        audit = "VERDICT: READY\nCLAIM_STRENGTH: PASS\nNOVELTY_SUPPORT: NA\nCORRECTION_CONVERGENCE: PASS"
+                        if name != "unreviewed":
+                            audit += "\nCONTENT_PRESERVED: PASS\nREMOVAL_REVIEW: Removed four identical copies of the first sentence."
+                        body = block("AUDIT_MD", audit) + block("VERIFICATION_REQUESTS_MD", "None")
+                    out_file.write_text(body)
+                    return exit_code if stage.startswith("auditor") else 0
+
+                with mock.patch.object(sys, "argv", argv), mock.patch.object(paper_reviser_edit, "_run_backend", backend):
+                    self.assertEqual(paper_reviser_edit.main(), expected)
+                run = json.loads((out / "run.json").read_text())
+                if expected != 2:
+                    self.assertEqual(run["deep_verifier_verdict"], "SKIPPED")
+                    self.assertEqual(run["converged"], expected == 0)
 
     def test_main_marks_full_document_latexdiff_missing_as_not_ready(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -677,11 +732,6 @@ class PaperReviserEditTests(unittest.TestCase):
             input_tex = tmp / "fragment.tex"
             input_tex.write_text("\\section{Intro}\nOld.\n", encoding="utf-8")
             out_dir = tmp / "out"
-            claude_runner = tmp / "claude.sh"
-            gemini_runner = tmp / "gemini.sh"
-            self._write_stub_runner(claude_runner)
-            self._write_stub_runner(gemini_runner)
-
             # codex + kimi runners resolved via the generic sibling-skills probe.
             codex_runner = tmp / "run_codex.sh"
             kimi_runner = tmp / "run_kimi.sh"
@@ -702,10 +752,6 @@ class PaperReviserEditTests(unittest.TestCase):
                 "codex",
                 "--auditor-backend",
                 "kimi",
-                "--claude-runner",
-                str(claude_runner),
-                "--gemini-runner",
-                str(gemini_runner),
             ]
             with mock.patch.object(sys, "argv", argv):
                 with mock.patch.object(paper_reviser_edit, "_resolve_family_runner", side_effect=fake_resolve):

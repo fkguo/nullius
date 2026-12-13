@@ -10,7 +10,8 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { invalidParams } from '@nullius/shared';
 
 // Mock the API client
-vi.mock('../src/api/client.js', () => ({
+vi.mock('../src/api/client.js', async importOriginal => ({
+  ...await importOriginal<typeof import('../src/api/client.js')>(),
   search: vi.fn(),
   searchAll: vi.fn(),
   searchByUrl: vi.fn(),
@@ -18,7 +19,7 @@ vi.mock('../src/api/client.js', () => ({
   getPaperExplained: vi.fn(),
   getByDoi: vi.fn(),
   getByArxiv: vi.fn(),
-  getReferences: vi.fn(),
+  getReferencePage: vi.fn(),
   getCitations: vi.fn(),
   getBibtex: vi.fn(),
   batchGetPapers: vi.fn(),
@@ -182,7 +183,7 @@ describe('Tool Handlers (current exposure)', () => {
       total: 3,
       papers: papers.slice(0, 2),
       has_more: true,
-      next_url: 'https://inspirehep.net/api/literature?q=x&size=2&page=2',
+      next_url: 'https://inspirehep.net/api/literature?q=t%3Aqcd*&size=2&page=2',
     } as any);
 
     vi.mocked(api.searchByUrl).mockResolvedValueOnce({
@@ -224,14 +225,14 @@ describe('Tool Handlers (current exposure)', () => {
         total: 2,
         papers: [
           {
-            recid: 'p1',
+            recid: '1',
             title: 'Phase-one paper',
             authors: ['Author A'],
             year: 2020,
             citation_count: 12,
           },
           {
-            recid: 'p2',
+            recid: '2',
             title: 'Phase-two paper',
             authors: ['Author B'],
             year: 2024,
@@ -273,14 +274,14 @@ describe('Tool Handlers (current exposure)', () => {
         total: 2,
         papers: [
           {
-            recid: 'p1',
+            recid: '1',
             title: 'Phase-one paper',
             authors: ['Author A'],
             year: 2020,
             citation_count: 12,
           },
           {
-            recid: 'p2',
+            recid: '2',
             title: 'Phase-two paper',
             authors: ['Author B'],
             year: 2024,
@@ -372,6 +373,7 @@ describe('Tool Handlers (current exposure)', () => {
     expect(res.isError).not.toBe(true);
     const payload = JSON.parse(readTextBlock(res)) as { papers: Array<{ recid: string }> };
     expect(payload.papers.map(p => p.recid)).toEqual(['3', '2']);
+    expect(payload).toMatchObject({ total: 3, review: { retained: 2, excluded: 1 } });
   });
 
   it('inspire_literature(get_paper) should call api.getPaperExplained', async () => {
@@ -422,10 +424,10 @@ describe('Tool Handlers (current exposure)', () => {
     expect(api.getByArxiv).toHaveBeenCalledWith('2109.01038');
   });
 
-  it('inspire_literature(get_references) should call api.getReferences', async () => {
-    vi.mocked(api.getReferences).mockResolvedValueOnce([]);
+  it('inspire_literature(get_references) should call api.getReferencePage', async () => {
+    vi.mocked(api.getReferencePage).mockResolvedValueOnce({ papers: [], truncated_by_limit: false });
     await handleToolCall('inspire_literature', { mode: 'get_references', recid: '1', size: 10 });
-    expect(api.getReferences).toHaveBeenCalledWith('1', 10);
+    expect(api.getReferencePage).toHaveBeenCalledWith('1', 10);
   });
 
   it('inspire_literature(get_citations) should call api.getCitations', async () => {
@@ -639,13 +641,21 @@ describe('Tool Handlers (current exposure)', () => {
     expect(networkAnalysis.analyzeNetwork).toHaveBeenCalled();
   });
 
-  it('inspire_find_connections should call findConnections', async () => {
-    vi.mocked(findConnections.findConnections).mockResolvedValueOnce({ ok: true } as any);
-    await handleToolCall('inspire_find_connections', {
+  it('inspire_find_connections returns a complete empty graph with normalized record numbers', async () => {
+    vi.mocked(findConnections.findConnections).mockResolvedValueOnce({
+      complete: true, internal_edges: [], bridge_papers: [], external_hubs: [],
+      isolated_papers: ['1', '2'], unknown_papers: [],
+      reference_lookups: ['1', '2'].map(recid => ({
+        recid, status: 'returned' as const, returned_count: 0, unresolved_count: 0, truncated_by_limit: false,
+      })),
+    });
+    const response = await handleToolCall('inspire_find_connections', {
       recids: [1, '2'],
       include_external: true,
       max_external_depth: 2,
     });
+    expect(response.isError).toBeFalsy();
+    expect(JSON.parse(response.content[0].text)).toMatchObject({ complete: true, isolated_papers: ['1', '2'] });
     expect(findConnections.findConnections).toHaveBeenCalledWith({
       recids: ['1', '2'],
       include_external: true,

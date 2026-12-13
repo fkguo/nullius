@@ -1,6 +1,6 @@
 {
   "name": "@nullius/agent-arxiv",
-  "version": "0.6.1",
+  "version": "0.7.0",
   "private": true,
   "description": "Reserved placeholder package for a future arXiv-oriented agent/community surface",
   "type": "module",
@@ -8,8 +8,7 @@
   "types": "dist/index.d.ts",
   "scripts": {
     "build": "tsc",
-    "test": "echo \"no tests yet\"",
-    "lint": "echo \"no lint yet\"",
+    "lint": "tsc --noEmit",
     "clean": "rm -rf dist"
   },
   "devDependencies": {

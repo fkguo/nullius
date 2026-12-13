@@ -47,6 +47,9 @@ process.stdin.on('end', () => {
       problems.push(`params.${key} fails the engine short-id pattern`);
     }
   }
+  if (!Number.isInteger(params.expected_revision) || params.expected_revision < 1) {
+    problems.push('invalid expected_revision');
+  }
   if (typeof request.store_root !== 'string') problems.push('missing store_root');
   if ('store_root' in params) problems.push('store_root must not sit inside params');
   if (problems.length > 0) {
@@ -149,7 +152,8 @@ def test_suggested_command_shape_matches_pinned_interface(tmp_path):
     assert payload["method"] == "node.set_lifecycle"
     assert payload["store_root"] == "/campaigns/example-store"
     params = payload["params"]
-    assert set(params) == {"campaign_id", "node_id", "idempotency_key", "lifecycle_state"}
+    assert set(params) == {"campaign_id", "node_id", "idempotency_key", "lifecycle_state", "expected_revision"}
+    assert params["expected_revision"] == 2
     assert params["campaign_id"] == CAMPAIGN_ID
     assert params["node_id"] == "eps110n0"
     # eps110n0 has no posterior, so the waiting node returns to candidate.
@@ -162,12 +166,14 @@ def test_suggested_command_shape_matches_pinned_interface(tmp_path):
 
 WAITING_NODE = {
     "node_id": "eps110n0",
+    "revision": 2,
     "lifecycle_state": "waiting_activation",
     "activation_condition": {"kind": "data_release", "description": "released", "satisfied": True},
 }
 
 BLOCKED_NODE = {
     "node_id": "mx000000",
+    "revision": 3,
     "lifecycle_state": "admission_blocked",
     "activation_condition": {"kind": "required_evidence", "description": "artifact", "satisfied": True},
 }
@@ -178,8 +184,41 @@ def test_idempotency_key_is_deterministic(tmp_path):
     report_two = monitor_report(tmp_path)
     assert extract_commands(report_one) == extract_commands(report_two)
     payload, _ = parse_command(extract_commands(report_one)[0])
-    rebuilt = am.build_rpc_payload(CAMPAIGN_ID, WAITING_NODE, "/campaigns/example-store")
+    stored = json.loads(FIXTURE.read_text(encoding="utf-8"))["nodes"]
+    node = next(n for n in stored if n["node_id"] == WAITING_NODE["node_id"])
+    rebuilt = am.build_rpc_payload(CAMPAIGN_ID, node, "/campaigns/example-store")
     assert payload == rebuilt
+
+
+@pytest.mark.parametrize("node", [WAITING_NODE, BLOCKED_NODE])
+def test_key_is_stable_for_same_visit_and_changes_on_reentry(node):
+    def params(snapshot):
+        return am.build_rpc_payload(CAMPAIGN_ID, snapshot, "store")["params"]
+
+    first = params(node)
+    assert params(dict(node)) == first
+    checked = dict(node["activation_condition"], last_checked_at="2026-07-05T00:00:00Z")
+    assert params(dict(node, activation_condition=checked)) == first
+    repeated = params(dict(node, revision=node["revision"] + 2))
+    assert repeated["lifecycle_state"] == first["lifecycle_state"]
+    assert repeated["expected_revision"] == first["expected_revision"] + 2
+    assert repeated["idempotency_key"] != first["idempotency_key"]
+    changed = dict(node["activation_condition"], description="a different condition")
+    assert params(dict(node, activation_condition=changed))["idempotency_key"] != first["idempotency_key"]
+
+
+@pytest.mark.parametrize("revision", [None, 0, True, "2"])
+def test_waiting_without_positive_revision_remains_visible_without_command(revision):
+    node = dict(WAITING_NODE)
+    if revision is None:
+        del node["revision"]
+    else:
+        node["revision"] = revision
+    report = am.render_report(CAMPAIGN_ID, [node], "store", "rpc.mjs")
+    assert "released" in report and "read-only" in report
+    assert not extract_commands(report)
+    with pytest.raises(ValueError, match="revision"):
+        am.build_rpc_payload(CAMPAIGN_ID, node, "store")
 
 
 def test_transition_targets_respect_the_lifecycle_machine():
@@ -194,6 +233,9 @@ def test_transition_targets_respect_the_lifecycle_machine():
     admitted_return["literature_coverage"] = {
         "status": "saturated", "survey_ref": "s", "close_prior_matrix_ref": "m",
     }
+    assert am.transition_target(admitted_return) == "needs_refresh"
+    assert am.build_rpc_payload(CAMPAIGN_ID, admitted_return, "store")["params"]["lifecycle_state"] == "needs_refresh"
+    admitted_return["posterior"]["assessment_scope"] = "scientific_merit"
     assert am.transition_target(admitted_return) == "admitted"
     stale_return = dict(admitted_return)
     stale_return["posterior"] = dict(admitted_return["posterior"], status="stale")

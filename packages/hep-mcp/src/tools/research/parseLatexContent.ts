@@ -9,7 +9,8 @@ import type {
   CreateMessageResult,
 } from '@modelcontextprotocol/sdk/types.js';
 import { INSPIRE_PARSE_LATEX } from '@nullius/shared';
-import { getPaperContent } from '../../utils/arxivCompat.js';
+import type { IncludeIssue } from './latex/projectResolver.js';
+import { loadLatexSource, type SourceSelection } from '../../utils/arxivCompat.js';
 import {
   parseTexFile,
   resolveAllIncludes,
@@ -17,15 +18,16 @@ import {
   extractTitle,
   extractAuthors,
   extractAbstract,
-  extractEquations as extractEqs,
+  extractEquationOccurrences,
   extractTheorems as extractThms,
-  extractCitations as extractCites,
+  extractDocumentCitations,
+  type BibliographySources,
   extractFigures as extractFigs,
   extractTables as extractTbls,
   extractBibliography as extractBib,
   identifyKeyEquations,
   type Section,
-  type Equation,
+  type EquationOccurrence,
   type Theorem,
   type Citation,
   type Figure,
@@ -49,9 +51,7 @@ export type ComponentType =
   | 'tables'
   | 'bibliography';
 
-export interface ParseLatexContentParams {
-  /** Paper identifier: recid, arXiv ID, or DOI */
-  identifier: string;
+export interface ParseLatexContentParams extends SourceSelection {
   /** Components to extract (default: ['all']) */
   components?: ComponentType[];
   /** Options for extraction */
@@ -86,12 +86,22 @@ export interface ParseLatexContentResult {
     authors: string[];
     abstract: string;
     arxiv_id: string;
+    resolved_arxiv_id: string | null;
+    source_sha256: string;
+    manifest_sha256: string;
+    manifest_path: string;
+    unresolved_includes: IncludeIssue[];
     source_file: string;
   };
   /** Extracted components (only requested ones) */
   sections?: Section[];
-  equations?: Equation[];
+  equations?: EquationOccurrence[];
   key_equations?: Array<{
+    candidate_key: string;
+    occurrence: number;
+    location?: EquationOccurrence['location'];
+    expanded_range?: EquationOccurrence['expanded_range'];
+    candidate_hash: string;
     latex: string;
     label?: string;
     importance?: 'high' | 'medium' | 'low';
@@ -106,11 +116,13 @@ export interface ParseLatexContentResult {
   citations?: Citation[];
   figures?: Figure[];
   tables?: Table[];
-  bibliography?: BibEntry[];
+  /** Printed entries only. Null indicates there is no reliable list. */
+  bibliography?: BibEntry[] | null;
+  bibliography_sources?: BibliographySources;
   /** Summary statistics */
   summary: {
     components_extracted: ComponentType[];
-    counts: Record<string, number>;
+    counts: Record<string, number | null>;
   };
 }
 
@@ -143,7 +155,7 @@ const ALL_COMPONENTS: ComponentType[] = [
 export async function parseLatexContent(
   params: ParseLatexContentParams
 ): Promise<ParseLatexContentResult> {
-  const { identifier, components = ['all'] } = params;
+  const { components = ['all'] } = params;
   const options: Required<ParseLatexOptions> = {
     ...DEFAULT_OPTIONS,
     ...params.options,
@@ -154,23 +166,8 @@ export async function parseLatexContent(
     components.includes('all') ? ALL_COMPONENTS : components
   );
 
-  // Download LaTeX source
-  const content = await getPaperContent({
-    identifier,
-    prefer: 'latex',
-    extract: true,
-  });
-
-  if (!content.success || content.source_type !== 'latex') {
-    throw new Error('LaTeX source not available for this paper');
-  }
-
-  if (!content.main_tex) {
-    throw new Error('Could not identify main .tex file');
-  }
-
-  // Parse LaTeX
-  const doc = parseTexFile(content.main_tex);
+  const { content, files } = await loadLatexSource(params);
+  const doc = parseTexFile(content.main_tex, files);
   const resolved = resolveAllIncludes(doc);
   const ast = resolved.ast;
 
@@ -181,6 +178,11 @@ export async function parseLatexContent(
       authors: extractAuthors(ast),
       abstract: extractAbstract(ast),
       arxiv_id: content.arxiv_id,
+      resolved_arxiv_id: content.resolved_arxiv_id ?? null,
+      source_sha256: content.sha256,
+      manifest_sha256: content.manifest_sha256,
+      manifest_path: content.manifest_path,
+      unresolved_includes: resolved.unresolvedIncludes ?? [],
       source_file: content.main_tex,
     },
     summary: {
@@ -200,17 +202,19 @@ export async function parseLatexContent(
   }
 
   if (toExtract.has('equations')) {
-    let eqs = extractEqs(ast);
-    if (!options.include_inline_math) {
-      eqs = eqs.filter(eq => eq.type !== 'inline');
-    }
-    result.equations = eqs;  // No limit - extract all
+    result.equations = extractEquationOccurrences(resolved, {
+      includeInline: options.include_inline_math,
+      revision: content.resolved_arxiv_id ?? content.arxiv_id,
+      manifestSha256: content.manifest_sha256,
+    });
     result.summary.components_extracted.push('equations');
     result.summary.counts.equations = result.equations.length;
 
-    // Key equations with importance scoring (no limit)
+    // The selection budget must not truncate the full list of extracted equations.
     if (options.include_key_equations) {
-      const keyEqs = await identifyKeyEquations(ast, resolved.content, {
+      const keyEqs = await identifyKeyEquations(ast, resolved.activeContent ?? resolved.content, {
+        occurrences: result.equations,
+        incomplete_input: Boolean(resolved.unresolvedIncludes?.length),
         min_score: 15,
         include_inline: options.include_inline_math,
         document_title: result.metadata.title,
@@ -219,6 +223,11 @@ export async function parseLatexContent(
         createMessage: params._mcp?.createMessage,
       });
       result.key_equations = keyEqs.map(eq => ({
+        candidate_key: eq.candidate_key,
+        occurrence: eq.occurrence,
+        location: eq.location,
+        expanded_range: eq.expanded_range,
+        candidate_hash: eq.candidate_hash,
         latex: eq.latex,
         label: eq.label,
         importance: eq.importance_band,
@@ -230,6 +239,7 @@ export async function parseLatexContent(
         section: eq.section,
       }));
       result.summary.counts.key_equations = result.key_equations.length;
+      result.summary.counts.selected_key_equations = keyEqs.filter(eq => eq.selection_status === 'selected').length;
     }
   }
 
@@ -242,9 +252,7 @@ export async function parseLatexContent(
   }
 
   if (toExtract.has('citations')) {
-    result.citations = extractCites(ast, resolved.content, {
-      context_window: options.citation_context_window,
-    });
+    result.citations = extractDocumentCitations(resolved, options.citation_context_window);
     result.summary.components_extracted.push('citations');
     result.summary.counts.citations = result.citations.length;
   }
@@ -264,9 +272,11 @@ export async function parseLatexContent(
   }
 
   if (toExtract.has('bibliography')) {
-    result.bibliography = extractBib(ast);
+    const { printed, bibliography_sources } = extractBib(resolved, result.citations);
+    result.bibliography = printed;
+    result.bibliography_sources = bibliography_sources;
     result.summary.components_extracted.push('bibliography');
-    result.summary.counts.bibliography = result.bibliography.length;
+    result.summary.counts.bibliography = bibliography_sources.printed.count;
   }
 
   return result;

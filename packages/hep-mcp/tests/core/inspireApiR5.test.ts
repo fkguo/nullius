@@ -3,7 +3,8 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 
-vi.mock('../../src/api/client.js', () => ({
+vi.mock('../../src/api/client.js', async importOriginal => ({
+  ...await importOriginal<typeof import('../../src/api/client.js')>(),
   search: vi.fn(),
   searchByUrl: vi.fn(),
   getPaper: vi.fn(),
@@ -40,7 +41,7 @@ describe('Open Roadmap R5: INSPIRE API export + mapping into the caller output_d
       total: 3,
       papers: papers.slice(0, 2),
       has_more: true,
-      next_url: 'https://inspirehep.net/api/literature?q=x&size=2&page=2',
+      next_url: 'https://inspirehep.net/api/literature?q=t%3Aqcd*&size=2&page=2',
     } as any);
 
     vi.mocked(api.searchByUrl).mockResolvedValueOnce({
@@ -98,8 +99,8 @@ describe('Open Roadmap R5: INSPIRE API export + mapping into the caller output_d
 
   it('hep_inspire_resolve_identifiers writes mapping jsonl and summary into output_dir', async () => {
     vi.mocked(api.getPaper).mockResolvedValueOnce({ recid: '123' } as any);
-    vi.mocked(api.getByDoi).mockResolvedValueOnce({ recid: '456' } as any);
-    vi.mocked(api.getByArxiv).mockResolvedValueOnce({ recid: '789' } as any);
+    vi.mocked(api.getByDoi).mockResolvedValueOnce({ recid: '456', doi: '10.1000/xyz' } as any);
+    vi.mocked(api.getByArxiv).mockResolvedValueOnce({ recid: '789', arxiv_id: '1207.7214' } as any);
 
     const res = await handleToolCall('hep_inspire_resolve_identifiers', {
       project_root: projectRoot,
@@ -136,7 +137,7 @@ describe('Open Roadmap R5: INSPIRE API export + mapping into the caller output_d
       total: 3,
       papers: papers.slice(0, 2),
       has_more: true,
-      next_url: 'https://inspirehep.net/api/literature?q=merged&size=2&page=2',
+      next_url: 'https://inspirehep.net/api/literature?q=t%3Amerged*&size=2&page=2',
     } as any);
 
     vi.mocked(api.searchByUrl).mockResolvedValueOnce({

@@ -108,6 +108,43 @@ def test_good_artifact_is_valid():
     assert ta.validate_allocation_decision(good_artifact()) == []
 
 
+def test_historical_record_without_inputs_is_read_only(tmp_path):
+    with pytest.raises(ValueError, match="read-only"):
+        ta.write_artifact(good_artifact(), str(tmp_path))
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_decisions_before_scientific_scope_are_readable_but_not_reissued(tmp_path):
+    current = ta.build_decision("0f3c2c8e", [], 777, 1, 0, "2026-07-05T00:00:00Z")
+    assert current["inputs"]["algorithm_version"] == 2
+    earlier = copy.deepcopy(current)
+    earlier["inputs"]["algorithm_version"] = 1
+    earlier["decision_id"] = nodes_store.derive_decision_id(
+        earlier["campaign_id"], earlier["random_seed"], earlier["generated_at"], earlier["inputs"]
+    )
+    assert earlier["decision_id"] != current["decision_id"]
+    assert ta.validate_allocation_decision(earlier) == []
+    with pytest.raises(ValueError, match="read-only"):
+        ta.write_artifact(earlier, str(tmp_path))
+    assert list(tmp_path.iterdir()) == []
+    assert ta.write_artifact(current, str(tmp_path)).is_file()
+
+
+def test_inputs_are_validated_and_bound_to_decision():
+    artifact = ta.build_decision("0f3c2c8e", [], 777, 1, 0, "2026-07-05T00:00:00Z")
+    for field, value in [
+        ("deep_slots", 0), ("recon_slots", 1), ("nodes_sha256", "sha256:" + "0" * 64),
+        ("algorithm_version", True), ("deep_slots", False), ("recon_slots", -1),
+        ("unknown", 42), ("nodes_sha256", "truncated"),
+    ]:
+        damaged = copy.deepcopy(artifact)
+        damaged["inputs"][field] = value
+        assert ta.validate_allocation_decision(damaged)
+    artifact["candidates"] = [good_artifact()["candidates"][0]]
+    artifact["candidates"][0]["allocation"] = "reconnaissance"
+    assert any("exceed" in p for p in ta.validate_allocation_decision(artifact))
+
+
 def test_non_object_rejected():
     assert ta.validate_allocation_decision([]) != []
     assert ta.validate_allocation_decision(None) != []
@@ -188,6 +225,13 @@ def test_short_id_pattern_matches_engine_contract():
         pytest.skip("engine contract tree not present (standalone install)")
     schema = json.loads(ENGINE_ALLOCATION_SCHEMA.read_text(encoding="utf-8"))
     props = schema["properties"]
+    inputs = props["inputs"]
+    assert set(inputs["required"]) == {"deep_slots", "recon_slots", "nodes_sha256", "algorithm_version"}
+    assert inputs["properties"]["algorithm_version"]["enum"] == [1, nodes_store.ALGORITHM_VERSION]
+    node = json.loads(ENGINE_ALLOCATION_SCHEMA.with_name("idea_node_v1.schema.json").read_text())
+    posterior = next(branch for branch in node["properties"]["posterior"]["oneOf"] if branch["type"] == "object")
+    assert posterior["properties"]["assessment_scope"]["const"] == nodes_store.ASSESSMENT_SCOPE
+    assert "assessment_scope" not in posterior["required"]  # historical reads
     engine_patterns = {
         "decision_id": props["decision_id"]["pattern"],
         "campaign_id": props["campaign_id"]["pattern"],
@@ -331,12 +375,29 @@ def test_literature_coverage_eligibility_rules():
     artifact["candidates"][0]["literature_coverage_status"] = "coverage_incomplete"
     artifact["candidates"][0]["allocation_eligible"] = True
     artifact["candidates"][0]["exploratory_allocation"] = True
-    assert ta.validate_allocation_decision(artifact) == []
+    assert ta.validate_allocation_decision(artifact)
 
     def stale_eligible(artifact):
         artifact["candidates"][0]["posterior_status"] = "stale"
 
     assert any("posterior_status=current" in p for p in problems_after(stale_eligible))
+
+
+def test_exploratory_reconnaissance_requires_all_gates():
+    artifact = good_artifact()
+    row = artifact["candidates"][2]
+    row.update(allocation="reconnaissance", literature_coverage_status="coverage_incomplete",
+               posterior_status="provisional", exploratory_allocation=True)
+    assert ta.validate_allocation_decision(artifact) == []
+    for field, value in [
+        ("allocation", "deep_investment"), ("allocation_eligible", True),
+        ("lifecycle_state", "admitted"), ("posterior_status", "current"),
+        ("literature_coverage_status", "saturated"), ("exploratory_allocation", False),
+        ("sampled_value", 0.9),
+    ]:
+        changed = copy.deepcopy(artifact)
+        changed["candidates"][2][field] = value
+        assert ta.validate_allocation_decision(changed)
 
 
 def test_posterior_candidate_without_sample_is_a_coverage_hold():

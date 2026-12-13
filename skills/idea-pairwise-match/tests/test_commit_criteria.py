@@ -14,8 +14,8 @@ SCRIPT = Path(commit_criteria.__file__)
 
 
 def test_hash_is_order_invariant():
-    forward = commit_criteria.commitment_hash(["tension resolution", "verification cost"])
-    backward = commit_criteria.commitment_hash(["verification cost", "tension resolution"])
+    forward = commit_criteria.commitment_hash(["problem significance", "novelty"])
+    backward = commit_criteria.commitment_hash(["novelty", "problem significance"])
     assert forward == backward
 
 
@@ -33,12 +33,12 @@ def test_hash_is_whitespace_and_nfc_invariant():
 
 
 def test_hash_differs_for_different_criteria():
-    one = commit_criteria.commitment_hash(["tension resolution"])
-    other = commit_criteria.commitment_hash(["verification cost"])
+    one = commit_criteria.commitment_hash(["problem significance"])
+    other = commit_criteria.commitment_hash(["novelty"])
     assert one != other
 
 
-def test_hash_covers_only_the_criteria_list():
+def test_hash_excludes_the_commitment_timestamp():
     early = commit_criteria.build_commitment(
         ["mechanism insight"], committed_at="2026-01-01T00:00:00+00:00"
     )
@@ -60,21 +60,21 @@ def test_rejects_empty_and_duplicate_criteria():
 
 
 def test_stored_criteria_are_canonical_sorted():
-    commitment = commit_criteria.build_commitment(["b criterion", "a criterion"])
-    assert commitment["criteria"] == ["a criterion", "b criterion"]
+    commitment = commit_criteria.build_commitment(["problem significance", "novelty"])
+    assert commitment["criteria"] == ["novelty", "problem significance"]
     assert not commit_criteria.validate_commitment(commitment)
 
 
 def test_validate_commitment_catches_tampered_criteria():
-    commitment = commit_criteria.build_commitment(["a criterion", "b criterion"])
+    commitment = commit_criteria.build_commitment(["novelty", "problem significance"])
     tampered = dict(commitment)
-    tampered["criteria"] = ["a criterion", "c criterion"]
+    tampered["criteria"] = ["novelty", "testability"]
     problems = commit_criteria.validate_commitment(tampered)
     assert any("does not match" in p for p in problems)
 
 
 def test_validate_commitment_rejects_unknown_keys_and_bad_hash_form():
-    commitment = commit_criteria.build_commitment(["a criterion"])
+    commitment = commit_criteria.build_commitment(["novelty"])
     extra = dict(commitment)
     extra["surprise"] = 1
     assert any("unknown keys" in p for p in commit_criteria.validate_commitment(extra))
@@ -107,7 +107,7 @@ def test_cli_writes_commitment_and_refuses_overwrite(tmp_path):
     assert json.loads(out.read_text(encoding="utf-8")) == data
 
 
-def test_cli_accepts_custom_criteria(tmp_path):
+def test_cli_accepts_selected_criteria(tmp_path):
     out = tmp_path / "commitment.json"
     result = subprocess.run(
         [
@@ -116,12 +116,12 @@ def test_cli_accepts_custom_criteria(tmp_path):
             "--out",
             str(out),
             "--criteria",
-            "novel mechanism",
-            "cheap verification",
+            "problem significance",
+            "novelty",
         ],
         capture_output=True,
         text=True,
     )
     assert result.returncode == 0, result.stderr
     data = json.loads(out.read_text(encoding="utf-8"))
-    assert data["criteria"] == ["cheap verification", "novel mechanism"]
+    assert data["criteria"] == ["novelty", "problem significance"]

@@ -6,6 +6,7 @@ import type { ComputationManifestV1 } from '@nullius/shared';
 import { invalidParams } from '@nullius/shared';
 
 import { assertNoSymlinkComponents, escapesBase, resolveWithinRoot, sanitizeRelativePath } from './path-safety.js';
+import { fileArgumentCandidates } from './production-evidence.js';
 import type { ExternalDependencySnapshotEntry, WorkspaceFileSnapshotEntry } from './types.js';
 import type { NativeRuntimeIdentity } from './runtime-identity.js';
 import type { ProcessEnvironmentV1 } from './types.js';
@@ -93,14 +94,13 @@ function declaredDependencyNames(dependencies: ExtendedDependencies): string[] {
   });
 }
 
-export function assertDeclaredDependencyClosure(params: {
-  externalRefs: ExternalDependencySnapshotEntry[];
-  manifest: ComputationManifestV1;
-  workspaceDir: string;
-  workspaceRefs: WorkspaceFileSnapshotEntry[];
-}): void {
-  const dependencies = params.manifest.dependencies as ExtendedDependencies;
-  const refByPath = new Map(params.workspaceRefs.map(ref => [ref.relative_path, ref] as const));
+/** Check the declaration before any preflight command. At dispatch, also
+ * require each lock to be present in the adjacent workspace snapshot. */
+export function assertPackageLocks(
+  dependencies: ExtendedDependencies,
+  workspaceDir: string,
+  workspacePaths?: ReadonlySet<string>,
+): void {
   const lockFiles = dependencies.lock_files ?? [];
   const declaredNames = declaredDependencyNames(dependencies);
   if (declaredNames.length > 0 && lockFiles.length === 0) {
@@ -114,28 +114,45 @@ export function assertDeclaredDependencyClosure(params: {
       throw invalidParams('lock_files must be workspace-relative files.', { index, lock_file: lockFile });
     }
     const safe = sanitizeRelativePath(lockFile, `dependencies.lock_files[${index}]`);
-    const filePath = resolveWithinRoot(params.workspaceDir, safe, `dependencies.lock_files[${index}]`);
-    assertNoSymlinkComponents(params.workspaceDir, filePath, `dependencies.lock_files[${index}]`);
+    const filePath = resolveWithinRoot(workspaceDir, safe, `dependencies.lock_files[${index}]`);
+    assertNoSymlinkComponents(workspaceDir, filePath, `dependencies.lock_files[${index}]`);
     if (!fs.existsSync(filePath) || !fs.lstatSync(filePath).isFile()) {
       throw invalidParams('Declared dependency lock file is missing.', { lock_file: lockFile });
     }
-    const relative = path.relative(params.workspaceDir, filePath).split(path.sep).join('/');
-    if (!refByPath.has(relative)) {
+    const relative = path.relative(workspaceDir, filePath).split(path.sep).join('/');
+    if (workspacePaths && !workspacePaths.has(relative)) {
       throw invalidParams('Declared dependency lock file is absent from the adjacent workspace snapshot.', {
         lock_file: lockFile,
       });
     }
     lockText.push(fs.readFileSync(filePath, 'utf-8').toLowerCase());
   }
-  const joinedLocks = lockText.join('\n');
+  // Compare whole names, including punctuation, so a different package with
+  // a common prefix cannot stand in for the declared one. A Julia manifest
+  // may record the package name in a [[deps.Name]] table header.
+  const declarations = lockText.join('\n')
+    .replace(/(?:^|[ \t])#.*$/gmu, '')
+    .replace(/\[\[deps\./gu, '[[');
+  const names = new Set(declarations.match(/[a-z0-9_.+-]+/gu));
   for (const name of declaredNames) {
-    if (!joinedLocks.includes(name)) {
+    if (!names.has(name)) {
       throw invalidParams('Declared dependency is not represented in the supplied lock evidence.', {
         dependency: name,
         lock_files: lockFiles,
       });
     }
   }
+}
+
+export function assertDeclaredDependencyClosure(params: {
+  externalRefs: ExternalDependencySnapshotEntry[];
+  manifest: ComputationManifestV1;
+  workspaceDir: string;
+  workspaceRefs: WorkspaceFileSnapshotEntry[];
+}): void {
+  const dependencies = params.manifest.dependencies as ExtendedDependencies;
+  const workspacePaths = new Set(params.workspaceRefs.map(ref => ref.relative_path));
+  assertPackageLocks(dependencies, params.workspaceDir, workspacePaths);
 
   for (const [index, dataFile] of (dependencies.data_files ?? []).entries()) {
     if (path.isAbsolute(dataFile) || /^[A-Za-z][A-Za-z0-9+.-]*:/u.test(dataFile)) {
@@ -145,7 +162,7 @@ export function assertDeclaredDependencyClosure(params: {
     const filePath = resolveWithinRoot(params.workspaceDir, safe, `dependencies.data_files[${index}]`);
     assertNoSymlinkComponents(params.workspaceDir, filePath, `dependencies.data_files[${index}]`);
     const relative = path.relative(params.workspaceDir, filePath).split(path.sep).join('/');
-    if (!refByPath.has(relative)) {
+    if (!workspacePaths.has(relative)) {
       throw invalidParams('Declared data file is absent from the adjacent workspace snapshot.', {
         data_file: dataFile,
       });
@@ -178,12 +195,13 @@ export function assertStepPathArgumentsDeclared(params: {
   externalRefs: ExternalDependencySnapshotEntry[];
   manifest: ComputationManifestV1;
   workspaceDir: string;
+  retainedOperand?: (operand: string) => string;
 }): void {
   const canonicalWorkspaceDir = fs.realpathSync.native(params.workspaceDir);
   const externalPaths = new Set(params.externalRefs.map(ref => ref.canonical_path));
   for (const step of params.manifest.steps) {
-    for (const arg of step.args ?? []) {
-      const candidate = path.isAbsolute(arg) ? path.resolve(arg) : path.resolve(params.workspaceDir, arg);
+    for (const arg of fileArgumentCandidates(step.args)) {
+      const candidate = path.resolve(params.workspaceDir, params.retainedOperand?.(arg) ?? arg);
       if (!fs.existsSync(candidate) || !fs.lstatSync(candidate).isFile()) continue;
       const canonical = fs.realpathSync.native(candidate);
       const insideWorkspace = !escapesBase(path.relative(canonicalWorkspaceDir, canonical));

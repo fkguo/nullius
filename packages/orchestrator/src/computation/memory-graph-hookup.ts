@@ -1,10 +1,11 @@
 import * as path from 'node:path';
-import type { ComputationManifestV1, ComputationResultV1 } from '@nullius/shared';
+import type { ComputationManifestV1, ComputationResultV1, MutationProposalV1 } from '@nullius/shared';
 import {
   computeSignalKey,
   createMemoryGraph,
 } from '@nullius/shared';
 import { makeRunArtifactUri } from './artifact-refs.js';
+import { type ExecutionHistory } from './execution-history.js';
 import { maybeGenerateRepairProposal } from './repair-gene-library.js';
 
 function memoryGraphDbPath(projectRoot: string): string {
@@ -52,10 +53,13 @@ async function recordBoundary(params: {
 export async function recordComputationResultToMemoryGraph(params: {
   projectRoot: string;
   manifest: ComputationManifestV1;
+  history?: ExecutionHistory;
   computationResult: ComputationResultV1;
 }): Promise<{
   repairProposalPath: string | null;
   repairProposalId: string | null;
+  repairProposal: MutationProposalV1 | null;
+  priorProposalId: string | null;
   repairProposalSuppressed: boolean;
   repairSuppressionDecision: string | null;
   repairProposalFingerprint: string | null;
@@ -68,7 +72,8 @@ export async function recordComputationResultToMemoryGraph(params: {
       `declared_feedback_signal:${result.feedback_lowering.signal}`,
       `requested_decision_kind:${result.feedback_lowering.decision_kind}`,
     ] : []),
-    ...dependencySignals(params.manifest),
+    'dependency_evidence:declaration_only',
+    ...dependencySignals(params.manifest).sort(),
   ];
   if (result.failure_reason) {
     signals.push(`failure_reason:${result.failure_reason}`);
@@ -82,17 +87,18 @@ export async function recordComputationResultToMemoryGraph(params: {
     reason: result.failure_reason ?? result.summary,
     detailsArtifactUri: makeRunArtifactUri(result.run_id, 'artifacts/computation_result_v1.json'),
   });
-  const signalKey = computeSignalKey(signals);
   const proposal = await maybeGenerateRepairProposal({
     projectRoot: params.projectRoot,
     runId: result.run_id,
-    signalKey,
+    history: params.history,
     signals,
     computationResult: result,
   });
   const suppressedProposal = proposal && !('proposalPath' in proposal) ? proposal : null;
   return {
     repairProposalPath: proposal && 'proposalPath' in proposal ? proposal.proposalPath : null,
+    repairProposal: proposal && 'proposal' in proposal ? proposal.proposal : null,
+    priorProposalId: suppressedProposal?.priorProposalId ?? null,
     repairProposalId: proposal && 'proposal' in proposal ? proposal.proposal.proposal_id : null,
     repairProposalSuppressed: Boolean(suppressedProposal?.suppressed),
     repairSuppressionDecision: suppressedProposal?.decision ?? null,

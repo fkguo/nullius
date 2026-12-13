@@ -145,7 +145,7 @@
         "waiting_activation",
         "archived"
       ],
-      "description": "Portfolio lifecycle state (required; no validator-side default). States: candidate = in the pool, no posterior written (entry requires posterior null); admission_review = admission or re-admission review declared in progress; admitted = current store-backed posterior, the only state eligible for strict posterior ranking and promotion (entry requires posterior.status=current plus scoring-eligible close-prior coverage); needs_refresh = carries a posterior that is not current allocation guidance (entry requires a posterior); admission_blocked = cannot proceed to admission until the recorded missing evidence is produced (requires activation_condition); waiting_activation = parked on an external condition (requires activation_condition); archived = retained for the record, excluded from ranking and promotion (requires a transition reason). Transitions are enforced by node.set_lifecycle: candidate -> admission_review | admission_blocked | waiting_activation | archived; admission_review -> candidate | admitted | needs_refresh | admission_blocked | waiting_activation | archived; admitted -> needs_refresh | admission_blocked | waiting_activation | archived; needs_refresh -> admission_blocked | waiting_activation | archived; admission_blocked -> admission_review | admission_blocked | waiting_activation | archived; waiting_activation -> candidate | admission_review | admitted | needs_refresh | admission_blocked | waiting_activation | archived; archived -> candidate | needs_refresh (revival is re-intake; no shortcut back to admitted). There is deliberately NO needs_refresh -> admitted edge: entering needs_refresh, admission_blocked, or archived marks a status=current posterior stale in the same write, so re-admission is always a fresh node.set_posterior derivation. Self-transitions exist only for the two condition-carrying states (condition update). node.set_posterior additionally derives lifecycle itself: a write with status=current yields admitted, otherwise needs_refresh."
+      "description": "Portfolio lifecycle state (required; no validator-side default). States: candidate = in the pool, no posterior written (entry requires posterior null); admission_review = admission or re-admission review declared in progress; admitted = current store-backed posterior, the only state eligible for strict posterior ranking and promotion (entry requires posterior.status=current plus saturated close-prior coverage with both references and no exploratory flag); needs_refresh = carries a posterior that is not current allocation guidance (entry requires a posterior); admission_blocked = cannot proceed to admission until the recorded missing evidence is produced (requires activation_condition); waiting_activation = parked on an external condition (requires activation_condition); archived = retained for the record, excluded from ranking and promotion (requires a transition reason). Transitions are enforced by node.set_lifecycle: candidate -> admission_review | admission_blocked | waiting_activation | archived; admission_review -> candidate | admitted | needs_refresh | admission_blocked | waiting_activation | archived; admitted -> needs_refresh | admission_blocked | waiting_activation | archived; needs_refresh -> admission_blocked | waiting_activation | archived; admission_blocked -> admission_review | admission_blocked | waiting_activation | archived; waiting_activation -> candidate | admission_review | admitted | needs_refresh | admission_blocked | waiting_activation | archived; archived -> candidate | needs_refresh (revival is re-intake; no shortcut back to admitted). There is deliberately NO needs_refresh -> admitted edge: entering needs_refresh, admission_blocked, or archived marks a status=current posterior stale in the same write, so re-admission is always a fresh node.set_posterior derivation. Self-transitions exist only for the two condition-carrying states (condition update). node.set_posterior additionally derives lifecycle itself: a write with status=current yields admitted, otherwise needs_refresh."
     },
     "lifecycle_reason": {
       "type": [
@@ -173,10 +173,11 @@
               "maximum": 1,
               "description": "Posterior belief in the idea's significance, computed by an external belief-graph tool from source-grounded sub-criteria."
             },
+            "assessment_scope": {"const": "scientific_merit", "description": "The assessor declares that neither scores nor evidence counts use cost, staffing, equipment or timing. No implicit migration of older values. This declaration cannot certify the underlying research."},
             "evidence_count": {
               "type": "integer",
               "minimum": 0,
-              "description": "Number of independent observations in the belief graph backing this posterior (effective sample size)."
+              "description": "Observation count supplied by the scorer. The extraction script counts distinct declared evidence families on unique paths to the exported root in the pinned graph. This count alone does not establish independence."
             },
             "updated_at": {
               "type": "string",
@@ -195,6 +196,9 @@
                 "stale"
               ],
               "description": "Whether this stored posterior is current guidance. stale/provisional posteriors remain history and must not be treated as allocation-ready guidance."
+            },
+            "extraction": {
+              "$ref": "#/$defs/extraction"
             }
           },
           "additionalProperties": false
@@ -232,7 +236,10 @@
             },
             "exploratory_allocation": {
               "type": "boolean",
-              "description": "Explicit waiver allowing coverage_incomplete ideas to enter exploratory allocation. It does not turn incomplete coverage into standard allocation eligibility."
+              "description": "Explicit permission for exploratory allocation only. Requires incomplete coverage and a provisional posterior. It never admits the node to formal ranking or deep investment."
+            },
+            "report_ref": {
+              "$ref": "#/$defs/pinned_file"
             }
           },
           "additionalProperties": false,
@@ -375,5 +382,54 @@
       "description": "Timestamp of last mutation (e.g., posterior update, lifecycle change, grounding re-audit)."
     }
   },
-  "additionalProperties": false
+  "additionalProperties": false,
+  "$defs": {
+    "pinned_file": {
+      "type": "string",
+      "pattern": "^project://[^\\s#/][^\\s#]*#sha256:[0-9a-f]{64}$"
+    },
+    "extraction": {
+      "type": "object",
+      "description": "Extraction inputs declared by the writer. The engine validates target and revision. File checks and extraction are performed by the project-side writer.",
+      "required": [
+        "campaign_id",
+        "node_id",
+        "revision",
+        "root_label",
+        "version",
+        "ir_ref",
+        "beliefs_ref",
+        "digest"
+      ],
+      "properties": {
+        "campaign_id": {
+          "$ref": "#/properties/campaign_id"
+        },
+        "node_id": {
+          "$ref": "#/properties/node_id"
+        },
+        "revision": {
+          "$ref": "#/properties/revision"
+        },
+        "root_label": {
+          "const": "worth"
+        },
+        "version": {
+          "const": 1
+        },
+        "beliefs_ref": {
+          "$ref": "#/$defs/pinned_file"
+        },
+        "digest": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$",
+          "description": "SHA-256 of canonical JSON for the extraction fields excluding digest plus gaia_package_ref, evidence_count and value_hex (the eight bytes of the posterior in big-endian binary64, lowercase hexadecimal)."
+        },
+        "ir_ref": {
+          "$ref": "#/$defs/pinned_file"
+        }
+      },
+      "additionalProperties": false
+    }
+  }
 }

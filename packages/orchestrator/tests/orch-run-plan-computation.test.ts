@@ -1,10 +1,13 @@
+import { stageIdeaArtifactsIntoRun } from '../src/computation/staged-idea-artifacts.js';
+import { sha256File } from '../src/computation/io.js';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { withExplicitHandoffMethod } from './explicitArtifactWriterMethod.js';
+import { writeReviewedMethod } from './reviewedMethodFixture.js';
+import { explicitHandoffMethod } from './explicitArtifactWriterMethod.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { handleToolCall, stageIdeaArtifactsIntoRun } from '../src/index.js';
+import { handleToolCall } from '../src/index.js';
 import { keepStagedCreatedAt } from '../src/computation/materialize-execution-plan.js';
 import { StateManager } from '../src/state-manager.js';
 
@@ -18,7 +21,7 @@ function extractPayload(res: unknown): Record<string, unknown> {
 }
 
 function makeHandoff(): Record<string, unknown> {
-  return withExplicitHandoffMethod({
+  return {
     campaign_id: 'cccccc01',
     node_id: 'nnnnnn02',
     idea_id: 'dddddd03',
@@ -38,7 +41,7 @@ function makeHandoff(): Record<string, unknown> {
       failures: [],
       timestamp: '2026-03-13T00:00:00Z',
     },
-  });
+  };
 }
 
 function makeProviderBackedHandoff(): Record<string, unknown> {
@@ -47,39 +50,42 @@ function makeProviderBackedHandoff(): Record<string, unknown> {
     idea_card: {
       ...(makeHandoff().idea_card as Record<string, unknown>),
       thesis_statement: 'Provider-backed staged planning should stay on the public orch_* path.',
-      method_spec: {
-        files: [
-          {
-            path: 'scripts/write_provider_result.py',
-            content: [
-              'import json',
-              'from pathlib import Path',
-              '',
-              "Path('results').mkdir(parents=True, exist_ok=True)",
-              "Path('results/provider_result.json').write_text(json.dumps({'provider_backed': True}) + '\\n', encoding='utf-8')",
-              '',
-            ].join('\n'),
-          },
-        ],
-        run_card: {
-          schema_version: 2,
-          run_id: 'provider-run-card',
-          workflow_id: 'computation',
-          title: 'Provider-backed execution bundle',
-          phases: [
-            {
-              phase_id: 'provider_phase',
-              backend: {
-                kind: 'shell',
-                argv: ['python3', 'scripts/write_provider_result.py'],
-                cwd: '.',
-                timeout_seconds: 30,
-              },
-              outputs: ['results/provider_result.json'],
-            },
-          ],
-        },
+    },
+  };
+}
+
+function providerMethod() {
+  return {
+    files: [
+      {
+        path: 'scripts/write_provider_result.py',
+        content: [
+          'import json',
+          'from pathlib import Path',
+          '',
+          "Path('results').mkdir(parents=True, exist_ok=True)",
+          "Path('results/provider_result.json').write_text(json.dumps({'provider_backed': True}) + '\\n', encoding='utf-8')",
+          '',
+        ].join('\n'),
       },
+    ],
+    run_card: {
+      schema_version: 2,
+      run_id: 'provider-run-card',
+      workflow_id: 'computation',
+      title: 'Provider-backed execution bundle',
+      phases: [
+        {
+          phase_id: 'provider_phase',
+          backend: {
+            kind: 'shell',
+            argv: ['python3', 'scripts/write_provider_result.py'],
+            cwd: '.',
+            timeout_seconds: 30,
+          },
+          outputs: ['results/provider_result.json'],
+        },
+      ],
     },
   };
 }
@@ -99,8 +105,9 @@ describe('orch_run_plan_computation tool', () => {
     fs.mkdirSync(runDir, { recursive: true });
     CLEANUP_DIRS.push(projectRoot, runDir);
 
+    const handoff = makeHandoff();
     stageIdeaArtifactsIntoRun({
-      handoffRecord: makeHandoff(),
+      handoffRecord: handoff,
       handoffUri: path.join(runDir, 'source-handoff.json'),
       runDir,
     });
@@ -111,6 +118,7 @@ describe('orch_run_plan_computation tool', () => {
         project_root: projectRoot,
         run_id: 'run-001',
         run_dir: runDir,
+        ...writeReviewedMethod(projectRoot, handoff, explicitHandoffMethod(handoff)),
         dry_run: true,
       },
       'full',
@@ -129,8 +137,9 @@ describe('orch_run_plan_computation tool', () => {
     fs.mkdirSync(runDir, { recursive: true });
     CLEANUP_DIRS.push(projectRoot, runDir);
 
+    const handoff = makeProviderBackedHandoff();
     stageIdeaArtifactsIntoRun({
-      handoffRecord: makeProviderBackedHandoff(),
+      handoffRecord: handoff,
       handoffUri: path.join(runDir, 'source-provider-handoff.json'),
       runDir,
     });
@@ -145,6 +154,7 @@ describe('orch_run_plan_computation tool', () => {
         project_root: projectRoot,
         run_id: 'run-provider-001',
         run_dir: runDir,
+        ...writeReviewedMethod(projectRoot, handoff, providerMethod()),
         dry_run: false,
       },
       'full',
@@ -155,7 +165,7 @@ describe('orch_run_plan_computation tool', () => {
       description?: string;
       entry_point: { script: string; tool: string };
     };
-    expect(manifest.description).toContain('Provider-backed execution materialized from staged method_spec.run_card');
+    expect(manifest.description).toContain('Reviewed computation method');
     expect(manifest.entry_point).toMatchObject({
       script: 'scripts/write_provider_result.py',
       tool: 'python',
@@ -180,6 +190,82 @@ describe('orch_run_plan_computation tool', () => {
     expect(fs.existsSync(path.join(runDir, 'computation', 'results', 'provider_result.json'))).toBe(true);
   });
 
+  it('respects workspace evidence without a ledger and refuses mismatched live planning before writing', async () => {
+    const projectRoot = makeTmpDir('orch-plan-witness-');
+    CLEANUP_DIRS.push(projectRoot);
+    const runDir = path.join(projectRoot, 'artifacts/runs/owner');
+    const status = path.join(runDir, 'deep/workspace/execution_status.json');
+    const handoff = { handoffRecord: makeHandoff(), handoffUri: 'handoff.json', runDir };
+    fs.mkdirSync(path.dirname(status), { recursive: true });
+    for (const value of ['completed', 'paused', 'running']) {
+      fs.writeFileSync(status, JSON.stringify({ run_id: 'owner', status: value }));
+      expect(() => stageIdeaArtifactsIntoRun(handoff)).toThrow(new RegExp(value, 'i'));
+    }
+    expect(fs.existsSync(path.join(runDir, 'artifacts'))).toBe(false);
+    fs.unlinkSync(status);
+    stageIdeaArtifactsIntoRun(handoff);
+    const manager = new StateManager(projectRoot);
+    manager.createRun(manager.readState(), 'unrelated', 'computation');
+    const denied = await handleToolCall('orch_run_plan_computation', {
+      project_root: projectRoot, run_id: 'owner', run_dir: runDir, dry_run: false,
+      ...writeReviewedMethod(projectRoot, handoff.handoffRecord, explicitHandoffMethod(handoff.handoffRecord)),
+    }, 'full');
+    expect(denied.isError).toBe(true);
+    expect(denied.content[0]?.text).toMatch(/run_id does not match/);
+    expect(fs.existsSync(path.join(runDir, 'computation'))).toBe(false);
+  });
+
+  it('preserves completed inputs before restaging or replanning after another run takes the slot', async () => {
+    const projectRoot = fs.realpathSync(makeTmpDir('orch-closed-plan-'));
+    CLEANUP_DIRS.push(projectRoot);
+    const runDir = path.join(projectRoot, 'artifacts/runs/closed');
+    const manager = new StateManager(projectRoot);
+    manager.createRun(manager.readState(), 'closed', 'computation');
+    const params = { project_root: projectRoot, run_id: 'closed', run_dir: runDir };
+    const handoff = path.join(projectRoot, 'handoff.json');
+    const source = makeProviderBackedHandoff();
+    const method = providerMethod();
+    fs.writeFileSync(handoff, JSON.stringify(source));
+    let reviewed = writeReviewedMethod(projectRoot, source, method);
+    const stage = () => handleToolCall('orch_run_stage_idea', { ...params, handoff_path: handoff, external_handoff_sha256: sha256File(handoff) }, 'full');
+    const plan = (dry_run: boolean) => handleToolCall('orch_run_plan_computation', { ...params, ...reviewed, dry_run }, 'full');
+    const execute = () => handleToolCall('orch_run_execute_manifest', {
+      ...params, manifest_path: 'computation/manifest.json', _confirm: true,
+    }, 'full');
+    expect(extractPayload(await stage()).status).toBe('staged');
+    expect(extractPayload(await plan(false)).status).toBe('planned');
+
+    const script = path.join(runDir, 'computation/scripts/write_provider_result.py');
+    const original = fs.readFileSync(script, 'utf8');
+    fs.appendFileSync(script, '# unreviewed edit\n');
+    const refused = await execute();
+    expect(refused.isError, refused.content[0]?.text).toBe(true);
+    expect(refused.content[0]?.text).toMatch(/changed|mismatch|reviewed|digest/i);
+    expect(fs.existsSync(path.join(runDir, 'computation/results/provider_result.json'))).toBe(false);
+
+    fs.writeFileSync(script, original);
+    method.files[0]!.content += '# production revision\n';
+    reviewed = writeReviewedMethod(projectRoot, source, method);
+    expect(extractPayload(await plan(false)).status).toBe('planned');
+    expect(fs.readFileSync(script, 'utf8')).toContain('# production revision');
+    expect(extractPayload(await execute()).status).toBe('completed');
+    const next = await handleToolCall('orch_run_create', { project_root: projectRoot, run_id: 'next', workflow_id: 'computation' }, 'full');
+    expect(extractPayload(next).run_id).toBe('next');
+    fs.writeFileSync(handoff, JSON.stringify(makeHandoff()));
+    const snapshot = () => [script, manager.statePath, manager.ledgerPath, ...[
+      'computation/manifest.json', 'computation/execution_plan_v1.json',
+      'artifacts/outline_seed_v1.json', 'artifacts/idea_handoff_hints_v1.json',
+    ].map(file => path.join(runDir, file))].map(file => fs.readFileSync(file, 'utf8'));
+    const before = snapshot();
+    for (const attempt of [() => plan(false), () => plan(true), stage]) {
+      const refused = await attempt();
+      expect.soft(refused.isError, refused.content[0]?.text).toBe(true);
+      expect.soft(refused.content[0]?.text).toMatch(/completed/i);
+      expect.soft(snapshot()).toEqual(before);
+    }
+    expect(() => stageIdeaArtifactsIntoRun({ runDir, handoffRecord: makeHandoff(), handoffUri: handoff })).toThrow(/completed/i);
+  });
+
   it('keeps an A3 approval valid when planning is repeated later from unchanged inputs, and re-gates changed inputs', async () => {
     const projectRoot = makeTmpDir('orch-plan-project-');
     const runDir = path.join(projectRoot, 'artifacts', 'runs', 'run-provider-replan');
@@ -187,8 +273,11 @@ describe('orch_run_plan_computation tool', () => {
     CLEANUP_DIRS.push(projectRoot, runDir);
     // This method passes the execution plan to its script, so the plan file is
     // an approved input alongside the manifest.
+    const handoff = makeHandoff();
+    const method = explicitHandoffMethod(handoff);
+    let reviewed = writeReviewedMethod(projectRoot, handoff, method);
     stageIdeaArtifactsIntoRun({
-      handoffRecord: makeHandoff(),
+      handoffRecord: handoff,
       handoffUri: path.join(runDir, 'source-handoff.json'),
       runDir,
     });
@@ -199,6 +288,7 @@ describe('orch_run_plan_computation tool', () => {
       project_root: projectRoot,
       run_id: 'run-provider-replan',
       run_dir: runDir,
+      ...reviewed,
       dry_run: false,
     }, 'full'));
     const manifestPath = path.join(runDir, 'computation', 'manifest.json');
@@ -219,12 +309,9 @@ describe('orch_run_plan_computation tool', () => {
       expect(fs.readFileSync(manifestPath, 'utf-8')).toBe(approvedBytes);
       expect(fs.readFileSync(executionPlanPath, 'utf-8')).toBe(approvedPlanBytes);
 
-      const hintsPath = path.join(runDir, 'artifacts', 'idea_handoff_hints_v1.json');
-      const hints = JSON.parse(fs.readFileSync(hintsPath, 'utf-8')) as {
-        hints: { method_spec: { run_card: { phases: Array<{ backend: { timeout_seconds: number } }> } } };
-      };
-      hints.hints.method_spec.run_card.phases[0]!.backend.timeout_seconds = 600;
-      fs.writeFileSync(hintsPath, `${JSON.stringify(hints, null, 2)}\n`, 'utf-8');
+      const card = method.run_card as { phases: Array<{ backend: { timeout_seconds: number } }> };
+      card.phases[0]!.backend.timeout_seconds = 600;
+      reviewed = writeReviewedMethod(projectRoot, handoff, method);
       await expect(plan()).resolves.toMatchObject({ status: 'requires_approval', approval_id: 'A3-0002' });
       const replanned = JSON.parse(fs.readFileSync(manifestPath, 'utf-8')) as { created_at: string; steps: Array<{ timeout_minutes?: number }> };
       expect(replanned.steps[0]!.timeout_minutes).toBe(10);
@@ -240,8 +327,9 @@ describe('orch_run_plan_computation tool', () => {
     fs.mkdirSync(runDir, { recursive: true });
     CLEANUP_DIRS.push(projectRoot, runDir);
 
+    const handoff = makeProviderBackedHandoff();
     stageIdeaArtifactsIntoRun({
-      handoffRecord: makeProviderBackedHandoff(),
+      handoffRecord: handoff,
       handoffUri: path.join(runDir, 'source-provider-handoff.json'),
       runDir,
     });
@@ -256,6 +344,7 @@ describe('orch_run_plan_computation tool', () => {
         project_root: projectRoot,
         run_id: 'run-provider-a3off',
         run_dir: runDir,
+        ...writeReviewedMethod(projectRoot, handoff, providerMethod()),
         dry_run: false,
       },
       'full',

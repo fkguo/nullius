@@ -1,13 +1,14 @@
+import { stageIdeaArtifactsIntoRun } from '../src/computation/staged-idea-artifacts.js';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { payloadHash } from '@nullius/idea-engine';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import {
   loadStagedIdeaSurfaceFromRunDir,
   parseIdeaHandoffRecord,
   readIdeaHandoffRecord,
-  stageIdeaArtifactsIntoRun,
 } from '../src/index.js';
 
 function makeTmpDir(prefix: string): string {
@@ -38,10 +39,6 @@ function makeHandoff(overrides: Record<string, unknown> = {}): Record<string, un
           estimated_difficulty: 'moderate',
         },
       ],
-      method_spec: {
-        family: 'dispersion',
-        target: 'HLbL',
-      },
     },
     grounding_audit: {
       status: 'pass',
@@ -62,7 +59,23 @@ afterEach(() => {
 });
 
 describe('staged idea artifacts contract', () => {
-  it('owns canonical IdeaHandoffC2 to outline/hints mapping, including provenance and method_spec', () => {
+  it('exposes only checked path staging and rejects a false project attribution', async () => {
+    const entry = await import('../src/index.js');
+    expect(entry).toHaveProperty('stageIdeaArtifactsIntoRunFromPath');
+    expect(entry).not.toHaveProperty('stageIdeaArtifactsIntoRun');
+    const root = makeTmpDir('external-identity-');
+    try {
+      const runDir = path.join(root, 'artifacts/runs/probe');
+      fs.mkdirSync(runDir, { recursive: true });
+      const handoffUri = 'project://copied.json#sha256:' + 'a'.repeat(64);
+      stageIdeaArtifactsIntoRun({ runDir, handoffRecord: makeHandoff(), handoffUri });
+      expect(() => loadStagedIdeaSurfaceFromRunDir(runDir, root)).toThrow(/external handoffs/);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('owns canonical IdeaHandoffC2 to outline/hints mapping, including provenance and the complete handoff hash', () => {
     const handoffUri = '/tmp/idea_handoff_c2_v1.json';
     const { outlineSeed, hintsSnapshot } = parseIdeaHandoffRecord({
       handoffRecord: makeHandoff(),
@@ -85,12 +98,10 @@ describe('staged idea artifacts contract', () => {
         promoted_at: '2026-03-13T00:00:00Z',
         required_observables: ['observable_a'],
         candidate_formalisms: ['dispersion'],
-        method_spec: {
-          family: 'dispersion',
-          target: 'HLbL',
-        },
+        handoff_sha256: payloadHash(makeHandoff()),
       },
     });
+    expect(hintsSnapshot.hints).not.toHaveProperty('method_spec');
     expect(hintsSnapshot.hints?.minimal_compute_plan).toEqual([
       {
         step: 'Derive a consistency relation',
@@ -98,6 +109,16 @@ describe('staged idea artifacts contract', () => {
         estimated_difficulty: 'moderate',
       },
     ]);
+  });
+
+  it('binds the revision of a promoted handoff even when its visible outline is unchanged', () => {
+    const handoffUri = 'fixture://same-outline';
+    const parse = (revision: number) => parseIdeaHandoffRecord({ handoffRecord: makeHandoff({ revision }), handoffUri });
+    const first = parse(1);
+    const second = parse(2);
+    expect(second.outlineSeed).toEqual(first.outlineSeed);
+    expect(first.hintsSnapshot.hints).toMatchObject({ handoff_sha256: payloadHash(makeHandoff({ revision: 1 })) });
+    expect(second.hintsSnapshot.hints).toMatchObject({ handoff_sha256: payloadHash(makeHandoff({ revision: 2 })) });
   });
 
   it('validates generic IdeaHandoffC2 guardrails before any provider-local staging runs', () => {
@@ -136,7 +157,18 @@ describe('staged idea artifacts contract', () => {
       {
         label: 'reduction audit missing',
         handoffRecord: makeHandoff({
-          reduction_report: { abstract_problem: 'bridge_problem', strategy: 'problem_reduction' },
+          reduction_report: {
+            abstract_problem: 'bridge_problem',
+            reduction_map: Array.from({ length: 8 }, (_, i) => ({ source: 'x' + i, target: 'y' + i, mapping: 'identity' })),
+            assumptions_and_limits: [{ assumption_id: 'bounded', statement: 'The input is bounded.' }],
+            known_solutions: ['direct', 'iterative'].map(name => ({
+              name, prerequisites: ['finite input'], failure_modes: ['overflow'], reference_uris: ['https://example.org/' + name],
+            })),
+            transfer_plan: [{ step: 'Map inputs', expected_output: 'coordinates', acceptance: 'round trip' }],
+            compatibility_checks: ['units', 'limits'],
+            minimal_toy_check: { setup: 'zero', expected_result: 'zero', pass_fail_criteria: 'equality' },
+            kill_criteria: ['irreversible mapping'],
+          },
         }),
         message: /requires reduction_audit/i,
       },
@@ -148,6 +180,26 @@ describe('staged idea artifacts contract', () => {
           return handoff;
         })(),
         message: /missing idea_card/i,
+      },
+      {
+        label: 'embedded method',
+        handoffRecord: makeHandoff({
+          idea_card: {
+            ...(makeHandoff().idea_card as Record<string, unknown>),
+            method_spec: { files: [], run_card: {} },
+          },
+        }),
+        message: /method_spec|additional properties/i,
+      },
+      {
+        label: 'claim without support type',
+        handoffRecord: makeHandoff({
+          idea_card: {
+            ...(makeHandoff().idea_card as Record<string, unknown>),
+            claims: [{ claim_text: 'Claim A', evidence_uris: [] }],
+          },
+        }),
+        message: /support_type/i,
       },
       {
         label: 'empty claims',
@@ -179,6 +231,23 @@ describe('staged idea artifacts contract', () => {
     }
   });
 
+  it('does not bypass the original ledger through an alias or write another run’s handoff through a link', () => {
+    const project = makeTmpDir('staged-idea-owner-');
+    CLEANUP_DIRS.push(project);
+    const runs = path.join(project, 'artifacts/runs');
+    const stage = (runDir: string) => stageIdeaArtifactsIntoRun({ runDir, handoffRecord: makeHandoff(), handoffUri: 'file:///method.json' });
+    fs.mkdirSync(path.join(runs, 'next'), { recursive: true });
+    fs.mkdirSync(path.join(project, '.nullius'));
+    fs.writeFileSync(path.join(project, '.nullius/ledger.jsonl'), JSON.stringify({ event_type: 'native_execution_abandoned', run_id: 'closed' }) + '\n');
+    fs.symlinkSync(runs, path.join(project, 'alias'), 'dir');
+    expect(() => stage(path.join(project, 'alias/closed'))).toThrow(/abandoned/);
+    const old = path.join(runs, 'closed/artifacts');
+    fs.mkdirSync(old, { recursive: true });
+    fs.symlinkSync(old, path.join(runs, 'next/artifacts'), 'dir');
+    expect(() => stage(path.join(runs, 'next'))).toThrow(/symbolic link/);
+    expect(fs.readdirSync(old)).toEqual([]);
+  });
+
   it('stages canonical artifacts and loads planning-visible hints from the snapshot without reparsing the source handoff', () => {
     const tmpDir = makeTmpDir('staged-idea-artifacts-');
     CLEANUP_DIRS.push(tmpDir);
@@ -200,12 +269,10 @@ describe('staged idea artifacts contract', () => {
       thesis: 'Canonical staged-idea parsing should stay generic and fail closed.',
       source_handoff_uri: handoffPath,
     });
+    expect(staged.hints).not.toHaveProperty('method_spec');
     expect(staged.hints).toMatchObject({
       campaign_id: 'cccccc01',
-      method_spec: {
-        family: 'dispersion',
-        target: 'HLbL',
-      },
+      handoff_sha256: payloadHash(makeHandoff()),
     });
   });
 

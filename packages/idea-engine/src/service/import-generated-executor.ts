@@ -4,9 +4,10 @@ import type { IdeaEngineContractCatalog } from '../contracts/catalog.js';
 import type { IdeaEngineStore } from '../store/engine-store.js';
 import { payloadHash } from '../hash/payload-hash.js';
 import { budgetSnapshot } from './budget-snapshot.js';
+import { cardComparisonHash } from './card-comparison.js';
 import { RpcError } from './errors.js';
 import { recordOrReplay, responseIdempotency, storeIdempotency } from './idempotency.js';
-import { ensureCampaignRunning, loadCampaignOrError, setCampaignRunningIfBudgetAvailable } from './campaign-state.js';
+import { ensureCampaignRunning, loadCampaignWithNodes, setCampaignRunningIfBudgetAvailable } from './campaign-state.js';
 import { NOVELTY_DELTA_CLAIM_DELIMITER, NOVELTY_DELTA_CLAIM_PREFIX, nodeLifecycleState, PLACEHOLDER_EVIDENCE_URI, sanitizeText } from './node-shared.js';
 import { drawUniqueId } from './seed-node.js';
 import { buildGeneratedNode, type GeneratedCandidate } from './generated-node.js';
@@ -144,14 +145,6 @@ function looksLikeUri(value: string): boolean {
 
 function sha256OfText(text: string): string {
   return `sha256:${createHash('sha256').update(text, 'utf8').digest('hex')}`;
-}
-
-/** Normalized duplicate key over the candidate's rationale draft (intra-pack backstop). */
-function candidateDuplicateKey(candidate: GeneratedCandidate): string {
-  const draft = candidate.rationale_draft;
-  const normalize = (value: unknown): string =>
-    typeof value === 'string' ? value.toLowerCase().trim().split(/\s+/).join(' ') : '';
-  return `${normalize(draft.title)}|${normalize(draft.rationale)}`;
 }
 
 /**
@@ -479,32 +472,33 @@ function validateCandidateSemantics(options: {
       );
     }
     const parentDeltaStatement = traceInputs.parent_delta_statement;
-    if (!isNonEmptyString(parentDeltaStatement) || parentDeltaStatement.trim().length < 20) {
+    if (!isNonEmptyString(parentDeltaStatement) || !/[\p{L}\p{N}]/u.test(parentDeltaStatement)) {
       throw importValidationError(
         'anchor_missing',
         campaignId,
-        `${label}: Mutation requires trace_inputs.parent_delta_statement — a statement (>= 20 characters after trimming) of what changed relative to the parent; it is recorded in the trace for admission review`,
+        `${label}: Mutation requires trace_inputs.parent_delta_statement — a substantive statement of what changed relative to the parent; it is recorded in the trace for admission review`,
       );
     }
-    // The typed claim must BE the parent delta, not merely coexist with it:
-    // an unrelated inference claim elsewhere on the card must not satisfy
-    // the discipline. Mechanical binding: some llm_inference/assumption
-    // claim's text contains the recorded parent_delta_statement
-    // (whitespace-collapsed on both sides).
-    const normalizedDelta = sanitizeText(parentDeltaStatement, '');
+    // Bind a complete statement. A shorter decimal prefix or an isolated
+    // variable inside a different claim cannot establish this link.
+    const normalize = (value: unknown) => sanitizeText(value, '').replace(/[.。]$/, '');
+    const normalizedDelta = normalize(parentDeltaStatement);
     const mutationClaims = Array.isArray(candidate.card_fields.claims) ? candidate.card_fields.claims : [];
     const hasBoundTypedDelta = mutationClaims.some(claim => {
       if (!claim || typeof claim !== 'object' || Array.isArray(claim)) return false;
       const record = claim as Record<string, unknown>;
       const support = record.support_type;
       if (support !== 'llm_inference' && support !== 'assumption') return false;
-      return sanitizeText(record.claim_text, '').includes(normalizedDelta);
+      const text = normalize(record.claim_text);
+      if (!text.endsWith(normalizedDelta)) return false;
+      const prefix = text.slice(0, -normalizedDelta.length).trim();
+      return !prefix || /[:：]$/.test(prefix);
     });
     if (!hasBoundTypedDelta) {
       throw importValidationError(
         'delta_claim_missing',
         campaignId,
-        `${label}: Mutation requires a card claim typed llm_inference or assumption whose claim_text contains trace_inputs.parent_delta_statement (whitespace-collapsed) — the delta over the parent must be stated AS the typed claim, not laundered as literature-supported while an unrelated inference claim stands in`,
+        `${label}: Mutation requires a card claim typed llm_inference or assumption whose claim_text contains trace_inputs.parent_delta_statement as the complete claim, optionally after a label (whitespace-collapsed) — the delta over the parent must be stated AS the typed claim, not laundered as literature-supported while an unrelated inference claim stands in`,
       );
     }
   }
@@ -549,7 +543,7 @@ export function executeImportGenerated(options: {
       if (replay.kind === 'error') {
         throw new RpcError(-32603, 'internal_error', replay.payload);
       }
-      return refreshImportGeneratedReplay(options.store, idempotencyKeyValue, replay.payload);
+      return refreshImportGeneratedReplay(options.store, replay.payload);
     }
 
     if (String(pack.campaign_id) !== campaignId) {
@@ -560,7 +554,7 @@ export function executeImportGenerated(options: {
       );
     }
 
-    const campaign = loadCampaignOrError(options.store, campaignId);
+    const { campaign, nodes } = loadCampaignWithNodes(options.store, campaignId);
     ensureCampaignRunning(campaign);
 
     const trigger = pack.trigger as Record<string, unknown>;
@@ -581,11 +575,14 @@ export function executeImportGenerated(options: {
       );
     }
 
-    const nodes = options.store.loadNodes<Record<string, unknown>>(campaignId);
     const evidenceSnapshot = (pack.evidence_snapshot ?? {}) as Record<string, unknown>;
     const parentRevisions = (evidenceSnapshot.parent_revisions ?? {}) as Record<string, number>;
     const surveyPinned = isNonEmptyString(evidenceSnapshot.survey_artifact_ref)
       && isNonEmptyString(evidenceSnapshot.survey_content_hash);
+    const surveyRef = String(evidenceSnapshot.survey_artifact_ref ?? '');
+    if (surveyRef.includes('#sha256:') && surveyRef.slice(surveyRef.indexOf('#') + 1) !== evidenceSnapshot.survey_content_hash) {
+      throw importValidationError('evidence_snapshot_missing', campaignId, 'survey_artifact_ref hash disagrees with survey_content_hash');
+    }
     const ledgerRefs = new Set<string>(
       (Array.isArray(evidenceSnapshot.failed_approach_refs) ? evidenceSnapshot.failed_approach_refs : [])
         .filter(isNonEmptyString),
@@ -601,22 +598,29 @@ export function executeImportGenerated(options: {
       surveyPinned,
     }));
 
-    // Intra-pack duplicate backstop: the vector dedup lives in the skill, but
-    // the engine refuses the degenerate case it can check exactly — two
-    // candidates in one burst with the same normalized rationale draft.
-    const seenDuplicateKeys = new Map<string, number>();
-    candidates.forEach((candidate, index) => {
-      const key = candidateDuplicateKey(candidate);
-      const earlier = seenDuplicateKeys.get(key);
-      if (earlier !== undefined) {
+    // The report predates the lock. Check its inputs on this exact read,
+    // after the replay path so a committed pack never competes with itself.
+    const nodesHash = payloadHash(nodes);
+    candidates.forEach(({ dedup, ...content }, index) => {
+      if (dedup.candidate_hash !== payloadHash(content)) {
         throw importValidationError(
-          'intra_pack_duplicate',
-          campaignId,
-          `candidates[${index}] duplicates candidates[${earlier}] (same normalized rationale draft) — one burst must not import near-identical twins`,
-          { duplicate_of: earlier, index },
+          'dedup_candidate_mismatch', campaignId,
+          `candidates[${index}]: rerun dedup for the submitted candidate`,
         );
       }
-      seenDuplicateKeys.set(key, index);
+      if (dedup.nodes_hash !== nodesHash) {
+        throw importValidationError(
+          'dedup_snapshot_stale', campaignId,
+          `candidates[${index}]: rerun dedup against the current campaign nodes`,
+        );
+      }
+      const neighbor = dedup.nearest_neighbor_node_id;
+      if (typeof neighbor === 'string' && !Object.hasOwn(nodes, neighbor)) {
+        throw importValidationError(
+          'dedup_inconsistent', campaignId,
+          `candidates[${index}]: dedup neighbor is missing from the campaign snapshot`,
+        );
+      }
     });
 
     // Prompt-snapshot verification (MANDATORY): every candidate must declare
@@ -668,6 +672,10 @@ export function executeImportGenerated(options: {
     });
 
     const currentCount = Object.keys(nodes).length;
+    if (campaign.usage.nodes_used > currentCount) {
+      throw importValidationError('schema_invalid', campaignId,
+        'The node store has fewer records than the campaign has charged. Reconcile missing records before importing.');
+    }
     const maxNodes = campaign.budget.max_nodes;
     if (maxNodes !== null && maxNodes !== undefined && currentCount + candidates.length > Number(maxNodes)) {
       throw new RpcError(-32001, 'budget_exhausted', {
@@ -702,6 +710,12 @@ export function executeImportGenerated(options: {
       packHash,
     );
 
+    // Compare the cards the engine actually constructs. A different prompt,
+    // timestamp or operator does not make an identical scientific card new.
+    const existingCards = new Map<string, string | number>();
+    for (const [nodeId, node] of Object.entries(nodes)) {
+      if (node.idea_card != null) existingCards.set(cardComparisonHash(node.idea_card), nodeId);
+    }
     const assembledNodes: Record<string, Record<string, unknown>> = {};
     const imported: Array<Record<string, unknown>> = [];
     candidates.forEach((candidate, index) => {
@@ -724,6 +738,23 @@ export function executeImportGenerated(options: {
       } catch (error) {
         throw toSchemaError(error, `generated node ${index} invalid: `);
       }
+      const key = cardComparisonHash(node.idea_card);
+      const duplicate = existingCards.get(key);
+      if (typeof duplicate === 'number') {
+        throw importValidationError(
+          'intra_pack_duplicate', campaignId,
+          `candidates[${index}] and candidates[${duplicate}] produce the same scientific card`,
+          { duplicate_of: duplicate, index },
+        );
+      }
+      if (duplicate !== undefined) {
+        throw importValidationError(
+          'cross_pack_duplicate', campaignId,
+          `candidates[${index}]: identical idea card apart from resource estimates already exists on node ${duplicate}`,
+          { duplicate_of: duplicate, index },
+        );
+      }
+      existingCards.set(key, index);
       assembledNodes[nodeId] = node;
       imported.push({
         idea_id: ideaId,

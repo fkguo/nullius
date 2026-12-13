@@ -70,9 +70,8 @@ the authors' claims through an INDEPENDENT pathway.
 Formatting:
 - In Markdown math, use single backslashes. Avoid doubled backslashes.
 
-Output format (strict):
-- Do not add any preamble before the first heading.
-- Use the section headings EXACTLY as written below.
+Report the following information. Use the labels below so the reader can locate each decision.
+- Heading depth and Markdown emphasis may vary.
 
 ## Independent Derivation
 (For each REDACTED step, show your independent calculation here FIRST.)
@@ -97,7 +96,7 @@ Step verdict: {CONFIRMED / CHALLENGED / UNVERIFIABLE}
 
 ## Derivation Replication
 Starting from:
-Key intermediate steps (>=3):
+Key intermediate steps:
 My final expression:
 Comparison: {match / mismatch} — notes
 

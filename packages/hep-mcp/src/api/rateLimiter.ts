@@ -2,8 +2,48 @@
 // Rate Limiter Constants
 // ─────────────────────────────────────────────────────────────────────────────
 
-import { parseRetryAfterMs } from '@nullius/shared';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { invalidParams, parseRetryAfterMs } from '@nullius/shared';
 import { logger } from '../utils/logger.js';
+
+interface RequestBudget {
+  limit: number;
+  sent: number;
+  cache_hits: number;
+  skipped: number;
+}
+
+// The same store follows the caller through the concurrency queue and retries.
+// Unrelated requests have no store and incur no charges to any graph.
+const requestBudget = new AsyncLocalStorage<RequestBudget>();
+
+export function withInspireRequestBudget<T>(
+  limit: number,
+  run: (counts: Readonly<RequestBudget>) => Promise<T>,
+): Promise<T> {
+  if (!Number.isSafeInteger(limit) || limit < 1) {
+    throw invalidParams('max_api_calls must be a positive safe integer', { max_api_calls: limit });
+  }
+  const budget = { limit, sent: 0, cache_hits: 0, skipped: 0 };
+  return requestBudget.run(budget, () => run(budget));
+}
+
+export class InspireBudgetExhausted extends Error {
+  constructor(readonly duringRetry = false) {
+    super(duringRetry ? 'No remaining INSPIRE request budget for retry' : 'INSPIRE request budget exhausted');
+  }
+}
+
+function skipSend(budget = requestBudget.getStore()): boolean {
+  if (!budget || budget.sent < budget.limit) return false;
+  budget.skipped++;
+  return true;
+}
+
+export function recordInspireCacheHit(): void {
+  const budget = requestBudget.getStore();
+  if (budget) budget.cache_hits++;
+}
 
 /**
  * Parse a positive-integer env var. Falls back to `fallback` when the var
@@ -92,7 +132,8 @@ class CircuitBreaker {
       this.onSuccess();
       return result;
     } catch (error) {
-      this.onFailure();
+      // A local allowance says nothing about the upstream circuit.
+      if (!(error instanceof InspireBudgetExhausted)) this.onFailure();
       throw error;
     }
   }
@@ -195,6 +236,9 @@ export class InspireRateLimiter {
     url: string,
     options?: RequestInit & { signal?: AbortSignal }
   ): Promise<Response> {
+    // Skip waiting when this graph has no remaining allowance. A concurrent
+    // branch can still use the last slot while we are waiting.
+    if (skipSend()) throw new InspireBudgetExhausted();
     // Circuit breaker check (P2-1)
     return this.circuitBreaker.execute(async () => {
       // Proactive rate limiting (R-002)
@@ -227,7 +271,12 @@ export class InspireRateLimiter {
     retryCount: number
   ): Promise<Response> {
     try {
-      const response = await fetch(url, options);
+      // No await between reservation and dispatch. Disable hidden redirect
+      // requests for bounded traversals, which also pins the queried identity.
+      const budget = requestBudget.getStore();
+      if (skipSend(budget)) throw new InspireBudgetExhausted(retryCount > 0);
+      if (budget) budget.sent++;
+      const response = await fetch(url, budget ? { ...options, redirect: 'manual' } : options);
 
       if (response.status === 429) {
         if (retryCount >= MAX_RETRY_ATTEMPTS) {
@@ -235,6 +284,7 @@ export class InspireRateLimiter {
           return response;
         }
 
+        if (skipSend()) return response;
         this.activeRetries++;
 
         const retryAfter = response.headers.get('Retry-After');
@@ -263,6 +313,7 @@ export class InspireRateLimiter {
           throw err;
         }
 
+        if (skipSend()) throw err;
         const delay = this.calculateBackoffDelay(retryCount);
         logger.debug('rate_limiter', `Network error, retrying`, { error_code: errorCode, retry_count: retryCount + 1, delay_ms: Math.round(delay) });
 

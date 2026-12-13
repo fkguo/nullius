@@ -17,8 +17,9 @@ input is deep enough to be admissible for a posterior graph:
 
 `coverage_incomplete` can pass only as provisional posterior guidance; it cannot
 claim allocation eligibility unless explicit exploratory allocation is allowed.
-When compiled IR is supplied, the gate also compares every raising
-``tension_resolution`` likelihood grade with the matrix declaration. A matrix
+When compiled IR is supplied, the gate checks literature observations against
+their source propositions and compares every raising ``tension_resolution``
+likelihood grade with the matrix declaration. A matrix
 that declares ``posterior_status=stale`` never describes a current write.
 """
 
@@ -28,10 +29,18 @@ import argparse
 import json
 import re
 import sys
+import unicodedata
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 
 from literature_ledger_contract import validate_bound_coverage_closure
+from literature_ledger_primitives import fold as title_identity_key
+from normalize_report_links import report_targets
+from posterior_materials import Material, coverage_materials
+from idea_package_contract import (
+    audit_evidence_families, compiled_knowledge_map, has_resolution_evidence_clause, resource_field,
+)
 
 DISCOVERY_METHODS = {
     "seed_search",
@@ -47,17 +56,18 @@ REQUIRED_FULL_TEXT_SECTIONS = {
     "results_discussion",
     "conclusion_outlook",
 }
-MINIMUM_REPORT_HEADERS = {
-    "reference",
-    "read status",
-    "same-scope",
-    "supports",
-    "weakens",
-    "stale",
-}
-ARXIV_ID_RE = re.compile(r"(?:arxiv:)?(\d{4}\.\d{4,5})(?:v\d+)?", re.IGNORECASE)
-DOI_ID_RE = re.compile(r"(10\.\d{4,9}/[^\s,;]+)", re.IGNORECASE)
-RECID_ID_RE = re.compile(r"(?:recid|inspire|inspirehep)[^\d]*(\d{5,})", re.IGNORECASE)
+ARXIV_ID_RE = re.compile(
+    r"(?:arxiv:\s*|https?://(?:export\.)?arxiv\.org/(?:abs|pdf|html|src|e-print)/)?"
+    r"(\d{4}\.\d{4,5}|[a-z][a-z0-9.\-]*/\d{7})(?:v\d+)?(?:\.pdf)?", re.IGNORECASE,
+)
+DOI_ID_RE = re.compile(
+    r"(?:doi:\s*|(?:https?://)?(?:dx\.)?doi\.org/|https?://[^/]+/doi/(?:abs/|full/|pdf/)?)?"
+    r"(10\.\d{4,9}/[^\s]+)", re.IGNORECASE,
+)
+RECID_ID_RE = re.compile(
+    r"(?:(?:recid|inspire(?:hep)?(?:[:/\s]+recid)?)[:/\s]+|https?://inspirehep\.net/(?:api/)?(?:literature|record)/)"
+    r"(\d+)", re.IGNORECASE,
+)
 RAISING_GRADE_BY_PAIR = {
     (0.75, 0.25): "weakest",
     (0.9, 0.09): "substantial",
@@ -65,10 +75,6 @@ RAISING_GRADE_BY_PAIR = {
 }
 TENSION_GRADES = {"weakest", "substantial", "strong"}
 TENSION_GRADE_ORDER = {"weakest": 0, "substantial": 1, "strong": 2}
-RESOLUTION_EVIDENCE_RE = re.compile(
-    r"resolution_evidence:\s*"
-    r"(mechanism|discriminating_test|demonstrated_partial_resolution)\b"
-)
 
 
 def load_json(path: Path) -> Any:
@@ -98,13 +104,10 @@ def _as_list(value: Any) -> list[Any]:
     return value if isinstance(value, list) else []
 
 
-def _canonical_text(value: Any) -> str | None:
-    if value is None:
-        return None
-    text = str(value).strip().lower()
-    if not text:
-        return None
-    return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9]+", " ", text)).strip() or None
+def _provider_name(value: Any) -> str:
+    text = unicodedata.normalize("NFC", str(value or "")).casefold()
+    key = "".join(c for c in text if c.isalnum())
+    return "inspire" if key == "inspirehep" else key
 
 
 def _canonical_year(value: Any) -> str | None:
@@ -114,32 +117,56 @@ def _canonical_year(value: Any) -> str | None:
     return match.group(1) if match else None
 
 
-def _canonical_doi(value: Any) -> str | None:
-    if value is None:
-        return None
-    match = DOI_ID_RE.search(str(value).strip())
-    if not match:
-        return None
-    return match.group(1).rstrip(".").lower()
+def _source_identity(value: Any, *, recid: bool = False) -> tuple[str, str] | None:
+    """Recognize explicit paper identifiers. Leave other catalog URLs opaque."""
+    text = str(value or "").strip()
+    if text.lower().startswith(("http://", "https://")):
+        text = unquote(re.split(r"[?#]", text, maxsplit=1)[0]).rstrip("/")
+    doi = DOI_ID_RE.fullmatch(text)
+    if doi:
+        token = doi[1].rstrip(".").lower()
+        # The repository DOI identifies a preprint, which can also have a
+        # distinct journal DOI. Compare its archive id across versions.
+        if not token.startswith("10.48550/arxiv."):
+            return "DOIs", token
+        text = token.removeprefix("10.48550/arxiv.")
+    archive = ARXIV_ID_RE.fullmatch(text)
+    if archive:
+        return "arXiv ids", archive[1].lower()
+    record = RECID_ID_RE.fullmatch(text)
+    if record:
+        return "INSPIRE recids", record[1]
+    if recid and re.fullmatch(r"\d+", text):
+        return "INSPIRE recids", text
+    return None
 
 
-def _canonical_arxiv(value: Any) -> str | None:
-    if value is None:
-        return None
-    match = ARXIV_ID_RE.search(str(value).strip())
-    return match.group(1).lower() if match else None
+def _source_identities(entry: dict[str, Any]) -> dict[str, set[str]]:
+    """Compare like identifiers only, including the actual source-read links."""
+    known: dict[str, set[str]] = {}
 
+    def add(value: Any, *, recid: bool = False) -> None:
+        identity = _source_identity(value, recid=recid)
+        if identity:
+            kind, token = identity
+            known.setdefault(kind, set()).add(token)
 
-def _canonical_recid(value: Any) -> str | None:
-    if value is None:
-        return None
-    text = str(value).strip()
-    if "." in text and not re.search(r"(?:recid|inspire|inspirehep)", text, re.IGNORECASE):
-        return None
-    prefixed = RECID_ID_RE.search(text)
-    if prefixed:
-        return prefixed.group(1)
-    return text if re.fullmatch(r"\d{5,}", text) else None
+    for field in ("reference", "source_link"):
+        add(entry.get(field))
+    for link in _as_list(entry.get("source_links")):
+        add(link)
+    for obj in (entry, entry.get("identifiers")):
+        if _is_obj(obj):
+            add(obj.get("doi"))
+            add(obj.get("arxiv_id"))
+            add(obj.get("inspire_recid") or obj.get("recid"), recid=True)
+    identity = entry.get("identity_triangulation")
+    if _is_obj(identity):
+        for provider in _as_list(identity.get("providers")):
+            if _is_obj(provider):
+                add(provider.get("identifier"), recid=_provider_name(provider.get("provider")) == "inspire")
+                add(provider.get("doi"))
+    return known
 
 
 def _non_singleton(values: list[str | None]) -> bool:
@@ -235,7 +262,7 @@ def _validate_survey(survey: Any, problems: list[str]) -> str:
         problems.append("literature_survey_v1.coverage must be an object")
         return "metadata_only"
     status = coverage.get("saturation")
-    if status not in {"saturated", "coverage_incomplete", "unknown"}:
+    if status not in ("saturated", "coverage_incomplete", "unknown"):
         problems.append("literature_survey_v1.coverage.saturation must be saturated, coverage_incomplete, or unknown")
         status = "unknown"
     if status == "unknown":
@@ -303,9 +330,9 @@ def _validate_read_entry(entry: dict[str, Any], label: str, problems: list[str],
         problems.append(f"{label}.read_status must be one of {sorted(READ_STATUSES)}")
     elif require_source_read and read_status not in SOURCE_READ_STATUSES:
         problems.append(f"{label} must be source-first read; metadata_only/unavailable cannot anchor Gaia likelihood")
-    if not _non_empty_str(entry.get("source_link")) and not _non_empty_list(entry.get("source_links")):
+    if not _non_empty_str(entry.get("source_link")) and not any(map(_non_empty_str, _as_list(entry.get("source_links")))):
         problems.append(f"{label} must record a source_link/source_links")
-    if not _non_empty_str(entry.get("locator")) and not _non_empty_list(entry.get("read_locators")):
+    if not _non_empty_str(entry.get("locator")) and not any(map(_non_empty_str, _as_list(entry.get("read_locators")))):
         problems.append(f"{label} must record a locator/read_locators")
     sections = set(x for x in _as_list(entry.get("sections_read") or entry.get("read_sections")) if isinstance(x, str))
     if read_status == "section_read" and not sections:
@@ -326,37 +353,33 @@ def _validate_read_entry(entry: dict[str, Any], label: str, problems: list[str],
         provider_names: list[str | None] = []
         titles: list[str | None] = []
         years: list[str | None] = []
-        dois: list[str | None] = []
-        arxiv_ids: list[str | None] = []
-        recids: list[str | None] = []
         for provider_index, provider in enumerate(providers):
             if not _is_obj(provider):
                 problems.append(f"{label}.identity_triangulation.providers[{provider_index}] must be an object")
                 continue
             for field in ("provider", "title", "year", "identifier"):
-                if not _non_empty_str(provider.get(field)) and not isinstance(provider.get(field), int):
+                if not _non_empty_str(provider.get(field)) and not (
+                    field in ("year", "identifier") and type(provider.get(field)) is int
+                ):
                     problems.append(f"{label}.identity_triangulation.providers[{provider_index}].{field} must be present")
-            provider_names.append(_canonical_text(provider.get("provider")))
-            titles.append(_canonical_text(provider.get("title")))
+            provider_names.append(_provider_name(provider.get("provider")))
+            if _non_empty_str(provider.get("title")):
+                title = title_identity_key(provider["title"])
+                if not title:
+                    problems.append(f"{label}.identity_triangulation.providers[{provider_index}] has an unresolved title")
+                titles.append(title)
             years.append(_canonical_year(provider.get("year")))
-            identifier = provider.get("identifier")
-            dois.append(_canonical_doi(provider.get("doi")) or _canonical_doi(identifier))
-            arxiv_ids.append(_canonical_arxiv(identifier))
-            recids.append(_canonical_recid(identifier))
         known_provider_names = [name for name in provider_names if name]
-        if len(set(known_provider_names)) != len(known_provider_names):
+        if len(set(known_provider_names)) != len(providers):
             problems.append(f"{label}.identity_triangulation.providers must be independent provider names")
         if identity.get("verdict") == "consistent":
             if _non_singleton(titles):
                 problems.append(f"{label}.identity_triangulation.providers have conflicting titles despite verdict=consistent")
             if _non_singleton(years):
                 problems.append(f"{label}.identity_triangulation.providers have conflicting years despite verdict=consistent")
-            if _non_singleton(dois):
-                problems.append(f"{label}.identity_triangulation.providers have conflicting DOIs despite verdict=consistent")
-            if _non_singleton(arxiv_ids):
-                problems.append(f"{label}.identity_triangulation.providers have conflicting arXiv ids despite verdict=consistent")
-            if _non_singleton(recids):
-                problems.append(f"{label}.identity_triangulation.providers have conflicting INSPIRE recids despite verdict=consistent")
+            for kind, values in _source_identities(entry).items():
+                if len(values) > 1:
+                    problems.append(f"{label} providers, identifiers or source links have conflicting {kind} despite verdict=consistent")
     audit = entry.get("source_fidelity_audit")
     if not _is_obj(audit):
         problems.append(f"{label} must record source_fidelity_audit for the deep-read summary")
@@ -365,21 +388,24 @@ def _validate_read_entry(entry: dict[str, Any], label: str, problems: list[str],
             problems.append(f"{label}.source_fidelity_audit.status must be pass")
         if not _non_empty_str(audit.get("auditor")):
             problems.append(f"{label}.source_fidelity_audit.auditor must be present")
-        if not _non_empty_list(audit.get("checked_locators")):
+        if not any(map(_non_empty_str, _as_list(audit.get("checked_locators")))):
             problems.append(f"{label}.source_fidelity_audit.checked_locators must be non-empty")
 
 
 def _validate_required_caveat_terms(entry: dict[str, Any], label: str, problems: list[str]) -> None:
-    terms = [
-        str(term).strip().lower()
-        for term in _as_list(entry.get("required_late_caveat_terms") or entry.get("required_caveat_terms"))
-        if str(term).strip()
-    ]
+    def term_key(value: str) -> str:
+        return " ".join(unicodedata.normalize("NFC", value).lower().split())
+
+    required = entry.get("required_late_caveat_terms") or entry.get("required_caveat_terms", [])
+    if not isinstance(required, list) or not all(map(_non_empty_str, required)):
+        problems.append(f"{label} required late-section caveat terms must be nonempty text entries")
+        return
+    terms = list(map(term_key, required))
     if not terms:
         return
-    caveats = " ".join(str(x) for x in _as_list(entry.get("key_caveats"))) + " " + str(entry.get("caveat_summary", ""))
-    lower = caveats.lower()
-    missing_terms = [term for term in terms if term not in lower]
+    notes = [*_as_list(entry.get("key_caveats")), entry.get("caveat_summary")]
+    caveats = [term_key(note) for note in notes if _non_empty_str(note)]
+    missing_terms = [term for term in terms if not any(term in note for note in caveats)]
     if missing_terms:
         problems.append(
             f"{label} must record required late-section caveat terms; missing terms: {missing_terms}"
@@ -389,7 +415,7 @@ def _validate_required_caveat_terms(entry: dict[str, Any], label: str, problems:
         problems.append(f"{label} required late caveat terms need results_discussion or conclusion_outlook read coverage")
 
 
-def _validate_matrix(matrix: Any, problems: list[str]) -> tuple[str, bool, bool | None]:
+def _validate_matrix(matrix: Any, problems: list[str], *, survey: Any = None) -> tuple[str, bool, bool | None]:
     if not _is_obj(matrix):
         problems.append("close-prior matrix must be a JSON object")
         return "metadata_only", False, None
@@ -397,25 +423,48 @@ def _validate_matrix(matrix: Any, problems: list[str]) -> tuple[str, bool, bool 
     if not entries:
         problems.append("close-prior matrix must contain at least one entry")
     source_read_links: set[str] = set()
+    # Only an exact reference-key join makes two records comparable.
+    survey_ids = {
+        paper["ref_key"]: _source_identities(paper)
+        for paper in _as_list(survey.get("papers") if _is_obj(survey) else None)
+        if _is_obj(paper) and _non_empty_str(paper.get("ref_key"))
+    }
     for index, entry in enumerate(entries):
         if not _is_obj(entry):
             problems.append(f"close-prior entries[{index}] must be an object")
             continue
         label = f"close-prior entries[{index}]"
         _validate_read_entry(entry, label, problems, require_source_read=False)
+        key = entry.get("ref_key") or entry.get("reference")
+        if _non_empty_str(key) and key in survey_ids:
+            for kind, values in _source_identities(entry).items():
+                other = survey_ids[key].get(kind)
+                if other and values.isdisjoint(other):
+                    problems.append(f"{label} and survey key {key!r} have conflicting {kind}")
         if entry.get("read_status") in {"metadata_only", "unavailable"} and _as_list(entry.get("gaia_anchor_refs")):
             problems.append(f"{label} is metadata_only/unavailable and cannot anchor Gaia likelihood")
         if entry.get("read_status") in {"metadata_only", "unavailable"}:
             if _as_list(entry.get("supports_subclaims")) or _as_list(entry.get("weakens_novelty_claims")):
                 problems.append(f"{label} is metadata_only/unavailable and cannot support or weaken subclaims")
-        if "same_scope" not in entry and "same_scope_status" not in entry:
+        scope = entry.get("same_scope", entry.get("same_scope_status"))
+        if not isinstance(scope, bool) and not _non_empty_str(scope):
             problems.append(f"{label} must record same-scope status")
         if "supports_subclaims" not in entry:
             problems.append(f"{label} must record supported subclaims, even if empty")
-        if "weakens_novelty_claims" not in entry:
+        elif not isinstance(entry["supports_subclaims"], list):
+            problems.append(f"{label}.supports_subclaims must be an array")
+        else:
+            for subclaim in entry["supports_subclaims"]:
+                if not _non_empty_str(subclaim):
+                    problems.append(f"{label}.supports_subclaims requires text identifiers")
+                elif resource_field(subclaim):
+                    problems.append(f"{label}: {subclaim} cannot support scientific merit")
+        if not isinstance(entry.get("weakens_novelty_claims"), list):
             problems.append(f"{label} must record weakened novelty claims, even if empty")
-        if "stale_or_provisional" not in entry:
-            problems.append(f"{label} must record whether the score is stale/provisional")
+        if not isinstance(entry.get("stale_or_provisional"), bool):
+            problems.append(f"{label}.stale_or_provisional must record whether the score is stale/provisional as a boolean")
+        elif entry["stale_or_provisional"] and matrix.get("coverage_status") == "saturated":
+            problems.append(f"{label}.stale_or_provisional=true conflicts with saturated current writeback")
         _validate_required_caveat_terms(entry, label, problems)
         if entry.get("read_status") in SOURCE_READ_STATUSES:
             if isinstance(entry.get("source_link"), str):
@@ -465,12 +514,16 @@ def _validate_matrix(matrix: Any, problems: list[str]) -> tuple[str, bool, bool 
         if not _non_empty_list(gate.get("same_scope_exclusions")):
             problems.append(f"negative_novelty_claims[{index}] needs same_scope_exclusions for closest hits")
 
+    if "gaia_anchors" in matrix and not isinstance(matrix["gaia_anchors"], list):
+        problems.append("gaia_anchors must be an array")
     for index, anchor in enumerate(_as_list(matrix.get("gaia_anchors"))):
         if not _is_obj(anchor):
             problems.append(f"gaia_anchors[{index}] must be an object")
             continue
         if anchor.get("anchor_source") != "claim_grounding":
             problems.append(f"gaia_anchors[{index}] must come from claim_grounding, not paper/subagent-level synthesis")
+        if resource_field(anchor.get("proposition")):
+            problems.append(f"gaia_anchors[{index}]: a planning field cannot support scientific merit")
         for field in ("proposition", "quote", "locator", "source_link"):
             if not _non_empty_str(anchor.get(field)):
                 problems.append(f"gaia_anchors[{index}].{field} must be a non-empty string")
@@ -482,18 +535,20 @@ def _validate_matrix(matrix: Any, problems: list[str]) -> tuple[str, bool, bool 
             problems.append(f"subagent_inputs[{index}] was used in Gaia without claim_grounding_ref")
 
     status = matrix.get("coverage_status")
-    if status not in {"saturated", "coverage_incomplete", "metadata_only"}:
+    if status not in ("saturated", "coverage_incomplete", "metadata_only"):
         problems.append("close-prior matrix.coverage_status must be saturated, coverage_incomplete, or metadata_only")
         status = "metadata_only"
+    if not isinstance(matrix.get("exploratory_allocation", False), bool):
+        problems.append("close-prior matrix.exploratory_allocation must be a boolean")
     exploratory = matrix.get("exploratory_allocation") is True
     if exploratory and status != "coverage_incomplete":
         problems.append("exploratory_allocation is only legal with coverage_incomplete")
     allocation_eligible = matrix.get("allocation_eligible")
-    if allocation_eligible is not None and not isinstance(allocation_eligible, bool):
+    if "allocation_eligible" in matrix and not isinstance(allocation_eligible, bool):
         problems.append("close-prior matrix.allocation_eligible must be a boolean when provided")
         allocation_eligible = None
     posterior_status = matrix.get("posterior_status")
-    if posterior_status is not None and posterior_status not in {"current", "provisional", "stale"}:
+    if "posterior_status" in matrix and posterior_status not in ("current", "provisional", "stale"):
         problems.append("close-prior matrix.posterior_status must be current, provisional, or stale when provided")
     if status != "saturated" and posterior_status == "current":
         problems.append("coverage_incomplete/metadata_only cannot declare posterior_status current")
@@ -566,8 +621,7 @@ def validate_tension_resolution_consistency(
                     for step in _as_list(strategy.get("steps"))
                     if _is_obj(step)
                 )
-                before_anchor = re.split(r"anchor:", rationale, maxsplit=1)[0]
-                if RESOLUTION_EVIDENCE_RE.search(before_anchor) is None:
+                if not has_resolution_evidence_clause(rationale):
                     problems.append(
                         f"compiled tension_resolution infer[{index}] raises successful "
                         "resolution without an idea-specific pre-anchor clause: use "
@@ -632,29 +686,73 @@ def validate_tension_resolution_consistency(
     return problems
 
 
+def validate_graph_consistency(matrix: Any, ir: Any) -> list[str]:
+    """Join informative observations to the source records checked by validate_gate."""
+    problems = validate_tension_resolution_consistency(matrix, ir)
+    if not _is_obj(matrix) or not _is_obj(ir):
+        return problems
+    try:
+        observations = audit_evidence_families(ir)
+        knowledges = compiled_knowledge_map(ir)
+    except ValueError as exc:
+        return [*problems, str(exc)]
+
+    # Keep case, signs, symbols and punctuation in propositions. The matrix
+    # already checks each quote and locator is present on a source-read entry.
+    anchors = _as_list(matrix.get("gaia_anchors"))
+    entries = [entry for entry in _as_list(matrix.get("entries")) if _is_obj(entry)]
+    paper_links = {
+        link for entry in entries
+        for link in (entry.get("source_link"), *_as_list(entry.get("source_links")))
+        if _non_empty_str(link)
+    }
+    paper_ids = {
+        (kind, token) for entry in entries
+        for kind, tokens in _source_identities(entry).items() for token in tokens
+    }
+    for kid, record in observations.items():
+        if record["criterion"] is None:
+            continue
+        label = f"observation {kid!r} on {record['criterion']}"
+        parts = record["anchor"].split(maxsplit=1)
+        if len(parts) != 2 or parts[0] not in {"artifact", "claim_grounding"}:
+            problems.append(f"{label} requires 'anchor: claim_grounding <source_link>' "
+                            "or 'anchor: artifact <non-literature reference>'")
+            continue
+        kind, source = parts
+        if kind == "artifact":
+            if source in paper_links or _source_identity(source) in paper_ids:
+                problems.append(f"{label} cites a close-prior source as an artifact")
+            continue
+        content = knowledges[kid].get("content")
+        matches = [
+            row for row in anchors
+            if _is_obj(row) and row.get("anchor_source") == "claim_grounding"
+            and row.get("source_link") == source and _non_empty_str(content)
+            and _non_empty_str(row.get("proposition"))
+            and row["proposition"].split() == content.split()
+        ]
+        if len(matches) != 1:
+            problems.append(f"{label} requires exactly one gaia_anchors proposition "
+                            f"matching its content and source_link {source!r}")
+    return problems
+
+
 def _validate_report(report_text: str | None, matrix: Any, problems: list[str]) -> None:
     if report_text is None:
         problems.append("posterior_report_v1.md is required")
         return
-    lower = report_text.lower()
-    if "close-prior matrix" not in lower:
-        problems.append("posterior report must contain a close-prior matrix section")
-    missing = [header for header in MINIMUM_REPORT_HEADERS if header not in lower]
-    if missing:
-        problems.append(f"posterior report close-prior matrix is missing headers/columns: {missing}")
-    if not re.search(r"\[[^\]\n]+\]\([^)]+\)", report_text):
+    # _validate_matrix checks the structured comparison. A heading or a
+    # column name cannot establish that the report discusses it faithfully.
+    targets = report_targets(report_text)
+    if not targets:
         problems.append("posterior report must use clickable Markdown links for source/artifact references")
     if _is_obj(matrix):
         for index, entry in enumerate(_as_list(matrix.get("entries"))):
             if not _is_obj(entry):
                 continue
-            source_link = entry.get("source_link")
-            source_links = _as_list(entry.get("source_links"))
-            links = []
-            if isinstance(source_link, str):
-                links.append(source_link)
-            links.extend(link for link in source_links if isinstance(link, str))
-            if links and not any(link in report_text for link in links):
+            links = [entry.get("source_link"), *_as_list(entry.get("source_links"))]
+            if not any(_non_empty_str(link) and link in targets for link in links):
                 problems.append(f"posterior report close-prior matrix is missing a clickable source link for entries[{index}]")
 
 
@@ -675,12 +773,16 @@ def validate_gate(
             )
         else:
             problems.extend(validate_bound_coverage_closure(survey, project_root))
-    matrix_status, exploratory, allocation_eligible = _validate_matrix(matrix, problems)
+    matrix_status, exploratory, allocation_eligible = _validate_matrix(matrix, problems, survey=survey)
     _validate_report(report_text, matrix, problems)
     if matrix_status == "saturated" and survey_status != "saturated":
         problems.append("close-prior matrix claims saturated but literature_survey_v1 is not saturated")
     if exploratory and not allow_exploratory:
         problems.append("exploratory_allocation requires --allow-exploratory")
+    if exploratory and allocation_eligible is not True:
+        problems.append("exploratory_allocation requires explicit allocation_eligible=true")
+    if matrix_status == "saturated" and allocation_eligible is False:
+        problems.append("saturated current writeback conflicts with allocation_eligible=false")
     eligible_status = matrix_status == "saturated" or (
         matrix_status == "coverage_incomplete" and exploratory and allow_exploratory
     )
@@ -691,17 +793,21 @@ def validate_gate(
     return problems
 
 
-def literature_coverage_from_gate(matrix: dict[str, Any]) -> dict[str, Any]:
-    coverage = {
-        "status": matrix.get("coverage_status", "metadata_only"),
-    }
-    for source_key, target_key in (
-        ("survey_ref", "survey_ref"),
-        ("close_prior_matrix_ref", "close_prior_matrix_ref"),
-        ("exploratory_allocation", "exploratory_allocation"),
-    ):
-        if source_key in matrix:
-            coverage[target_key] = matrix[source_key]
+def literature_coverage_from_gate(
+    matrix: dict[str, Any], materials: dict[str, Material], *, archive: bool = False
+) -> dict[str, Any]:
+    """Derive references from read bytes. Optional matrix locators are assertions."""
+    coverage = {"status": matrix["coverage_status"]}
+    if "exploratory_allocation" in matrix:
+        coverage["exploratory_allocation"] = matrix["exploratory_allocation"]
+    for key in ("survey_ref", "close_prior_matrix_ref", "report_ref"):
+        item = materials[key]
+        if key in matrix:
+            # A matrix can name itself, but cannot contain its own byte hash.
+            accepted = (item.source_ref, item.source_ref.partition("#")[0])
+            if matrix[key] not in accepted:
+                raise ValueError(f"matrix {key} does not match the supplied path and bytes")
+        coverage[key] = item.ref if archive else item.source_ref
     return coverage
 
 
@@ -717,20 +823,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--gaia-ir-json",
-        help="optional compiled .gaia/ir.json for cross-artifact tension-grade checks",
+        help="optional compiled .gaia/ir.json to check observation sources and tension grades",
     )
     parser.add_argument("--allow-exploratory", action="store_true")
     args = parser.parse_args(argv)
 
-    try:
-        survey_path = Path(args.survey_json)
-        survey = load_json(survey_path)
-        matrix = load_json(Path(args.matrix_json))
-        report_text = Path(args.report_md).read_text(encoding="utf-8")
-        ir = load_json(Path(args.gaia_ir_json)) if args.gaia_ir_json else None
-    except (OSError, ValueError) as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 2
+    survey_path = Path(args.survey_json)
     if args.project_root:
         project_root = Path(args.project_root).resolve()
     else:
@@ -742,6 +840,19 @@ def main(argv: list[str] | None = None) -> int:
             ),
             None,
         )
+    try:
+        if project_root is None:
+            raise ValueError("project_root is required to resolve close-prior inputs")
+        materials = coverage_materials(
+            project_root, survey_path, Path(args.matrix_json), Path(args.report_md)
+        )
+        survey = json.loads(materials["survey_ref"].data)
+        matrix = json.loads(materials["close_prior_matrix_ref"].data)
+        report_text = materials["report_ref"].data.decode("utf-8")
+        ir = load_json(Path(args.gaia_ir_json)) if args.gaia_ir_json else None
+    except (OSError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     problems = validate_gate(
         survey,
         matrix,
@@ -750,13 +861,18 @@ def main(argv: list[str] | None = None) -> int:
         project_root=project_root,
     )
     if ir is not None:
-        problems.extend(validate_tension_resolution_consistency(matrix, ir))
+        problems.extend(validate_graph_consistency(matrix, ir))
     if problems:
         print("close-prior gate failed:", file=sys.stderr)
         for problem in problems:
             print(f"  - {problem}", file=sys.stderr)
         return 2
-    print(json.dumps({"ok": True, "literature_coverage": literature_coverage_from_gate(matrix)}, indent=2, sort_keys=True))
+    try:
+        coverage = literature_coverage_from_gate(matrix, materials)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    print(json.dumps({"ok": True, "literature_coverage": coverage}, indent=2, sort_keys=True))
     return 0
 
 

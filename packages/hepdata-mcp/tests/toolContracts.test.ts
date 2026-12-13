@@ -193,3 +193,19 @@ describe('Tool inputSchema required keys', () => {
     expect(issues).toEqual([]);
   });
 });
+
+describe('HEPData search keys', () => {
+  it('rejects every pair of primary keys and keeps filters independent', () => {
+    const primary = [{ query: 'Demo' }, { inspire_recid: 42 }, { arxiv_id: '2401.01234' }, { doi: '10.1234/s' }];
+    const filters = { observables: 'SIG', collaboration: 'XYZ' };
+    expect(HepDataSearchSchema.parse(filters)).toMatchObject(filters);
+    for (const [index, key] of primary.entries()) {
+      expect(HepDataSearchSchema.parse({ ...key, ...filters })).toMatchObject({ ...key, ...filters });
+      for (const other of primary.slice(index + 1)) {
+        expect(HepDataSearchSchema.safeParse({ ...key, ...other, ...filters }).success).toBe(false);
+      }
+    }
+    const search = getTools().find(tool => tool.name === 'hepdata_search')!;
+    expect(search.description).toContain('at most one of inspire_recid, arxiv_id, doi and query');
+  });
+});

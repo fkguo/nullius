@@ -82,7 +82,21 @@ and draft packets, logs, checkpoints and workspaces live in
 cited there; execution receipts and navigation pointers do not grant scientific acceptance.
 Do not use bare UUIDs or `run_<uuid>` as human-facing research tags.
 
+The example tag is optional. In `20260502-m0-r001-topic-r1`, `r001`
+identifies the experiment and `r1` the review round. Full UTC names such as
+`20260502T023000Z-m0-topic-r1` remain valid. If the milestone gate is enabled,
+`--milestone M2` takes precedence over a tag segment such as `m2` or `M2`.
+The gate skips a tag with no such segment unless a milestone is supplied.
+
 ## Execute a selected cycle
+
+With both CLI runners configured in `research_team_config.json`, the full
+scaffold also supports `bash scripts/run_full_cycle.sh 20260502-m0-r001-topic`
+for a new review round. It chooses the round once, checks the project and
+output paths, and passes the resolved ID to `LOCAL_RUNNER` or an executable
+`scripts/run_local.sh` when present. The local script runs after origin
+admission and before preflight checks its outputs. Existing project copies
+of `scripts/run_full_cycle.sh` need a separate update from the skill asset.
 
 For formal `full_access` acceptance, use the existing runtime-observed member producer with supported CLI runners. The default config's `host_native` assignment does not give the shell script a native subagent API. For example, after explicitly choosing Codex CLI for both members:
 

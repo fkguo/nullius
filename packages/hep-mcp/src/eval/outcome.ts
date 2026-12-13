@@ -31,16 +31,20 @@ export function clampPartialProgress(value: unknown, fallback: number): number {
   return Math.max(0, Math.min(1, numeric));
 }
 
-export function normalizeNullableNumber(value: unknown): number | null {
-  return Number.isFinite(value) ? Number(value) : null;
+export function nonnegativeResource(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
+}
+
+function tokenCount(value: unknown): number | null {
+  return Number.isSafeInteger(value) ? nonnegativeResource(value) : null;
 }
 
 export function normalizeTokenUsage(value: Partial<EvalTokenUsage> | null | undefined): EvalTokenUsage | null {
   if (!value || typeof value !== 'object') return null;
   return {
-    input_tokens: normalizeNullableNumber(value.input_tokens),
-    output_tokens: normalizeNullableNumber(value.output_tokens),
-    total_tokens: normalizeNullableNumber(value.total_tokens),
+    input_tokens: tokenCount(value.input_tokens),
+    output_tokens: tokenCount(value.output_tokens),
+    total_tokens: tokenCount(value.total_tokens),
   };
 }
 
@@ -51,7 +55,7 @@ function meanFinite(values: number[]): number {
 
 function meanNullable(values: Array<number | null>): number | null {
   const observed = values.filter((value): value is number => value !== null && Number.isFinite(value));
-  if (observed.length === 0) return null;
+  if (observed.length === 0 || observed.length !== values.length) return null;
   return meanFinite(observed);
 }
 

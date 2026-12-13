@@ -92,7 +92,7 @@ Your deliverables (do ALL):
    Each step MUST end with: Step verdict: CONFIRMED | CHALLENGED | UNVERIFIABLE
 2) Derivation replication (show your work): re-derive the key result(s) from the stated starting equations/assumptions.
    - State exactly what you start from (equations/assumptions).
-   - Show at least 3 critical intermediate steps/equations (not just "verified").
+   - Show the steps and equations needed to check the claim, including any non-obvious inference.
    - Symbol/notation hygiene (MANDATORY): every symbol/operator must be explicitly defined.
    - Limit statements (MANDATORY): demand explicit reduction steps.
    - Compare your final expression to the claimed result.
@@ -152,9 +152,9 @@ conclusion or flagged a major gap.
 Formatting:
 - In Markdown math ($...$ / $$...$$), use single backslashes. Avoid doubled backslashes.
 
-Output format (strict):
-- Use the section headings EXACTLY as written below.
-- Steps MUST use ## Step N: <title> format.
+Report the following information. Use the labels below so the reader can locate each decision.
+- Heading depth and Markdown emphasis may vary.
+- Identify each Step N by its number and title.
 
 ## Step 1: <title>
 <analysis>
@@ -165,10 +165,7 @@ Step verdict: {CONFIRMED / CHALLENGED / UNVERIFIABLE}
 
 ## Derivation Replication
 Starting from:
-Key intermediate steps (>=3):
-- Step 1:
-- Step 2:
-- Step 3:
+Key intermediate steps:
 My final expression:
 Comparison: {match / mismatch} — notes
 

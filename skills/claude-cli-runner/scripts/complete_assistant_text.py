@@ -317,6 +317,23 @@ def _validate_kimi_prompt_report(root, report):
         raise CompleteTextError(f"{update_hint} (supported CLI series: stable 2.6.x)")
     if set(header) != {"role", "type", "version"}:
         raise CompleteTextError(f"{update_hint} (unrecognized system.version fields)")
+    # Connection retries may precede the sole assistant answer. Preserve
+    # the original stream and never join answers across a retry.
+    start = 1
+    while start < len(records) and isinstance(records[start], dict):
+        event = records[start]
+        if event.get("role") != "meta" or event.get("type") != "turn.step.retrying":
+            break
+        failed, following = event.get("failed_attempt"), event.get("next_attempt")
+        limit, delay = event.get("max_attempts", following), event.get("delay_ms", 0)
+        if (type(failed) is not int or type(following) is not int or failed != start or following != failed + 1
+                or type(limit) is not int or limit < following or type(delay) not in (int, float) or delay < 0
+                or not all(isinstance(event.get(k, ""), str) for k in ("error_name", "error_message"))
+                or set(event) - {"role", "type", "failed_attempt", "next_attempt", "max_attempts",
+                                 "delay_ms", "error_name", "error_message"}):
+            raise CompleteTextError(f"{update_hint} (invalid retry event)")
+        start += 1
+    records = [header, *records[start:]]
     if len(records) not in (2, 3) or any(not isinstance(record, dict) for record in records):
         raise CompleteTextError(f"Kimi Code {version}: expected one assistant text record and an optional resume hint")
     assistant = records[1]

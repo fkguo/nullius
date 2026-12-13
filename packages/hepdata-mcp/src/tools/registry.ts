@@ -1,19 +1,16 @@
-import * as path from 'path';
 import { z } from 'zod';
 import {
   HEPDATA_SEARCH,
   HEPDATA_GET_RECORD,
   HEPDATA_GET_TABLE,
   HEPDATA_DOWNLOAD,
-  upstreamError,
-  writeBytesAtomicDurable,
   toolAnnotationsFor,
 } from '@nullius/shared';
 import { HEPDATA_TOOL_HINTS, HEPDATA_TOOL_RISK_LEVELS } from './annotations.js';
 import { zodToMcpInputSchema } from './mcpSchema.js';
 import * as client from '../api/client.js';
-import { getArtifactsDir, getDataDir, ensureDir } from '../data/dataDir.js';
-import { resolvePathWithinParent } from '../data/pathGuard.js';
+import { getDataDir } from '../data/dataDir.js';
+import { storeSubmission } from '../data/submission.js';
 import {
   HepDataSearchSchema,
   HepDataGetRecordSchema,
@@ -35,7 +32,7 @@ export interface ToolSpec<TSchema extends z.ZodType<any, any> = z.ZodType<any, a
   description: string;
   exposure: ToolExposure;
   zodSchema: TSchema;
-  handler: (args: z.infer<TSchema>) => Promise<unknown>;
+  handler: (args: z.infer<TSchema>, context?: { dataDir: () => string }) => Promise<unknown>;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -48,6 +45,7 @@ export const TOOL_SPECS: ToolSpec[] = [
     title: 'Search HEPData records',
     exposure: 'standard',
     description: `Search HEPData for experimental measurement records (network). At least one condition required.
+Use at most one of inspire_recid, arxiv_id, doi and query. Structured filters work alone or with any one of them.
 
 Lookup by identifier (exact match):
   { inspire_recid: 1245023 }
@@ -70,7 +68,7 @@ Pagination and sorting (modifiers, not standalone conditions):
   { sort_by: "date" }    relevance (default) | collaborations | title | date | latest
   { page: 2, size: 25 }  single page; size capped at 25
   { max_results: 100 }   bounded auto-pagination: fetch successive pages until this many
-                         results are collected (or results run out). Omit for single-page
+                         candidates are examined (or results run out). Omit for single-page
                          (size). HARD cap 200 — larger values are clamped to 200.
 
 Combining: filters AND-combine with each other and with query:
@@ -78,7 +76,8 @@ Combining: filters AND-combine with each other and with query:
   { query: "form factor", collaboration: "CMD-2" }
   { reactions: "P P --> P P", observables: "DSIG/DT" }
 
-Returns total count and list of records with hepdata_id for use with hepdata_get_record / hepdata_get_table.`,
+total is the upstream count before checking identities. For ID lookups, results includes only verified matches.
+identity_issues lists excluded records with conflicting or unverified identifiers. Pass hepdata_id to hepdata_get_record.`,
     zodSchema: HepDataSearchSchema,
     handler: async params => client.searchRecords(params),
   },
@@ -104,7 +103,9 @@ Each entry in data_tables has: table_id (pass directly to hepdata_get_table), na
 Each HEPData table has a globally unique internal ID. Obtain table_id from data_tables[].table_id in hepdata_get_record.
 
 format="json" (default): structured response with:
-  name, description, headers (column labels with units), values (array of rows).
+  name, description, headers (column labels with units), qualifiers (original spans), values (array of rows).
+  When qualifier_mapping.status is mapped, join its columns to y by group, independent of row order.
+  On unresolved, inspect the original YAML using qualifier_mapping.source. Absent means no qualifiers supplied.
   Each row: x[] for independent variables (each entry has value, or low+high for bin edges),
              y[] for dependent variables (each entry has value and errors[]{label, symerror?,
              asymerror?:{plus,minus}}). symerror = symmetric ±; asymerror = asymmetric +/-.
@@ -124,47 +125,18 @@ For heavy/binary formats (root, yoda, yoda1, yoda.h5) or a whole-submission arch
 format="original" (default): the full submission zip — all data tables in YAML and other formats.
 format="json": a single submission .json file.
 format ∈ {csv, root, yaml, yoda, yoda1, yoda.h5}: HEPData returns a .tar.gz archive of every table in that format.
-Each format is written to its own file under the submission artifacts dir, so formats do not overwrite each other.
-Returns artifact URI, file path, file size, and table count.`,
+Each format and distinct SHA-256 digest has its own path. Existing revisions are preserved.
+Returns a data-root-relative artifact URI, absolute file_path, sha256, size_bytes and tables_count from record metadata. content_verified is false. Inspect the actual tables before use.`,
     zodSchema: HepDataDownloadSchema,
-    handler: async params => {
-      // tables_count stays best-effort and uniform across formats: one cheap
-      // metadata request gives the table count for the returned contract,
-      // matching the historical original/json behavior.
+    handler: async (params, context) => {
       const record = await client.getRecord(params.hepdata_id);
-      const tablesCount = record.data_tables.length;
       const buffer = await client.downloadSubmission(params.hepdata_id, params.format);
-
-      const dataDir = getDataDir();
-      const submissionDir = resolvePathWithinParent(
-        dataDir,
-        path.join(getArtifactsDir(), 'submissions', String(params.hepdata_id)),
-        'submission directory',
-      );
-      ensureDir(submissionDir);
-
-      // Per-format destination filename so multiple downloads of the same
-      // submission coexist. `original` keeps the historical zip name/URI.
-      const fileName = submissionFileName(params.format);
-      const destPath = path.join(submissionDir, fileName);
-
-      try {
-        // writeBytesAtomicDurable: mkdir + tmp + write + fsync + rename +
-        // parent-dir fsync; tmp-file cleanup is best-effort inside the
-        // primitive, so the outer catch block no longer needs to chase a
-        // stray .tmp sidecar.
-        writeBytesAtomicDurable(destPath, Buffer.from(buffer));
-      } catch (err) {
-        throw upstreamError(
-          `Failed to write HEPData submission: ${err instanceof Error ? err.message : String(err)}`,
-        );
-      }
-
+      // Resolve after both awaits so project ancestors are checked immediately before writing.
+      const dataDir = context ? context.dataDir() : getDataDir();
       return {
-        uri: `hepdata://artifacts/submissions/${params.hepdata_id}/${fileName}`,
-        file_path: destPath,
-        size_bytes: buffer.byteLength,
-        tables_count: tablesCount,
+        ...storeSubmission(dataDir, params.hepdata_id, submissionFileName(params.format), Buffer.from(buffer)),
+        tables_count: record.data_tables.length,
+        content_verified: false,
       };
     },
   },

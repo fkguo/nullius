@@ -49,6 +49,29 @@ non-default settings when touched. A larger test count is not itself stronger
 evidence. Reserve expensive tests for their appropriate lane and keep cheap
 structural or exact cases available during development.
 
+Select the smallest sufficient checks from the actual diff, affected interfaces
+and transitive callers. Include uncommitted changes, deletions and generated
+inputs. For a merge, inspect the validated branch, changes to the target base,
+conflict resolutions and the combined result. Check interactions even after a
+clean merge. Record the selection, evidence reused and remaining gaps.
+
+Audit the project's actual CI triggers and job selection with contrasting cases.
+Keep the mapping from changes to tests in that project.
+
+- Documentation alone needs the relevant documentation checks. Exercise changed
+  executable examples. A local fix needs a reproducer and affected caller and
+  boundary checks. Neither alone warrants the full package or timing matrix.
+- Shared code, dependency resolution, loading, broad integration, release or an
+  uncertain impact require wider coverage, up to the full suite when necessary.
+  Missing diff information cannot establish an empty change.
+- Across branch, merge and tag jobs, reuse an equivalent completed pass only
+  when the tested contents, test definitions and inputs, configuration, runtime
+  environment and dependencies match. Verify the recorded result and provenance.
+  A commit ID or benchmark comparison signature alone is insufficient. Run each
+  equivalent check once for that candidate, adding changed and release-specific
+  checks. Failed, cancelled, incomplete or missing results leave a gap.
+  Preserve required statistical repeats and independent correctness checks.
+
 For dependency/API/release work, CI should cover the supported minimum and
 current stable Julia, meaningful OS/backends and changed extensions. Nightly is
 optional early warning, not a substitute for supported-version checks. Include a

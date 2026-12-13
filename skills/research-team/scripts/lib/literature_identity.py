@@ -6,15 +6,14 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
-from literature_artifact_refs import resolve_pinned_project_json
+from literature_artifact_refs import resolve_pinned_project_bytes, resolve_pinned_project_json
 from literature_identity_keys import (
     PROVIDER_ID_RE,
     canonicalize_stable_locator,
     normalize_author,
-    normalize_title,
     normalize_year,
 )
-from literature_identity_provenance import validate_provenance_record
+from literature_identity_provenance import title_identity_key as normalize_title, validate_provenance_record
 
 
 SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
@@ -51,7 +50,7 @@ def validate_canonical_identity(
         )
     title = normalize_title(value.get("title"))
     if not title:
-        errors.append(f"{label}.canonical_identity.title is required")
+        errors.append(f"{label}.canonical_identity.title is required and must be comparable. Check unresolved notation against the original.")
     year = normalize_year(value.get("year"))
     if not year:
         errors.append(f"{label}.canonical_identity.year must be a four-digit year")
@@ -68,6 +67,8 @@ def validate_canonical_identity(
     url_key = canonicalize_stable_locator(value.get("url"))
     if url_key is None or not url_key.startswith(("url:", "doi:", "project:")):
         errors.append(f"{label}.canonical_identity.url must be a stable http(s) or pinned project URL")
+    elif url_key.startswith("project:"):
+        resolve_pinned_project_bytes(value["url"].strip(), project_root, f"{label}.canonical_identity.url", errors)
     aliases_raw = value.get("aliases", [])
     if not isinstance(aliases_raw, list):
         errors.append(f"{label}.canonical_identity.aliases must be an array")

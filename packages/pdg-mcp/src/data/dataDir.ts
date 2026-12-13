@@ -2,6 +2,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { AsyncLocalStorage } from 'async_hooks';
+import { unsafeFs } from '@nullius/shared';
 import { resolvePathWithinParent } from './pathGuard.js';
 
 export const PDG_DATA_DIR_ENV = 'PDG_DATA_DIR';
@@ -55,5 +56,10 @@ export function ensureDir(dirPath: string): void {
 export function getArtifactsDir(): string {
   const dataDir = getDataDir();
   const candidate = path.join(dataDir, 'artifacts');
+  // Even a link back into the data root could turn cache cleanup into
+  // deletion of the source database or other non-cache files.
+  if (fs.lstatSync(candidate, { throwIfNoEntry: false })?.isSymbolicLink()) {
+    throw unsafeFs('PDG artifacts dir must be a real directory', { candidate });
+  }
   return resolvePathWithinParent(dataDir, candidate, 'artifacts dir');
 }

@@ -34,6 +34,11 @@ if inv['review_kind']=='notebook_batch':
         a={'path':u['path'],'quote':line}
         if case=='title-substring':a={'path':u['path'],'quote':'Title'}
         c={'path':u['path'],'quote':body if case=='cross-wide' else line}
+        for ref in (a,c):
+            phrase=ref['quote'].encode()
+            if phrase and case!='ambiguous' and data.find(phrase)!=data.rfind(phrase):
+                start=u['start_byte']+data.find(phrase,u['body_start_byte']-u['start_byte'])
+                ref.update(start_byte=start,end_byte=start+len(phrase))
         units.append({'unit_id':u['unit_id'],'status':'complete','reasoning':'Transport fixture coverage; no scientific claim.','anchors':[a] if text.strip().strip('\ufeff') else [],'cross_context':[c] if text.strip().strip('\ufeff') else []})
         if case=='late-rejected' and 'FINAL DEFECT' in text:base['verdict']='FAIL';base['blocking_issues']=['Controlled late defect.']
     base['units']=[] if case=='omit-unit' else units
@@ -49,6 +54,9 @@ else:
         anchors=[{'path':u['path'],'start_byte':start,'end_byte':start+len(quote),'quote':line}] if data.decode('utf-8').strip().strip('\ufeff') else []
         if case=='joint-unanchored':anchors=[]
         if case=='joint-wrong-bytes' and anchors:anchors[0]['quote']='This is not an original source quotation.'
+        if case=='joint-cut-number' and b'15 units' in quote:
+            at=start+quote.index(b'15 units')+1
+            anchors[0].update(start_byte=at,end_byte=at+len(b'5 units'),quote='5 units')
         entry={'unit_id':u['unit_id'],'reasoning':'Joint original full interval transport only.','anchors':anchors}
         if case=='joint-legacy':entry.pop('anchors')
         coverage.append(entry)
@@ -65,6 +73,8 @@ else:
             ledger.write((root/'pending-validity-event.json').read_text())
 print(json.dumps({'type':'system','subtype':'init','model':'transport-fixture'}),flush=True)
 report=json.dumps(base,indent=2).replace('\n','\r\n') if case=='split-output' else json.dumps(base)
+if case=='fenced':
+    report='~~~json\n'+report.replace('"PASS"', '"Pass"')+'\n~~~'
 terminal=report
 if case=='split-output':
     pivot=len(report)//2
@@ -101,6 +111,30 @@ beforeEach(async () => {
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); fs.rmSync(root, { recursive: true, force: true }); });
 
 describe('complete materials with bounded individual requests', () => {
+  it('requires a location when a batch quote can refer to distinct statements', async () => {
+    vi.stubEnv('BATCH_TEST_CASE', 'ambiguous');
+    write('research_notebook.md', '# Notebook\n\n' + block.repeat(25));
+    const result = await review(['--context-bytes', '20000']);
+    expect(result.code).not.toBe(0);
+    expect(result.stdout + result.stderr).toMatch(/ambiguous|original passage/);
+  }, 60000);
+
+  it('refuses explicit joint byte offsets that cut a number', async () => {
+    vi.stubEnv('BATCH_TEST_CASE', 'joint-cut-number');
+    write('research_notebook.md', '# Notebook\n\nA value of 15 units.\n\n' + block.repeat(25));
+    const result = await review(['--context-bytes', '20000']);
+    expect(result.code).not.toBe(0);
+    expect(result.stdout + result.stderr).toContain('complete token span');
+  }, 60000);
+
+  it('uses the same answer format in source and joint reading', async () => {
+    vi.stubEnv('BATCH_TEST_CASE', 'fenced');
+    write('research_notebook.md', '# Notebook\n\n' + block.repeat(25));
+    const result = await review(['--context-bytes', '20000']);
+    expect(result.code, result.stdout + result.stderr).toBe(0);
+    expect(fs.existsSync(path.join(root, 'artifacts/runs', result.value.run_id, 'batch_execution.json'))).toBe(true);
+  }, 60000);
+
   it('binds referenced run state to every batch and refuses stale receipt reuse without invalidating unrelated events', async () => {
     write('research_notebook.md', '# Notebook\n\n[Historical approach](artifacts/runs/aux-premise/result.md).\n\n' + block.repeat(25));
     write('artifacts/runs/aux-premise/result.md', 'Original premise and its stated limitations.\n');

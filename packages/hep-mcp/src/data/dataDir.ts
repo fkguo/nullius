@@ -108,6 +108,14 @@ export function projectHepDataDir(projectRoot: string): string {
   return projectContainedDir(projectRoot, PROJECT_LOCAL_HEP_DATA_DIR, 'HEP data dir');
 }
 
+// Resolve again after asynchronous work, before publishing provider files.
+export function projectHepDataSubdir(projectRoot: string, provider: 'hepdata' | 'openalex'): string {
+  if (admitProjectRoot(projectRoot) !== projectRoot) {
+    throw unsafeFs('Project root identity changed during provider call', { project_root: projectRoot });
+  }
+  return projectContainedDir(projectRoot, [...PROJECT_LOCAL_HEP_DATA_DIR, provider], provider + ' data dir');
+}
+
 /** PDG data directory of an admitted project root. */
 export function projectPdgDataDir(projectRoot: string): string {
   return projectContainedDir(projectRoot, PROJECT_LOCAL_PDG_DIR, 'PDG data dir');

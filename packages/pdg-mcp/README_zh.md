@@ -33,6 +33,8 @@
 
 大结果写入 `$PDG_DATA_DIR/artifacts`。`pdg_info` 会返回 `data_dir` 与 `artifacts_dir`；产出 artifact 的工具可以返回 `pdg://artifacts/<name>` 作为本地指针，但文件内容仍以该目录为准。
 
+默认文件名包含实际保存内容的 SHA-256 摘要。已有文件只在内容相同时复用。如果指定的 `artifact_name` 与不同内容的文件重名，请改名或省略该参数。缓存目录所在的文件系统须支持硬链接。复用文件不会延长缓存期限。若需长期引用，请在缓存到期前另存文件及摘要。
+
 ## Tools（`pdg_*`）
 
 ### 1) `pdg_info`
@@ -44,8 +46,10 @@
 输出要点：
 
 - `db.configured`：是否设置了 `PDG_DB_PATH`
-- 若已配置：包含 `db.file.sha256`、`db.edition`、`db.license`、`db.citation` 等（来自 `pdginfo` 表）
+- 若已配置：包含文件摘要 `db.file.sha256` 和 `pdginfo` 表中的 `db.edition`、`db.license`、`db.citation` 等信息
 - `data_dir` / `artifacts_dir`
+
+`pdg_info` 从同一份数据库快照读取版本并计算 `db.file.sha256`。每次调用需要容纳一份只读副本的临时空间。请使用不带 `-wal` 或 `-journal` 文件的独立 SQLite 快照。读取期间若数据库发生变化，请待文件稳定后重试。摘要只对应本次调用。连续查询时请保持 `PDG_DB_PATH` 所指的文件不变。
 
 ### 2) `pdg_find_particle`
 
@@ -95,7 +99,7 @@
 - `allow_derived` 已退役，作为未知参数拒绝。研究问题需要派生量时，由宿主读取相关原始记录，在研究项目中计算，并记录假设、公式、单位、不确定度与来源 locator。
 - 快速结果是按数据库元数据排序的预览：性质先按 `D` 前缀标记，再按 `sort` 与标识符排序；数值行先列 Summary Table 记录，再按 `sort` 与行标识符排序。这不证明物理解释唯一。`alternatives` 提供其他候选性质（快速查询的前 10 条内）及该性质的数值行数。
 - 对返回的性质标识符调用 `pdg_get`，可检查所选版次的全部原始数值行，包括限值、置信水平、备注和非对称或缺失误差。对粒子标识符调用 `pdg_get` 可查看其子性质（预览最多 50 条，同时报告总数）。
-- 既有派生结果仍是历史文件，保留原始字节与来源，不重新生成或改判。artifact 缓存的保留策略不变，研究证据应保存在研究项目中，不能依赖缓存 TTL。
+- 既有派生结果仍是历史文件，保留原始字节与来源，不重新生成或改判。仅按 `pdg_…_<sha256>.json[l]` 格式命名的缓存自动到期。需保留的文件另取描述性名称。清理工具拒绝使用链接目录。研究证据仍应保存在研究项目中。
 
 ### 4) `pdg_get`
 
@@ -188,20 +192,17 @@
 - 你可以传入 `particle`（`name | mcid | pdgid`），或
 - 直接把数字形式的 `pdgid` 当作 **MCID** 的简写（例如 `pi0` 的 `111`）。
 
-当粒子对应 **多个** “测量序列”（同一粒子下有多个 child PDG identifier 具备测量数据）时，工具会返回一个 **JSON artifact**，列出可选序列；此时不会直接返回测量 JSONL。
+未指定属性时，若只有一个序列含有测量数据，工具会自动选择该序列。若有多个序列或没有测量数据，工具会返回列出可选序列的 JSON 文件。
 
-输入：
+从以下入口中选择一个。
 
-三选一（必须且只能提供一个入口，或直接使用 property_pdgid）：
-
-- `pdgid: string`（PDG identifier，例如 `S009T`；若为纯数字则按 MCID/PDG code 处理）
+- `pdgid: string` 可指定粒子或属性，例如 `S009T`。纯数字字符串可表示 MCID。
 - `particle: { name | mcid | pdgid, case_sensitive?: boolean = false }`
-- `property_pdgid: string`（可直接单独使用，查询特定的 PDG identifier，例如 `S009R1`）
+- 单独使用 `property_pdgid: string` 指定属性，例如 `S009R1`。
 
-可选的消歧参数（当使用 `particle` 或纯数字 `pdgid` 时）：
+使用 `pdgid` 或 `particle` 时，可附加 `property_pdgid` 指定子序列，或附加 `data_type` 按唯一类型选择，如 `T`、`M` 或 `BR`。两项只能选一项。若标识符已指定具体属性，附加条件须与该属性一致。发生冲突时，工具返回 `INVALID_PARAMS`，不会写入文件。
 
-- `property_pdgid?: string`（指定某个 child 序列，例如 `S009T`）
-- `data_type?: string`（按 PDGID.DATA_TYPE 选择，例如 `T`、`M`、`BR`）
+其他选项
 
 - `case_sensitive?: boolean = false`
 - `start?: int = 0`
@@ -225,10 +226,9 @@
     - `footnotes[]`：来自 `pdgmeasurement_footnote` + `pdgfootnote`（若开启）
 - 序列选项模式（JSON）：
   - `summary.kind = 'series_options'`
-  - `summary.requires_selection = true`（表示必须停下并选择一个序列）
-  - `summary.stop_here = true`（**关键**：不要用相同的 particle/pdgid 再调用）
-  - artifact 列出该粒子下可选序列（含 `measurement_count`）以及下一步调用提示
-  - **关键**：当收到 `series_options` 或 `stop_here=true` 时，必须立刻停止查询；不要用同样的 particle/pdgid 继续调用 `pdg_get_measurements`（会导致无限循环）。请改用 `example_next_calls` 中带 `property_pdgid` 或 `data_type` 的调用来选择具体序列。
+  - 收到 `summary.stop_here = true` 时应停止，不重复原查询。
+  - 若 `summary.requires_selection` 为真，请在 JSON 文件中查看可选序列及各自的测量数，最多列出 100 个序列。`summary.example_next_calls` 提供最多三个示例，用唯一的 `data_type` 或明确的 `property_pdgid` 选择序列。
+  - 如果没有测量数据，`summary.requires_selection` 为假，`summary.example_next_calls` 为空数组。
 
 ### 9) `pdg_batch`
 
@@ -259,6 +259,7 @@
 - `uri: pdg://artifacts/<name>`
 - `summary.ok/errors/skipped` + `preview`
 - artifact 里保存完整调用结果（含每个 call 的 `duration_ms`、错误结构等），方便审计与复现实验
+- 生成批次记录前，工具会逐一复核成功子调用返回的文件地址、字节数和 SHA-256 摘要。若文件丢失或内容改变，即使设置了 `continue_on_error=true` 也会停止生成批次记录。已写入的文件仍保留在缓存中。
 
 ## 与 `hep-mcp` 的衔接（Reference Bridge）
 

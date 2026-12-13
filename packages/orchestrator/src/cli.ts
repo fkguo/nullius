@@ -2,6 +2,7 @@
 
 import { pathToFileURL } from 'node:url';
 import { realpathSync } from 'node:fs';
+import type { ExecutionMode } from './types.js';
 import { parseCliArgs } from './cli-args.js';
 import { renderHelp } from './cli-help.js';
 import { resolveLifecycleProjectRoot } from './cli-project-root.js';
@@ -20,7 +21,9 @@ function defaultIo(): CliIo {
   };
 }
 
-export async function runCli(argv: string[], io: CliIo = defaultIo()): Promise<number> {
+export async function runCli(
+  argv: string[], io: CliIo = defaultIo(), options: { initialMode?: ExecutionMode } = {},
+): Promise<number> {
   const isProtocolProbe = (argv.length === 1 && argv[0] === '--launcher-protocol')
     || (argv.length === 2 && argv[0]!.startsWith('--launcher-generation=') && argv[1] === '--launcher-protocol');
   if (isProtocolProbe) {
@@ -49,12 +52,12 @@ export async function runCli(argv: string[], io: CliIo = defaultIo()): Promise<n
   }
   if (parsed.command === 'init') {
     const { runInitCommand } = await import('./cli-init.js');
-    await runInitCommand(parsed.projectRoot, io.cwd, parsed.passthrough, io);
+    await runInitCommand(parsed.projectRoot, io.cwd, parsed.passthrough, io, options.initialMode);
     return 0;
   }
   if (parsed.command === 'export') {
     const { runExportCommand } = await import('./cli-export.js');
-    await runExportCommand(resolveLifecycleProjectRoot(parsed.projectRoot, io.cwd), io.cwd, parsed.passthrough, io);
+    await runExportCommand(parsed.projectRoot, io.cwd, parsed.passthrough, io);
     return 0;
   }
   if (parsed.command === 'workflow-plan') {
@@ -139,12 +142,16 @@ export async function runCli(argv: string[], io: CliIo = defaultIo()): Promise<n
         resultId: parsed.resultId,
         runId: parsed.runId,
         artifactRelPath: parsed.artifact,
+        ...(parsed.source !== undefined ? { source: parsed.source } : {}),
         ...(parsed.description ? { description: parsed.description } : {}),
         ...(parsed.supersedes ? { supersedes: parsed.supersedes } : {}),
       });
       io.stdout(
         `registered ${row.result_id}: run ${row.run_id}`
+        + (row.origin_event_id ? ` @ event:${row.origin_event_id} (no Git revision)` : '')
         + `${row.effective_commit ? ` @ ${row.effective_commit}${row.has_snapshot ? '+snapshot' : ''}${row.has_untracked ? '+untracked' : ''}` : ''}`
+        + (row.source ? ` (source ${row.source.run_id} @ ${row.source.origin_event_id})` : '')
+        + (row.checked_workspace_inputs ? ' (declared workspace inputs checked)' : ' (computation inputs not verified)')
         + `${row.supersedes !== 'none' ? ` (supersedes ${row.supersedes})` : ''}\n`,
       );
       try {
@@ -168,7 +175,7 @@ export async function runCli(argv: string[], io: CliIo = defaultIo()): Promise<n
   }
   if (parsed.command === 'final-conclusions') {
     const { runFinalConclusionsCommand } = await import('./cli-lifecycle.js');
-    await runFinalConclusionsCommand(projectRoot, parsed.runId, parsed.note, io);
+    await runFinalConclusionsCommand(projectRoot, parsed.runId, parsed.note, io, parsed.claim);
     return 0;
   }
   if (parsed.command === 'proposal-decision') {
@@ -192,9 +199,22 @@ export async function runCli(argv: string[], io: CliIo = defaultIo()): Promise<n
     await runPauseCommand(projectRoot, parsed.note, io);
     return 0;
   }
+  if (parsed.command === 'abandon') {
+    const { abandonPausedComputation } = await import('./computation/native-control.js');
+    abandonPausedComputation(projectRoot, parsed.runId);
+    io.stdout(`Abandoned paused computation ${parsed.runId}. Evidence retained. Use a fresh run id.\n`);
+    return 0;
+  }
   if (parsed.command === 'resume') {
     const { runResumeCommand } = await import('./cli-lifecycle.js');
     await runResumeCommand(projectRoot, parsed.note, parsed.force, io);
+    return 0;
+  }
+  if (parsed.command === 'reject') {
+    const { handleOrchRunReject } = await import('./orch-tools/approval.js');
+    await handleOrchRunReject({ project_root: projectRoot, approval_id: parsed.approvalId, _confirm: true,
+      ...(parsed.note ? { note: parsed.note } : {}) });
+    io.stdout(`rejected: ${parsed.approvalId}\n`);
     return 0;
   }
   if (parsed.command === 'approve') {
@@ -210,7 +230,7 @@ export async function runCli(argv: string[], io: CliIo = defaultIo()): Promise<n
   throw new Error(`unsupported command: ${parsed.command}`);
 }
 
-async function main(): Promise<void> {
+export async function main(): Promise<void> {
   try {
     // Do not call process.exit(): decision ledgers and status receipts can be
     // larger than a pipe's write buffer, and a forced exit discards queued

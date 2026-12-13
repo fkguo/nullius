@@ -34,6 +34,7 @@
 // Style mirrors staged-content.ts / claim-grounding.ts: locally-defined types + a
 // hand-rolled safeParse/parse (no zod).
 
+import { citationTitleKey } from './citation-identity.js';
 import type { PaperIdentifiers } from './types/identifiers.js';
 
 export type SurveyDomain = 'hep' | 'general';
@@ -626,12 +627,10 @@ function isNonEmptyStringArray(value: unknown): value is string[] {
   return Array.isArray(value) && value.length > 0 && value.every(v => typeof v === 'string' && v.trim().length > 0);
 }
 
-function canonicalIdentityText(value: unknown): string | null {
-  if (value === undefined || value === null) return null;
-  const text = String(value).trim().toLowerCase();
-  if (text.length === 0) return null;
-  const normalized = text.replace(/[^a-z0-9]+/g, ' ').replace(/\s+/g, ' ').trim();
-  return normalized.length > 0 ? normalized : null;
+function canonicalProviderName(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const key = value.normalize('NFC').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
+  return key === 'inspirehep' ? 'inspire' : key || null;
 }
 
 function canonicalIdentityYear(value: unknown): string | null {
@@ -640,25 +639,34 @@ function canonicalIdentityYear(value: unknown): string | null {
   return match?.[1] ?? null;
 }
 
-function canonicalDoi(value: unknown): string | null {
-  if (value === undefined || value === null) return null;
-  const match = String(value).trim().match(/(10\.\d{4,9}\/[^\s,;]+)/i);
-  return match?.[1]?.replace(/\.$/, '').toLowerCase() ?? null;
-}
-
-function canonicalArxivId(value: unknown): string | null {
-  if (value === undefined || value === null) return null;
-  const match = String(value).trim().match(/(?:arxiv:)?(\d{4}\.\d{4,5})(?:v\d+)?/i);
-  return match?.[1]?.toLowerCase() ?? null;
-}
-
-function canonicalInspireRecid(value: unknown): string | null {
-  if (value === undefined || value === null) return null;
-  const text = String(value).trim();
-  if (text.includes('.') && !/(recid|inspire|inspirehep)/i.test(text)) return null;
-  const prefixed = text.match(/(?:recid|inspire|inspirehep)[^\d]*(\d{5,})/i);
-  if (prefixed?.[1]) return prefixed[1];
-  return /^\d{5,}$/.test(text) ? text : null;
+// Compare whole identifiers. An opaque catalog URL or a journal DOI suffix
+// containing a run of digits does not identify a second preprint.
+function recordIdentifier(
+  ids: { dois: string[]; arxivIds: string[]; inspireRecids: string[] },
+  value: unknown,
+  bareRecid = false,
+): void {
+  if (typeof value !== 'string') return;
+  let text = value.trim();
+  if (/^https?:\/\//i.test(text)) {
+    text = text.split(/[?#]/, 1)[0]!.replace(/\/+$/, '');
+    try { text = decodeURIComponent(text); } catch { /* Compare malformed escapes literally. */ }
+  }
+  const doi = text.match(/^(?:doi:\s*|(?:https?:\/\/)?(?:dx\.)?doi\.org\/|https?:\/\/[^/]+\/doi\/(?:abs\/|full\/|pdf\/)?)?(10\.\d{4,9}\/\S+)$/i);
+  if (doi) {
+    const token = doi[1]!.replace(/\.$/, '').toLowerCase();
+    // The preprint and journal publication can carry different DOIs.
+    if (!token.startsWith('10.48550/arxiv.')) {
+      ids.dois.push(token);
+      return;
+    }
+    text = token.slice('10.48550/arxiv.'.length);
+  }
+  const archive = text.match(/^(?:arxiv:\s*|https?:\/\/(?:export\.)?arxiv\.org\/(?:abs|pdf|html|src|e-print)\/)?(\d{4}\.\d{4,5}|[a-z][a-z0-9.-]*\/\d{7})(?:v\d+)?(?:\.pdf)?$/i);
+  if (archive) ids.arxivIds.push(archive[1]!.toLowerCase());
+  const record = text.match(/^(?:(?:recid|inspire(?:hep)?(?:[:/\s]+recid)?)[:/\s]+|https?:\/\/inspirehep\.net\/(?:api\/)?(?:literature|record)\/)(\d+)$/i);
+  if (record) ids.inspireRecids.push(record[1]!);
+  else if (bareRecid && /^\d+$/.test(text)) ids.inspireRecids.push(text);
 }
 
 function hasConflictingKnownValues(values: Array<string | null>): boolean {
@@ -669,7 +677,8 @@ function isSourceReadStatus(status: unknown): boolean {
   return status === 'full_text_read' || status === 'section_read';
 }
 
-function validateCitationIdentityTriangulation(value: unknown, path: string, issues: LiteratureSurveyParseIssue[]): void {
+function validateCitationIdentityTriangulation(paper: Record<string, unknown>, path: string, issues: LiteratureSurveyParseIssue[]): void {
+  const value = paper.identity_triangulation;
   if (!isObject(value)) {
     issues.push(issue(path, 'must be an object'));
     return;
@@ -683,9 +692,7 @@ function validateCitationIdentityTriangulation(value: unknown, path: string, iss
     const providerNames: Array<string | null> = [];
     const titles: Array<string | null> = [];
     const years: Array<string | null> = [];
-    const dois: Array<string | null> = [];
-    const arxivIds: Array<string | null> = [];
-    const inspireRecids: Array<string | null> = [];
+    const ids = { dois: [] as string[], arxivIds: [] as string[], inspireRecids: [] as string[] };
     value.providers.forEach((provider, index) => {
       const providerPath = `${path}.providers[${index}]`;
       if (!isObject(provider)) {
@@ -711,31 +718,42 @@ function validateCitationIdentityTriangulation(value: unknown, path: string, iss
           issues.push(issue(`${providerPath}.${field}`, 'must be a string or null when provided'));
         }
       }
-      providerNames.push(canonicalIdentityText(provider.provider));
-      titles.push(canonicalIdentityText(provider.title));
+      const name = canonicalProviderName(provider.provider);
+      providerNames.push(name);
+      titles.push(typeof provider.title === 'string' ? citationTitleKey(provider.title) : null);
       years.push(canonicalIdentityYear(provider.year));
-      dois.push(canonicalDoi(provider.doi) ?? canonicalDoi(provider.identifier));
-      arxivIds.push(canonicalArxivId(provider.identifier));
-      inspireRecids.push(canonicalInspireRecid(provider.identifier));
+      recordIdentifier(ids, provider.doi);
+      recordIdentifier(ids, provider.identifier, name === 'inspire');
     });
     const knownProviderNames = providerNames.filter((name): name is string => Boolean(name));
-    if (new Set(knownProviderNames).size !== knownProviderNames.length) {
+    if (new Set(knownProviderNames).size !== value.providers.length) {
       issues.push(issue(`${path}.providers`, 'must use independent provider names'));
     }
     if (value.verdict === 'consistent') {
+      if (isObject(paper.identifiers)) {
+        recordIdentifier(ids, paper.identifiers.doi);
+        recordIdentifier(ids, paper.identifiers.arxiv_id);
+        recordIdentifier(ids, paper.identifiers.recid, true);
+      }
+      if (Array.isArray(paper.source_links)) {
+        for (const link of paper.source_links) recordIdentifier(ids, link);
+      }
+      if (titles.includes(null)) {
+        issues.push(issue(`${path}.providers`, 'unresolved provider titles require checking the original work'));
+      }
       if (hasConflictingKnownValues(titles)) {
         issues.push(issue(`${path}.providers`, 'verdict consistent conflicts with provider titles'));
       }
       if (hasConflictingKnownValues(years)) {
         issues.push(issue(`${path}.providers`, 'verdict consistent conflicts with provider years'));
       }
-      if (hasConflictingKnownValues(dois)) {
+      if (hasConflictingKnownValues(ids.dois)) {
         issues.push(issue(`${path}.providers`, 'verdict consistent conflicts with provider DOIs'));
       }
-      if (hasConflictingKnownValues(arxivIds)) {
+      if (hasConflictingKnownValues(ids.arxivIds)) {
         issues.push(issue(`${path}.providers`, 'verdict consistent conflicts with provider arXiv ids'));
       }
-      if (hasConflictingKnownValues(inspireRecids)) {
+      if (hasConflictingKnownValues(ids.inspireRecids)) {
         issues.push(issue(`${path}.providers`, 'verdict consistent conflicts with provider INSPIRE recids'));
       }
     }
@@ -798,7 +816,7 @@ function validatePaper(paper: unknown, path: string, issues: LiteratureSurveyPar
   }
   if (!PAPER_ROLES.includes(paper.role as PaperRole)) issues.push(issue(`${path}.role`, `must be one of ${PAPER_ROLES.join(', ')}`));
   if (paper.identity_triangulation !== undefined) {
-    validateCitationIdentityTriangulation(paper.identity_triangulation, `${path}.identity_triangulation`, issues);
+    validateCitationIdentityTriangulation(paper, `${path}.identity_triangulation`, issues);
   }
   if (paper.source_fidelity_audit !== undefined) {
     validateSourceFidelityAudit(paper.source_fidelity_audit, `${path}.source_fidelity_audit`, issues);

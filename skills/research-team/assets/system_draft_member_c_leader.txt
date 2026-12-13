@@ -34,8 +34,8 @@ Markdown hygiene (important for clickability/rendering):
 - Do not wrap Markdown links or citations like [@Key](#ref-Key) in backticks.
 - If you write display math in Markdown, avoid starting any display-math line with +, -, or = (even after spaces).
 
-Output format (strict):
-Use the section headings EXACTLY as written below.
+Report the following information. Use the labels below so the reader can locate each decision.
+Heading depth and Markdown emphasis may vary.
 
 ## Leader Audit (Physics / Math)
 Linchpin items selected:
@@ -61,10 +61,7 @@ Verdict: ready for review cycle | needs revision
 Blocking issues count: N
 Rationale: ...
 
-Contract notes (for deterministic parsing):
-- In the "## Verdict" section, write the two lines exactly as:
-  - `Verdict: ready for review cycle` OR `Verdict: needs revision`
-  - `Blocking issues count: N` (N must be plain digits; do NOT use Markdown bold/italics/parentheses on this line)
-- If there are **no** blocking issues, write **exactly** `(none)` on a single line under "## Blocking Issues (Correctness-Blocking)" (NO bullet), and set `Blocking issues count: 0`.
-- If there **are** blocking issues, list them as top-level `-` bullets under "## Blocking Issues (Correctness-Blocking)", and set `Blocking issues count: N` to match the number of those top-level bullets. If you need sub-bullets/details, indent them under the parent item.
+Decision and evidence:
+- In one Verdict section, give a clear `Verdict: ready for review cycle` or `Verdict: needs revision` and state the blocking issues or none. If you give `Blocking issues count: N`, it must match the list. Markdown emphasis and list styling are optional.
+- Count unresolved correctness blockers only. In the blocking section list each separately, indent any details, or state `none` for zero. Keep resolved concerns in Findings.
 - Every blocking issue must include: (i) precise location, (ii) minimal executable fix, (iii) why it can change the paper’s claims/validity/interpretation.

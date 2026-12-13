@@ -48,6 +48,7 @@ import datetime as _dt
 import json
 import math
 import re
+import runpy
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -93,22 +94,6 @@ _MAX_SCAN_BYTES = 2_000_000
 # detector pattern, not a machine-specific path.
 _ABS_PATH_RE = re.compile(r"(?:/Users/|/home/|[A-Za-z]:\\Users\\)[A-Za-z0-9._-]+")
 
-# Reviewer verdict formats accepted for the reimplementation phase.
-# MIRRORED from the review-swarm output contract
-# (skills/review-swarm/scripts/bin/review_contract.py) — the anti-drift lock
-# cross-checks this mirror against the source, so contract evolution there
-# fails CI here instead of silently diverging.
-_REVIEW_MD_RE = re.compile(r"^\s*VERDICT:\s*([A-Z_]+)\b")
-_REVIEW_REQUIRED_HEADERS = [
-    "## Blockers",
-    "## High-severity",
-    "## Non-blocking",
-    "## Real-research fit",
-    "## Robustness & safety",
-    "## Specific patch suggestions",
-]
-_REVIEW_JSON_REQUIRED_FIELDS = {"blocking_issues", "verdict", "summary"}
-_FENCED_JSON_RE = re.compile(r"^```(?:json)?\s*\n(.*)\n```\s*$", re.DOTALL)
 # Absence statements offered as "prior art" for an originality claim.
 # Anchored to the START of the statement: a genuine prior-art statement that
 # ALSO notes missing code ("Paper A derives an equivalent algorithm; no
@@ -206,6 +191,21 @@ def _iter_package_files(root: Path) -> tuple[list[Path], list[str]]:
             continue
         files.append(p)
     return files, skipped
+
+
+def _read_json_file(path: Path) -> Any:
+    def unique(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError(f"duplicate JSON key {key!r}")
+            result[key] = value
+        return result
+
+    def invalid_number(value):
+        raise ValueError(f"invalid JSON number {value}")
+
+    return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique, parse_constant=invalid_number)
 
 
 def _read_text(p: Path) -> str | None:
@@ -405,8 +405,8 @@ def check_skeleton(artifact: dict, root: Path, f: Findings) -> None:
         f.add("MISSING_TRACEABILITY_LEDGER", f"traceability ledger not found: {ledger_rel!r}")
     else:
         try:
-            ledger = json.loads(ledger_path.read_text(encoding="utf-8", errors="replace"))
-        except (json.JSONDecodeError, OSError) as e:
+            ledger = _read_json_file(ledger_path)
+        except (ValueError, OSError) as e:
             f.add("MISSING_TRACEABILITY_LEDGER", f"traceability ledger unreadable: {e}")
             ledger = {}
         entries = _as_list(ledger, "entries")
@@ -529,21 +529,31 @@ def check_reimplementation(artifact: dict, root: Path, f: Findings) -> None:
                 f.add("MISSING_IMPLEMENTATION", f"{label}: file not found: {path_rel!r}")
                 continue
             origin = _nonempty_str(impl, "origin")
-            claimed = bool(impl.get("independent", False)) if isinstance(impl, dict) else False
-            if claimed and origin != "fresh":
+            claimed = impl.get("independent")
+            if not isinstance(claimed, bool):
+                f.add("INVALID_INDEPENDENCE_FLAG", f"{label}.independent must be a JSON boolean")
+                continue
+            if not claimed:
+                continue
+            if origin != "fresh":
                 f.add(
                     "PORT_CLAIMED_INDEPENDENT",
                     f"{label}: independent=true requires origin='fresh' (got {origin!r}) — a port or "
                     "adaptation of reference code is a transcription, not an independent path",
                 )
                 continue
-            if claimed:
+            # Compare filesystem identity, including hard links. Distinct files
+            # are necessary but do not themselves establish independent work.
+            if any(ref.is_file() and impl_p.samefile(ref) for ref in reference_paths):
+                f.add("REFERENCE_CODE_COUPLING", f"{label}: the implementation is the reference file itself")
+                continue
+            if not any(impl_p.samefile(other) for other, _ in independent):
                 independent.append((impl_p, label))
 
         if len(independent) < 2:
             f.add(
                 "INSUFFICIENT_INDEPENDENT_IMPLEMENTATIONS",
-                f"{mid}: {len(independent)} independent implementation(s) — the floor is 2 "
+                f"{mid}: {len(independent)} distinct independent implementation file(s) — the floor is 2 "
                 "(agreement of one path with itself confirms nothing)",
             )
 
@@ -590,15 +600,21 @@ def check_reimplementation(artifact: dict, root: Path, f: Findings) -> None:
         verdicts = _as_list(m, "review_verdicts")
         if not verdicts:
             f.add("MISSING_INDEPENDENT_REVIEW", f"{mid}: no independent review verdict recorded")
-        for raw in verdicts:
+        for index, raw in enumerate(verdicts):
             if not isinstance(raw, str):
+                f.add(
+                    "REVIEW_VERDICT_UNRECOGNIZED",
+                    f"{mid}.review_verdicts[{index}] must be a package-relative review file path",
+                )
                 continue
             v_p = _rel_path(root, raw, f, f"{mid}.review_verdicts")
             if v_p is None or not v_p.is_file():
                 f.add("MISSING_INDEPENDENT_REVIEW", f"{mid}: review verdict file not found: {raw!r}")
                 continue
             state, why = _review_state(v_p)
-            if state == "unrecognized":
+            if state == "needs_context":
+                f.add("REVIEW_CONTEXT_REQUIRED", f"{mid}: {raw!r}: {why}. Retain the report and resolve with the reviewer.")
+            elif state not in {"approved", "not_approved"}:
                 f.add(
                     "REVIEW_VERDICT_UNRECOGNIZED",
                     f"{mid}: review verdict {raw!r} does not follow the review output contract "
@@ -613,115 +629,18 @@ def check_reimplementation(artifact: dict, root: Path, f: Findings) -> None:
 
 
 def _review_state(path: Path) -> tuple[str, str]:
-    """Classify a reviewer verdict file: approved / not_approved / unrecognized.
-
-    Accepted formats (mirrored from the review-swarm output contract; see
-    _REVIEW_REQUIRED_HEADERS / _REVIEW_JSON_REQUIRED_FIELDS above):
-    - JSON (optionally in a ```json fence): required fields `verdict`,
-      `blocking_issues`, `summary`; approval needs verdict PASS AND an empty
-      blocking_issues list.
-    - Markdown: first non-empty line `VERDICT: READY|NOT_READY`, ALL required
-      report headers present (a bare VERDICT line is a stub, not a review),
-      and — for approval — no blocker items under `## Blockers`.
-    Anything else is `unrecognized` (diagnosed, never approved).
-    """
-    text = _read_text(path)
-    if text is None:
-        return "unrecognized", "unreadable file"
-    stripped = text.strip()
-    fenced = _FENCED_JSON_RE.match(stripped)
-    if fenced:
-        stripped = fenced.group(1).strip()
-    if stripped.startswith("{"):
-        try:
-            obj = json.loads(stripped)
-        except json.JSONDecodeError as e:
-            return "unrecognized", f"invalid JSON ({e})"
-        if not isinstance(obj, dict):
-            return "unrecognized", "JSON verdict must be an object"
-        missing = sorted(_REVIEW_JSON_REQUIRED_FIELDS - set(obj))
-        if missing:
-            return "unrecognized", f"JSON verdict is missing required field(s): {', '.join(missing)}"
-        verdict = str(obj.get("verdict", "")).strip().upper()
-        blocking = obj.get("blocking_issues")
-        if not isinstance(blocking, list):
-            return "unrecognized", "blocking_issues must be a list"
-        if verdict == "PASS":
-            if blocking:
-                return "not_approved", f"verdict PASS but {len(blocking)} blocking issue(s) recorded"
-            return "approved", ""
-        if verdict == "FAIL":
-            return "not_approved", "verdict FAIL"
-        return "unrecognized", f"unknown JSON verdict {obj.get('verdict')!r}"
-    # Fenced code blocks are quoted content, not report structure: a heading
-    # or a VERDICT line inside ``` fences must not count.
-    lines = _unfenced_lines(stripped.splitlines())
-    first = next((ln for ln in lines if ln.strip()), "")
-    m = _REVIEW_MD_RE.match(first)
-    if not m:
-        return "unrecognized", "first non-empty line is not a 'VERDICT: ...' line"
-    # Required headers must be real heading LINES: a prose mention of
-    # "## Blockers" inside a paragraph is not a report section.
-    heading_lines = {ln.strip() for ln in lines if ln.strip().startswith("#")}
-    missing_headers = [h for h in _REVIEW_REQUIRED_HEADERS if h not in heading_lines]
-    if missing_headers:
-        return "unrecognized", (
-            "Markdown verdict is missing required header line(s): "
-            + ", ".join(missing_headers)
-            + " — a bare VERDICT line without the contract sections is not a review report"
-        )
-    token = m.group(1)
-    if token == "NOT_READY":
-        return "not_approved", "verdict NOT_READY"
-    if token != "READY":
-        return "unrecognized", f"unknown Markdown verdict {token!r}"
-    blockers = _md_section_items(lines, "blockers")
-    if blockers:
-        return "not_approved", f"verdict READY but {len(blockers)} blocker item(s) listed"
-    return "approved", ""
-
-
-def _unfenced_lines(lines: list[str]) -> list[str]:
-    """Drop fenced-code regions. Fences are tracked by opener character and
-    length (CommonMark): a fence closes only on a bare run of the SAME
-    character at least as long as the opener — so an outer ````-fence quoting
-    inner ``` content stays one fence, and its contents stay hidden."""
-    out: list[str] = []
-    open_char = ""
-    open_len = 0
-    for ln in lines:
-        s = ln.strip()
-        m = re.match(r"^(`{3,}|~{3,})(.*)$", s)
-        if m:
-            run, rest = m.group(1), m.group(2).strip()
-            if not open_char:
-                open_char, open_len = run[0], len(run)
-            elif run[0] == open_char and len(run) >= open_len and not rest:
-                open_char, open_len = "", 0
-            # a fence-looking line inside an open fence that does not close
-            # it is fenced content
-            continue
-        if not open_char:
-            out.append(ln)
-    return out
-
-
-def _md_section_items(lines: list[str], heading: str) -> list[str]:
-    """Non-trivial bullet/numbered items under a '## <heading>' section."""
-    items: list[str] = []
-    in_section = False
-    for ln in lines:
-        s = ln.strip()
-        if s.startswith("#"):
-            in_section = s.lstrip("#").strip().lower().startswith(heading)
-            continue
-        if not in_section or not s:
-            continue
-        if re.match(r"^(?:[-*+]|\d+[.)])\s+", s):
-            body = re.sub(r"^(?:[-*+]|\d+[.)])\s+", "", s).strip().lower()
-            if body and body not in {"(none)", "none", "none.", "n/a"}:
-                items.append(s)
-    return items
+    """Use the installed review-swarm contract. A missing parser cannot approve."""
+    script = Path(__file__).resolve().parents[3] / "review-swarm/scripts/bin/review_contract.py"
+    if not script.is_file():
+        return "unrecognized", "install the review-swarm dependency"
+    classify = runpy.run_path(str(script)).get("review_approval_state")
+    if not callable(classify):
+        return "unrecognized", "update the review-swarm dependency"
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return "unrecognized", "unreadable review"
+    return classify(text)
 
 
 # ---------------------------------------------------------------------------
@@ -836,20 +755,89 @@ def check_reference_check(artifact: dict, root: Path, f: Findings) -> None:
 # ---------------------------------------------------------------------------
 
 
+def _check_numerical_verdict(root: Path, rel: str, f: Findings) -> None:
+    path = _rel_path(root, rel, f, "numerical_reliability")
+    if path is None or not path.is_file():
+        f.add("MISSING_GATE_VERDICT", f"numerical_reliability: verdict file not found: {rel!r}")
+        return
+    # Use the installed sibling's strict decimal reader and checks on the same
+    # snapshot. The project supplies only data, never the checker location.
+    script = Path(__file__).resolve().parents[3] / "numerical-reliability-gate/scripts/check_reliability_matrix.py"
+    if not script.is_file():
+        f.add("GATE_NOT_PASSED", "numerical_reliability: install the numerical-reliability-gate dependency")
+        return
+    checker = runpy.run_path(str(script))
+    try:
+        data = checker["load_matrix"](path)
+    except checker["InputError"] as exc:
+        f.add("GATE_NOT_PASSED", f"numerical_reliability: {exc}")
+        return
+    rows = data["matrix"]
+    required = [r["id"] for r in rows if isinstance(r, dict) and isinstance(r.get("id"), str)]
+    findings, warnings = checker["check"](data, required_ids=required)
+    for finding in findings:
+        reason = "count fields disagree with the rows: " if finding["code"] == "COUNT_MISMATCH" else ""
+        f.add("GATE_NOT_PASSED", f"numerical_reliability [{finding['id']}]: {reason}{finding['code']} {finding['message']}")
+    for warning in warnings:
+        f.note(f"numerical_reliability [{warning['id']}]: {warning['code']} {warning['message']}")
+    # The numerical checker permits honest candidates. A package closeout
+    # requires a non-empty selection of reliable results.
+    declared = sum(isinstance(r, dict) and r.get("verdict") == "reliable" for r in rows)
+    f.note(f"numerical_reliability: declared reliable {declared}/{len(rows)}")
+    if not rows or declared != len(rows):
+        f.add("GATE_NOT_PASSED", "numerical_reliability: coverage recomputed from rows requires a nonempty, all-reliable matrix")
+
+
 def _load_verdict(root: Path, rel: str, f: Findings, which: str) -> dict | None:
     p = _rel_path(root, rel, f, which)
     if p is None or not p.is_file():
         f.add("MISSING_GATE_VERDICT", f"{which}: verdict file not found: {rel!r}")
         return None
     try:
-        obj = json.loads(p.read_text(encoding="utf-8", errors="replace"))
-    except (json.JSONDecodeError, OSError) as e:
+        obj = _read_json_file(p)
+    except (ValueError, OSError) as e:
         f.add("UNPARSEABLE_GATE_VERDICT", f"{which}: {e}")
         return None
     if not isinstance(obj, dict):
         f.add("UNPARSEABLE_GATE_VERDICT", f"{which}: verdict must be a JSON object")
         return None
     return obj
+
+
+def _confirmed_claim(row: Any, checks: dict) -> bool:
+    """Both executors publish accepted indices into the original derivations."""
+    if not isinstance(row, dict) or row.get("converged") is not True:
+        return False
+    count = row.get("independent_confirmations")
+    records = row.get("derivation_records")
+    evidence = row.get("independence_evidence")
+    accepted = evidence.get("accepted_evidence_indices") if isinstance(evidence, dict) else None
+    if not (type(count) is int and count >= 2 and isinstance(records, list)
+            and type(row.get("total_derivations")) is int and row["total_derivations"] == len(records)
+            and isinstance(accepted, list) and len(accepted) == count
+            and all(type(i) is int and 0 <= i < len(records) for i in accepted)
+            and row.get("status", "converged") == "converged"
+            and row.get("adjudicated_matches_majority", True) is True
+            and row.get("method_risk_satisfied", True) is True
+            and all(_nonempty_str(row, k) for k in ("claim", "agreed_answer", "adjudicated_correct", "adjudication_reason"))):
+        return False
+    executions = set()
+    answers = [row["agreed_answer"], row["adjudicated_correct"]]
+    for i in accepted:
+        record = records[i]
+        if not all(_nonempty_str(record, key) for key in ("execution_id", "canonical_answer", "derivation")):
+            return False
+        receipt = record.get("transport")
+        if not (isinstance(receipt, dict) and type(receipt.get("exit_code")) is int and receipt["exit_code"] == 0
+                and receipt.get("execution_id") == record["execution_id"] and _nonempty_str(receipt, "raw_output")
+                and _nonempty_str(receipt.get("request"), "prompt")):
+            return False
+        executions.add(record["execution_id"].strip())
+        answers.append(record["canonical_answer"])
+    # This is a saved decision, not a fresh execution. Never run symbolic
+    # expressions from an artifact to validate a package.
+    values = {checks["exact_scalar"](text, row.get("decimal_semantics")) for text in answers}
+    return len(executions) == count and not any(map(checks["invalid_scalar"], answers)) and len(values - {None}) <= 1
 
 
 def check_composite_gates(artifact: dict, root: Path, f: Findings) -> None:
@@ -872,93 +860,29 @@ def check_composite_gates(artifact: dict, root: Path, f: Findings) -> None:
         if not rel:
             f.add("MISSING_GATE_VERDICT", f"{which}: no verdict path (or explicit waiver) declared")
             continue
+        if which == "numerical_reliability":
+            _check_numerical_verdict(root, rel, f)
+            continue
         obj = _load_verdict(root, rel, f, which)
         if obj is None:
             continue
         if which == "derivation":
+            script = Path(__file__).resolve().parents[3] / "derivation-verify/scripts/independence.py"
+            if not script.is_file():
+                f.add("GATE_NOT_PASSED", "derivation: install the derivation-verify dependency")
+                continue
+            checks = runpy.run_path(str(script))
             total = obj.get("total_claims")
-            unconverged = obj.get("unconverged")
-            ok = (
-                isinstance(total, int) and total >= 1
-                and isinstance(unconverged, list) and not unconverged
-                and obj.get("converged") == total
-            )
-            if not ok:
-                f.add(
-                    "GATE_NOT_PASSED",
-                    f"derivation: requires total_claims>=1 and converged==total_claims with empty "
-                    f"unconverged (got total={total!r}, converged={obj.get('converged')!r}, "
-                    f"unconverged={unconverged!r})",
-                )
-        elif which == "numerical_reliability":
-            # Identity + consistency of the sibling artifact
-            # (numerical_reliability_matrix_v1): schema_version 1, counts
-            # that agree with the rows, and per-row id + verdict. Full
-            # per-row evidence rules stay owned by the sibling contract.
-            def _strict_int(v: Any) -> int | None:
-                # JSON true == 1 in Python; a boolean is never a count.
-                return v if isinstance(v, int) and not isinstance(v, bool) else None
-
-            matrix = obj.get("matrix")
-            not_reliable = obj.get("not_reliable")
-            if _strict_int(obj.get("schema_version")) != 1:
-                f.add(
-                    "GATE_NOT_PASSED",
-                    f"numerical_reliability: schema_version must be 1 "
-                    f"(got {obj.get('schema_version')!r}) — an unversioned object is not a "
-                    "numerical_reliability_matrix_v1 artifact",
-                )
-            elif not (isinstance(matrix, list) and len(matrix) >= 1 and isinstance(not_reliable, list)):
-                f.add(
-                    "GATE_NOT_PASSED",
-                    f"numerical_reliability: requires a non-empty matrix and a not_reliable list "
-                    f"(got matrix={'list[' + str(len(matrix)) + ']' if isinstance(matrix, list) else matrix!r}, "
-                    f"not_reliable={not_reliable!r})",
-                )
-            else:
-                malformed = [
-                    f"matrix[{i}]" for i, row in enumerate(matrix)
-                    if not (isinstance(row, dict) and str(row.get("id", "")).strip() and str(row.get("verdict", "")).strip())
-                ]
-                # Recompute from the rows: the summary fields are not trusted.
-                bad_rows = [
-                    str(row.get("id", f"matrix[{i}]"))
-                    for i, row in enumerate(matrix)
-                    if isinstance(row, dict) and row.get("verdict") != "reliable"
-                ]
-                reliable_rows = sum(
-                    1 for row in matrix if isinstance(row, dict) and row.get("verdict") == "reliable"
-                )
-                if malformed:
-                    f.add(
-                        "GATE_NOT_PASSED",
-                        f"numerical_reliability: malformed matrix row(s) {malformed[:5]!r} — every row "
-                        "needs a non-empty id and verdict",
-                    )
-                elif bad_rows:
-                    f.add(
-                        "GATE_NOT_PASSED",
-                        f"numerical_reliability: matrix row(s) not 'reliable': {bad_rows[:5]!r} — "
-                        "row verdicts are recomputed here; the summary list is not trusted",
-                    )
-                elif not_reliable:
-                    f.add(
-                        "GATE_NOT_PASSED",
-                        f"numerical_reliability: not_reliable={not_reliable!r} while every matrix row "
-                        "reads 'reliable' — the verdict file is self-inconsistent",
-                    )
-                elif _strict_int(obj.get("reliable")) != reliable_rows or (
-                    "total" in obj and _strict_int(obj.get("total")) != len(matrix)
-                ):
-                    f.add(
-                        "GATE_NOT_PASSED",
-                        f"numerical_reliability: count fields disagree with the rows "
-                        f"(reliable={obj.get('reliable')!r} vs {reliable_rows} reliable row(s); "
-                        f"total={obj.get('total')!r} vs {len(matrix)} row(s)) — the artifact is "
-                        "self-inconsistent",
-                    )
+            rows = obj.get("matrix")
+            dropped = obj.get("dropped_claims", 0)
+            if not (type(total) is int and total >= 1 and type(obj.get("converged")) is int
+                    and obj["converged"] == total and obj.get("unconverged") == []
+                    and type(dropped) is int and dropped == 0 and isinstance(rows, list) and len(rows) == total
+                    and all(_confirmed_claim(r, checks) for r in rows)
+                    and len({r["claim"].strip() for r in rows}) == total):
+                f.add("GATE_NOT_PASSED", "derivation: supply every converged claim with its adjudication, two or more confirmations, consistent counts and no dropped claims")
         else:  # performance
-            verdict = str(obj.get("verdict", "")).lower()
+            verdict = str(obj.get("verdict", "")).strip().lower()
             if verdict != "pass":
                 f.add(
                     "GATE_NOT_PASSED",
@@ -1031,8 +955,8 @@ def check_closeout(artifact: dict, root: Path, f: Findings) -> None:
         f.add("UNRESOLVED_TRACEABILITY", f"traceability ledger not found: {ledger_rel!r}")
     else:
         try:
-            ledger = json.loads(ledger_p.read_text(encoding="utf-8", errors="replace"))
-        except (json.JSONDecodeError, OSError) as e:
+            ledger = _read_json_file(ledger_p)
+        except (ValueError, OSError) as e:
             f.add("UNRESOLVED_TRACEABILITY", f"traceability ledger unreadable: {e}")
             ledger = {}
         entries = _as_list(ledger, "entries")
@@ -1160,8 +1084,8 @@ def main() -> int:
         if not args.artifact.is_file():
             return _error(f"artifact not found: {args.artifact}")
         try:
-            artifact = json.loads(args.artifact.read_text(encoding="utf-8", errors="replace"))
-        except (json.JSONDecodeError, OSError) as e:
+            artifact = _read_json_file(args.artifact)
+        except (ValueError, OSError) as e:
             return _error(f"artifact is not valid JSON: {e}")
         if not isinstance(artifact, dict):
             return _error("artifact must be a JSON object")

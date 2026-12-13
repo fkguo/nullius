@@ -53,10 +53,7 @@ export function buildIdeaCardFromRationaleDraft(options: {
   const rationale = sanitizeText(options.rationaleDraft.rationale, 'No rationale provided.');
   const risks = sanitizeTextList(options.rationaleDraft.risks, ['risk not specified']);
   const killCriteria = sanitizeTextList(options.rationaleDraft.kill_criteria, ['kill criterion not specified']);
-  let thesisStatement = `${title}: ${rationale}`;
-  if (thesisStatement.length < 20) {
-    thesisStatement = `${thesisStatement} This rationale requires formal validation before promotion.`;
-  }
+  const thesisStatement = `${title}: ${rationale}`;
   const cleanedHypothesis = sanitizeText(options.hypothesis, `${title} should be testable with observable-1.`);
   const cleanedClaim = sanitizeText(
     options.claimText,

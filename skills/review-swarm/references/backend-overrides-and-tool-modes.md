@@ -45,6 +45,7 @@ Notes:
 - `--max-attempts` caps total runner subprocess invocations per seat, including both phases, empty-output retries, and outer fallback. Default: `3`; a complete two-phase review needs at least `2`. Exhausted seats are unavailable, never successful reviews. `meta.json` records the cap and consumed calls in each seat's `seat_budget`.
 - The launcher requests one inner attempt from Claude, Codex, Kimi, and OpenCode, and disables supported inner model fallback so the explicit outer fallback policy owns replacement. Gemini has no inner attempt flag: its approved transport routing is preserved, and the seat cap counts runner invocations rather than underlying HTTP requests.
 - `--backend-tool-mode` is explicit and backend-specific:
+  - `kimi=none` uses a fresh text-only agent with tools disabled
   - `claude=none|review`
   - `gemini=none|review`
   - `opencode=none|workspace`
@@ -52,8 +53,8 @@ Notes:
 ## Reviewer Tool Modes
 
 Default behavior is explicit:
-- Claude, Gemini, and OpenCode now receive an explicit tool mode from `review-swarm`.
-- The default mode is `none` for all three backends.
+- Claude, Gemini, Kimi and OpenCode receive an explicit tool mode from `review-swarm`.
+- The default mode is `none` for these backends.
 - Tool access must be opted into per backend with `--backend-tool-mode`.
 
 Reviewer-safe modes:

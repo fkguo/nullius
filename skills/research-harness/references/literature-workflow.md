@@ -18,6 +18,13 @@ Before making literature-map claims, normalize core papers to stable identifiers
 and inspect the relevant citation/reference graph. Graphs provide relationship
 evidence; read the sources needed to establish the scientific claim itself.
 
+When a workflow checks coverage, account for the executed seed query in the provider log and retain both directions of citation evidence. Record empty results explicitly. If the connection step reports `incomplete_connections`, use `nullius run --retry-incomplete` in the same project after inspecting the missing lookups. Do not classify papers as isolated on the basis of failed queries.
+
+Before reporting saturation, check that each method-bearing citation has
+a supported classification or an explicit reason for exclusion. Recognizing
+a method in a reference leaves its classification open until that check.
+During exploration, record unresolved cases as coverage gaps.
+
 For a physics literature survey using `hep-mcp`:
 
 - Treat `50` as a default page/initial-batch size, not a completion threshold. Record provider coverage, candidate-pool rationale and citation/reference graph checks in the existing saturation artifact before claiming the survey complete.

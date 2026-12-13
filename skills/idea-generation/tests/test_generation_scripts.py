@@ -45,6 +45,10 @@ def test_dedup_identical_text_auto_drops_and_unrelated_is_unique(tmp_path, make_
         candidate["card_fields"]["claims"][1]["claim_text"],
     ])
     nodes = _store_nodes([duplicate_text, "a completely different topic about unrelated machinery"])
+    # The helper normally repeats the entire text and adds a different title.
+    # This control must use identical comparison input, not just a high cosine.
+    del nodes["nd000000"]["rationale_draft"]
+    assert dedup_check.node_comparison_text(nodes["nd000000"]) == dedup_check.candidate_comparison_text(candidate)
     nodes_path = tmp_path / "nodes_latest.json"
     nodes_path.write_text(json.dumps(nodes), encoding="utf-8")
     candidates_path = tmp_path / "candidates.json"
@@ -102,6 +106,20 @@ def test_dedup_compares_within_the_burst(tmp_path, make_candidate):
     assert second["decision"] == "auto_drop"
     assert second["intra_burst_neighbor_index"] == 0
     assert second["nearest_similarity"] == 1.0  # exact normalized-text short-circuit
+
+
+def test_cosine_one_is_not_evidence_of_identical_text(tmp_path, make_candidate):
+    candidates = [make_candidate(), make_candidate()]
+    for candidate, symbol in zip(candidates, ("r", "R")):
+        candidate["rationale_draft"]["rationale"] += f" Estimate {symbol}."
+    source = tmp_path / "candidates.json"
+    nodes = tmp_path / "nodes.json"
+    report = tmp_path / "report.json"
+    source.write_text(json.dumps(candidates))
+    nodes.write_text("{}")
+    assert dedup_check.run(["--nodes", str(nodes), "--candidates", str(source), "--out", str(report)]) == 0
+    second = json.loads(report.read_text())["results"][1]
+    assert second["nearest_similarity"] == 1 and second["decision"] == "flagged"
 
 
 def test_dedup_rejects_degenerate_dim(tmp_path, make_candidate):
@@ -197,8 +215,21 @@ def test_mutation_mirror_requires_trigger_anchor_and_typed_delta(make_candidate)
 
     candidate = as_mutation(make_candidate())
     candidate["provenance"]["trace_inputs"]["trigger_artifact_ref"] = "team/runs/review-cycle/report.json"
-    candidate["provenance"]["trace_inputs"]["parent_delta_statement"] = "   short   "
-    assert any("parent_delta_statement" in p for p in _problems(candidate))
+    inputs = candidate["provenance"]["trace_inputs"]
+    typed = next(c for c in candidate["card_fields"]["claims"]
+                 if c["support_type"] in ("llm_inference", "assumption"))
+    inputs["parent_delta_statement"] = "只保留正值"
+    typed["claim_text"] = "改动：只保留正值。"
+    candidate["novelty_delta"]["falsifiable_delta_statement"] = "负值消失"
+    assert not _problems(candidate)
+    for field in ("closest_prior", "overlap_summary", "falsifiable_delta_statement"):
+        bad = copy.deepcopy(candidate)
+        bad["novelty_delta"][field] = "   "
+        assert any(field in problem for problem in _problems(bad))
+    for delta, text in (("  ", "   "), ("x>0", "x>0.5"), ("x", "x!=0"), ("只保留正值", "只保留负值")):
+        inputs["parent_delta_statement"] = delta
+        typed["claim_text"] = text
+        assert any("parent_delta_statement" in p for p in _problems(candidate))
 
     candidate = as_mutation(make_candidate())
     candidate["provenance"]["trace_inputs"]["trigger_artifact_ref"] = "team/runs/review-cycle/report.json"
@@ -207,7 +238,7 @@ def test_mutation_mirror_requires_trigger_anchor_and_typed_delta(make_candidate)
         if claim.get("support_type") in ("llm_inference", "assumption"):
             claim["support_type"] = "literature"
             claim.setdefault("evidence_uris", []).extend(candidate["provenance"]["evidence_uris_used"][:1])
-    assert any("delta over the parent" in p for p in _problems(candidate))
+    assert any("typed llm_inference or assumption" in p and "parent_delta_statement" in p for p in _problems(candidate))
 
 
 def test_card_enum_membership_checked_locally(make_candidate):
@@ -303,6 +334,9 @@ def test_pack_shape_gates_triggers_and_parent_revisions(make_candidate, prompt_s
     problems = build_pack.validate_pack_shape(pack, {})
     assert any("reserved vocabulary" in p for p in problems)
 
+    pack["evidence_snapshot"]["survey_artifact_ref"] += "#sha256:" + "e" * 64
+    assert any("hash disagrees" in p for p in build_pack.validate_pack_shape(pack, {}))
+    pack["evidence_snapshot"] = _pinned_snapshot()
     pack["trigger"] = {"kind": "survey_updated"}
     problems = build_pack.validate_pack_shape(pack, {})
     assert any("require trigger.artifact_ref" in p for p in problems)
@@ -429,14 +463,17 @@ def _write_inputs(tmp_path, candidates, decisions, make_report_extra=None):
     candidates_path.write_text(json.dumps(candidates), encoding="utf-8")
     results = []
     for index, decision in enumerate(decisions):
-        entry = {"candidate_index": index, "decision": decision, "nearest_similarity": 0.5}
+        entry = {
+            "candidate_index": index, "decision": decision, "nearest_similarity": 0.5,
+            "candidate_hash": dedup_check.candidate_hash(candidates[index]),
+            "nodes_hash": dedup_check.payload_hash(_store_nodes(["neighbor"])),
+        }
         if decision in ("flagged", "auto_drop"):
             entry["nearest_neighbor_node_id"] = "nd000000"
             entry["nearest_similarity"] = 0.9 if decision == "flagged" else 0.99
         results.append(entry)
     report = {
         "artifact": "generation_dedup_report_v1",
-        "drop_threshold": 0.95,
         "flag_threshold": 0.8,
         "method": dedup_check.DEDUP_METHOD,
         "results": results,
@@ -502,6 +539,45 @@ def test_build_pack_override_imports_flagged_with_reason(tmp_path, make_candidat
     assert dedup["decision"] == "flagged"
     assert dedup["override_reason"].startswith("reviewed:")
     assert dedup["nearest_neighbor_node_id"] == "nd000000"
+
+
+def test_similar_wording_can_mask_an_opposite_prediction(tmp_path, make_candidate, prompt_snapshot):
+    candidates = [make_candidate(), make_candidate()]
+    for candidate, sign in zip(candidates, ("+", "−")):
+        candidate["rationale_draft"]["rationale"] += f" The predicted response is {sign}1."
+    source = tmp_path / "candidates.json"
+    nodes = tmp_path / "nodes.json"
+    report = tmp_path / "report.json"
+    source.write_text(json.dumps(candidates))
+    nodes.write_text("{}")
+    assert dedup_check.run(["--nodes", str(nodes), "--candidates", str(source), "--out", str(report)]) == 0
+    high = json.loads(report.read_text())["results"][1]
+    assert high["decision"] == "flagged"
+    assert 0.95 <= high["nearest_similarity"] < 1
+
+    survey = tmp_path / "survey.json"
+    survey.write_text("{}")
+    args = [
+        "--campaign-id", "cmpn0001", "--trigger-kind", "manual",
+        "--survey-artifact-ref", survey.as_uri(), "--survey-file", str(survey),
+        "--candidates", str(source), "--dedup-report", str(report),
+        *_snapshot_args(tmp_path, prompt_snapshot),
+    ]
+    out = tmp_path / "default.json"
+    assert build_pack.run([*args, "--out", str(out)]) == 0
+    assert len(json.loads(out.read_text())["candidates"]) == 1
+    out = tmp_path / "reviewed.json"
+    reason = "Opposite predicted signs for the same observation"
+    assert build_pack.run([*args, "--out", str(out), "--override", "1=" + reason]) == 0
+    pack = json.loads(out.read_text())
+    first, second = pack["candidates"]
+    decision = second["dedup"]
+    assert decision["decision"] == "flagged" and decision["override_reason"] == reason
+    assert decision["nearest_similarity"] == high["nearest_similarity"]
+    assert decision["intra_burst_neighbor_index"] == 0
+    # No override can import the exact same draft twice.
+    second["rationale_draft"] = first["rationale_draft"]
+    assert any("duplicates" in p for p in build_pack.validate_pack_shape(pack, {}))
 
 
 def test_build_pack_refuses_invalid_inputs(tmp_path, make_candidate):
@@ -589,6 +665,52 @@ def test_build_pack_refuses_fail_open_paths(tmp_path, make_candidate, prompt_sna
         "--rejected", str(bad_rejected),
         "--out", str(tmp_path / "p4.json"),
     ]) == 2
+
+
+def test_build_pack_binds_decisions_to_content_and_original_burst(tmp_path, make_candidate, prompt_snapshot):
+    candidates = [make_candidate(), make_candidate()]
+    candidates[1]["rationale_draft"]["title"] = "Another candidate"
+    candidates_path, report_path = _write_inputs(tmp_path, candidates, ["unique", "flagged"])
+    report = json.loads(report_path.read_text())
+    survey = tmp_path / "survey.json"
+    survey.write_text("{}")
+    pack = tmp_path / "pack.json"
+    args = [
+        "--campaign-id", "cmpn0001", "--trigger-kind", "manual",
+        "--survey-artifact-ref", survey.as_uri(), "--survey-file", str(survey),
+        "--candidates", str(candidates_path), "--dedup-report", str(report_path),
+        *_snapshot_args(tmp_path, prompt_snapshot), "--out", str(pack),
+    ]
+
+    # Swapping candidates changes the comparisons against predecessors.
+    candidates_path.write_text(json.dumps(candidates[::-1]))
+    assert build_pack.run(args) == 2
+    changed = copy.deepcopy(candidates)
+    changed[1]["provenance"]["trace_inputs"]["anchor"]["statement"] = "Different evidence"
+    candidates_path.write_text(json.dumps(changed))
+    assert build_pack.run(args) == 2
+    candidates_path.write_text(json.dumps(candidates))
+    for key in ("candidate_hash", "nodes_hash"):
+        bad = copy.deepcopy(report)
+        bad["results"][1].pop(key)
+        report_path.write_text(json.dumps(bad))
+        assert build_pack.run(args) == 2
+        bad["results"][1][key] = "sha256:" + "1" * 64
+        report_path.write_text(json.dumps(bad))
+        assert build_pack.run(args) == 2
+    assert not pack.exists()
+
+    # Sorting the *report* must not swap the dispositions or human reasons.
+    report["results"].reverse()
+    report_path.write_text(json.dumps(report))
+    assert build_pack.run(args + ["--override", "1=   "]) == 2
+    assert build_pack.run(args + ["--override", "1=one", "--override", "1=two"]) == 2
+    assert build_pack.run(args + ["--override", "1=Different mechanism"]) == 0
+    kept = json.loads(pack.read_text())["candidates"]
+    assert [c["dedup"]["decision"] for c in kept] == ["unique", "flagged"]
+    assert kept[1]["dedup"]["override_reason"] == "Different mechanism"
+    for candidate, bound in zip(candidates, kept):
+        assert bound["dedup"]["candidate_hash"] == dedup_check.candidate_hash(candidate)
 
 
 def test_build_pack_prompt_snapshot_flow(tmp_path, make_candidate, prompt_snapshot):
@@ -824,22 +946,131 @@ def test_submit_reaches_the_real_engine_bridge(tmp_path, make_candidate, prompt_
     )
     campaign_id = json.loads(completed.stdout.decode("utf-8"))["result"]["campaign_id"]
 
-    pack = _minimal_pack(make_candidate, prompt_snapshot)
-    pack["campaign_id"] = campaign_id
-    pack["evidence_snapshot"] = {
-        "survey_artifact_ref": "file:///tmp/survey.json",
-        "survey_content_hash": "sha256:" + "c" * 64,
+    nodes_path = store_root / "campaigns" / campaign_id / "nodes_latest.json"
+    candidates_path = tmp_path / "candidates.json"
+    candidate = make_candidate()
+    # Exercise UTF-16 key ordering and the engine's binary64 JSON formatting.
+    candidate["provenance"]["trace_params"] = {
+        "\U0001f600": "测量", "\ue001": [1e-7, 1e-6, 1.0, -0.0, 1e21],
     }
-    pack_path = tmp_path / "pack.json"
-    pack_path.write_text(json.dumps(pack), encoding="utf-8")
-    exit_code = submit_pack.run([
-        "--pack", str(pack_path),
-        "--campaign-id", campaign_id,
-        "--store-root", str(store_root),
-        "--idea-rpc", str(idea_rpc),
-        "--node-bin", node_bin,
-    ])
-    assert exit_code == 0
-    nodes = json.loads((store_root / "campaigns" / campaign_id / "nodes_latest.json").read_text(encoding="utf-8"))
+    candidates_path.write_text(json.dumps([candidate]))
+    survey = tmp_path / "survey.json"
+    survey.write_text("{}")
+
+    def check(name):
+        report = tmp_path / f"{name}.json"
+        assert dedup_check.run([
+            "--nodes", str(nodes_path), "--candidates", str(candidates_path), "--out", str(report),
+        ]) == 0
+        return report
+
+    def build(report, second, *extra):
+        pack_path = tmp_path / f"pack-{second}.json"
+        assert build_pack.run([
+            "--campaign-id", campaign_id, "--trigger-kind", "manual",
+            "--created-at", f"2026-07-06T00:00:{second:02d}Z",
+            "--candidates", str(candidates_path), "--dedup-report", str(report),
+            "--survey-artifact-ref", survey.as_uri(), "--survey-file", str(survey),
+            *_snapshot_args(tmp_path, prompt_snapshot), *extra, "--out", str(pack_path),
+        ]) == 0
+        return pack_path
+
+    def submit(path):
+        return submit_pack.run([
+            "--pack", str(path), "--campaign-id", campaign_id, "--store-root", str(store_root),
+            "--idea-rpc", str(idea_rpc), "--node-bin", node_bin,
+        ])
+
+    report = check("initial")
+    pack = build(report, 1)
+    assert submit(pack) == 0
+    published = nodes_path.read_bytes()
+    assert submit(pack) == 0
+    assert submit(build(report, 2)) == 1
+    assert nodes_path.read_bytes() == published
+    repeated = check("repeat")
+    assert json.loads(repeated.read_text())["results"][0]["decision"] == "flagged"
+    assert submit(build(repeated, 3, "--override", "0=keep this exact copy")) == 1
+    assert nodes_path.read_bytes() == published
+
+    candidate["card_fields"]["minimal_compute_plan"][0].update(
+        required_infrastructure="cluster", estimated_compute_hours_log10=6,
+    )
+    candidates_path.write_text(json.dumps([candidate]))
+    reestimated = check("reestimated")
+    prior = json.loads(repeated.read_text())["results"][0]
+    updated = json.loads(reestimated.read_text())["results"][0]
+    assert updated["candidate_hash"] != prior["candidate_hash"]
+    assert updated == {**prior, "candidate_hash": updated["candidate_hash"]}
+    assert submit(build(reestimated, 4, "--override", "0=updated resource estimates")) == 1
+    assert nodes_path.read_bytes() == published
+
+    candidate["card_fields"]["required_observables"] = ["independent observable"]
+    candidates_path.write_text(json.dumps([candidate]))
+    reason = "Separate observable tests a competing prediction"
+    assert submit(build(check("distinct"), 5, "--override", "0=" + reason)) == 0
+    nodes = json.loads(nodes_path.read_text())
     generated = [n for n in nodes.values() if n.get("operator_family") == "LiteratureMining"]
-    assert len(generated) == 1
+    assert len(generated) == 2
+    assert sum(n["operator_trace"]["inputs"]["dedup"].get("override_reason") == reason for n in generated) == 1
+
+
+@pytest.mark.parametrize("fault", [
+    "empty", "wrong_campaign", "wrong_key", "wrong_payload", "replay_type", "missing_ids",
+    "count", "operator", "pack_hash", "archive_ref", "archive_campaign", "incomplete",
+    "nonzero", "mixed_output", "ambiguous",
+])
+def test_submit_requires_one_matching_import_receipt(
+    fault, tmp_path, make_candidate, prompt_snapshot, monkeypatch, capsys,
+):
+    pack_path = tmp_path / "pack.json"
+    pack_path.write_text(json.dumps(_minimal_pack(make_candidate, prompt_snapshot)))
+    bridge = subprocess.run
+    calls = []
+
+    def corrupt(*args, **kwargs):
+        proc = bridge(*args, **kwargs)
+        calls.append(json.loads(kwargs["input"])["params"]["idempotency_key"])
+        reply = json.loads(proc.stdout)
+        result = reply["result"]
+        if fault == "empty":
+            reply = {}
+        elif fault == "wrong_campaign":
+            result["campaign_id"] = "other"
+        elif fault == "wrong_key":
+            result["idempotency"]["idempotency_key"] = "other"
+        elif fault == "wrong_payload":
+            result["idempotency"]["payload_hash"] = "sha256:" + "e" * 64
+        elif fault == "replay_type":
+            result["idempotency"]["is_replay"] = "false"
+        elif fault == "missing_ids":
+            del result["imported"][0]["node_id"]
+        elif fault == "count":
+            result["imported_count"] = 2
+        elif fault == "operator":
+            result["imported"][0]["operator_id"] = "other"
+        elif fault == "pack_hash":
+            result["pack_hash"] = "sha256:" + "0" * 64
+        elif fault == "archive_ref":
+            result["pack_artifact_ref"] = "project://archive.json#sha256:" + "e" * 64
+        elif fault == "archive_campaign":
+            result["pack_artifact_ref"] = result["pack_artifact_ref"].replace("cmpn0001", "cmpn0002")
+        elif fault == "incomplete":
+            del result["created_at"]
+        elif fault == "nonzero":
+            proc.returncode = 7
+        elif fault == "ambiguous":
+            reply["error"] = {"code": -32000, "message": "also rejected"}
+        proc.stdout = (b"{}\n" if fault == "mixed_output" else b"") + json.dumps(reply).encode()
+        return proc
+
+    monkeypatch.setattr(submit_pack.subprocess, "run", corrupt)
+    assert submit_pack.run([
+        "--pack", str(pack_path), "--campaign-id", "cmpn0001",
+        "--store-root", str(tmp_path / "store"),
+        "--idea-rpc", str(TESTS_DIR / "mock_rpc.py"), "--node-bin", sys.executable,
+    ]) == 2
+    output = capsys.readouterr()
+    assert len(calls) == 1 and not output.out
+    assert "outcome unknown" in output.err
+    assert f"same --idempotency-key {calls[0]}" in output.err

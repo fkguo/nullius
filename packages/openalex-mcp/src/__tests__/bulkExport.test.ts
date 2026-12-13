@@ -210,53 +210,70 @@ describe('bulk JSONL export staging', () => {
     expect(fs.readFileSync(path.join(resultsDir, staging[0]), 'utf-8')).toBe('NOT OURS');
   });
 
-  it('removes its staging file when the final rename fails', async () => {
+  it('removes its staging file when the final link fails', async () => {
     // A non-empty directory appears at the export's name while the last page
-    // is fetched, so the rename fails after every result has been staged.
+    // is fetched, so the link fails after every result has been staged.
     mockShortId.mockImplementationOnce(() => FILE_ID);
     serveTwoPages(() => fs.mkdirSync(path.join(resultsDir, `${FILE_ID}.jsonl`, 'inner'), { recursive: true }));
 
-    await expect(exportAll()).rejects.toThrow(/rename/);
+    await expect(exportAll()).rejects.toThrow(/EEXIST/);
 
     expect(fs.readdirSync(resultsDir)).toEqual([`${FILE_ID}.jsonl`]);
     expect(fs.statSync(path.join(resultsDir, `${FILE_ID}.jsonl`)).isDirectory()).toBe(true);
   });
 
-  it('leaves whatever takes the vacated staging name after a completed rename', async () => {
-    // The rename succeeds and a later step then fails (the audit record of the
-    // rename, or the directory fsync); by then the vacated staging name holds
-    // an entry this export did not create: another file, a link to the very
-    // file it staged, or such a link with the export itself removed again.
-    const outFile = path.join(resultsDir, `${FILE_ID}.jsonl`);
-    const takeVacatedName = [
-      (staging: string) => fs.writeFileSync(staging, 'NOT OURS'),
-      (staging: string) => fs.linkSync(outFile, staging),
-      (staging: string) => { fs.linkSync(outFile, staging); fs.unlinkSync(outFile); },
-    ];
-    for (const failAt of ['rename', 'directory fsync'] as const) {
-      for (const take of takeVacatedName) {
-        fs.rmSync(resultsDir, { recursive: true, force: true });
-        mockShortId.mockImplementationOnce(() => FILE_ID);
-        serveTwoPages();
-        let staging: string | undefined;
-        const restore = _setAtomicWriteAuditHook((event) => {
-          if (event.kind === 'rename') staging = event.from;
-          const hit = failAt === 'rename'
-            ? event.kind === 'rename'
-            : staging !== undefined && event.kind === 'fsync' && fs.fstatSync(event.fd).isDirectory();
-          if (!hit) return;
-          expect(fs.existsSync(staging!)).toBe(false); // the rename has happened
-          take(staging!);
-          throw new Error(`injected ${failAt} failure`);
-        });
-        try {
-          await expect(exportAll()).rejects.toThrow(`injected ${failAt} failure`);
-        } finally {
-          restore();
-        }
+  it('rejects an earlier page edited in place during a later request', async () => {
+    serveTwoPages(() => {
+      const name = fs.readdirSync(resultsDir).find(file => file.endsWith('.tmp'))!;
+      const file = path.join(resultsDir, name);
+      fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace('Work W1', 'Work W9'));
+    });
+    await expect(exportAll()).rejects.toThrow(/results changed/);
+    expect(fs.readdirSync(resultsDir)).toEqual([]);
+  });
 
-        expect(fs.readdirSync(resultsDir).filter((name) => name.endsWith('.tmp'))).toEqual([path.basename(staging!)]);
+  it('does not overwrite a competing result or publish a substituted staging file', async () => {
+    const outFile = path.join(resultsDir, FILE_ID + '.jsonl');
+    mockShortId.mockImplementationOnce(() => FILE_ID);
+    serveTwoPages(() => fs.writeFileSync(outFile, 'COMPETING EXPORT'));
+    await expect(exportAll()).rejects.toThrow(/EEXIST/);
+    expect(fs.readFileSync(outFile, 'utf8')).toBe('COMPETING EXPORT');
+    let name = '';
+    serveTwoPages(() => {
+      name = path.join(resultsDir, fs.readdirSync(resultsDir).find(file => file.endsWith('.tmp'))!);
+      fs.unlinkSync(name);
+      fs.writeFileSync(name, 'SUBSTITUTE');
+    });
+    await expect(exportAll()).rejects.toThrow(/staging file changed/);
+    expect(fs.readFileSync(name, 'utf8')).toBe('SUBSTITUTE');
+    expect(fs.readdirSync(resultsDir)).toHaveLength(2);
+  });
+
+  it('does not touch a vacated staging name again on a directory fsync failure', async () => {
+    const outFile = path.join(resultsDir, FILE_ID + '.jsonl');
+    for (const take of [
+      (name: string) => fs.writeFileSync(name, 'NOT OURS'),
+      (name: string) => fs.linkSync(outFile, name),
+      (name: string) => { fs.linkSync(outFile, name); fs.unlinkSync(outFile); },
+    ]) {
+      fs.rmSync(resultsDir, { recursive: true, force: true });
+      mockShortId.mockImplementationOnce(() => FILE_ID);
+      let staging = '';
+      serveTwoPages(() => {
+        staging = path.join(resultsDir, fs.readdirSync(resultsDir).find(file => file.endsWith('.tmp'))!);
+      });
+      const restore = _setAtomicWriteAuditHook(event => {
+        if (event.kind !== 'fsync' || !fs.fstatSync(event.fd).isDirectory()) return;
+        expect(fs.existsSync(staging)).toBe(false);
+        take(staging);
+        throw new Error('injected directory fsync failure');
+      });
+      try {
+        await expect(exportAll()).rejects.toThrow('injected directory fsync failure');
+      } finally {
+        restore();
       }
+      expect(fs.readdirSync(resultsDir).filter(name => name.endsWith('.tmp'))).toEqual([path.basename(staging)]);
     }
   });
 });

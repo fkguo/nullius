@@ -31,8 +31,8 @@ export const ARXIV_TOOL_HINTS: ToolBehaviourHintTable = {
   },
   [ARXIV_PAPER_SOURCE]: {
     destructive: true,
-    idempotent: true,
+    idempotent: false,
     openWorld: true,
-    reason: 'Fetches from arxiv.org; mode=content writes the paper into a fixed per-paper dir of its download area, replacing an earlier archive, PDF or extracted file there; a repeat returns the cached copy or rewrites the same paths.',
+    reason: 'Content downloads preserve earlier snapshots. A refresh may add another snapshot and select it for later reads.',
   },
 };

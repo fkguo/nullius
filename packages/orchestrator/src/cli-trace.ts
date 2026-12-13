@@ -1,4 +1,8 @@
-import { appendValidityEvent, buildValidityEvent, readValidityLedger, resolveRunIdReference } from './validity-ledger.js';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import { withLedgerLock } from '@nullius/shared';
+import { nulliusControlDir } from './state-manager.js';
+import { appendValidityEvent, buildValidityEvent, readValidityLedger, resolveRunIdReference, ValidityRulingError } from './validity-ledger.js';
 import { defaultStampActor, gradeExistingStamp, openRetryAttempt, stampRunDirectory } from './run-stamp.js';
 import { buildTraceabilityView, renderTraceabilityProse } from './traceability-view.js';
 import { backfillRunOrigins, confirmRoundChains, proposeRoundChains } from './trace-backfill.js';
@@ -54,11 +58,11 @@ export function runTraceCommand(projectRoot: string, parsed: TraceParsed, io: Cl
       const result = backfillRunOrigins(projectRoot);
       for (const outcome of result.outcomes) {
         if (outcome.action === 'already_stamped') continue;
-        io.stdout(`${outcome.action === 'stamped_aligned' ? 'aligned' : outcome.action === 'stamped_unbound' ? 'unbound' : 'mirror-unwritable'} ${outcome.run_id}: ${outcome.detail}\n`);
+        io.stdout(`${outcome.action === 'stamped_aligned' ? 'aligned' : outcome.action === 'stamped_unbound' ? 'unbound' : outcome.action === 'preserved' ? 'preserved' : 'mirror-unwritable'} ${outcome.run_id}: ${outcome.detail}\n`);
       }
       io.stdout(
         `backfill: ${result.aligned} aligned (heuristic — never exact), ${result.unbound} unbound, `
-        + `${result.skipped} already stamped. Validity was NOT backfilled; run \`nullius trace propose-chains\` next.\n`,
+        + `${result.skipped} skipped. Validity was NOT backfilled; run \`nullius trace propose-chains\` next.\n`,
       );
       refreshIndexAfterWrite(projectRoot, io);
       return 0;
@@ -107,6 +111,10 @@ export function runTraceCommand(projectRoot: string, parsed: TraceParsed, io: Cl
         // stamped must not manufacture a conflicting-stamps defect);
         // different tree → refuse and name the honest fix.
         const graded = gradeExistingStamp(projectRoot, result.runId, result.recordedOrigin);
+        if (graded.grade === 'unbound') {
+          io.stdout(`already stamped ${result.runId}: unbound (no Git revision, code equality not checked)\n`);
+          return 0;
+        }
         if (graded.grade === 'same_tree') {
           io.stdout(
             `already stamped ${result.runId}: ${graded.bindingQuality} (existing stamp binds the same tracked code tree)\n`,
@@ -139,13 +147,18 @@ export function runTraceCommand(projectRoot: string, parsed: TraceParsed, io: Cl
       return 0;
     }
     case 'retry': {
-      const result = openRetryAttempt(projectRoot, parsed.target, {
+      const retry = () => openRetryAttempt(projectRoot, parsed.target!, {
         actor,
         ...(parsed.reason ? { reason: parsed.reason } : {}),
         recordOnly: parsed.recordOnly,
         ...(parsed.eventId ? { eventId: parsed.eventId } : {}),
         deps: parsed.deps,
       });
+      const control = nulliusControlDir(projectRoot);
+      const result = fs.existsSync(control)
+        ? withLedgerLock(path.join(control, 'native-execution'),
+          'Check the native execution owner and all child processes before repairing a stale lock.', retry)
+        : retry();
       if (result.kind === 'rejected') {
         io.stderr(`${result.message}\n`);
         return 1;
@@ -212,7 +225,14 @@ export function runTraceCommand(projectRoot: string, parsed: TraceParsed, io: Cl
         ...(parsed.scope ? { scope: parsed.scope } : {}),
         ...(parsed.eventId ? { event_id: parsed.eventId } : {}),
       });
-      const outcome = appendValidityEvent(projectRoot, event);
+      let outcome;
+      try {
+        outcome = appendValidityEvent(projectRoot, event, { requireKnownRuns: true });
+      } catch (error) {
+        if (!(error instanceof ValidityRulingError)) throw error;
+        io.stderr(`${verb}: ${error.message}\n`);
+        return 1;
+      }
       // Post-write receipt: re-derive and print the run's validity so the
       // operator sees the verdict LAND, not just the input echoed back —
       // seven of eight stray verdicts in the field went unnoticed exactly

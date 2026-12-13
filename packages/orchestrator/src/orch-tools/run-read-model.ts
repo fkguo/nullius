@@ -1,3 +1,4 @@
+import { executionHistoryReader } from '../computation/execution-history.js';
 import { readWorkflowAcceptance } from '../workflow-acceptance.js';
 import { listRunDirectories, readRunDirectoryInventory, readRunDirFor, resolveEvidencePath } from '../run-directories.js';
 import { execFileSync } from 'node:child_process';
@@ -5,18 +6,17 @@ import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { FinalConclusionsV1, MutationProposalV1, SkillProposalV2 } from '@nullius/shared';
+import type { MutationProposalV1, SkillProposalV2 } from '@nullius/shared';
 import { invalidParams } from '@nullius/shared';
-import { readFinalConclusionsView, readResearchOutcomeProjectionView } from './final-conclusions.js';
+import { readRunConclusion, readFinalConclusionsView, readResearchOutcomeProjectionView } from './final-conclusions.js';
+import { conclusionHistory } from '../approval-packet.js';
 import { stripCurrentStateBlock } from '../notebook-current-state.js';
-import { readLearningSummaryView } from './learning-summary.js';
-import { readInnovateProposalView, readOptimizeProposalView, readRepairProposalView } from './repair-proposal.js';
-import { readSkillProposalView } from './skill-proposal.js';
+import { readLearningViews } from './learning-summary.js';
 import { readTeamSummaryView } from './team-summary.js';
 import { deriveLedgerStatusFromOperatorEvent } from '../operator-read-model-summary.js';
 import { readNulliusHarnessSentinelHealth } from '../nullius-harness-sentinel.js';
 import { openDecisions, readDecisionsLedger, sortDecisionsByTimestamp } from '../decisions-ledger.js';
-import { decisionOverlayForFingerprint, mutationProposalFingerprint, skillProposalFingerprint } from '../proposal-decisions.js';
+import { proposalArtifactKey, readCurrentProposal, decisionOverlayForFingerprint, mutationProposalFingerprint, skillProposalFingerprint } from '../proposal-decisions.js';
 import { readProjectLocalNulliusLauncherHealth } from '../project-local-nullius.js';
 import type { RunState } from '../types.js';
 import { StateManager } from '../state-manager.js';
@@ -121,7 +121,9 @@ function readLedgerSnapshotFromPath(ledgerPath: string): LedgerSnapshot {
   const lines = fs.readFileSync(ledgerPath, 'utf-8').split('\n').filter(line => line.trim().length > 0);
   for (const line of lines) {
     try {
-      events.push(JSON.parse(line) as Record<string, unknown>);
+      const event = JSON.parse(line);
+      if (event && typeof event === 'object' && !Array.isArray(event)) events.push(event);
+      else invalidLines += 1;
     } catch {
       invalidLines += 1;
     }
@@ -191,11 +193,15 @@ const RESEARCH_NOTEBOOK_TEMPLATE_LINES = new Set([
   '- <YYYY-MM-DD>: Scaffold created. Keep this section brief; put substantive research content in the logical sections above.',
 ]);
 
-function artifactPathFromUri(uri: string): string | null {
-  const marker = '/artifact/';
-  const index = uri.indexOf(marker);
-  if (index < 0) return null;
-  return decodeURIComponent(uri.slice(index + marker.length));
+// A provider URI is opaque. A local artifact path is meaningful only
+// within the run named by the orchestrator URI.
+function artifactPathFromUri(uri: string, runId: string | null): string | null {
+  const prefix = `orch://runs/${runId}/artifact/`;
+  if (!runId || !uri.startsWith(prefix)) return null;
+  try {
+    const relative = decodeURIComponent(uri.slice(prefix.length));
+    return relative && !path.isAbsolute(relative) && !escapesBase(path.normalize(relative)) ? relative : null;
+  } catch { return null; }
 }
 
 // Lazily-read line set of the CURRENT notebook scaffold template — the same
@@ -307,12 +313,14 @@ function selectPlanFocusFromStatePlan(plan: Record<string, unknown>): RecoveryPl
   };
 }
 
-function selectPlanFocusFromPlanMd(projectRoot: string): RecoveryPlanFocus | null {
-  const planMdPath = path.join(projectRoot, '.nullius', 'plan.md');
+function selectPlanFocusFromPlanMd(projectRoot: string, state: RunState): RecoveryPlanFocus | null {
+  const planMdPath = new StateManager(projectRoot).planMdPath;
   if (!fs.existsSync(planMdPath)) return null;
   const stepPattern = /^\d+\.\s+\[([^\]]+)\]\s+(.+?)\s+[—-]\s+(.*)$/u;
   try {
     const lines = fs.readFileSync(planMdPath, 'utf-8').split(/\r?\n/);
+    if (!state.run_id || !state.workflow_id
+      || !lines.includes(`- Run: ${state.run_id}`) || !lines.includes(`- Workflow: ${state.workflow_id}`)) return null;
     const steps = lines
       .map((line) => line.match(stepPattern))
       .filter((match): match is RegExpMatchArray => match !== null)
@@ -584,7 +592,7 @@ function readRecoveryContextView(
     : null;
   let planFocus = statePlan ? selectPlanFocusFromStatePlan(statePlan) : null;
   if (!planFocus) {
-    planFocus = selectPlanFocusFromPlanMd(projectRoot);
+    planFocus = selectPlanFocusFromPlanMd(projectRoot, state);
     if (planFocus) {
       warnings.push({
         code: 'RECOVERY_PLAN_FOCUS_FROM_PLAN_MD',
@@ -629,6 +637,27 @@ function readRecoveryContextView(
   };
 }
 
+function ownsWorkflowOutput(state: RunState, key: string): boolean {
+  const output = state.workflow_outputs?.[key];
+  return Boolean(state.run_id && state.workflow_id && output?.run_id === state.run_id && output.workflow_id === state.workflow_id);
+}
+
+/** Preserve unbound entries for inspection without granting them current-run ownership. */
+export function workflowOutputInventory(state: RunState) {
+  const entries = Object.entries(state.workflow_outputs ?? {});
+  const historical = entries.filter(([key]) => !ownsWorkflowOutput(state, key));
+  const current = entries.filter(([key]) => ownsWorkflowOutput(state, key));
+  const artifacts = { ...state.artifacts };
+  for (const [key, output] of entries) {
+    if (!ownsWorkflowOutput(state, key) || output.artifact_uri !== artifacts[key]) delete artifacts[key];
+  }
+  return {
+    artifacts,
+    workflow_outputs: Object.fromEntries(current),
+    historical_workflow_outputs: Object.fromEntries(historical),
+  };
+}
+
 function readCurrentRunWorkflowOutputsView(projectRoot: string, state: RunState, ledgerSnapshot = readLedgerSnapshot(projectRoot)): {
   current_run_workflow_outputs: Record<string, unknown> | null;
   current_run_workflow_outputs_error: Record<string, unknown> | null;
@@ -669,9 +698,10 @@ function readCurrentRunWorkflowOutputsView(projectRoot: string, state: RunState,
       });
       continue;
     }
+    if (!ownsWorkflowOutput(state, key)) continue;
     picked[key] = {
       status: runtimeStatus,
-      artifact_path: artifactUri ? artifactPathFromUri(artifactUri) : null,
+      artifact_path: artifactUri ? artifactPathFromUri(artifactUri, state.run_id) : null,
       artifact_uri: artifactUri,
       summary: summaryText,
       reason_code: typeof output.reason_code === 'string' ? output.reason_code : null,
@@ -762,24 +792,6 @@ function readWorkflowArtifactRecord(filePath: string): {
   }
 }
 
-function workflowArtifactPathCandidates(projectRoot: string, runId: string, key: string, state: RunState): string[] {
-  const candidates = new Set<string>();
-  const stateArtifact = state.artifacts?.[key];
-  if (typeof stateArtifact === 'string' && stateArtifact.trim()) {
-    const artifactPath = artifactPathFromUri(stateArtifact);
-    if (artifactPath) {
-      candidates.add(path.join(readRunDirFor(projectRoot, runId), artifactPath));
-    } else {
-      candidates.add(resolveEvidencePath(projectRoot, stateArtifact));
-    }
-  }
-  if (key === 'connection_scan') {
-    candidates.add(path.join(readRunDirFor(projectRoot, runId), 'workflow_steps', `${key}.json`));
-  }
-  candidates.add(path.join(readRunDirFor(projectRoot, runId), `${key}.json`));
-  return [...candidates];
-}
-
 function stepArtifactKeyMap(state: RunState): Map<string, string> {
   const map = new Map<string, string>();
   const steps = Array.isArray(state.plan?.steps) ? state.plan.steps : [];
@@ -823,8 +835,12 @@ function readLegacyWorkflowOutputsView(projectRoot: string, state: RunState, led
   const legacyOutputs = new Map<string, Record<string, unknown>>();
   const errors: Record<string, unknown>[] = [];
   for (const event of ledgerSnapshot.events) {
-    if (event.run_id !== runId) continue;
+    if (event.run_id !== runId || !state.workflow_id || event.workflow_id !== state.workflow_id) continue;
     const eventType = typeof event.event_type === 'string' ? event.event_type : '';
+    if (eventType === 'workflow_plan_resolved' || eventType === 'initialized') {
+      legacyOutputs.clear();
+      continue;
+    }
     if (!['workflow_step_completed', 'workflow_step_skipped', 'workflow_step_failed'].includes(eventType)) continue;
     const details = event.details && typeof event.details === 'object' && !Array.isArray(event.details)
       ? event.details as Record<string, unknown>
@@ -841,18 +857,23 @@ function readLegacyWorkflowOutputsView(projectRoot: string, state: RunState, led
         ? 'completed'
         : (eventType === 'workflow_step_skipped' ? 'skipped' : 'failed'));
     let artifactUri = typeof details.artifact_uri === 'string' ? details.artifact_uri : null;
-    let artifactPath = artifactUri ? artifactPathFromUri(artifactUri) : null;
+    let artifactPath = artifactUri ? artifactPathFromUri(artifactUri, runId) : null;
     let summary = typeof details.error === 'string'
       ? details.error
       : `legacy projection rebuilt from ${eventType}`;
     let reasonCode = typeof details.reason_code === 'string' ? details.reason_code : null;
     let recoverable = details.recoverable === true;
 
-    const artifactCandidates = [
-      ...(artifactPath ? [path.join(readRunDirFor(projectRoot, runId), artifactPath)] : []),
-      ...workflowArtifactPathCandidates(projectRoot, runId, artifactKey, state),
-    ];
-    const existingArtifactPath = artifactCandidates.find(candidate => fs.existsSync(candidate)) ?? null;
+    const runDir = readRunDirFor(projectRoot, runId);
+    const candidates = artifactPath ? [artifactPath]
+      : !artifactUri && path.basename(artifactKey) === artifactKey && stepId && path.basename(stepId) === stepId
+        ? [`workflow_steps/${stepId}.json`, `${artifactKey}.json`] : [];
+    let existingArtifactPath: string | undefined;
+    try {
+      existingArtifactPath = candidates.map(file => resolveEvidencePath(runDir, file)).find(file => fs.existsSync(file));
+    } catch (error) {
+      errors.push({ code: 'WORKFLOW_ARTIFACT_UNAVAILABLE', message: String(error), output_key: artifactKey });
+    }
     if (!artifactUri && existingArtifactPath) {
       artifactPath = relativeArtifactPathForRun(projectRoot, runId, existingArtifactPath);
       artifactUri = `orch://runs/${runId}/artifact/${artifactPath}`;
@@ -908,7 +929,7 @@ function readLegacyWorkflowOutputsView(projectRoot: string, state: RunState, led
     current_run_workflow_outputs_source: 'legacy_workflow_projection',
     legacy_workflow_projection: {
       run_id: runId,
-      rebuilt_from: ['ledger', 'state.artifacts', 'artifacts/runs/<run_id>'],
+      rebuilt_from: ['ledger', 'artifacts/runs/<run_id>'],
       outputs,
     },
   };
@@ -1404,65 +1425,17 @@ function summarizeDigestProposal(kind: DigestProposalKind, proposal: MutationPro
     case 'skill': {
       const patternKind = 'trigger' in proposal ? proposal.trigger.pattern_kind ?? null : null;
       if (patternKind === 'package_usage_pattern') {
-        return 'The same successful package/workflow pattern repeated across runs and now looks reusable as a playbook.';
+        return 'The same declared package/workflow pattern recurred in completed runs. Actual package use and reuse benefits are unknown.';
       }
       if (patternKind === 'methodology_pattern') {
-        return 'A repeated successful research methodology now looks stable enough to suggest as a reusable skill.';
+        return 'Review the reported methodology pattern and check whether it transfers.';
       }
       return 'The same agent-trace pattern repeated enough times to justify a reusable skill suggestion.';
     }
     case 'optimize':
-      return 'The same successful workflow repeated often enough to suggest a local optimization opportunity.';
+      return 'Repeated completed executions suggest an optimization opportunity to investigate.';
     case 'innovate':
-      return 'A repeated successful multi-ecosystem workflow suggests a higher-level innovation opportunity.';
-  }
-}
-
-function readLatestFinalConclusionsForRun(projectRoot: string, runId: string): {
-  entry: Record<string, unknown> | null;
-  error: Record<string, unknown> | null;
-} {
-  try {
-  const relativePath = path.relative(projectRoot, path.join(readRunDirFor(projectRoot, runId), 'final_conclusions_v1.json')).split(path.sep).join('/');
-  const filePath = path.join(projectRoot, relativePath);
-  if (!fs.existsSync(filePath)) {
-    return { entry: null, error: null };
-  }
-    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf-8')) as Partial<FinalConclusionsV1>;
-    if (typeof parsed.summary !== 'string' || typeof parsed.created_at !== 'string') {
-      throw new Error('final_conclusions_v1 is missing required summary/created_at fields');
-    }
-    return {
-      entry: {
-        run_id: runId,
-        created_at: parsed.created_at,
-        summary: parsed.summary,
-        artifact_uri: `orch://runs/${runId}/artifact/final_conclusions_v1.json`,
-      },
-      error: null,
-    };
-  } catch (error) {
-    return {
-      entry: null,
-      error: {
-        code: 'FINAL_CONCLUSIONS_INVALID',
-        run_id: runId,
-        message: error instanceof Error ? error.message : String(error),
-      },
-    };
-  }
-}
-
-function proposalFileName(kind: DigestProposalKind): string {
-  switch (kind) {
-    case 'repair':
-      return 'mutation_proposal_repair_v1.json';
-    case 'skill':
-      return 'skill_proposal_v2.json';
-    case 'optimize':
-      return 'mutation_proposal_optimize_v1.json';
-    case 'innovate':
-      return 'mutation_proposal_innovate_v1.json';
+      return 'Repeated executions declaring multiple ecosystems suggest an innovation opportunity to investigate.';
   }
 }
 
@@ -1470,37 +1443,41 @@ function readLatestProposalForRun(params: {
   projectRoot: string;
   runId: string;
   kind: DigestProposalKind;
+  observations: ReturnType<typeof executionHistoryReader>;
 }): {
   entry: Record<string, unknown> | null;
   error: Record<string, unknown> | null;
 } {
   try {
-  const relativePath = path.relative(params.projectRoot, path.join(readRunDirFor(params.projectRoot, params.runId), proposalFileName(params.kind))).split(path.sep).join('/');
-  const filePath = path.join(params.projectRoot, relativePath);
-  if (!fs.existsSync(filePath)) {
-    return { entry: null, error: null };
-  }
-    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf-8')) as MutationProposalV1 | SkillProposalV2;
-    const proposalId = parsed && typeof parsed === 'object' && 'proposal_id' in parsed ? parsed.proposal_id : null;
-    if (typeof proposalId !== 'string' || proposalId.length === 0) {
-      throw new Error('proposal artifact is missing proposal_id');
-    }
+    const key = proposalArtifactKey(params.kind);
+    const pointer = path.join(readRunDirFor(params.projectRoot, params.runId), key + '.json');
+    const current = readCurrentProposal(params.projectRoot, {
+      run_id: params.runId, artifacts: { [key]: pointer },
+    }, params.kind, params.observations);
+    if (!current) return { entry: null, error: null };
+    const parsed = current.proposal;
+    const proposalId = parsed.proposal_id;
     const overlay = params.kind === 'skill'
       ? decisionOverlayForFingerprint({
           projectRoot: params.projectRoot,
           proposalKind: 'skill',
+          proposalId,
+          contentHash: current.support?.proposal_sha256,
           proposalFingerprint: skillProposalFingerprint(parsed as SkillProposalV2),
         })
       : decisionOverlayForFingerprint({
           projectRoot: params.projectRoot,
           proposalKind: params.kind,
+          proposalId,
+          contentHash: current.support?.proposal_sha256,
           proposalFingerprint: mutationProposalFingerprint(parsed as MutationProposalV1),
         });
     return {
       entry: {
         run_id: params.runId,
         proposal_id: proposalId,
-        summary: summarizeDigestProposal(params.kind, parsed),
+        evidence_status: current.support ? 'current' : 'historical_unbound',
+        summary: current.support ? summarizeDigestProposal(params.kind, parsed) : 'Historical record. Check original evidence before reuse.',
         decision: overlay.decision,
         decision_ts: overlay.decision_ts,
       },
@@ -1659,9 +1636,13 @@ function readNativeExecutionView(projectRoot: string, state: RunState) {
     const paused = state.run_status === 'paused' || fs.existsSync(pauseFilePath(projectRoot));
     return { status: execution.status, deadline_at: execution.deadline_at ?? null, active_child: execution.active_child ?? null,
       continuation_supported: false,
-      message: paused && execution.active_child
+      approval: execution.approval ?? { decision: 'unknown' },
+      ...(execution.preflight_failure ? { preflight_failure: execution.preflight_failure } : {}),
+      message: execution.status === 'failed' && execution.preflight_failure ? state.notes
+        : state.run_status === 'rejected' && execution.status === 'paused'
+        ? 'Abandoned. Paused evidence retained. Start a fresh run.' : paused && execution.active_child
         ? 'Pause requested; last recorded step was executing. Current liveness is unverified.'
-        : execution.status === 'paused' ? 'Paused; native continuation in place is unsupported.' : null };
+        : execution.status === 'paused' ? 'Paused; native continuation in place is unsupported. Use nullius abandon --run-id <run_id> after the child returns.' : null };
   } catch (error) { return { error: error instanceof Error ? error.message : String(error) }; }
 }
 
@@ -1669,11 +1650,12 @@ export function buildRunStatusView(
   projectRoot: string,
   state: RunState,
   options: { skipWorkingTreeChecks?: boolean } = {},
+  observations = executionHistoryReader(projectRoot),
 ) {
   const ledgerSnapshot = readLedgerSnapshot(projectRoot);
   const paused = fs.existsSync(pauseFilePath(projectRoot));
-  const finalConclusions = readFinalConclusionsView(projectRoot, state);
-  const researchOutcomeProjection = readResearchOutcomeProjectionView(projectRoot, state);
+  const finalConclusions = readFinalConclusionsView(projectRoot, state, ledgerSnapshot);
+  const researchOutcomeProjection = readResearchOutcomeProjectionView(projectRoot, state, finalConclusions);
   const planView = readPlanView(projectRoot, state);
   const workflowOutputs = readCurrentRunWorkflowOutputsView(projectRoot, state, ledgerSnapshot);
   const resumeContext = readResumeContextView(
@@ -1683,13 +1665,9 @@ export function buildRunStatusView(
   );
   const recoveryContext = readRecoveryContextView(projectRoot, state, ledgerSnapshot, options);
   const taskBrief = readTaskBriefNavigation(projectRoot);
-  const repairProposal = readRepairProposalView(projectRoot, state);
-  const optimizeProposal = readOptimizeProposalView(projectRoot, state);
-  const innovateProposal = readInnovateProposalView(projectRoot, state);
-  const skillProposal = readSkillProposalView(projectRoot, state);
-  const learningSummary = readLearningSummaryView(projectRoot, state);
+  const { repairProposal, optimizeProposal, innovateProposal, skillProposal, learningSummary } = readLearningViews(projectRoot, state, observations);
   const teamSummary = readTeamSummaryView(projectRoot, state);
-  const projectRecentDigest = readProjectRecentDigestView(projectRoot, ledgerSnapshot);
+  const projectRecentDigest = readProjectRecentDigestView(projectRoot, ledgerSnapshot, observations, { runId: state.run_id, view: finalConclusions });
   const projectSurfaceDrift = readProjectSurfaceDriftView(projectRoot, state);
   const decisionLedger = readDecisionLedgerView(projectRoot);
   // Result-traceability block: the SAME read model `nullius current` renders
@@ -1722,8 +1700,7 @@ export function buildRunStatusView(
         }
       : null,
     gate_satisfied: state.gate_satisfied ?? {},
-    artifacts: state.artifacts ?? {},
-    workflow_outputs: state.workflow_outputs ?? {},
+    ...workflowOutputInventory(state),
     workflow_acceptance: readWorkflowAcceptance(projectRoot, state),
     current_run_workflow_outputs: workflowOutputs.current_run_workflow_outputs,
     current_run_workflow_outputs_error: workflowOutputs.current_run_workflow_outputs_error,
@@ -1848,7 +1825,8 @@ export function readRunListView(
   };
 }
 
-export function readProjectRecentDigestView(projectRoot: string, ledgerSnapshot = readLedgerSnapshot(projectRoot)): {
+export function readProjectRecentDigestView(projectRoot: string, ledgerSnapshot = readLedgerSnapshot(projectRoot), observations = executionHistoryReader(projectRoot),
+  current?: { runId: string | null; view: ReturnType<typeof readRunConclusion> }): {
   project_recent_digest: Record<string, unknown> | null;
   project_recent_digest_error: Record<string, unknown> | null;
 } {
@@ -1941,7 +1919,9 @@ export function readProjectRecentDigestView(projectRoot: string, ledgerSnapshot 
     }
 
     if (!digest.latest_final_conclusions || inspectRecentErrors) {
-      const finalConclusions = readLatestFinalConclusionsForRun(projectRoot, run.run_id);
+      const { final_conclusions: entry, final_conclusions_error: error } = current?.runId === run.run_id
+        ? current.view : readRunConclusion(projectRoot, run.run_id, undefined, ledgerSnapshot);
+      const finalConclusions = { entry, error };
       if (finalConclusions.entry && !digest.latest_final_conclusions) {
         digest.latest_final_conclusions = finalConclusions.entry;
       } else if (finalConclusions.error) {
@@ -1951,10 +1931,11 @@ export function readProjectRecentDigestView(projectRoot: string, ledgerSnapshot 
 
     for (const kind of missingProposalKinds) {
       if (latestProposals[kind] && !inspectRecentErrors) continue;
-      const proposal = readLatestProposalForRun({ projectRoot, runId: run.run_id, kind });
+      const proposal = readLatestProposalForRun({ projectRoot, runId: run.run_id, kind, observations });
       if (proposal.entry && !latestProposals[kind]) {
         latestProposals[kind] = proposal.entry;
-      } else if (proposal.error) {
+      }
+      if (proposal.error) {
         pushDigestError(errors, seenErrors, proposal.error);
       }
     }
@@ -2006,6 +1987,10 @@ export function readApprovalsView(
   const approvals: ApprovalEntry[] = [];
   const errors: ReadModelError[] = [];
   const byApprovalId = new Map<string, ApprovalEntry>();
+  const ledger = readLedgerSnapshot(projectRoot);
+  const decisions = ledger.events.filter(row =>
+    row.run_id === runId && (row.event_type === 'approval_approved' || row.event_type === 'approval_rejected'
+      || (row.event_type === 'approval_timeout' && (row.details as ApprovalEntry)?.policy_action === 'reject')));
   const upsert = (entry: ApprovalEntry) => {
     const approvalId = typeof entry.approval_id === 'string' ? entry.approval_id : null;
     if (!approvalId) {
@@ -2021,7 +2006,7 @@ export function readApprovalsView(
     approvals.push(entry);
   };
 
-  if (state.pending_approval) {
+  if (state.run_id === runId && state.pending_approval) {
     const category = typeof state.pending_approval.category === 'string' ? state.pending_approval.category : '';
     if (params.gate_filter === 'all' || category === params.gate_filter) {
       upsert({
@@ -2049,32 +2034,70 @@ export function readApprovalsView(
     const gatePrefix = dirName.slice(0, 2);
     if (params.gate_filter !== 'all' && gatePrefix !== params.gate_filter) continue;
     const jsonPath = path.join(dirPath, 'approval_packet_v1.json');
-    const entry: ApprovalEntry = { dir: dirName };
+    const entry: ApprovalEntry = { dir: dirName, approval_id: dirName };
+    let bound = false;
     if (fs.existsSync(jsonPath)) {
       try {
-        const packet = readJson(jsonPath) as Record<string, unknown>;
+        const bytes = fs.readFileSync(resolveEvidencePath(projectRoot, jsonPath));
+        const packet = JSON.parse(bytes.toString('utf8')) as Record<string, unknown>;
+        if (gatePrefix === 'A5' && (packet.run_id !== runId || packet.approval_id !== dirName || packet.gate_id !== gatePrefix)) {
+          throw invalidParams('A5 packet does not match its run and request.');
+        }
+        bound = gatePrefix === 'A5' && !!packet.execution_binding;
         entry.approval_id = packet.approval_id;
         entry.gate_id = packet.gate_id;
         entry.requested_at = packet.requested_at;
-        entry.approval_packet_sha256 = createHash('sha256').update(fs.readFileSync(jsonPath)).digest('hex');
+        entry.approval_packet_sha256 = createHash('sha256').update(bytes).digest('hex');
         entry.uri = `orch://runs/${runId}/approvals/${dirName}`;
         entry.packet_short_uri = path.join(dirPath, 'packet_short.md');
-      } catch {
+      } catch (error) {
         entry.parse_error = true;
-        errors.push({ code: 'APPROVAL_PACKET_PARSE_ERROR', message: `Failed to parse ${jsonPath}.` });
+        errors.push({ code: 'APPROVAL_PACKET_PARSE_ERROR', message: `Failed to read ${jsonPath}: ${String(error)}` });
       }
     } else {
       errors.push({ code: 'APPROVAL_PACKET_MISSING', message: `Missing approval_packet_v1.json in ${dirPath}.` });
     }
 
-    const historyEntry = state.approval_history.find(item => item.approval_id === entry.approval_id);
+    const matches = decisions.filter(row => {
+      const details = row.details as ApprovalEntry;
+      return entry.approval_id === dirName && details?.approval_id === dirName
+        && typeof details.packet_sha256 === 'string' && details.packet_sha256 === entry.approval_packet_sha256
+        && details.category === entry.gate_id;
+    });
+    const pending = state.run_id === runId && state.pending_approval?.approval_id === dirName;
+    let conflict = false;
+    let expired = false;
+    if (gatePrefix === 'A5') {
+      try {
+        const rows = ledger.events.filter(row => row.run_id === runId && (row.details as ApprovalEntry)?.approval_id === dirName);
+        const history = conclusionHistory(rows, runId);
+        if (ledger.invalidLines || matches.length > 1 || !entry.approval_packet_sha256
+          || (bound && !history.pending && !matches.length)
+          || (history.pending && (!pending || history.pending.packet_sha256 !== entry.approval_packet_sha256))
+          || (pending && (!history.pending || state.pending_approval?.packet_sha256 !== entry.approval_packet_sha256))
+          || rows.some(row => (row.details as ApprovalEntry).packet_sha256
+            && (row.details as ApprovalEntry).packet_sha256 !== entry.approval_packet_sha256)) {
+          throw invalidParams('Incomplete or conflicting A5 evidence.');
+        }
+        expired = history.expired || (pending && new StateManager(projectRoot).isApprovalTimedOut(state));
+      } catch (error) {
+        conflict = true;
+        errors.push({ code: 'APPROVAL_HISTORY_INVALID', message: dirName + ': ' + String(error) });
+      }
+    }
+    const event = !conflict && matches.length === 1 && matches[0];
+    const historyEntry = event ? {
+      decision: event.event_type === 'approval_approved' ? 'approved' : 'rejected',
+      ts: event.ts, note: (event.details as ApprovalEntry).note,
+    } : gatePrefix !== 'A5' && state.run_id === runId && state.approval_history?.find(item =>
+      item.approval_id === entry.approval_id && (!item.packet_sha256 || item.packet_sha256 === entry.approval_packet_sha256));
     if (historyEntry) {
       entry.status = historyEntry.decision === 'approved' ? 'approved' : 'rejected';
       entry.resolved_at = historyEntry.ts;
       entry.note = historyEntry.note;
       if (!params.include_history) continue;
     } else {
-      entry.status = state.pending_approval?.approval_id === entry.approval_id ? 'pending' : 'unknown';
+      entry.status = conflict || !pending ? 'unknown' : expired ? 'expired' : 'pending';
     }
     entry.agent_id = 'root';
     entry.assignment_id = null;

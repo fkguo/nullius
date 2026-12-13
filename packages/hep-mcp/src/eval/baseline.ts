@@ -1,28 +1,35 @@
-import * as fs from 'fs';
-import * as path from 'path';
-import { writeJsonAtomicDurable } from '@nullius/shared';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
+import { fsyncParentDirectoryDurable, writeJsonAtomicDurable } from '@nullius/shared';
 
 import type { EvalReport } from './runner.js';
-import type { EvalAggregateOutcome } from './outcome.js';
+import type { EvalIdentity, MetricDefinition } from './protocol.js';
+import { nonnegativeResource, type EvalAggregateOutcome } from './outcome.js';
 
 export type BaselineRecord = {
   evalSetName: string;
   module: string;
   timestamp: string;
-  metrics: Record<string, number>;
+  metrics: EvalReport['aggregateMetrics'];
   aggregateOutcome?: EvalAggregateOutcome;
   evalSetVersion: number;
+  // Historical records without the protocol are readable, but ineligible for comparison.
+  identity?: EvalIdentity;
 };
 
-function toFileStem(evalSetName: string): string {
-  return evalSetName.trim().toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+function baselinePath(evalSetName: string, baselineDir: string): string {
+  const stem = evalSetName.trim().toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+  return path.join(baselineDir, `${stem}.baseline.json`);
 }
 
-function baselinePath(evalSetName: string, baselineDir: string): string {
-  return path.join(baselineDir, `${toFileStem(evalSetName)}.baseline.json`);
+function requireComplete(metrics: EvalReport['aggregateMetrics']) {
+  if (metrics.not_run !== 0) throw new Error('Incomplete evaluation: some tasks were never started');
 }
 
 export function saveBaseline(report: EvalReport, baselineDir: string): void {
+  requireComplete(report.aggregateMetrics);
   const record: BaselineRecord = {
     evalSetName: report.evalSetName,
     module: report.module,
@@ -30,12 +37,18 @@ export function saveBaseline(report: EvalReport, baselineDir: string): void {
     metrics: report.aggregateMetrics,
     aggregateOutcome: report.aggregateOutcome,
     evalSetVersion: report.evalSetVersion,
+    identity: report.identity,
   };
-  // writeJsonAtomicDurable performs mkdir + atomic write + file fsync +
-  // parent-dir fsync. Default stringify emits `indent=2 + trailing newline`
-  // which matches the prior `${JSON.stringify(record, null, 2)}\n` byte-
-  // for-byte.
-  writeJsonAtomicDurable(baselinePath(report.evalSetName, baselineDir), record);
+  // Publish a complete file only if the destination is unused, including under concurrent saves.
+  const file = baselinePath(report.evalSetName, baselineDir);
+  const staged = `${file}.${randomUUID()}`;
+  writeJsonAtomicDurable(staged, record);
+  try {
+    fs.linkSync(staged, file);
+  } finally {
+    fs.unlinkSync(staged);
+    fsyncParentDirectoryDurable(file);
+  }
 }
 
 export function loadBaseline(evalSetName: string, baselineDir: string): BaselineRecord | null {
@@ -44,120 +57,72 @@ export function loadBaseline(evalSetName: string, baselineDir: string): Baseline
   return JSON.parse(fs.readFileSync(filePath, 'utf-8')) as BaselineRecord;
 }
 
-export function compareWithBaseline(
-  report: EvalReport,
-  baseline: BaselineRecord | null,
-): {
-  deltas: Record<string, { baseline: number; current: number; delta: number; improved: boolean }>;
-  aggregateOutcomeDeltas: {
-    task_success_rate: { baseline: number; current: number; delta: number; improved: boolean };
-    partial_progress_mean: { baseline: number; current: number; delta: number; improved: boolean };
-    duration_ms_mean: { baseline: number; current: number; delta: number; improved: boolean };
-    cost_usd_mean: { baseline: number | null; current: number | null; delta: number | null; improved: boolean | null };
-    token_usage_mean: {
-      input_tokens: { baseline: number | null; current: number | null; delta: number | null; improved: boolean | null };
-      output_tokens: { baseline: number | null; current: number | null; delta: number | null; improved: boolean | null };
-      total_tokens: { baseline: number | null; current: number | null; delta: number | null; improved: boolean | null };
-    };
-  } | null;
-  isFirstRun: boolean;
-} {
-  if (baseline === null) {
-    return {
-      deltas: {},
-      aggregateOutcomeDeltas: null,
-      isFirstRun: true,
-    };
-  }
-
-  const metricNames = new Set([
-    ...Object.keys(baseline.metrics),
-    ...Object.keys(report.aggregateMetrics),
-  ]);
-
-  const deltas: Record<string, { baseline: number; current: number; delta: number; improved: boolean }> = {};
-  for (const name of metricNames) {
-    const baselineValue = baseline.metrics[name] ?? 0;
-    const currentValue = report.aggregateMetrics[name] ?? 0;
-    const deltaValue = currentValue - baselineValue;
-    deltas[name] = {
-      baseline: baselineValue,
-      current: currentValue,
-      delta: deltaValue,
-      improved: deltaValue >= 0,
-    };
-  }
-
-  const toDelta = (baselineValue: number, currentValue: number, smallerIsBetter = false) => {
-    const delta = currentValue - baselineValue;
-    return {
-      baseline: baselineValue,
-      current: currentValue,
-      delta,
-      improved: smallerIsBetter ? delta <= 0 : delta >= 0,
-    };
-  };
-
-  const toNullableDelta = (
-    baselineValue: number | null | undefined,
-    currentValue: number | null | undefined,
-    smallerIsBetter = false,
-  ) => {
-    const baselineNumber = Number.isFinite(baselineValue) ? Number(baselineValue) : null;
-    const currentNumber = Number.isFinite(currentValue) ? Number(currentValue) : null;
-    if (baselineNumber === null || currentNumber === null) {
-      return { baseline: baselineNumber, current: currentNumber, delta: null, improved: null };
+function requireMatch(report: EvalReport, baseline: BaselineRecord) {
+  const differences: string[] = [];
+  if (baseline.module !== report.module) differences.push('module');
+  if (baseline.evalSetVersion !== report.evalSetVersion) differences.push('evalSetVersion');
+  if (!baseline.identity || !report.identity) {
+    differences.push('missing evaluation identity');
+  } else {
+    const fields = new Set([...Object.keys(report.identity), ...Object.keys(baseline.identity)]);
+    for (const key of fields) {
+      const field = key as keyof EvalIdentity;
+      if (!isDeepStrictEqual(baseline.identity[field], report.identity[field])) differences.push(key);
     }
-    const delta = currentNumber - baselineNumber;
-    return {
-      baseline: baselineNumber,
-      current: currentNumber,
-      delta,
-      improved: smallerIsBetter ? delta <= 0 : delta >= 0,
-    };
-  };
+  }
+  if (differences.length) throw new Error(`Incompatible baseline: ${differences.join(', ')}`);
+}
 
-  const aggregateOutcomeDeltas = {
-    task_success_rate: toDelta(
-      (baseline.aggregateOutcome?.task_success_rate ?? 0),
-      report.aggregateOutcome.task_success_rate,
-    ),
-    partial_progress_mean: toDelta(
-      (baseline.aggregateOutcome?.partial_progress_mean ?? 0),
-      report.aggregateOutcome.partial_progress_mean,
-    ),
-    duration_ms_mean: toDelta(
-      (baseline.aggregateOutcome?.resource_overhead.duration_ms_mean ?? 0),
-      report.aggregateOutcome.resource_overhead.duration_ms_mean,
-      true,
-    ),
-    cost_usd_mean: toNullableDelta(
-      baseline.aggregateOutcome?.resource_overhead.cost_usd_mean,
-      report.aggregateOutcome.resource_overhead.cost_usd_mean,
-      true,
-    ),
-    token_usage_mean: {
-      input_tokens: toNullableDelta(
-        baseline.aggregateOutcome?.resource_overhead.token_usage_mean?.input_tokens,
-        report.aggregateOutcome.resource_overhead.token_usage_mean?.input_tokens,
-        true,
-      ),
-      output_tokens: toNullableDelta(
-        baseline.aggregateOutcome?.resource_overhead.token_usage_mean?.output_tokens,
-        report.aggregateOutcome.resource_overhead.token_usage_mean?.output_tokens,
-        true,
-      ),
-      total_tokens: toNullableDelta(
-        baseline.aggregateOutcome?.resource_overhead.token_usage_mean?.total_tokens,
-        report.aggregateOutcome.resource_overhead.token_usage_mean?.total_tokens,
-        true,
-      ),
-    },
-  };
+type Direction = MetricDefinition['direction'];
+type Change = 'improved' | 'regressed' | 'unchanged' | 'unavailable' | 'descriptive';
 
+function compareMeasure(
+  previous: number | null | undefined,
+  observed: number | null | undefined,
+  direction: Direction,
+) {
+  const baseline = Number.isFinite(previous) ? Number(previous) : null;
+  const current = Number.isFinite(observed) ? Number(observed) : null;
+  const delta = baseline === null || current === null ? null : current - baseline;
+  let change: Change;
+  if (delta === null) change = 'unavailable';
+  else if (delta === 0) change = 'unchanged';
+  else if (direction === 'descriptive') change = 'descriptive';
+  else change = (direction === 'higher' ? delta > 0 : delta < 0) ? 'improved' : 'regressed';
+  const improved = change === 'unavailable' || change === 'descriptive' ? null : change === 'improved';
+  return { baseline, current, delta, improved, change };
+}
+
+export function compareWithBaseline(report: EvalReport, baseline: BaselineRecord | null) {
+  requireComplete(report.aggregateMetrics);
+  const deltas: Record<string, ReturnType<typeof compareMeasure>> = {};
+  if (baseline === null) return { deltas, aggregateOutcomeDeltas: null, isFirstRun: true };
+  requireMatch(report, baseline);
+  requireComplete(baseline.metrics);
+  for (const [name, rule] of Object.entries(report.identity.metrics)) {
+    deltas[name] = compareMeasure(baseline.metrics[name], report.aggregateMetrics[name], rule.direction);
+  }
+  const previous = baseline.aggregateOutcome;
+  const current = report.aggregateOutcome;
+  const before = previous?.resource_overhead;
+  const after = current.resource_overhead;
+  const resource = (prior: unknown, value: unknown) =>
+    compareMeasure(nonnegativeResource(prior), nonnegativeResource(value), 'lower');
+  const tokens = (key: 'input_tokens' | 'output_tokens' | 'total_tokens') =>
+    resource(before?.token_usage_mean?.[key], after.token_usage_mean?.[key]);
   return {
     deltas,
-    aggregateOutcomeDeltas,
+    aggregateOutcomeDeltas: {
+      task_success_rate: compareMeasure(previous?.task_success_rate, current.task_success_rate, 'higher'),
+      partial_progress_mean: compareMeasure(previous?.partial_progress_mean, current.partial_progress_mean, 'higher'),
+      duration_ms_mean: resource(before?.duration_ms_mean, after.duration_ms_mean),
+      cost_usd_mean: resource(before?.cost_usd_mean, after.cost_usd_mean),
+      token_usage_mean: {
+        input_tokens: tokens('input_tokens'),
+        output_tokens: tokens('output_tokens'),
+        total_tokens: tokens('total_tokens'),
+      },
+    },
     isFirstRun: false,
   };
 }

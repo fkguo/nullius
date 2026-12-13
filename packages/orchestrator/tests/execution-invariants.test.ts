@@ -8,10 +8,11 @@ import { _setAtomicWriteAuditHook } from '@nullius/shared';
 import * as bindingModule from '../src/computation/execution-binding.js';
 import * as resultModule from '../src/computation/result.js';
 import { executeComputationManifest } from '../src/computation/index.js';
+import { runCli } from '../src/cli.js';
 import { StateManager } from '../src/state-manager.js';
 import { createManifest, createPythonStep, initRunState } from './executeManifestTestUtils.js';
 import { handleOrchRunApprove } from '../src/orch-tools/approval.js';
-import { handleOrchRunCreate } from '../src/orch-tools/create-status-list.js';
+import { handleOrchRunCreate, handleOrchRunStatus } from '../src/orch-tools/create-status-list.js';
 import { assertProjectRootAllowed } from '../src/project-policy.js';
 import { resolveProjectContainedPath } from '../src/computation/path-safety.js';
 import { projectRoot as boundProjectRoot } from '../../project-mcp/src/paths.js';
@@ -193,14 +194,44 @@ describe('native pause and deadline',()=>{
     await expect(executeComputationManifest(f.input)).rejects.toThrow(/continuation in place/);
     expect(()=>f.manager.resumeRun(f.manager.readState(),{force:true})).toThrow(/continuation in place/);
     expect(bytes(f.root)).toEqual(before);clock.mockRestore();
-    const oldRun=bytes(f.run);await handleOrchRunCreate({project_root:f.root,run_id:'fresh-run',workflow_id:'computation'});
-    f.manager.resumeRun(f.manager.readState(),{force:true});expect(bytes(f.run)).toEqual(oldRun);
-    const freshDir=path.join(f.root,'artifacts/runs/fresh-run');fs.mkdirSync(freshDir);
+    const oldRun = bytes(f.run);
+    const abandon = (id: string) => runCli(['abandon', '--run-id', id], {
+      cwd: f.root, stdout() {}, stderr() {},
+    });
+    await expect(abandon('wrong')).rejects.toThrow(/run_id|run id/);
+    const lock = path.join(f.root, '.nullius/native-execution.lock');
+    fs.writeFileSync(lock, 'active child');
+    await expect(abandon(f.input.runId)).rejects.toThrow(/locked|active/);
+    fs.unlinkSync(lock);
+    expect(bytes(f.run)).toEqual(oldRun);
+    const original = fs.readFileSync(path.join(f.root, '.pause'));
+    fs.writeFileSync(path.join(f.root, '.pause'), 'different request');
+    const beforeRefusal = fs.readFileSync(f.manager.ledgerPath);
+    await expect(abandon(f.input.runId)).rejects.toThrow(/pause sentinel/);
+    expect(fs.readFileSync(f.manager.ledgerPath)).toEqual(beforeRefusal);
+    expect(f.manager.readState().run_status).toBe('paused');
+    expect(fs.readFileSync(path.join(f.root, '.pause'), 'utf8')).toBe('different request');
+    fs.writeFileSync(path.join(f.root, '.pause'), original);
+    expect(await abandon(f.input.runId)).toBe(0);
+    expect(f.manager.readState().run_status).toBe('rejected');
+    expect(fs.existsSync(path.join(f.root, '.pause'))).toBe(false);
+    await expect(abandon(f.input.runId)).rejects.toThrow(/paused/);
+    expect(fs.readFileSync(f.manager.ledgerPath, 'utf8').match(/native_execution_abandoned/g)).toHaveLength(1);
+    await expect(executeComputationManifest(f.input)).rejects.toThrow(/abandoned|paused/);
+    await handleOrchRunCreate({ project_root: f.root, run_id: 'fresh-run', workflow_id: 'computation' });
+    expect(f.manager.readState().gate_satisfied.A3).toBeUndefined();
+    expect(bytes(f.run)).toEqual(oldRun);
+    const freshDir=path.join(f.root,'artifacts/runs/fresh-run');fs.mkdirSync(freshDir, { recursive: true });
     createPythonStep(freshDir,'scripts/fresh.py',"from pathlib import Path\nPath('outputs').mkdir()\nPath('outputs/fresh.txt').write_text('fresh')\n");
     const freshManifest=createManifest(freshDir,{schema_version:1,entry_point:{tool:'python',script:'scripts/fresh.py'},steps:[{id:'fresh',tool:'python',script:'scripts/fresh.py',expected_outputs:['outputs/fresh.txt']}],environment:{platform:'any'},dependencies:{}});
     const freshInput={projectRoot:f.root,runDir:freshDir,runId:'fresh-run',manifestPath:freshManifest};requireApproval(f);
     const request=await executeComputationManifest(freshInput);expect(request.status).toBe('requires_approval');await approve(f,request);
-    expect((await executeComputationManifest(freshInput)).status).toBe('completed');expect(bytes(f.run)).toEqual(oldRun);
+    expect((await executeComputationManifest(freshInput)).status).toBe('completed');
+    await expect(handleOrchRunCreate({
+      project_root: f.root, run_id: f.input.runId, workflow_id: 'computation',
+    })).rejects.toThrow(/abandoned/);
+    expect(f.manager.readState().run_id).toBe('fresh-run');
+    expect(bytes(f.run)).toEqual(oldRun);
   });
   it('shows requested pause while the direct child is still executing',async()=>{
     const f=fixture('visible-pause');const cli=path.resolve(import.meta.dirname,'../dist/cli.js');
@@ -209,6 +240,76 @@ describe('native pause and deadline',()=>{
     const observed=JSON.parse(fs.readFileSync(path.join(f.run,'computation/outputs/step1.txt'),'utf8'));
     expect(observed.native_execution.message).toBe('Pause requested; last recorded step was executing. Current liveness is unverified.');
     expect(observed.native_execution.active_child).toEqual({kind:'step',id:'step1'});
+  });
+  it('records a terminal failure on output drift between step completion and finalization', async () => {
+    const f = fixture();
+    let changed = false;
+    const restore = _setAtomicWriteAuditHook(event => {
+      if (changed || event.kind !== 'rename' || event.to !== path.join(f.run, 'computation/execution_status.json')) return;
+      const status = JSON.parse(fs.readFileSync(event.to, 'utf8'));
+      if (status.status !== 'running' || status.steps[0].status !== 'completed') return;
+      changed = true;
+      fs.writeFileSync(path.join(f.run, 'computation/outputs/step1.txt'), 'replacement');
+    });
+    try {
+      expect((await executeComputationManifest(f.input)).status).toBe('failed');
+      expect(changed).toBe(true);
+      expect(f.manager.readState().run_status).toBe('failed');
+      const result = JSON.parse(fs.readFileSync(path.join(f.run, 'artifacts/computation_result_v1.json'), 'utf8'));
+      expect(result.execution_status).toBe('failed');
+      expect(result.produced_artifact_refs).not.toContainEqual(expect.objectContaining({ kind: 'structured_result' }));
+    } finally { restore(); }
+  });
+  it.each(['completed', 'failed'])('does not reopen a %s computation through pause or force', async terminal => {
+    const f = fixture();
+    if (terminal === 'failed') createPythonStep(f.run, 'scripts/step1.py', 'raise SystemExit(7)');
+    expect((await executeComputationManifest(f.input)).status).toBe(terminal);
+    const before = bytes(f.root);
+    expect(() => f.manager.pauseRun(f.manager.readState())).toThrow(/terminal native/);
+    expect(() => f.manager.resumeRun(f.manager.readState(), { force: true })).toThrow(/terminal native/);
+    expect(bytes(f.root)).toEqual(before);
+    const previous = f.manager.readState();
+    previous.paused_from_status = previous.run_status;
+    previous.run_status = 'paused';
+    f.manager.saveState(previous);
+    f.manager.writePauseSentinel();
+    f.manager.resumeRun(f.manager.readState());
+    expect(f.manager.readState().run_status).toBe(terminal);
+    expect(f.manager.checkStopPause()).toBeNull();
+  });
+  it('abandons the actual paused workspace of a non-default run without changing its files', async () => {
+    const f = fixture();
+    const runDir = path.join(f.root, 'work');
+    fs.renameSync(f.run, runDir);
+    createPythonStep(runDir, 'scripts/step1.py', `from pathlib import Path
+Path('outputs').mkdir()
+Path('outputs/step1.txt').write_text('done')
+Path(${JSON.stringify(path.join(f.root, '.pause'))}).touch()`);
+    const input = { ...f.input, runDir, manifestPath: path.join(runDir, 'computation/manifest.json') };
+    expect((await executeComputationManifest(input)).status).toBe('paused');
+    const before = bytes(runDir);
+    expect(await runCli(['abandon', '--run-id', input.runId], { cwd: f.root, stdout() {}, stderr() {} })).toBe(0);
+    expect(bytes(runDir)).toEqual(before);
+    expect(f.manager.readState().run_status).toBe('rejected');
+  });
+  it.each([true, false])('preserves earlier steps if policy changes after dispatch (declared=%s)', async declared => {
+    const f = fixture('two-step', 2);
+    const m = JSON.parse(fs.readFileSync(f.manifest, 'utf8'));
+    if (!declared) delete m.steps[0].expected_outputs;
+    fs.writeFileSync(f.manifest, JSON.stringify(m));
+    createPythonStep(f.run, 'scripts/step1.py', `from pathlib import Path
+with open('calls.txt', 'a') as out: out.write('first')
+Path('outputs').mkdir(exist_ok=True)
+Path('outputs/step1.txt').write_text('done')
+Path(${JSON.stringify(f.manager.policyPath)}).write_text('{"require_approval_for":{"compute_runs":true}}')`);
+    expect((await executeComputationManifest(f.input)).status).toBe('failed');
+    expect(f.manager.readState()).toMatchObject({ run_status: 'failed', pending_approval: null });
+    const dir = path.join(f.run, 'computation');
+    const status = JSON.parse(fs.readFileSync(path.join(dir, 'execution_status.json'), 'utf8'));
+    expect(status.steps[0].status).toBe('completed');
+    expect(status.errors.join(' ')).toMatch(/fresh run/);
+    expect(fs.readFileSync(path.join(dir, 'calls.txt'), 'utf8')).toBe('first');
+    expect(fs.existsSync(path.join(dir, 'outputs/step2.txt'))).toBe(false);
   });
   it('pause winning the completion compare cannot be promoted after the final output',async()=>{
     const f=fixture();const original=StateManager.prototype.transitionStatus;
@@ -230,7 +331,9 @@ describe('native pause and deadline',()=>{
     for(const n of [1,2])createPythonStep(f.run,`scripts/step${n}.py`,`import time\nfrom pathlib import Path\ntime.sleep(0.25)\nPath('outputs').mkdir(exist_ok=True)\nPath('outputs/step${n}.txt').write_text('done')\n`);
     const first=await executeComputationManifest(f.input);expect(first.status).toBe('failed');
     const statusPath=path.join(f.run,'computation/execution_status.json');const before=JSON.parse(fs.readFileSync(statusPath,'utf8'));
-    expect(before.errors.join(' ')).toMatch(/deadline/);f.manager.resumeRun(f.manager.readState(),{force:true});
+    expect(before.errors.join(' ')).toMatch(/deadline/);
+    expect(() => f.manager.resumeRun(f.manager.readState(), {force:true})).toThrow(/terminal native/);
+    expect(f.manager.readState().run_status).toBe('failed');
     const preserved=bytes(f.run);requireApproval(f);
     fs.appendFileSync(path.join(f.run,'computation/scripts/step1.py'),'# changed after expiry\n');
     const expiredBytes=bytes(f.run);
@@ -242,6 +345,57 @@ describe('native pause and deadline',()=>{
 });
 
 describe('content-bound approval',()=>{
+  it('retains historical evidence with no decision and reports approval as unknown', async () => {
+    const f = fixture();
+    createPythonStep(f.run, 'scripts/step1.py', 'raise SystemExit(7)');
+    expect((await executeComputationManifest(f.input)).status).toBe('failed');
+    const status = path.join(f.run, 'computation/execution_status.json');
+    const result = path.join(f.run, 'artifacts/computation_result_v1.json');
+    const previous = JSON.parse(fs.readFileSync(result, 'utf8'));
+    expect(previous.executor_provenance.approval).toEqual({ required: false, decision: 'not_required' });
+    expect(previous.summary).not.toMatch(/approved/i);
+    delete previous.executor_provenance.approval;
+    previous.objective_title = 'Historical title';
+    fs.writeFileSync(result, JSON.stringify(previous));
+    const execution = JSON.parse(fs.readFileSync(status, 'utf8'));
+    delete execution.approval;
+    fs.writeFileSync(status, JSON.stringify(execution));
+    const before = bytes(f.run);
+    expect(await handleOrchRunStatus({ project_root: f.root })).toMatchObject({
+      native_execution: { approval: { decision: 'unknown' } },
+    });
+    expect(bytes(f.run)).toEqual(before);
+  });
+
+  it.each(['approved', 'not_required', 'not_granted'] as const)(
+    'records the actual A3 decision for %s', async decision => {
+      const f = fixture();
+      const read = () => JSON.parse(fs.readFileSync(path.join(f.run, 'artifacts/computation_result_v1.json'), 'utf8'));
+      const manifest = JSON.parse(fs.readFileSync(f.manifest, 'utf8'));
+      if (decision === 'not_granted') manifest.steps[0].gates = ['A3'];
+      if (decision === 'not_required') manifest.title = 'Revised estimate';
+      fs.writeFileSync(f.manifest, JSON.stringify(manifest));
+      let approval;
+      if (decision === 'approved') {
+        requireApproval(f);
+        approval = await executeComputationManifest(f.input);
+        await approve(f, approval);
+      }
+      expect((await executeComputationManifest(f.input)).status).toBe(decision === 'not_granted' ? 'failed' : 'completed');
+      const result = read();
+      expect(result.executor_provenance.approval).toMatchObject({ required: decision !== 'not_required', decision });
+      if (approval?.status === 'requires_approval') {
+        expect(result.executor_provenance.approval).toMatchObject({
+          approval_id: approval.approval_id, packet_sha256: approval.approval_packet_sha256,
+        });
+      } else {
+        expect(JSON.stringify(result)).not.toMatch(/approved (execution|computation)/i);
+        expect(result.executor_provenance.approval.approval_id).toBeUndefined();
+      }
+      if (decision === 'not_required') expect(result.objective_title).toBe('Revised estimate');
+    },
+  );
+
   it('emits a schema-valid binding and preserves a fractional runtime budget',async()=>{
     const f=fixture('packet-contract',1,0.5);requireApproval(f);const request=await executeComputationManifest(f.input);
     if(request.status!=='requires_approval')throw new Error('missing request');

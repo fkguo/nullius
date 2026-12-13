@@ -140,6 +140,25 @@ class TestRedactHeadlineNumbers:
 class TestSidecarAutoDetection:
     """Test _has_numerical_artifacts() in sidecar probe."""
 
+    def test_theory_exclusion_uses_the_same_capsule_as_preflight(self, tmp_path, monkeypatch, capsys):
+        import team_cycle_sidecar_probe as probe
+
+        notes = tmp_path / "notes.md"
+        monkeypatch.setattr(sys, "argv", ["probe", "--notes", str(notes)])
+        monkeypatch.delenv("SIDECAR_FORCE", raising=False)
+        monkeypatch.delenv("RESEARCH_TEAM_CONFIG", raising=False)
+        monkeypatch.setenv("SIDECAR_MODE", "auto")
+        for kind, enabled in [
+            ("1) **Milestone kind:** theory. # symbolic", False),
+            ("Milestone kind: theory (analytic)", False),
+            ("Milestone kind: theory (computational)", True),
+            ("Milestone kind: theory\nMilestone kind: dataset", True),
+            ("", True),
+        ]:
+            notes.write_text(f"<!-- REPRO_CAPSULE_START -->\n{kind}\n- data.csv\n<!-- REPRO_CAPSULE_END -->\n")
+            assert probe.main() == 0
+            assert bool(capsys.readouterr().out) is enabled
+
     def test_has_numerical_artifacts(self, tmp_path):
         # Import from sidecar probe
         sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts" / "bin"))

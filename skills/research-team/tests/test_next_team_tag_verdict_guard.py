@@ -143,3 +143,11 @@ def test_unreadable_report_is_indeterminate_not_verdict_less(tmp_path: Path) -> 
         assert strict.stdout.strip() == f"{BASE}-r2"
     finally:
         report.chmod(0o644)
+
+
+def test_empty_or_example_heading_cannot_advance_round(tmp_path: Path) -> None:
+    path = tmp_path / "artifacts" / "runs" / f"{BASE}-r1" / "research_team" / f"{BASE}-r1_member_a.md"
+    _write(path, "~~~~md\n## Verdict\nready\n~~~~\n## Verdict\n")
+    assert _run(tmp_path, BASE, "--refuse-unverdicted").returncode == 3
+    _write(path, "### **1. Final Verdict**\nneeds revision\n")
+    assert _run(tmp_path, BASE, "--refuse-unverdicted").returncode == 0

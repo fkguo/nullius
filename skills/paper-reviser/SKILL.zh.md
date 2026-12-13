@@ -89,7 +89,7 @@ python3 "$PAPER_REVISER/scripts/bin/paper_reviser_edit.py" \
 
 写手/审核后端：`--writer-backend` / `--auditor-backend` 可取 `{claude, gemini, codex, opencode, kimi}` 中任一（默认 writer=`claude`、auditor=`gemini`）。审核是独立环节——优先选与写手**不同家族**以获得真正的跨家族评审；`--fallback-auditor`、`--secondary-deep-verify-backend` 同此集合。各后端在本技能旁自动解析对应的 `<family>-cli-runner`。
 
-使用 `--run-models`（且未加 `--dry-run`）时 `--writer-model` 与 `--auditor-model` 都必须给出：任一缺失或为空，脚本以状态码 2 退出。上面的 `<GEMINI_MODEL>` 是占位符；运行前须把所有 `<MODEL>` 类占位符换成真实的模型名或别名。无论选择哪些后端，每次 `--run-models` 运行都要求本技能旁已安装 `claude-cli-runner` 与 `gemini-cli-runner`（或用 `--claude-runner` / `--gemini-runner` 指定），另外所选其他家族的 runner 技能也须安装。
+使用 `--run-models`（且未加 `--dry-run`）时 `--writer-model` 与 `--auditor-model` 都必须给出：任一缺失或为空，脚本以状态码 2 退出。上面的 `<GEMINI_MODEL>` 是占位符；运行前须把所有 `<MODEL>` 类占位符换成真实的模型名或别名。安装所选写手、审核及已配置的备用审核或第二核验后端所需的 runner 技能即可。Claude 和 Gemini 的路径也可用 `--claude-runner` 和 `--gemini-runner` 指定。
 
 常用参数：
 - `--max-rounds 2`：允许 1 次“审核→修复→复审”的回合
@@ -106,7 +106,7 @@ python3 "$PAPER_REVISER/scripts/bin/paper_reviser_edit.py" \
 稳健性说明：
 - 审核器 END-only 容错：若 `AUDIT_MD` 只有 END 缺 BEGIN，工具会按隐式 BEGIN 尝试修复解析。
 - Gemini 审核器异常输出：会先做一次“严格 marker”重试；若仍失败且启用了 `--fallback-auditor=claude`，会自动回退 Claude 审核。
-- clean-size 检查采用自适应口径：`--min-clean-size-ratio` 同时考虑 raw bytes 与 non-comment bytes（best-effort 去注释），减少注释占比高时的误报。
+- 当全文长度和去注释后字节数的保留比例都低于 `--min-clean-size-ratio`，审核者须核查删节，给出 `CONTENT_PRESERVED: PASS` 和具体的 `REMOVAL_REVIEW`。空稿、缺失正文边界或擅改受保护代码块仍直接失败。
 - deep verifier 超时可审计：超时且策略为 `stub` / `allow-secondary` 时，`deep_verification.md` 会写入 `VERDICT: NOT_READY` 和超时原因。
 - full document 的 latexdiff delivery 采用 fail-closed：若 `latexdiff` 缺失、失败或空输出，run metadata 会写出 `tracked_delivery.status = not_ready`，`audit.md` 会被强制为 `NOT_READY`，且不会再伪造 `tracked.tex`。
 - latexdiff repair/verification contract：这个 repo 内的脚本只会在 `run.json` 里记录 `tracked_delivery`、`repair_loop` 和 compile verification 审计状态；它不是通用 TeX 编译/修复 runtime。clean / latexdiff PDF 的实际编译、log 读取与有界修复，属于 use-time agent 在具体论文项目中的执行责任。
@@ -153,7 +153,8 @@ python3 "$PAPER_REVISER/scripts/bin/build_verification_plan.py" \
 ## 关键合同
 
 - Evidence-calibrated revision contract：不是默认保守，更不是默认加 hedge。证据支持时保留强表述；原文偏弱但证据足够时允许加强；只有证据不足、逻辑过头或文献不符时才削弱。
-- Referee-response mode contract：基于语境/结构识别，不靠文件名；referee comments 默认只读；只改作者回复和稿件修订；`we revised/clarified/added/corrected` 一类声明必须定位到最短且语义充分的位置。
+- 初读者根据原文和上下文判断 `DOCUMENT_MODE`。说话人身份不清时暂停修订。回复审稿人的文件中，审稿意见只读。审核者逐条对照修改声明、原稿改动及正文，填写 `RESPONSE_LOCALIZATION` 和 `LOCALIZATION_EVIDENCE`，给出各项声明的最短充分定位，或说明为何没有修改声明。交付前须核对这些依据。
+- 每份审核只接受首行唯一明确的判词。失败调用不计通过。快速模式下未执行的推导检查记为 `SKIPPED`。
 - Claim-strength audit + literature/novelty gate：novelty claim 需要 full-text 级别证据，不能拿 title/abstract/metadata-only 充数。
 - Author color vs latexdiff color contract：作者颜色保留为独立语义层，diff 颜色必须区分，彩色段落中的新增/删除必须仍然可见。
 - Correction-convergence contract：bounded repair 回合必须以最小充分改动消除 blocker，不能靠 silent fallback success 伪装收敛。

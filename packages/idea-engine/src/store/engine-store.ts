@@ -1,7 +1,8 @@
-import { existsSync, mkdirSync } from 'fs';
-import { relative, resolve } from 'path';
+import { lstatSync, mkdirSync, readFileSync } from 'fs';
+import { basename, dirname, relative, resolve, sep } from 'path';
 import { fileURLToPath, pathToFileURL } from 'url';
-import { appendJsonLine, readJsonFile, writeJsonFileAtomic } from './file-io.js';
+import { payloadHash } from '../hash/payload-hash.js';
+import { writeImmutableJson, appendJsonLine, readJsonFile, writeJsonFileAtomic } from './file-io.js';
 import { withLock } from './file-lock.js';
 import { loadNodeLogEntriesStrict, repairTornFinalNodeLogEntry } from './node-log-store.js';
 import { defaultProjectRoot, encodeProjectPath, escapesBase, insideOrEqual } from './store-paths.js';
@@ -108,6 +109,17 @@ export class IdeaEngineStore {
     return repairTornFinalNodeLogEntry(this.nodesLogPath(campaignId), expectedEntry);
   }
 
+  private checkArtifactPath(path: string): void {
+    if (!insideOrEqual(path, this.rootDir)) throw new Error('artifact outside store root');
+    let current = this.projectRoot;
+    for (const name of relative(current, path).split(sep)) {
+      current = resolve(current, name);
+      if (lstatSync(current, { throwIfNoEntry: false })?.isSymbolicLink()) {
+        throw new Error(`symlink in artifact path: ${current}`);
+      }
+    }
+  }
+
   writeArtifact(
     campaignId: string,
     artifactType: string,
@@ -115,7 +127,12 @@ export class IdeaEngineStore {
     payload: Record<string, unknown>,
   ): string {
     const path = this.artifactPath(campaignId, artifactType, artifactName);
-    writeJsonFileAtomic(path, payload);
+    this.checkArtifactPath(path);
+    if (artifactType === 'rankings' || artifactType === 'handoff') {
+      writeImmutableJson(path, payload);
+    } else {
+      writeJsonFileAtomic(path, payload);
+    }
     return pathToFileURL(path).href;
   }
 
@@ -163,13 +180,16 @@ export class IdeaEngineStore {
 
   loadArtifactFromRef<T extends Record<string, unknown>>(artifactRef: string): T {
     const path = this.artifactPathFromRef(artifactRef);
-    if (!existsSync(path)) {
-      const error = new Error(`ENOENT: no such file or directory, open '${path}'`) as NodeJS.ErrnoException;
-      error.code = 'ENOENT';
-      throw error;
+    this.checkArtifactPath(path);
+    const value = JSON.parse(readFileSync(path, 'utf8')) as T;
+    const hash = this.artifactHashFromRef(artifactRef);
+    // Generated nodes reference the input pack inside its archive. Recovery
+    // additionally checks the separate archive_hash over assembled nodes.
+    const isPack = basename(dirname(path)) === 'generation' && value?.pack_hash === hash && value?.pack;
+    if (hash && hash !== payloadHash(isPack ? value.pack : value)) {
+      throw new Error(`artifact digest mismatch: ${artifactRef}`);
     }
-
-    return readJsonFile<T>(path, {} as T);
+    return value;
   }
 
   private parseProjectArtifactRef(artifactRef: string): { hash: string | null; path: string } {

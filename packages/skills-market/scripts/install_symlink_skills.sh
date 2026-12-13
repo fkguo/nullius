@@ -157,7 +157,9 @@ if [[ -z "${TARGET_ROOT}" ]]; then
   esac
 fi
 
-mkdir -p "${TARGET_ROOT}"
+if [[ "${DRY_RUN}" -eq 0 ]]; then
+  mkdir -p "${TARGET_ROOT}"
+fi
 
 discover_skill_ids() {
   local pkg

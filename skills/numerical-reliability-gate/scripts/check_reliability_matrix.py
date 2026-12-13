@@ -31,6 +31,7 @@ from __future__ import annotations
 import argparse
 import decimal
 import json
+import re
 import sys
 from decimal import Decimal
 from fractions import Fraction
@@ -132,7 +133,7 @@ def load_matrix(path: Path) -> dict[str, Any]:
     if not keys or keys[0] != "schema_version":
         raise InputError("`schema_version` must be the first field")
     version = data["schema_version"]
-    if isinstance(version, bool) or version != SCHEMA_VERSION:
+    if not _is_count(version) or version != SCHEMA_VERSION:
         raise InputError(f"`schema_version` must be {SCHEMA_VERSION} (got {version!r})")
     if not isinstance(data.get("matrix"), list):
         raise InputError("`matrix` must be a list of rows")
@@ -549,12 +550,180 @@ def _check_reference(row: dict[str, Any], row_id: str, findings: list[dict[str, 
                                  f"the recorded prescription and fit support {expected}, not {kind}"))
 
 
-def check(data: dict[str, Any], *, budget_only: bool = False) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
+def _same_setting(a: Any, b: Any) -> bool:
+    # Compare identifiers or the actual configuration. Never infer equivalence
+    # from similar names, rounded numbers, or a smaller verification run.
+    if isinstance(a, str) and isinstance(b, str):
+        return _is_text(a) and a.strip() == b.strip()
+    if isinstance(a, dict) and isinstance(b, dict):
+        if _is_text(a.get("fingerprint")) and a.get("fingerprint") == b.get("fingerprint"):
+            a, b = ({k: v for k, v in setting.items() if k != "label"} for setting in (a, b))
+        return bool(a) and _same_json_value(a, b)
+    return _is_number(a) and _is_number(b) and _q(a) == _q(b)
+
+
+def _check_diagnostic(block: Any, name: str, row_id: str, findings: list[dict[str, str]]) -> None:
+    if not isinstance(block, dict) or block.get("passed") is not True:
+        findings.append(_finding(row_id, "DIAGNOSTIC_NOT_PASSED", f"{name} needs a passing result for this quantity"))
+    if not isinstance(block, dict):
+        return
+    pairs = [("residual", "threshold")]
+    if name == "invariant_check":
+        # An invariant can also have a purely discrete pass condition.
+        pairs.append(("integer_residual", "integer_residual_threshold"))
+    for key, limit in pairs:
+        if name == "invariant_check" and key not in block and limit not in block:
+            continue
+        residual, threshold = _reference_number(block.get(key)), _reference_number(block.get(limit))
+        if residual is None or threshold is None or threshold < 0:
+            findings.append(_finding(row_id, "INVALID_DIAGNOSTIC", f"{name} needs numeric {key} and non-negative {limit}"))
+        elif abs(residual) > threshold:
+            findings.append(_finding(row_id, "DIAGNOSTIC_OUTSIDE_THRESHOLD", f"{name}.{key} exceeds its own {limit} in magnitude"))
+
+
+def _rejected_control(control: Any) -> bool:
+    if not isinstance(control, dict) or not _is_text(control.get("variant")) or control.get("rejected") is not True:
+        return False
+    margin = _reference_number(control.get("margin"))
+    return margin is not None and margin > 0
+
+
+def _present(value: Any) -> bool:
+    if isinstance(value, str):
+        return bool(value.strip())
+    if isinstance(value, (dict, list)):
+        return bool(value)
+    return value is not None and not isinstance(value, bool)
+
+
+def _has_comparison(checks: Any) -> bool:
+    # Identical method names are legitimate. A copy of the entire record
+    # cannot supply evidence for an additional execution.
+    if not isinstance(checks, list):
+        return False
+    required = ("method", "raw_input_provenance", "execution_independence", "input_independence",
+                "applicability", "known_defects", "diagnostic_limits")
+    first = None
+    distinct = False
+    for entry in checks:
+        if not (isinstance(entry, dict) and all(_present(entry.get(k)) for k in required)
+                and _present(entry.get("value"))):
+            return False
+        # A different display label or reported value cannot establish another execution.
+        evidence = {k: entry[k] for k in ("method", "raw_input_provenance", "execution_independence", "input_independence")}
+        if first is None:
+            first = evidence
+        elif not _same_json_value(first, evidence):
+            distinct = True
+    return distinct
+
+
+def _check_scalar_agreement(row: dict[str, Any], row_id: str, findings: list[dict[str, str]]) -> None:
+    """Check the simple absolute rule in the contract. Other metrics need their own evidence."""
+    tolerance = row["tolerance"]
+    rule = re.fullmatch(r"abs(?:olute)?\s*(<=|≤|<)\s*(\S+)", tolerance.strip(), re.I) if isinstance(tolerance, str) else None
+    raw = [row.get("recorded_value"), *(entry["value"] for entry in row["cross_method"])]
+    for value in [*raw, rule[2] if rule else tolerance]:
+        number = _reference_decimal(value)
+        if ((number is not None and not _is_number(number)) or
+                (isinstance(value, str) and re.fullmatch(r"[+\-−]?(?:s?nan|inf(?:inity)?|∞)", value.strip(), re.I))):
+            findings.append(_finding(row_id, "INVALID_METHOD_COMPARISON", "non-finite or out-of-range comparison value or tolerance"))
+            return
+    if not rule:
+        return
+    limit = _reference_number(rule[2])
+    values = [number for item in raw if (number := _reference_number(item)) is not None]
+    if limit is None or len(values) < 2:
+        return  # Do not guess units, coordinate maps, or norms from prose.
+    spread = max(values) - min(values)
+    if limit < 0 or spread > limit or (spread == limit and rule[1] == "<"):
+        findings.append(_finding(row_id, "METHOD_DISAGREEMENT",
+                                 f"reported spread {_show(spread)} contradicts {tolerance}"))
+
+
+def _check_reliability(row: dict[str, Any], row_id: str, findings: list[dict[str, str]]) -> None:
+    """Check evidence declared on this row without inferring which methods the study used."""
+    for field, evidence, code in (("converged", "refinement", "NOT_CONVERGED"),
+                                  ("methods_agree", "cross_method", "METHOD_DISAGREEMENT")):
+        if (field in row or evidence in row) and row.get(field) is not True:
+            findings.append(_finding(row_id, code, f"{field} conflicts with a reliable verdict"))
+    if "mirage" in row and row["mirage"] is not False:
+        findings.append(_finding(row_id, "REFINEMENT_MIRAGE", "a feature lost under refinement cannot be reliable"))
+    if "refinement" in row or row.get("converged") is True:
+        ladder = row.get("refinement")
+        settings = []
+        for step in ladder if isinstance(ladder, list) else []:
+            if isinstance(step, dict) and _present(step.get("value")):
+                setting = step.get("setting")
+                if _is_text(setting) or _is_number(setting) or (isinstance(setting, dict) and setting):
+                    settings.append(setting)
+        if not settings or not any(not _same_setting(settings[0], s) for s in settings[1:]):
+            findings.append(_finding(row_id, "NO_REFINEMENT_COMPARISON", "report values at two or more distinct settings"))
+    if row.get("methods_agree") is True:
+        if not _has_comparison(row.get("cross_method")) or not _present(row.get("tolerance")):
+            findings.append(_finding(row_id, "NO_METHOD_COMPARISON", "report the tolerance and two independent check records with values and provenance"))
+        else:
+            _check_scalar_agreement(row, row_id, findings)
+    invariant = row.get("invariant_check")
+    if invariant is not None:
+        _check_diagnostic(invariant, "invariant_check", row_id, findings)
+    anchor = row.get("regression_anchor")
+    if anchor is not None and (not isinstance(anchor, dict) or anchor.get("reproduced") is not True):
+        findings.append(_finding(row_id, "ANCHOR_NOT_REPRODUCED", "the regression anchor for this variation was not reproduced"))
+    series = row.get("configuration_provenance")
+    if series is not None:
+        digests = series.get("unique_fingerprints") if isinstance(series, dict) else None
+        if not (isinstance(digests, list) and len(digests) == 1 and _is_text(digests[0])
+                and re.fullmatch(r"(?:sha256:)?[0-9a-f]{64}", digests[0].strip(), re.I)
+                and series.get("homogeneous") is True and series.get("all_points_fingerprinted") is True):
+            findings.append(_finding(row_id, "INCONSISTENT_SERIES", "the series record must cover all points with one configuration digest"))
+    method = row.get("method_precondition")
+    if method is not None:
+        _check_diagnostic(method, "method_precondition", row_id, findings)
+        if isinstance(method, dict) and not all(_same_setting(method.get(key), row.get("recorded_setting"))
+                                                for key in ("tested_setting", "production_setting")):
+            findings.append(_finding(row_id, "PRODUCTION_SETTING_UNCONFIRMED",
+                                     "verify the precondition at the recorded setting and identify the same configuration in all three fields"))
+    gate = row.get("gate_validity")
+    if gate is not None:
+        controls = gate.get("negative_controls") if isinstance(gate, dict) else None
+        if not isinstance(controls, list) or not controls:
+            findings.append(_finding(row_id, "NO_REJECTED_CONTROL", "identify a known-wrong variant rejected with a positive margin"))
+        else:
+            for index, control in enumerate(controls):
+                if not _rejected_control(control):
+                    findings.append(_finding(row_id, "NO_REJECTED_CONTROL",
+                                             f"negative_controls[{index}] lacks a rejection with positive margin"))
+        if isinstance(gate, dict):
+            if not all(_is_text(gate.get(k)) for k in ("reference_provenance", "covers")):
+                findings.append(_finding(row_id, "INVALID_VALIDATION_GATE", "identify the independent reference and the scope it checks"))
+            for key in ("reference_independent", "disputed_dof_retained", "production_path"):
+                if gate.get(key) is not True:
+                    findings.append(_finding(row_id, "INVALID_VALIDATION_GATE", f"gate_validity.{key} contradicts reliance on this gate"))
+    fast = row.get("heuristic_scoping")
+    if fast is not None:
+        validation = fast.get("precondition_validated") if isinstance(fast, dict) else None
+        _check_diagnostic(validation, "heuristic_scoping.precondition_validated", row_id, findings)
+        if isinstance(fast, dict):
+            if not (all(_is_text(fast.get(k)) for k in ("fast_path", "precondition", "failure_mode", "unconditional_path"))
+                    and isinstance(validation, dict)
+                    and all(_is_text(validation.get(k)) for k in ("cross_check", "structural_argument"))):
+                findings.append(_finding(row_id, "UNSUPPORTED_FAST_PATH", "identify the direct path, structural argument, comparison and any extrapolation gap"))
+            for key in ("guarantee_scoped", "auto_selected_when_cheap"):
+                if fast.get(key) is not True:
+                    findings.append(_finding(row_id, "UNSUPPORTED_FAST_PATH", f"heuristic_scoping.{key} conflicts with reliance on this acceleration"))
+
+
+def check(data: dict[str, Any], *, budget_only: bool = False,
+          required_ids: list[str] | None = None) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
     findings: list[dict[str, str]] = []
     warnings: list[dict[str, str]] = []
     seen: set[str] = set()
     reliable_ids: list[str] = []
     other_ids: list[str] = []
+    required = set(required_ids or [])
+    if required_ids is not None and (budget_only or not required):
+        findings.append(_finding("matrix", "INVALID_CLAIM_SCOPE", "a claim needs a nonempty selection and a full check"))
 
     reproduced: set[str] = set()
     has_comparison = False
@@ -579,7 +748,7 @@ def check(data: dict[str, Any], *, budget_only: bool = False) -> tuple[list[dict
         (reliable_ids if reliable else other_ids).append(row_id)
 
         for field in ("recorded_value", "recorded_setting"):
-            if reliable and row.get(field) is None:
+            if reliable and (row.get(field) is None or (not budget_only and not _present(row.get(field)))):
                 findings.append(_finding(row_id, "RECORDED_FIELD_MISMATCH", f"a `reliable` row must carry its `{field}`"))
             if verdict is not None and not reliable and row.get(field) is not None:
                 findings.append(_finding(row_id, "RECORDED_FIELD_MISMATCH",
@@ -597,7 +766,14 @@ def check(data: dict[str, Any], *, budget_only: bool = False) -> tuple[list[dict
             claims_match = isinstance(match, dict) and match.get("matched") is True
             if reliable or claims_match or verdict == "reference_mismatch":
                 _check_boundaries(row, row_id, findings)
+            if reliable:
+                _check_reliability(row, row_id, findings)
+                if row_id in required and row.get("methods_agree") is not True:
+                    findings.append(_finding(row_id, "NO_METHOD_COMPARISON", "a claimed result needs independent confirmation"))
             _check_reference(row, row_id, findings)
+            if isinstance(match, dict) and match.get("comparison_kind") == "source_reproduction" and not _is_text(row.get("notes")):
+                warnings.append(_finding(row_id, "TRANSCRIPTION_REVIEW_NEEDED",
+                                         "source transcription is unconfirmed: state in notes what was checked against the original and any remaining limitations"))
             has_comparison = has_comparison or match is not None
 
         accuracy = _check_required_accuracy(row_id, row, findings)
@@ -636,6 +812,9 @@ def check(data: dict[str, Any], *, budget_only: bool = False) -> tuple[list[dict
                 findings.append(_finding("matrix", "INCOMPLETE_REPRODUCTION_SCOPE",
                                          f"quantities lacking a reliable source-prescription match: {missing}"))
     rows = len(data["matrix"])
+    for missing_id in sorted(required.difference(reliable_ids)):
+        findings.append(_finding(missing_id, "REQUIRED_RESULT_UNAVAILABLE",
+                                 "quantity is not reliable" if missing_id in seen else "quantity is missing from the matrix"))
     for field, expected in (("total", rows), ("reliable", len(reliable_ids))):
         value = data.get(field)
         if not _is_count(value):
@@ -654,9 +833,14 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("matrix", type=Path, help="path to numerical_reliability_matrix_v1.json")
     parser.add_argument("--json", action="store_true", help="print the result as JSON")
-    parser.add_argument("--budget-only", action="store_true", help="inspect the G0 budget and bookkeeping only, including historical matrices")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--budget-only", action="store_true", help="inspect the G0 budget and bookkeeping only, including historical matrices")
+    mode.add_argument("--require-reliable", action="extend", nargs="+", metavar="ID",
+                      help="require reliable rows with independent comparisons for these claim IDs")
     args = parser.parse_args(argv)
     scope = "budget_and_bookkeeping" if args.budget_only else "matrix_contract"
+    if args.require_reliable:
+        scope = "required_results"
 
     try:
         data = load_matrix(args.matrix)
@@ -667,10 +851,24 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[check_reliability_matrix] invalid input: {exc}", file=sys.stderr)
         return 2
 
-    findings, warnings = check(data, budget_only=args.budget_only)
+    findings, warnings = check(data, budget_only=args.budget_only, required_ids=args.require_reliable)
+    rows = data["matrix"]
+    other = []
+    for i, row in enumerate(rows):
+        if not isinstance(row, dict) or not _is_text(row.get("id")) or not _in(row.get("verdict"), VERDICTS):
+            other.append({"id": f"row {i}", "verdict": "invalid"})
+        elif row["verdict"] != "reliable":
+            other.append({"id": row["id"], "verdict": row["verdict"]})
+    coverage = {"total": len(rows), "declared_reliable": len(rows) - len(other),
+                "not_reliable": other, "required_ids": args.require_reliable}
     if args.json:
-        print(json.dumps({"result": "findings" if findings else "pass", "scope": scope, "findings": findings, "warnings": warnings}, indent=2))
+        print(json.dumps({"result": "findings" if findings else "pass", "scope": scope, "coverage": coverage,
+                          "findings": findings, "warnings": warnings}, indent=2))
     else:
+        print(f"Declared reliable: {coverage['declared_reliable']}/{len(rows)}. "
+              + ("Required: " + ", ".join(args.require_reliable) if args.require_reliable else "No result acceptance requested."))
+        for item in other:
+            print(f"NOT RELIABLE [{item['id']}]: {item['verdict']}")
         for item in findings:
             print(f"FINDING {item['code']} [{item['id']}]: {item['message']}")
         for item in warnings:

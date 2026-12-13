@@ -1,7 +1,10 @@
+import { executionHistoryView } from '../src/computation/execution-history.js';
+import { appendValidityEvent, buildValidityEvent } from '../src/validity-ledger.js';
+import * as lowering from '../src/computation/feedback-lowering.js';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { explicitArtifactWriterMethod } from './explicitArtifactWriterMethod.js';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { handleToolCall } from '../src/tooling.js';
 import { executeComputationManifest, stageContentInRunDir } from '../src/computation/index.js';
 import { assertComputationResultValid } from '../src/computation/result-schema.js';
@@ -192,6 +195,15 @@ describe('orch_run_progress_followups', () => {
     });
     expect(result.status).toBe('completed');
 
+    appendValidityEvent(projectRoot, buildValidityEvent({ run_id: runId, event: 'void', reason: 'control', actor: 'test' }));
+    const call = vi.fn();
+    const blocked = extractPayload(await handleToolCall('orch_run_progress_followups', {
+      _confirm: true, project_root: projectRoot, run_id: runId, run_dir: runDir,
+    }, 'full', { createMessage: call, callTool: call }));
+    expect(blocked).toMatchObject({ status: 'skipped_invalid_team_execution', error: expect.stringContaining('committed') });
+    expect(call).not.toHaveBeenCalled();
+    appendValidityEvent(projectRoot, buildValidityEvent({ run_id: runId, event: 'reinstate', reason: 'control', actor: 'test' }));
+
     const launched = extractPayload(await handleToolCall(
       'orch_run_progress_followups',
       {
@@ -332,12 +344,13 @@ describe('orch_run_progress_followups', () => {
       'full',
       ctx,
     ));
-    expect(second).toMatchObject({
+    expect(second, String(second.error)).toMatchObject({
       status: 'launched',
       branch: 'writing_review',
       task_id: reviewTask.task_id,
       task_kind: 'review',
     });
+    expect(executionHistoryView(projectRoot).completed_executions).toBe(1);
   });
 
   it('launches a delegated literature follow-up when the computation result carries explicit delegated feedback authority', async () => {
@@ -350,21 +363,22 @@ describe('orch_run_progress_followups', () => {
     const manager = initRunState(projectRoot, runId);
     markA3Satisfied(manager, 'A3-0001');
 
-    const executed = await executeComputationManifest({
-      manifestPath,
-      projectRoot,
-      runDir,
-      runId,
-    });
-    expect(executed.status).toBe('completed');
-
-    const outcomePath = path.join(runDir, 'artifacts', 'computation_result_v1.json');
-    const outcome = assertComputationResultValid(
-      JSON.parse(fs.readFileSync(outcomePath, 'utf-8')) as unknown,
-    );
-    const rewritten = withExplicitLiteratureFeedback(outcome);
-    expect(rewritten.workspace_feedback.workspace.nodes.find(node => node.node_id === `evidence:${runId}`)).toMatchObject({ metadata: { role: 'requested_work', accepted_evidence: false } });
-    fs.writeFileSync(outcomePath, JSON.stringify(rewritten, null, 2) + '\n', 'utf-8');
+    // A provider may declare this route at production. The built-in mapping
+    // currently chooses an idea task. Rewriting a committed result is invalid.
+    const derive = lowering.deriveFeedbackLowering;
+    const provider = vi.spyOn(lowering, 'deriveFeedbackLowering').mockImplementationOnce(input => ({
+      ...derive(input)!, decision_kind: 'literature_followup', target_task_kind: 'literature',
+      target_node_id: `evidence:${runId}`, backtrack_to_task_kind: 'literature', backtrack_to_node_id: `evidence:${runId}`,
+    }));
+    try {
+      const executed = await executeComputationManifest({ manifestPath, projectRoot, runDir, runId });
+      expect(executed.status).toBe('completed');
+      const outcome = assertComputationResultValid(JSON.parse(fs.readFileSync(executed.artifact_paths.computation_result, 'utf8')));
+      expect(outcome.workspace_feedback.workspace.nodes.find(node => node.node_id === `evidence:${runId}`))
+        .toMatchObject({ metadata: { role: 'requested_work', accepted_evidence: false } });
+    } finally {
+      provider.mockRestore();
+    }
 
     const launched = extractPayload(await handleToolCall(
       'orch_run_progress_followups',
@@ -456,9 +470,8 @@ describe('orch_run_progress_followups', () => {
     ));
     expect(invalid).toEqual({
       status: 'skipped_invalid_team_execution',
-      branch: 'feedback',
-      task_kind: 'literature',
-      error: 'literature follow-up is pending but missing delegated feedback authority',
+      branch: 'none',
+      error: expect.stringContaining('original producer decision'),
     });
   });
 });

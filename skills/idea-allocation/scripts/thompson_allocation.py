@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Thompson-sampling investment allocation over idea posteriors.
 
-Decision layer only: the belief graph computes ``P(worth investing | evidence)``
-per idea; this script turns those posteriors into one round of investment
-allocations. Utility, cost, and budget live HERE, never in the belief graph.
+Read-only allocation over stored posteriors and evidence counts. The caller
+sets the number of slots for this round. Resource estimates and panel
+preferences are for the researcher only and have no effect on sampling,
+tie-breaking or slot assignment.
 
 Beta construction (and why)
 ---------------------------
@@ -34,12 +35,10 @@ shape for exploration-aware allocation:
 Allocation rule
 ---------------
 One draw per eligible idea (``lifecycle_state == "admitted"``, posterior
-present, ``posterior.status`` current, BOTH close-prior refs recorded
+scoped to ``scientific_merit``, ``posterior.status`` current, BOTH close-prior refs recorded
 (``survey_ref`` + ``close_prior_matrix_ref``), and coverage saturated),
-ranked by sampled value, descending. ``coverage_incomplete`` can participate
-only when the node explicitly declares
-``literature_coverage.exploratory_allocation=true`` (the refs are still
-required). An admitted node whose stored data fails this re-check (possible
+ranked by sampled value, descending. Incomplete literature coverage always
+excludes a node from sampling. An admitted node whose data fails this re-check (possible
 only in a hand-migrated store — the engine derives admitted from the data)
 is listed as a hold, never sampled.
 The caller supplies
@@ -48,16 +47,16 @@ person-time and compute capacity, which only the caller knows). The top
 ``deep_slots`` draws get ``deep_investment``, the next ``recon_slots`` get
 ``reconnaissance``, the rest ``hold``.
 
-Ideas still in the admission pipeline are never sampled and never occupy a
-deep or reconnaissance slot:
+Ideas outside formal ranking are never sampled or given deep slots:
 
 - ``candidate`` and ``admission_review`` ideas are appended to the tail of the
   reconnaissance list (allocation ``"reconnaissance"``, outside the slot
   budget) — the round always sends them toward their first formal posterior:
   run the admission gate and close-prior survey, build the belief graph entry,
   then compete.
-- ``needs_refresh`` ideas are holds: the stored posterior is history, not
-  current guidance, until the graph is re-reviewed and written back.
+- ``needs_refresh`` ideas are held unless explicitly authorized for exploratory
+  reconnaissance with a provisional scientific assessment, incomplete coverage and both
+  close-prior references. They can use only remaining reconnaissance slots.
 - ``admission_blocked`` ideas are holds carrying the missing-evidence
   condition; the activation monitor prints the re-entry command once the
   evidence exists.
@@ -68,13 +67,13 @@ for the activation monitor. Archived ideas are excluded entirely.
 Reproducibility
 ---------------
 ``--seed`` is mandatory and recorded in the artifact. Draw order is the
-lexicographic order of node ids, so the same seed, the same store content, and
+lexicographic order of node ids, so the same seed, slot limits, store content and
 the same ``--generated-at`` reproduce the artifact byte for byte (Python's
 Mersenne Twister and ``random.betavariate`` are deterministic for a given
 Python version). ``decision_id`` is an engine-convention 8-char short id
-derived by sha256 over campaign id, seed, timestamp, and a digest of the
-store content (see ``nodes_store.derive_decision_id``) — deterministic, no
-hidden randomness.
+derived from campaign, seed, timestamp, method, algorithm version, both slot
+limits and a digest of the normalized store. A handle collision cannot
+replace an existing decision.
 """
 
 from __future__ import annotations
@@ -82,8 +81,11 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import random
+import re
 import sys
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -93,6 +95,7 @@ if __package__ in (None, ""):
 
 from nodes_store import (  # noqa: E402
     ACTIVATION_KINDS,
+    ALGORITHM_VERSION,
     ALLOCATION_KINDS,
     LITERATURE_COVERAGE_STATUSES,
     METHOD_NAME,
@@ -102,6 +105,7 @@ from nodes_store import (  # noqa: E402
     allocation_eligible_from_coverage,
     derive_decision_id,
     has_close_prior_refs,
+    has_scientific_assessment,
     is_short_id_text,
     literature_coverage,
     load_nodes_file,
@@ -142,6 +146,11 @@ def beta_mean(alpha: float, beta: float) -> float:
 # Sampling and slot assignment
 # ---------------------------------------------------------------------------
 
+def failed_audit(node: Dict[str, Any]) -> bool:
+    audit = node.get("grounding_audit") or {}
+    return audit.get("status") == "fail" or bool(audit.get("failures"))
+
+
 def split_nodes(nodes: List[Dict[str, Any]]) -> Dict[str, List[Dict[str, Any]]]:
     """Partition store nodes by how this round treats them."""
     groups: Dict[str, List[Dict[str, Any]]] = {
@@ -149,6 +158,7 @@ def split_nodes(nodes: List[Dict[str, Any]]) -> Dict[str, List[Dict[str, Any]]]:
         "data_blocked": [],   # admitted, but stored data fails the re-check (hand-migrated store)
         "in_admission": [],   # candidate / admission_review -> reconnaissance tail
         "needs_refresh": [],  # posterior held that is not current guidance -> hold
+        "exploratory": [],    # provisional, unsampled, remaining reconnaissance only
         "admission_blocked": [],  # missing required evidence -> hold + monitor
         "waiting": [],        # waiting_activation -> monitor queue
         "archived": [],       # excluded
@@ -161,8 +171,22 @@ def split_nodes(nodes: List[Dict[str, Any]]) -> Dict[str, List[Dict[str, Any]]]:
             groups["waiting"].append(node)
         elif state == "admission_blocked":
             groups["admission_blocked"].append(node)
+        elif state in ("admission_review", "admitted", "needs_refresh") and (
+            failed_audit(node)
+            or (node.get("posterior") is not None and not has_scientific_assessment(node))
+        ):
+            groups["data_blocked"].append(node)
         elif state == "needs_refresh":
-            groups["needs_refresh"].append(node)
+            coverage = literature_coverage(node)
+            if (
+                posterior_status(node) == "provisional"
+                and coverage.get("status") == "coverage_incomplete"
+                and coverage.get("exploratory_allocation") is True
+                and has_close_prior_refs(coverage)
+            ):
+                groups["exploratory"].append(node)
+            else:
+                groups["needs_refresh"].append(node)
         elif state == "admitted":
             coverage = literature_coverage(node)
             if (
@@ -185,6 +209,8 @@ def draw_samples(
     rng = random.Random(seed)
     draws: List[Dict[str, Any]] = []
     for node in sorted(sampled_nodes, key=lambda n: n["node_id"]):
+        if not has_scientific_assessment(node):
+            raise ValueError("sampling requires posterior.assessment_scope=scientific_merit")
         posterior = node["posterior"]
         value = float(posterior["value"])
         count = int(posterior["evidence_count"])
@@ -247,9 +273,8 @@ def assign_allocations(
 
     Admission-pipeline nodes (candidate / admission_review) are appended after
     the sampled candidates with a fixed ``reconnaissance`` allocation; they
-    never consume a deep or reconnaissance slot (the slot budget applies to
-    sampled candidates only). needs_refresh, admission_blocked, and
-    data-blocked admitted nodes are holds with per-state notes.
+    never consume a deep or reconnaissance slot. Unsampled exploration can
+    use spare reconnaissance capacity after the scored candidates.
     """
     if deep_slots < 0 or recon_slots < 0:
         raise ValueError("deep_slots and recon_slots must be >= 0")
@@ -266,8 +291,6 @@ def assign_allocations(
         else:
             allocation = "hold"
             note = f"below slot cutoff this round; {comment}"
-        if draw["exploratory_allocation"]:
-            note = f"exploratory allocation on coverage_incomplete literature; {note}"
         candidates.append(
             {
                 "node_id": draw["node_id"],
@@ -283,10 +306,25 @@ def assign_allocations(
                 "budget_note": note,
             }
         )
+    remaining = max(0, recon_slots - max(0, len(ranked) - deep_slots))
+    for index, node in enumerate(sorted(groups["exploratory"], key=lambda n: n["node_id"])):
+        assigned = index < remaining
+        note = "remaining reconnaissance slot" if assigned else "no reconnaissance capacity left"
+        entry = _held_row(node, "reconnaissance" if assigned else "hold",
+                          f"exploratory allocation only, outside formal ranking — {note}")
+        entry["exploratory_allocation"] = True
+        candidates.append(entry)
     for node in sorted(groups["data_blocked"], key=lambda n: n["node_id"]):
         coverage = literature_coverage(node)
-        if node.get("posterior") is None:
+        if failed_audit(node):
+            detail = "grounding audit failed — resolve the objections before allocating resources"
+        elif node.get("posterior") is None:
             detail = "stored node is admitted but carries no posterior"
+        elif not has_scientific_assessment(node):
+            detail = (
+                "historical posterior without assessment_scope=scientific_merit. "
+                "Reassess the evidence before allocation"
+            )
         elif posterior_status(node) != "current":
             detail = (
                 "stored node is admitted but posterior status is "
@@ -302,9 +340,7 @@ def assign_allocations(
         candidates.append(_held_row(
             node,
             "hold",
-            f"not allocation eligible: {detail}; the engine derives admitted from the data, "
-            "so this store was migrated or edited by hand — repair it (re-run the posterior "
-            "writeback, or move the node to needs_refresh)",
+            f"not allocation eligible: {detail}",
         ))
     for node in sorted(groups["needs_refresh"], key=lambda n: n["node_id"]):
         candidates.append(_held_row(
@@ -343,8 +379,9 @@ def assign_allocations(
 # ---------------------------------------------------------------------------
 
 def _nodes_digest(nodes: List[Dict[str, Any]]) -> str:
-    canonical = json.dumps(nodes, sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    ordered = sorted(nodes, key=lambda node: node["node_id"])
+    canonical = json.dumps(ordered, sort_keys=True, separators=(",", ":"))
+    return "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 def build_decision(
@@ -360,14 +397,15 @@ def build_decision(
     draws = draw_samples(groups["sampled"], seed)
     candidates = assign_allocations(draws, groups, deep_slots, recon_slots)
     waiting = [waiting_entry(node) for node in sorted(groups["waiting"], key=lambda n: n["node_id"])]
-    # Deterministic engine-convention short id over the same semantic inputs
-    # the retired uuid5 derivation used: campaign id, seed, generated_at,
-    # store digest. Same inputs always give the same decision_id.
-    decision_id = derive_decision_id(
-        campaign_id, seed, generated_at, _nodes_digest(nodes)
-    )
+    inputs = {
+        "algorithm_version": ALGORITHM_VERSION,
+        "deep_slots": deep_slots,
+        "recon_slots": recon_slots,
+        "nodes_sha256": _nodes_digest(nodes),
+    }
     return {
-        "decision_id": decision_id,
+        "decision_id": derive_decision_id(campaign_id, seed, generated_at, inputs),
+        "inputs": inputs,
         "campaign_id": campaign_id,
         "generated_at": generated_at,
         "method": METHOD_NAME,
@@ -432,7 +470,7 @@ def validate_allocation_decision(obj: Any) -> List[str]:
         return [f"artifact must be an object, got {type(obj).__name__}"]
 
     missing = [key for key in _TOP_KEYS if key not in obj]
-    extra = [key for key in obj if key not in _TOP_KEYS]
+    extra = [key for key in obj if key not in _TOP_KEYS and key != "inputs"]
     if missing:
         problems.append(f"missing top-level keys: {missing}")
     if extra:
@@ -457,16 +495,39 @@ def validate_allocation_decision(obj: Any) -> List[str]:
     if "random_seed" in obj and not _is_int(obj["random_seed"]):
         problems.append(f"random_seed must be an integer, got {obj['random_seed']!r}")
 
+    # Earlier decisions lack inputs or predate the scientific assessment gate.
+    inputs = obj.get("inputs")
+    if "inputs" in obj:
+        if (
+            not isinstance(inputs, dict)
+            or set(inputs) != {"algorithm_version", "deep_slots", "recon_slots", "nodes_sha256"}
+            or not _is_int(inputs["algorithm_version"]) or inputs["algorithm_version"] not in (1, ALGORITHM_VERSION)
+            or any(not _is_int(inputs[k]) or inputs[k] < 0 for k in ("deep_slots", "recon_slots"))
+            or not isinstance(inputs["nodes_sha256"], str)
+            or not re.fullmatch(r"sha256:[0-9a-f]{64}", inputs["nodes_sha256"])
+        ):
+            problems.append("invalid decision inputs (algorithm_version, slot counts or nodes_sha256)")
+        elif not problems and obj["decision_id"] != derive_decision_id(
+            obj["campaign_id"], obj["random_seed"], obj["generated_at"], inputs
+        ):
+            problems.append("decision_id does not match inputs")
+
     candidates = obj.get("candidates")
-    if candidates is not None:
+    if "candidates" in obj:
         if not isinstance(candidates, list):
             problems.append(f"candidates must be a list, got {type(candidates).__name__}")
         else:
             for index, entry in enumerate(candidates):
                 problems.extend(_validate_candidate(index, entry))
+            if not problems and inputs:
+                budgeted = [e["allocation"] for e in candidates
+                            if e["allocation_eligible"] or e["exploratory_allocation"]]
+                if (budgeted.count("deep_investment") > inputs["deep_slots"]
+                        or budgeted.count("reconnaissance") > inputs["recon_slots"]):
+                    problems.append("allocations exceed input slot counts")
 
     waiting = obj.get("waiting_activation")
-    if waiting is not None:
+    if "waiting_activation" in obj:
         if not isinstance(waiting, list):
             problems.append(
                 f"waiting_activation must be a list, got {type(waiting).__name__}"
@@ -522,13 +583,9 @@ def _validate_candidate(index: int, entry: Any) -> List[str]:
         )
     if entry["allocation_eligible"] is True and entry["posterior_status"] != "current":
         problems.append(f"{prefix}: allocation_eligible requires posterior_status=current")
-    if (
-        entry["literature_coverage_status"] == "coverage_incomplete"
-        and entry["allocation_eligible"] is True
-        and entry["exploratory_allocation"] is not True
-    ):
+    if entry["literature_coverage_status"] == "coverage_incomplete" and entry["allocation_eligible"] is True:
         problems.append(
-            f"{prefix}: coverage_incomplete cannot be allocation_eligible without exploratory_allocation=true"
+            f"{prefix}: coverage_incomplete cannot be allocation_eligible even with exploratory_allocation"
         )
     if entry["literature_coverage_status"] == "metadata_only" and entry["allocation_eligible"] is True:
         problems.append(f"{prefix}: metadata_only literature coverage cannot be allocation_eligible")
@@ -550,6 +607,14 @@ def _validate_candidate(index: int, entry: Any) -> List[str]:
         problems.append(f"{prefix}.evidence_count must be an integer >= 0, got {count!r}")
     if value is None and entry.get("posterior_status") is not None:
         problems.append(f"{prefix}: posterior_status must be null without posterior data")
+    if entry["exploratory_allocation"] is True and (
+        state != "needs_refresh" or entry["posterior_status"] != "provisional"
+        or entry["literature_coverage_status"] != "coverage_incomplete"
+        or sampled is not None or entry["allocation_eligible"] is not False
+        or entry["allocation"] not in ("hold", "reconnaissance")
+    ):
+        problems.append(f"{prefix}: exploratory_allocation requires unsampled provisional "
+                        "needs_refresh and coverage_incomplete, reconnaissance or hold only")
 
     if sampled is not None:
         # Sampled row: only an admitted node with current posterior is drawn.
@@ -571,15 +636,13 @@ def _validate_candidate(index: int, entry: Any) -> List[str]:
         if entry.get("allocation_eligible") is not False:
             problems.append(f"{prefix}: non-sampled candidates must have allocation_eligible=false")
         if state in ("candidate", "admission_review"):
-            if entry.get("allocation") != "reconnaissance":
-                problems.append(
-                    f"{prefix}: {state} rows sit in the admission pipeline and must have "
-                    f"allocation 'reconnaissance', got {entry.get('allocation')!r}"
-                )
+            allowed = ("reconnaissance", "hold") if state == "admission_review" else ("reconnaissance",)
+            if entry.get("allocation") not in allowed:
+                problems.append(f"{prefix}: {state} rows in the admission pipeline allow {allowed}")
             if state == "candidate" and value is not None:
                 problems.append(f"{prefix}: a candidate row must not carry posterior data")
         elif state in ("admitted", "needs_refresh", "admission_blocked"):
-            if entry.get("allocation") != "hold":
+            if entry["allocation"] != "hold" and entry["exploratory_allocation"] is not True:
                 problems.append(
                     f"{prefix}: a non-sampled {state} row must have allocation 'hold', "
                     f"got {entry.get('allocation')!r}"
@@ -700,11 +763,32 @@ def render_summary(
 
 
 def write_artifact(decision: Dict[str, Any], artifact_dir: str) -> Path:
+    """Publish a complete file only if absent. Byte-identical replays are safe."""
+    if "inputs" not in decision:
+        raise ValueError("historical decisions missing inputs are read-only")
+    problems = validate_allocation_decision(decision)
+    if problems:
+        raise ValueError("invalid allocation decision: " + "; ".join(problems))
+    if decision["inputs"]["algorithm_version"] != ALGORITHM_VERSION:
+        raise ValueError("historical allocation versions are read-only")
     directory = Path(artifact_dir)
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / f"allocation-{decision['decision_id']}.json"
-    text = json.dumps(decision, indent=2, sort_keys=True) + "\n"
-    path.write_text(text, encoding="utf-8")
+    data = (json.dumps(decision, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    temporary = tempfile.NamedTemporaryFile(dir=directory, suffix=".tmp", delete=False)
+    try:
+        with temporary:
+            temporary.write(data)
+            temporary.flush()
+            os.fsync(temporary.fileno())
+        # A same-directory hard link is atomic and cannot replace a concurrent winner.
+        try:
+            os.link(temporary.name, path)
+        except FileExistsError:
+            if path.is_symlink() or not path.is_file() or path.read_bytes() != data:
+                raise FileExistsError(f"refusing to overwrite existing decision {path}") from None
+    finally:
+        Path(temporary.name).unlink(missing_ok=True)
     return path
 
 
@@ -776,14 +860,15 @@ def main(argv: Optional[List[str]] = None) -> int:
         campaign_id, nodes, args.seed, args.deep_slots, args.recon_slots, generated_at
     )
 
-    problems = validate_allocation_decision(decision)
-    if problems:
-        print(
-            "error: generated artifact failed its own validation (refusing to write):",
-            file=sys.stderr,
-        )
-        for problem in problems:
-            print(f"  - {problem}", file=sys.stderr)
+    try:
+        if args.dry_run:
+            problems = validate_allocation_decision(decision)
+            if problems:
+                raise ValueError("invalid allocation decision: " + "; ".join(problems))
+        else:
+            path = write_artifact(decision, args.artifact_dir)
+    except (OSError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
         return 2
 
     print(render_summary(decision, args.deep_slots, args.recon_slots))
@@ -791,7 +876,6 @@ def main(argv: Optional[List[str]] = None) -> int:
         target = Path(args.artifact_dir) / f"allocation-{decision['decision_id']}.json"
         print(f"\n[dry-run] artifact not written; would write {target}")
         return 0
-    path = write_artifact(decision, args.artifact_dir)
     print(f"\nartifact: {path}")
     return 0
 

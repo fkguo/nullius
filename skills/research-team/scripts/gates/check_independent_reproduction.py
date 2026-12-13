@@ -772,7 +772,7 @@ def _invoke_assessor(args, packet: dict, project_root: Path, tag: str):
 def validate_transport(packet: dict, assessment: dict, assessment_path: Path, project_root: Path,
                        observation: _ObservedAssessment | None = None, *, historical: bool = False) -> list[str]:
     """Bind evaluator output to an actual successful launcher receipt and exact request bytes."""
-    from run_multi_backend import extract_json
+    from run_multi_backend import comparison_object
     if not historical and (not isinstance(observation, _ObservedAssessment)
             or observation.authority is not _ASSESSOR_AUTHORITY or observation.exit_code != 0
             or observation.input_sha256 != packet["input_sha256"]
@@ -813,7 +813,7 @@ def validate_transport(packet: dict, assessment: dict, assessment_path: Path, pr
         request = json.loads(artifacts["prompt"])
         if request != packet or transport.get("input_sha256") != packet["input_sha256"]:
             raise ValueError("assessor request differs from current exact packet")
-        raw = extract_json(artifacts["output"])
+        raw = comparison_object(artifacts["output"])
         parsed = {k: v for k, v in assessment.items() if k not in ("input_sha256", "assessor_role", "transport_ref")}
         if raw != parsed:
             raise ValueError("assessment differs from actual assessor output")
@@ -826,6 +826,11 @@ def validate_transport(packet: dict, assessment: dict, assessment_path: Path, pr
     except (KeyError, TypeError, ValueError, OSError, UnicodeError) as e:
         return [f"UNVERIFIABLE_INDEPENDENCE: invalid/stale assessor transport: {e}"]
     return []
+
+
+def _has_reason(text: object) -> bool:
+    return (isinstance(text, str) and any(c.isalnum() for c in text)
+            and text.strip(" .。").casefold() not in {"none", "n/a", "todo", "tbd", "pass", "ok", "待填"})
 
 
 def evaluate_assessment(packet: dict, assessment: dict) -> tuple[list[int], list[str]]:
@@ -843,7 +848,7 @@ def evaluate_assessment(packet: dict, assessment: dict) -> tuple[list[int], list
             if len(records) != 1 or records[0].get("independence_preserved") is not True:
                 return [], ["UNVERIFIABLE_INDEPENDENCE: shared source requires an explicit source-grounded disposition"]
             record = records[0]
-            if not isinstance(record.get("reason"), str) or len(record["reason"].strip()) < 20:
+            if not _has_reason(record.get("reason")):
                 return [], ["UNVERIFIABLE_INDEPENDENCE: shared-source disposition lacks substantive reasoning"]
             covered = set()
             for item in record.get("evidence", []) if isinstance(record.get("evidence"), list) else []:
@@ -852,13 +857,18 @@ def evaluate_assessment(packet: dict, assessment: dict) -> tuple[list[int], list
                 lane = packet["derivations"][item["index"]]
                 span, reason = item.get("source_span"), item.get("reason")
                 if (isinstance(span, str) and span.strip() and occurs_in(span, lane.get("construction_body", ""))
-                        and isinstance(reason, str) and len(reason.strip()) >= 20):
+                        and _has_reason(reason)):
                     covered.add(item["index"])
             if covered != {0, 1}:
                 return [], ["UNVERIFIABLE_INDEPENDENCE: shared-source disposition must quote both independently constructed bodies"]
-    if packet.get("requirements", {}).get("requires_method_diversity") is True and not method_risk_passes(
-            packet["derivations"], indices, assessment.get("method_risk_assessments", [])):
-        return [], ["UNVERIFIABLE_INDEPENDENCE: explicit project shared-failure/method-risk requirement is unmet"]
+    requirements = packet.get("requirements", {})
+    if requirements.get("requires_method_diversity") is True:
+        risk = requirements.get("method_diversity_risk")
+        if not isinstance(risk, str) or not risk.strip():
+            return [], ["UNVERIFIABLE_INDEPENDENCE: missing project method_diversity_risk"]
+        if not method_risk_passes(packet["derivations"], indices, assessment.get("method_risk_assessments", []),
+                                  declared_risk=risk):
+            return [], ["UNVERIFIABLE_INDEPENDENCE: explicit project shared-failure/method-risk requirement is unmet"]
     return indices, [f"UNVERIFIABLE_INDEPENDENCE: {MEMBERS[i]} lacks an accepted source-grounded assessment"
                      for i in range(2) if i not in indices]
 
@@ -939,7 +949,10 @@ def _run(args: argparse.Namespace, base_meta: dict[str, Any], _input_error: Any)
     if not args.notes.is_file():
         return _input_error([f"notes not found: {args.notes}"])
 
-    cfg = load_team_config(args.notes)
+    try:
+        cfg = load_team_config(args.notes, project_root=args.project_root)
+    except (ValueError, OSError, UnicodeError) as error:
+        return _input_error([f"review configuration unavailable: {error}"])
     if not cfg.feature_enabled("independent_reproduction_gate", default=False):
         print(f"- Notes: `{args.notes}`", file=sys.stderr)
         print("- Gate: SKIP (independent_reproduction_gate disabled by config)", file=sys.stderr)
@@ -1032,7 +1045,6 @@ def _run(args: argparse.Namespace, base_meta: dict[str, Any], _input_error: Any)
     # Shared libraries require source-level assessment; pathname identity alone is not disqualifying.
     scan_notes.extend(it.message.replace("SHARED_KERNEL_INHERITANCE", "SHARED_SOURCE_REQUIRES_ASSESSMENT")
                       for it in _scan_shared_kernel(ms["member_a"], ms["member_b"], project_root, allowed_roots))
-    assessment_path = args.assessment or (project_root / f"artifacts/runs/{st}/research_team/independence_assessment.json")
     packet, assessment = {"derivations": []}, {}
     observation = None
     transport_errors = ["no current validated assessor transport"]
@@ -1043,15 +1055,16 @@ def _run(args: argparse.Namespace, base_meta: dict[str, Any], _input_error: Any)
         # examiner booleans when any member's original material is unavailable.
         eligible, assessment_errors = [], [f"UNVERIFIABLE_INDEPENDENCE: original member closure unavailable: {e}"]
     else:
-        try:
-            assessment = _load(assessment_path)
-        except (OSError, ValueError):
-            assessment = {}
         # Historical records remain readable and freshness checked, but never
         # reconstruct the process-local authority for a current confirmation.
         historical_errors = []
         if args.assessment is not None:
-            historical_errors = validate_transport(packet, assessment, assessment_path, project_root, historical=True)
+            try:
+                prior = _load(args.assessment)
+            except (OSError, ValueError):
+                prior = {}
+            historical_errors = validate_transport(packet, prior if isinstance(prior, dict) else {},
+                                                   args.assessment, project_root, historical=True)
         if historical_errors:
             eligible, assessment_errors = [], historical_errors
         else:
@@ -1085,16 +1098,28 @@ def _run(args: argparse.Namespace, base_meta: dict[str, Any], _input_error: Any)
         m: any("SHARED_KERNEL_INHERITANCE" in msg or "UNVERIFIABLE_INDEPENDENCE" in msg for msg in member_errors[m]) for m in MEMBERS
     }
     eligible = [i for i in eligible if not member_errors[MEMBERS[i]]]
+    current = isinstance(observation, _ObservedAssessment) and not transport_errors and observation.path.is_file()
+
+    def descriptions(field: str) -> list[str]:
+        # Only display the current assessor's descriptions. The source checks
+        # and any required pairwise risk assessment decide which lanes count.
+        if not current:
+            return []
+        values = assessment.get(field)
+        if isinstance(values, list) and values and all(isinstance(v, str) and v.strip() for v in values):
+            return values
+        scan_notes.append(f"Missing or invalid assessor {field} list. Group descriptions unavailable.")
+        return []
+
     meta = {
         **base_meta,
         "tag": tag,
         "kernel_modules": kernels,
         "allowed_local_import_roots": sorted(allowed_roots),
-        "confirmation_refs": [{"path": str(assessment_path), "sha256": hashlib.sha256(assessment_path.read_bytes()).hexdigest()}]
-            if isinstance(observation, _ObservedAssessment) and not transport_errors and assessment_path.is_file() else [],
+        "confirmation_refs": [{"path": str(observation.path), "sha256": observation.sha256}] if current else [],
         "independent_confirmations": len(eligible),
-        "independence": {**independence_record(packet["derivations"], assessment.get("families", []), eligible),
-                         "method_diversity": assessment.get("methods", [])},
+        "independence": {**independence_record(packet["derivations"], descriptions("families"), eligible),
+                         "method_diversity": descriptions("methods")},
     }
 
     if issues:

@@ -5,8 +5,8 @@
  * tables, so both servers list the same hints.
  *
  * Every tool reads only the local PDG SQLite file. The artifact tools write
- * their result under the PDG data dir and return its URI, replacing a file
- * of the same name, and before writing they delete artifacts older than
+ * their result under the PDG data dir and return its URI, preserving existing
+ * files until cache expiry. Before writing they delete artifacts older than
  * PDG_ARTIFACT_TTL_HOURS; so they may delete caller-visible files, and a
  * later identical call can delete more.
  */
@@ -26,7 +26,7 @@ import {
 } from '@nullius/shared';
 
 const ARTIFACT_REASON =
-  'Reads the local PDG database and writes a result artifact, replacing one of the same name; first deletes artifacts older than the TTL.';
+  'Reads the local PDG database and writes a result artifact, refusing name conflicts. Deletes artifacts older than the TTL.';
 
 export const PDG_TOOL_RISK_LEVELS: ToolRiskTable = {
   [PDG_INFO]: 'read',
@@ -53,6 +53,6 @@ export const PDG_TOOL_HINTS: ToolBehaviourHintTable = {
   [PDG_BATCH]: {
     destructive: true,
     openWorld: false,
-    reason: 'Runs the PDG tools locally (with their artifact replacement and TTL deletion) and writes a batch artifact whose name includes the start time, so each repeat adds a file.',
+    reason: 'Runs local PDG tools, checks their artifacts and writes a dated batch log. Expired cache files may be deleted.',
   },
 };

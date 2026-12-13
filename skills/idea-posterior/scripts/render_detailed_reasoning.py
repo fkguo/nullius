@@ -44,13 +44,16 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 from idea_package_contract import (
-    audit_evidence_families,
+    checked_beliefs,
+    display_evidence_families,
     compiled_knowledge_map,
     load_compiled_ir,
     observation_rationale_parts,
     reader_rationale_text,
+    split_rationale,
     require_authored_infer_rationales,
-    require_idea_specific_reasoning_claims,
+    check_display_claims,
+    unassessed_criteria,
     require_unique_exported_root,
 )
 
@@ -61,6 +64,9 @@ HTML_NAME = "detailed-reasoning.html"
 MANIFEST_NAME = "detailed-reasoning.manifest.json"
 MARKDOWN_NAME = "detailed-reasoning.md"
 LEGACY_STAMP_NAME = "detailed-reasoning.beliefs-sha256"
+PAGE_OUTPUTS = (
+    MANIFEST_NAME, MANIFEST_NAME + ".tmp", HTML_NAME, HTML_NAME + ".tmp", LEGACY_STAMP_NAME,
+)
 
 _FALLBACK_MERMAID_STYLES = """\
     classDef note fill:#f0f0f0,stroke:#999,color:#333
@@ -206,12 +212,7 @@ def _quote_markdown(text: str) -> str:
 
 
 def _rationale_parts(text: str) -> tuple[str, str]:
-    marker = text.find("anchor:")
-    if marker < 0:
-        rationale, anchor = text.strip(), ""
-    else:
-        rationale = text[:marker].strip()
-        anchor = text[marker + len("anchor:") :].strip()
+    rationale, anchor = split_rationale(text)
     return reader_rationale_text(rationale), anchor
 
 
@@ -270,9 +271,9 @@ def _reader_reasoning_markdown(ir: dict) -> str:
     likelihood rationales into the unique exported conclusion.
     """
     root = require_unique_exported_root(ir)
-    require_idea_specific_reasoning_claims(ir)
+    assessment_notice = check_display_claims(ir)
     require_authored_infer_rationales(ir)
-    family_records = audit_evidence_families(ir)
+    family_records = display_evidence_families(ir)
     root_id = str(root["id"])
     knowledges = compiled_knowledge_map(ir)
     observed_ids = []
@@ -373,6 +374,14 @@ def _reader_reasoning_markdown(ir: dict) -> str:
         "",
     ]
 
+    if assessment_notice:
+        lines[2:2] = [assessment_notice, ""]
+    elif missing := unassessed_criteria(family_records):
+        labels = ", ".join(label.replace("_", " ") for label in missing)
+        lines.extend([
+            f"Unknown from the recorded observations — {labels}. "
+            "No evidence on an axis carries no penalty.", "",
+        ])
     if family_records:
         lines.extend(
             [
@@ -1526,13 +1535,7 @@ def _invalidate(docs_dir: Path, package: Path) -> None:
     except (OSError, ValueError) as exc:
         raise RuntimeError("refusing to invalidate an escaping docs directory") from exc
     # Authority disappears first; a surviving page can never authorize itself.
-    for name in (
-        MANIFEST_NAME,
-        MANIFEST_NAME + ".tmp",
-        HTML_NAME,
-        HTML_NAME + ".tmp",
-        LEGACY_STAMP_NAME,
-    ):
+    for name in PAGE_OUTPUTS:
         _unlink(docs_dir / name, "stale")
 
 
@@ -1546,15 +1549,24 @@ def render_package(
     package = package_dir.resolve(strict=True)
     docs = _contained_docs_dir(package, create=True)
     assert docs is not None
+    ir_path = package / ".gaia" / "ir.json"
+    if not ir_path.resolve().is_relative_to(package) or not ir_path.is_file():
+        raise RuntimeError("missing or escaping current compiled IR: ir.json")
+    ir_bytes = ir_path.read_bytes()
+    ir = load_compiled_ir(ir_bytes)
+    root = require_unique_exported_root(ir)
+    historical = bool(check_display_claims(ir))
+    if historical and any(
+        (docs / name).exists() or (docs / name).is_symlink()
+        for name in PAGE_OUTPUTS
+    ):
+        raise RuntimeError("keep the historical detailed page in place and render in a fresh copy")
     _invalidate(docs, package)
-
     markdown_path = docs / MARKDOWN_NAME
     beliefs_path = package / ".gaia" / "beliefs.json"
-    ir_path = package / ".gaia" / "ir.json"
     for path, name in (
         (markdown_path, "fresh detailed-reasoning Markdown"),
         (beliefs_path, "current beliefs"),
-        (ir_path, "current compiled IR"),
     ):
         try:
             resolved = path.resolve(strict=True)
@@ -1566,7 +1578,8 @@ def render_package(
 
     markdown_bytes = markdown_path.read_bytes()
     beliefs_bytes = beliefs_path.read_bytes()
-    ir_bytes = ir_path.read_bytes()
+    checked_beliefs(json.loads(beliefs_bytes), "worth", root_id=root["id"],
+                    ir_hash=ir["ir_hash"], historical_display=historical)
     try:
         markdown_text = markdown_bytes.decode("utf-8")
     except UnicodeDecodeError as exc:
@@ -1584,12 +1597,7 @@ def render_package(
     beliefs_sha = sha256_bytes(beliefs_bytes)
     ir_sha = sha256_bytes(ir_bytes)
     markdown_sha = sha256_bytes(markdown_bytes)
-    ir = load_compiled_ir(ir_bytes)
     labels = _load_labels(ir)
-    root = require_unique_exported_root(ir)
-    require_idea_specific_reasoning_claims(ir)
-    require_authored_infer_rationales(ir)
-    audit_evidence_families(ir)
     reader_markdown = _reader_reasoning_markdown(ir).encode("utf-8")
 
     with tempfile.TemporaryDirectory(prefix=".detailed-render-", dir=docs) as tmp_name:
@@ -1696,23 +1704,20 @@ def render_package(
         manifest_tmp.write_bytes(manifest_bytes)
         html_path = docs / HTML_NAME
         manifest_path = docs / MANIFEST_NAME
-        html_tmp.replace(html_path)
-        # Publish authority last. A crash before this rename leaves an
-        # unverifiable page, never a falsely current one.
-        manifest_tmp.replace(manifest_path)
-
-        # A source edit detected immediately after publication invalidates
-        # both outputs. No finite sequence of filesystem reads can prevent a
-        # later edit, so every consumer also rechecks all four hashes.
-        if (
-            sha256_bytes(beliefs_path.read_bytes()) != beliefs_sha
-            or sha256_bytes(ir_path.read_bytes()) != ir_sha
-            or sha256_bytes(markdown_path.read_bytes()) != markdown_sha
-        ):
+        # Limit cleanup to this publication. An unreadable or missing IR
+        # cannot authorize removing any pre-existing historical materials.
+        try:
+            html_tmp.replace(html_path)
+            manifest_tmp.replace(manifest_path)  # publish authority last
+            if (
+                sha256_bytes(beliefs_path.read_bytes()) != beliefs_sha
+                or sha256_bytes(ir_path.read_bytes()) != ir_sha
+                or sha256_bytes(markdown_path.read_bytes()) != markdown_sha
+            ):
+                raise RuntimeError("detailed-page inputs changed at publication; outputs invalidated")
+        except (OSError, RuntimeError):
             _invalidate(docs, package)
-            raise RuntimeError(
-                "detailed-page inputs changed at publication; outputs invalidated"
-            )
+            raise
 
     return docs / HTML_NAME, docs / MANIFEST_NAME
 
@@ -1749,15 +1754,6 @@ def main(argv: list[str] | None = None) -> int:
             timeout=args.timeout,
         )
     except (OSError, RuntimeError, ValueError, json.JSONDecodeError) as exc:
-        # Invalidate again in case the failure landed between the HTML rename
-        # and the manifest rename. An unremovable survivor still cannot pass
-        # the graph's independent four-hash verification.
-        try:
-            docs = _contained_docs_dir(package.resolve(), create=False)
-            if docs is not None:
-                _invalidate(docs, package.resolve())
-        except (OSError, RuntimeError, ValueError) as cleanup_exc:
-            sys.stderr.write(f"warning: detailed-page cleanup skipped: {cleanup_exc}\n")
         sys.stderr.write(f"error: detailed reasoning HTML not published: {exc}\n")
         return 2
     sys.stderr.write(

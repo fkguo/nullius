@@ -49,7 +49,7 @@ describe('INSPIRE research public surface (M-25)', () => {
   it('retained public MCP schemas expose only dedicated top-level params', () => {
     expect(getStandardSchemaProperties('inspire_topic_analysis')).toEqual(['mode', 'options', 'time_range', 'topic']);
     expect(getStandardSchemaProperties('inspire_network_analysis')).toEqual(['limit', 'mode', 'options', 'seed']);
-    expect(getStandardSchemaProperties('inspire_find_connections')).toEqual(['include_external', 'max_external_depth', 'recids']);
+    expect(getStandardSchemaProperties('inspire_find_connections')).toEqual(['include_external', 'max_external_depth', 'recids', 'resume_sha256']);
     expect(getStandardSchemaProperties('inspire_trace_original_source')).toEqual([
       'cross_validate',
       'max_depth',

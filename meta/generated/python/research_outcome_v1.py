@@ -131,7 +131,10 @@ class ProducedBy(BaseModel):
         Field(description="Identifier of the agent/tool that produced this outcome."),
     ]
     run_id: Annotated[
-        str | None, Field(description="Run in which this outcome was produced.")
+        str | None,
+        Field(
+            description="Run in which this outcome was produced. Required for current RDI scoring. Historical assets may lack this field."
+        ),
     ] = None
     tool_versions: Annotated[
         dict[str, str] | None,
@@ -175,7 +178,7 @@ class ResearchoutcomeV1(BaseModel):
     status: Annotated[
         Status,
         Field(
-            description="Verification status. 'verified' means passed RDI gate. 'superseded' means a newer outcome replaced this one."
+            description="Recorded status. 'verified' records a prior RDI pass. 'superseded' means a newer outcome replaced this one."
         ),
     ]
     metrics: Annotated[
@@ -187,7 +190,7 @@ class ResearchoutcomeV1(BaseModel):
     artifacts: Annotated[
         list[Artifact],
         Field(
-            description="Evidence pointers to computation artifacts (ArtifactRef V1)."
+            description="Evidence pointers to computation artifacts (ArtifactRef V1). Current RDI scoring requires the complete verified set. Hash the canonical JSON array of [uri, sha256] pairs ordered by URI in UTF-16 code unit order, with one entry per distinct URI. Duplicate URIs are invalid for scoring."
         ),
     ]
     integrity_report_ref: Annotated[
@@ -217,7 +220,7 @@ class ResearchoutcomeV1(BaseModel):
     rdi_scores: Annotated[
         RdiScores | None,
         Field(
-            description="RDI (Research Desirability Index) scores. Only populated after RDI evaluation."
+            description="Recorded Research Desirability Index (RDI) scores. Prior scores confer no current eligibility."
         ),
     ] = None
     applicability_range: Annotated[
@@ -245,3 +248,19 @@ class ResearchoutcomeV1(BaseModel):
         ),
     ] = None
     tags: list[str] | None = None
+
+
+class Status1(StrEnum):
+    pending = "pending"
+    verified = "verified"
+
+
+class ProducedBy1(BaseModel):
+    run_id: Annotated[str, Field(pattern="\\S")]
+
+
+class CurrentRdiCandidate(BaseModel):
+    status: Status1
+    produced_by: ProducedBy1
+    artifacts: Annotated[list[Any], Field(min_length=1)]
+    reproducibility_status: Any | None = None

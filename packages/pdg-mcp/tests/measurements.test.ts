@@ -1,5 +1,6 @@
 import { describe, it, expect, afterEach } from 'vitest';
 import * as fs from 'fs';
+import { createHash } from 'crypto';
 import * as os from 'os';
 import * as path from 'path';
 import { spawnSync } from 'child_process';
@@ -327,5 +328,166 @@ describe('pdg_get_measurements (R3)', () => {
 
     const payload = JSON.parse(res.content[0]?.text ?? '{}') as any;
     expect(payload.error?.code).toBe('INVALID_PARAMS');
+  });
+});
+
+function measurementFixture() {
+  const dbPath = makeR3FixtureDb();
+  runSqlite(dbPath, [
+    'CREATE TABLE pdgparticle(id INTEGER PRIMARY KEY, pdgid_id INTEGER, name TEXT, mcid INTEGER, charge REAL, cc_type TEXT);',
+    "INSERT INTO pdgparticle VALUES(1,1,'Fixture',99001,0,'S');",
+    "INSERT INTO pdgid VALUES (1,'S000',NULL,'Fixture','PART','',0), (12,'S000G','S000','Width','G','',2);",
+    "INSERT INTO pdgmeasurement(id,pdgid_id,pdgid,pdgreference_id,sort) VALUES (103,12,'S000G',2,1);",
+    'UPDATE pdgmeasurement_values SET error_negative=-0.02 WHERE id=1001;',
+    "INSERT INTO pdgmeasurement_values(id,pdgmeasurement_id,column_name,value,error_positive,error_negative,sort) VALUES (1003,103,'VALUE',5,2,-1,1);",
+  ].join(' '));
+  process.env.PDG_DB_PATH = dbPath;
+  process.env.PDG_DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'pdg-series-'));
+  const dir = path.join(process.env.PDG_DATA_DIR, 'artifacts');
+  return { dbPath, dir };
+}
+
+async function measure(args: Record<string, unknown>) {
+  const response = await handleToolCall('pdg_get_measurements', args);
+  return JSON.parse(response.content[0]!.text);
+}
+
+function readArtifact(dir: string, result: { uri: string; artifact: { sha256: string } }) {
+  const name = decodeURIComponent(new URL(result.uri).pathname.slice(1));
+  const bytes = fs.readFileSync(path.join(dir, name));
+  expect(createHash('sha256').update(bytes).digest('hex')).toBe(result.artifact.sha256);
+  return bytes.toString('utf8');
+}
+
+describe('measurement identifiers and stored values', () => {
+  it.each([
+    { data_type: 'G' },
+    { data_type: ' ' },
+    { property_pdgid: 'S000G' },
+    { property_pdgid: 's000m', case_sensitive: true },
+  ])('rejects a conflicting selector %j before writing a file', async selector => {
+    const { dir } = measurementFixture();
+    const result = await measure({ pdgid: 'S000M', ...selector });
+    expect(result.error?.code).toBe('INVALID_PARAMS');
+    expect(fs.existsSync(dir) ? fs.readdirSync(dir) : []).toEqual([]);
+  });
+
+  it('never interprets a particle passed as property_pdgid as a request to pick its children', async () => {
+    const { dir } = measurementFixture();
+    expect((await measure({ property_pdgid: 'S000' })).error?.code).toBe('INVALID_PARAMS');
+    expect(fs.existsSync(dir) ? fs.readdirSync(dir) : []).toEqual([]);
+  });
+
+  it('checks an explicit child in a particle selector too', async () => {
+    measurementFixture();
+    const args = { particle: { pdgid: 'S000M' } };
+    expect((await measure({ ...args, data_type: 'G' })).error?.code).toBe('INVALID_PARAMS');
+    expect((await measure({ ...args, data_type: 'M' })).summary.pdgid).toBe('S000M');
+  });
+
+  it('keeps the resolved property and both signed errors for matching selectors', async () => {
+    const { dir } = measurementFixture();
+    for (const args of [
+      { pdgid: 'S000M' }, { pdgid: 'S000M', data_type: 'm' },
+      { pdgid: 'S000M', property_pdgid: 's000m' }, { property_pdgid: 'S000M' },
+      { pdgid: 'S000', property_pdgid: 'S000M' }, { pdgid: 'S000', data_type: 'G' },
+    ]) {
+      const result = await measure(args);
+      const row = JSON.parse(readArtifact(dir, result).split('\n')[0]!);
+      const width = args.data_type === 'G';
+      expect(row.pdg_locator.pdgid).toBe(width ? 'S000G' : 'S000M');
+      expect(row.values[0]).toMatchObject(width
+        ? { value: 5, error_positive: 2, error_negative: -1 }
+        : { value: 1.23, error_positive: 0.01, error_negative: -0.02 });
+    }
+  });
+
+  const manyChildren = [
+    'WITH RECURSIVE n(k) AS (VALUES(13) UNION ALL SELECT k+1 FROM n WHERE k<520)',
+    "INSERT INTO pdgid SELECT k, 'Z'||k,'S000','No rows',CASE WHEN k=520 THEN 'M' ELSE 'T' END,'',k FROM n;",
+  ].join(' ');
+  it.each([
+    ['mass and width', '', ['M', 'G']],
+    ['unique lifetime', "UPDATE pdgid SET data_type='T' WHERE id=12;", ['M', 'T']],
+    ['shared type', "UPDATE pdgid SET data_type='M' WHERE id=12;", ['S000M', 'S000G']],
+    ['unmeasured sibling', "INSERT INTO pdgid VALUES (13,'S000G2','S000','No rows','G','',3);", ['M', 'S000G']],
+    ['ambiguous beyond 500 children', manyChildren, ['S000M', 'G']],
+    ['no measurements', 'DELETE FROM pdgmeasurement;', []],
+  ] as const)('offers only replayable measurement series for %s', async (_label, change, expected) => {
+    const { dbPath } = measurementFixture();
+    if (change) runSqlite(dbPath, change);
+    const { summary } = await measure({ pdgid: 'S000' });
+    expect(summary.stop_here).toBe(true);
+    expect(summary.series).toBe(expected.length);
+    expect(summary.example_next_calls.map((args: Record<string, string>) => args.data_type ?? args.property_pdgid))
+      .toEqual(expected);
+    const ids: string[] = [];
+    for (const args of summary.example_next_calls) {
+      const result = await measure(args);
+      expect(result.error).toBeUndefined();
+      expect(result.summary.measurements).toBeGreaterThan(0);
+      if (args.data_type) expect(result.summary.data_type).toBe(args.data_type);
+      else expect(result.summary.pdgid).toBe(args.property_pdgid);
+      ids.push(result.summary.pdgid);
+    }
+    expect(ids).toEqual(expected.length ? ['S000M', 'S000G'] : []);
+    expect(summary.requires_selection).toBe(expected.length > 0);
+  });
+});
+
+describe('measurement artifact identity', () => {
+  it.each([[true, false], [false, true], [false, false]])('keeps both batch results after later reads (%s, %s)', async (first, second) => {
+    const { dir } = measurementFixture();
+    const flags = [first, second];
+    const response = await handleToolCall('pdg_batch', {
+      concurrency: 2,
+      calls: flags.map(include_values => ({ tool: 'pdg_get_measurements', arguments: { pdgid: 'S000M', include_values } })),
+    }, 'full');
+    const batch = JSON.parse(response.content[0]!.text);
+    const { calls } = JSON.parse(readArtifact(dir, batch));
+    expect(batch.summary.ok).toBe(2);
+    for (const [i, call] of calls.entries()) {
+      expect(call.result.artifact.name).toContain(call.result.artifact.sha256);
+      const bytes = readArtifact(dir, call.result);
+      expect(JSON.parse(bytes.split('\n')[0]!).values).toHaveLength(flags[i] ? 1 : 0);
+    }
+    const repeated = await measure({ pdgid: 'S000M', include_values: first });
+    expect(repeated.uri).toBe(calls[0].result.uri);
+    const changed = await measure({ pdgid: 'S000M', include_values: !first });
+    expect(changed.uri).not.toBe(repeated.uri);
+    readArtifact(dir, changed);
+    for (const { result } of calls) readArtifact(dir, result);
+  });
+
+  it('reports explicit collisions per call and never replaces a child with the batch log', async () => {
+    const { dir } = measurementFixture();
+    const args = { pdgid: 'S000M', artifact_name: 'child.jsonl' };
+    const calls = [true, false].map(include_values => ({
+      tool: 'pdg_get_measurements', arguments: { ...args, include_values },
+    }));
+    const response = await handleToolCall('pdg_batch', { calls, concurrency: 1 }, 'full');
+    const batch = JSON.parse(response.content[0]!.text);
+    const { calls: results } = JSON.parse(readArtifact(dir, batch));
+    expect(batch.summary).toMatchObject({ ok: 1, errors: 1 });
+    expect(results[1].error.code).toBe('INVALID_PARAMS');
+    const original = readArtifact(dir, results[0].result);
+    const conflict = await handleToolCall('pdg_batch', {
+      calls: [calls[0]], artifact_name: args.artifact_name,
+    }, 'full');
+    expect(conflict.isError).toBe(true);
+    expect(readArtifact(dir, results[0].result)).toBe(original);
+  });
+
+  it('reuses identical bytes, refuses different bytes at an explicit name, and accepts another name', async () => {
+    const { dir } = measurementFixture();
+    const args = { pdgid: 'S000M', artifact_name: 'saved result.jsonl' };
+    const initial = await measure(args);
+    const original = readArtifact(dir, initial);
+    expect((await measure(args)).uri).toBe(initial.uri);
+    expect((await measure({ ...args, include_values: false })).error?.code).toBe('INVALID_PARAMS');
+    const other = await measure({ ...args, artifact_name: 'other.jsonl', include_values: false });
+    expect(readArtifact(dir, other)).not.toBe(original);
+    expect(readArtifact(dir, initial)).toBe(original);
+    expect(fs.readdirSync(dir).sort()).toEqual(['other.jsonl', args.artifact_name]);
   });
 });

@@ -9,7 +9,7 @@ vi.mock('../src/source/paperContent.js', () => ({
 }));
 
 vi.mock('../src/source/arxivSource.js', () => ({
-  normalizeArxivId: vi.fn((id: string) => (id.match(/^\d{4}\.\d{4,5}/) ? id : null)),
+  normalizeArxivRevision: vi.fn((id: string) => (id.match(/^\d{4}\.\d{4,5}/) ? id : null)),
   getArxivSource: vi.fn(),
 }));
 
@@ -21,7 +21,7 @@ const { accessPaperSource } = await import('../src/source/paperSource.js');
 describe('accessPaperSource provenance', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    vi.mocked(arxivSource.normalizeArxivId).mockImplementation(
+    vi.mocked(arxivSource.normalizeArxivRevision).mockImplementation(
       (id: string) => (id.match(/^\d{4}\.\d{4,5}/) ? id : null)
     );
   });
@@ -61,6 +61,7 @@ describe('accessPaperSource provenance', () => {
   it('mode=content (latex) sets provenance.retrieval_level=latex_source', async () => {
     vi.mocked(paperContent.getPaperContent).mockResolvedValueOnce({
       success: true,
+      downloaded: true,
       source_type: 'latex',
       file_path: '/tmp/paper',
       arxiv_id: '2301.12345',
@@ -78,6 +79,7 @@ describe('accessPaperSource provenance', () => {
   it('mode=content (pdf) sets provenance.retrieval_level=pdf_only', async () => {
     vi.mocked(paperContent.getPaperContent).mockResolvedValueOnce({
       success: true,
+      downloaded: true,
       source_type: 'pdf',
       file_path: '/tmp/paper.pdf',
       arxiv_id: '2301.12345',

@@ -1,4 +1,6 @@
+import { isShortId } from '@nullius/shared';
 import type { IdeaEngineContractCatalog } from '../contracts/catalog.js';
+import { payloadHash } from '../hash/payload-hash.js';
 import { sha256Hex } from './sha256-hex.js';
 import { RpcError, schemaValidationError } from './errors.js';
 
@@ -121,7 +123,7 @@ export function ensureNodeInCampaign(options: {
     contracts.validateErrorData(data);
     throw new RpcError(-32004, 'node_not_found', data);
   }
-  if (node.campaign_id !== campaignId) {
+  if (node.campaign_id !== campaignId || node.node_id !== nodeId) {
     const data = { reason: 'node_not_in_campaign', campaign_id: campaignId, node_id: nodeId };
     contracts.validateErrorData(data);
     throw new RpcError(-32014, 'node_not_in_campaign', data);
@@ -223,21 +225,87 @@ export function nodeLifecycleReason(node: Record<string, unknown>): string | nul
   return typeof node.lifecycle_reason === 'string' ? node.lifecycle_reason : null;
 }
 
+/** Clear assessments of a superseded scientific claim on a staged node copy. */
+export function invalidateCardAssessments(updatedNode: Record<string, unknown>): void {
+  updatedNode.grounding_audit = null;
+  updatedNode.posterior = null;
+  updatedNode.literature_coverage = null;
+  updatedNode.reduction_report = null;
+  updatedNode.reduction_audit = null;
+}
+
 export interface NodePosterior {
+  assessment_scope?: 'scientific_merit';
   value: number;
   evidence_count: number;
   updated_at: string;
   gaia_package_ref?: string;
+  extraction?: { digest: string };
   status?: 'current' | 'provisional' | 'stale';
 }
 
-/** Returns the node posterior when present and well-formed, else null. */
+function pinnedFile(ref: unknown): ref is string {
+  return typeof ref === 'string' && /^project:\/\/[^\s#/][^\s#]*#sha256:[a-f0-9]{64}$/.test(ref);
+}
+
+/** Verify the writer's declared inputs without reopening project files. */
+export function validatePosteriorExtraction(
+  posterior: Record<string, unknown>,
+  target: { campaign_id: string; node_id: string },
+  reportRef: string | undefined,
+): number {
+  const extraction = posterior.extraction;
+  if (!extraction || typeof extraction !== 'object' || Array.isArray(extraction)) {
+    throw schemaValidationError('invalid posterior extraction', target);
+  }
+  const { digest, ...inputs } = extraction as Record<string, unknown>;
+  const { gaia_package_ref: graph, evidence_count: count, value } = posterior;
+  if (Object.keys(inputs).length !== 7 || inputs.version !== 1 || inputs.root_label !== 'worth'
+      || inputs.campaign_id !== target.campaign_id || inputs.node_id !== target.node_id
+      || typeof inputs.revision !== 'number' || !Number.isSafeInteger(inputs.revision) || inputs.revision < 1
+      || !pinnedFile(graph) || !pinnedFile(inputs.ir_ref) || !pinnedFile(inputs.beliefs_ref)
+      || !inputs.ir_ref.endsWith(graph.slice(graph.lastIndexOf('#'))) || !pinnedFile(reportRef)) {
+    throw schemaValidationError('posterior extraction target, revision, graph or report missing or inconsistent', target);
+  }
+  if (typeof value !== 'number' || !(value >= 0 && value <= 1)
+      || typeof count !== 'number' || !Number.isSafeInteger(count) || count < 0) {
+    throw schemaValidationError('invalid extracted posterior value or evidence count', target);
+  }
+  const valueBytes = Buffer.alloc(8);
+  valueBytes.writeDoubleBE(value);
+  const expected = payloadHash({
+    ...inputs,
+    gaia_package_ref: graph,
+    evidence_count: count,
+    value_hex: valueBytes.toString('hex'),
+    // Preserve the original digest for reading historical records only.
+    ...(posterior.assessment_scope === undefined ? {} : { assessment_scope: posterior.assessment_scope }),
+  });
+  if (digest !== expected) {
+    throw schemaValidationError('posterior extraction digest mismatch', target);
+  }
+  return inputs.revision;
+}
+
+/** Decision-time checks leave raw historical reads and independent scores intact. */
 export function nodePosterior(node: Record<string, unknown>): NodePosterior | null {
   const posterior = node.posterior;
   if (!posterior || typeof posterior !== 'object' || Array.isArray(posterior)) {
     return null;
   }
   const record = posterior as Record<string, unknown>;
+  if ('extraction' in record) {
+    if (!isShortId(node.campaign_id) || !isShortId(node.node_id)) {
+      throw schemaValidationError('invalid stored posterior target');
+    }
+    const target = { campaign_id: node.campaign_id, node_id: node.node_id };
+    const reviewed = validatePosteriorExtraction(record, target, nodeLiteratureCoverage(node).report_ref);
+    // The write itself advanced the revision. A later audit or promotion can
+    // advance it again without replacing the assessment.
+    if (typeof node.revision !== 'number' || !Number.isSafeInteger(node.revision) || reviewed >= node.revision) {
+      throw schemaValidationError('posterior extraction must precede the stored node revision', target);
+    }
+  }
   if (typeof record.value !== 'number' || typeof record.evidence_count !== 'number') {
     return null;
   }
@@ -250,6 +318,7 @@ export interface LiteratureCoverage {
   status: LiteratureCoverageStatus;
   survey_ref?: string;
   close_prior_matrix_ref?: string;
+  report_ref?: string;
   exploratory_allocation?: boolean;
 }
 
@@ -266,6 +335,7 @@ export function nodeLiteratureCoverage(node: Record<string, unknown>): Literatur
     status,
     ...(typeof record.survey_ref === 'string' ? { survey_ref: record.survey_ref } : {}),
     ...(typeof record.close_prior_matrix_ref === 'string' ? { close_prior_matrix_ref: record.close_prior_matrix_ref } : {}),
+    ...(typeof record.report_ref === 'string' ? { report_ref: record.report_ref } : {}),
     ...(typeof record.exploratory_allocation === 'boolean' ? { exploratory_allocation: record.exploratory_allocation } : {}),
   };
 }
@@ -276,11 +346,8 @@ export function hasClosePriorRefs(coverage: LiteratureCoverage): boolean {
 }
 
 export function isPortfolioScoringEligible(coverage: LiteratureCoverage): boolean {
-  if (!hasClosePriorRefs(coverage)) {
-    return false;
-  }
-  return coverage.status === 'saturated'
-    || (coverage.status === 'coverage_incomplete' && coverage.exploratory_allocation === true);
+  return hasClosePriorRefs(coverage)
+    && coverage.status === 'saturated' && coverage.exploratory_allocation !== true;
 }
 
 export interface LifecyclePreconditionFailure {
@@ -319,6 +386,12 @@ export function lifecycleEntryPreconditionFailure(
         message: 'admitted requires a store-backed posterior; write one via node.set_posterior (which derives admitted itself on status=current)',
       };
     }
+    if (posterior.status === 'current' && posterior.assessment_scope !== 'scientific_merit') {
+      return {
+        requirement: 'assessment_scope_unknown',
+        message: 'Reassess scientific merit before using this historical posterior.',
+      };
+    }
     if (posterior.status !== 'current') {
       return {
         requirement: 'posterior_status_current_required',
@@ -328,7 +401,7 @@ export function lifecycleEntryPreconditionFailure(
     if (!isPortfolioScoringEligible(nodeLiteratureCoverage(node))) {
       return {
         requirement: 'coverage_not_scoring_eligible',
-        message: 'admitted requires scoring-eligible close-prior coverage: survey_ref + close_prior_matrix_ref with status saturated, or coverage_incomplete with the explicit exploratory waiver',
+        message: 'admitted requires scoring-eligible close-prior coverage: survey_ref + close_prior_matrix_ref with status saturated and no exploratory flag',
       };
     }
   }

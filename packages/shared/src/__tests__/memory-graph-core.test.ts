@@ -45,6 +45,17 @@ describe('memory-graph core helpers', () => {
               normalized_signals: JSON.stringify(winningSignals),
             },
             {
+              signal_key: 'sig-a',
+              gene_id: 'boundary:compute_result:completed',
+              success: 5,
+              fail: 0,
+              total: 5,
+              last_ts: '2026-03-23T00:00:00.000Z',
+              laplace_p: 0.857,
+              decay_w: 1,
+              normalized_signals: JSON.stringify(winningSignals),
+            },
+            {
               signal_key: 'sig-b',
               gene_id: 'gene-bad',
               success: 0,
@@ -68,6 +79,7 @@ describe('memory-graph core helpers', () => {
       30,
     );
 
+    expect(advice.scores.has('boundary:compute_result:completed')).toBe(false);
     expect(advice.preferredGeneId).toBe('gene-fix');
     expect(advice.bannedGeneIds).toContain('gene-bad');
     expect(advice.scores.get('gene-fix')).toBeGreaterThan(advice.scores.get('gene-bad') ?? 0);

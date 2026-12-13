@@ -3,7 +3,7 @@
  * Extracted from zotero-mcp/src/zotero/tools.ts (NEW-R04 dedup).
  */
 
-import { invalidParams } from '@nullius/shared';
+import { invalidParams, upstreamError } from '@nullius/shared';
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
@@ -20,6 +20,39 @@ export function normalizeZoteroKey(token: string, fieldName: string): string {
     throw invalidParams(`${fieldName} contains unsafe segment`);
   }
   return v;
+}
+
+/** Check the entire child listing before filtering out notes and annotations. */
+export function verifyZoteroChildren(
+  children: unknown, parentKey: string, total?: number,
+): asserts children is unknown[] {
+  if (!Array.isArray(children)) {
+    throw upstreamError('Zotero returned a malformed child-item listing: not a list', { item_key: parentKey });
+  }
+  if (total !== undefined && total !== children.length) {
+    throw upstreamError('Incomplete Zotero child listing', {
+      item_key: parentKey, reported: total, received: children.length,
+    });
+  }
+  const keys = new Set<string>();
+  for (const [index, child] of children.entries()) {
+    const context = { item_key: parentKey, index };
+    if (!isRecord(child) || typeof child.key !== 'string' || !child.key.trim() ||
+        !isRecord(child.data) || typeof child.data.itemType !== 'string' || !child.data.itemType.trim()) {
+      throw upstreamError(
+        `Zotero returned a malformed child-item listing: entry ${index} lacks an item key, data or item type`, context,
+      );
+    }
+    const key = normalizeZoteroKey(child.key, 'child key');
+    if (key !== child.key || key === parentKey ||
+        (child.data.key !== undefined && child.data.key !== key) ||
+        (child.parentItem !== undefined && child.parentItem !== parentKey) ||
+        (child.data.parentItem !== undefined && child.data.parentItem !== parentKey)) {
+      throw upstreamError('Zotero returned an unrelated child item or inconsistent key', context);
+    }
+    if (keys.has(key)) throw upstreamError('Zotero returned a duplicate child key', context);
+    keys.add(key);
+  }
 }
 
 export function parseAttachmentSummaries(children: unknown[]): Array<{

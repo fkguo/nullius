@@ -1,6 +1,6 @@
 ---
 name: research-harness
-description: Lead research in an external Nullius project through source reading, analysis, delegation, verification and delivery. Use for research tasks, reconnects, checkpoints and formal closeout.
+description: Lead research in an external Nullius project through source reading, analysis, delegation, verification and delivery. Use for reconnects and closeout.
 ---
 
 # Research Harness
@@ -8,17 +8,17 @@ description: Lead research in an external Nullius project through source reading
 Use the external project as authority. `nullius` owns lifecycle, approvals and
 state; the host owns its agent loop, tools and compaction.
 
-Reuse the source run for presentation-only revisions.
+Reuse the source run for presentation edits.
 
 ## Own the research
 
-The primary agent retains the scientific judgment and central analysis. Use the
-host's native reasoning, tools and subagents; isolated runners serve scoped tasks.
+Own the scientific judgment and central analysis. Use native tools and
+subagents. Limit isolated runners to scoped tasks.
 Delegate when it adds independent evidence or useful parallelism.
 Give blind verification its neutral question and original inputs, not the answer
 being checked. Keep routine routing and record maintenance with the agent; ask
 the user when a scientific choice or authorization boundary actually needs them.
-Report findings, uncertainty and the next step.
+Report findings, uncertainty and next steps.
 
 ## Advance the current question
 
@@ -52,6 +52,8 @@ regardless of the task's size or name. Scope never waives checks of load-bearing
    `./.nullius/bin/nullius status --json`; use `nullius status --json` if the local
    launcher is unavailable. A missing/broken handshake or launcher is repaired
    with `nullius init --runtime-only`, followed by the local status call.
+   Retain full receipts. Repeated reads may omit only unchanged navigation
+   recoverable from linked originals. Read partial or uncertain replies in full.
 2. Stop on a status error or failed machine gate. Carry out a reported repair
    and continue; advisory warnings become recorded work, not automatic blocks.
    If any A1-A5 approval is pending, stop at that boundary. Silence is not approval.

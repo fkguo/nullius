@@ -31,13 +31,13 @@ def check_tree(s, root):
     for parent in (root, *root.parents):
         if (key(parent.name) in MARKERS or any(os.path.lexists(parent / n) for n in MARKERS - {"sha256"})
                 or s.is_git_store(parent) or (parent / "commondir").is_file()
-                or key(parent.name) == "runs" and key(parent.parent.name) == "artifacts"):
+                or key(parent.name) == "runs" and key(parent.parent.name) in {"artifacts", "team"}):
             raise s.StorageError(f"closeout cannot operate inside a repository, project or content store: {parent}")
     for here, dirs, files in os.walk(root, followlinks=False, onerror=s.walk_error):
         here = Path(here)
         names = {key(n) for n in dirs + files}
         if (names & MARKERS or s.is_git_store(here) or "commondir" in names
-                or ("runs" in names and key(here.name) == "artifacts")
+                or ("runs" in names and key(here.name) in {"artifacts", "team"})
                 or any(key(n).endswith(".bundle") for n in files)):
             raise s.StorageError(f"scratch tree contains repository, research or storage records at {here}")
         for name in files:

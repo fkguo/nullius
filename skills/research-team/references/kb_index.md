@@ -54,6 +54,10 @@ Per entry (minimum):
 - `mtime_ns` (int): file mtime (nanoseconds)
 - `sha256` (string): SHA-256 hash of the file
 
+For arXiv records, the index keeps the revision suffix in the abstract link and the inferred source directory. A note citing a particular revision never falls back to an unversioned directory. An explicit local path in the note remains a separate evidence pointer.
+
+Use the same versioned ID with `arxiv-get` and `arxiv-source` to pair metadata with a download. The latter stores the raw archive alongside `src/` and `source.json`, which records the requested URL, requested revision, archive filename and SHA-256 digest of the response. An unversioned request has a null requested revision. Neither the digest nor the metadata response establishes which revision an unversioned source URL served. For a repeat download, choose a fresh `--out-dir` and record the path in the note. Existing nonempty download directories are preserved.
+
 ## JSON Schema
 
 The schema is shipped with the skill:

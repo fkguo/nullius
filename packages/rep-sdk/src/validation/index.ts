@@ -8,7 +8,7 @@ export {
   validationFailure,
   validationSuccess,
 } from './result.js';
-export type { EvaluateRdiGateOptions, RdiGateCheck, RdiGateResult, RdiWeights } from './rdi-gate.js';
+export type { CurrentRdiEligibility, EvaluateRdiGateOptions, RdiGateCheck, RdiGateResult, RdiWeights } from './rdi-gate.js';
 export type { ValidationIssue, ValidationResult } from './result.js';
 export type { DeriveReproducibilityProjectionInput } from './verification-projection.js';
 export type {

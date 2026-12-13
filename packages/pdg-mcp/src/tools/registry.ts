@@ -1,11 +1,11 @@
 import { z, ZodError } from 'zod';
 import { zodToMcpInputSchema } from './mcpSchema.js';
 import { getArtifactsDir, getDataDir } from '../data/dataDir.js';
-import { getFileMetadata, getPdgDbPathFromEnv, requirePdgDbPathFromEnv } from '../db/pdgDb.js';
+import { getPdgDbPathFromEnv, readPdgInfoSnapshot, requirePdgDbPathFromEnv } from '../db/pdgDb.js';
 import { readPdgInfoMap } from '../db/pdgInfo.js';
 import { findPdgParticlesByMcid, findPdgParticlesByName, findPdgParticlesByPdgid } from '../db/particles.js';
 import type { NameMatchMode } from '../db/particles.js';
-import { getPdgidRowByPdgid } from '../db/pdgid.js';
+import { getPdgidRowByPdgid, type PdgIdRow } from '../db/pdgid.js';
 import {
   findPdgReferences,
   getPdgReferenceByDocumentId,
@@ -31,7 +31,7 @@ import {
 } from '@nullius/shared';
 import { PDG_TOOL_HINTS, PDG_TOOL_RISK_LEVELS } from './annotations.js';
 import { sqlite3JsonQuery, sqlStringLiteral } from '../db/sqlite3Cli.js';
-import { defaultArtifactName, writeJsonArtifact, writeJsonlArtifact } from '../artifacts.js';
+import { verifyArtifactReference, writeJsonArtifact, writeJsonlArtifact } from '../artifacts.js';
 import { requireUniqueBaseParticle } from './resolveParticle.js';
 import { chooseEdition } from './editions.js';
 import { formatPdgDisplayText } from './displayText.js';
@@ -156,10 +156,10 @@ const PdgGetMeasurementsToolSchema = z.object({
   pdgid: z.string().min(1).optional(),
   /** Particle selector (preferred when you only know name/MCID). */
   particle: ParticleSelectorSchema.optional(),
-  /** When `particle` (or numeric `pdgid`) is used, select a specific child PDG identifier under the base particle. */
-  property_pdgid: z.string().min(1).optional(),
-  /** When `particle` (or numeric `pdgid`) is used, select by PDGID.DATA_TYPE (e.g. 'T', 'M', 'BR'). */
-  data_type: z.string().min(1).max(8).optional(),
+  /** Select a child property, or confirm a directly supplied property identifier. */
+  property_pdgid: z.string().trim().min(1).optional(),
+  /** Select or confirm a property by PDGID.DATA_TYPE (e.g. 'T', 'M', 'BR'). */
+  data_type: z.string().trim().min(1).max(8).optional(),
   case_sensitive: z.boolean().optional().default(false),
   start: optionalBudgetInt({ min: 0 }).default(0),
   limit: optionalBudgetInt({ min: 1, max: 200 }).default(50),
@@ -175,7 +175,7 @@ const PdgGetMeasurementsToolSchema = z.object({
     if (keys.length === 0 && v.property_pdgid !== undefined) return true;
     return false;
   },
-  { message: 'Provide exactly one of: pdgid, particle, property_pdgid' }
+  { message: 'Provide pdgid or particle, or use property_pdgid alone' }
 )
 .refine(v => !(v.property_pdgid && v.data_type), { message: 'Provide at most one of: property_pdgid, data_type' });
 
@@ -253,7 +253,7 @@ export const TOOL_SPECS: ToolSpec[] = [
       const dbPath = getPdgDbPathFromEnv();
       if (!dbPath) {
         return {
-          server: { name: 'pdg-mcp', version: '0.6.1' },
+          server: { name: 'pdg-mcp', version: '0.7.0' },
           db: {
             configured: false,
             reason: 'PDG_DB_PATH not set',
@@ -264,7 +264,7 @@ export const TOOL_SPECS: ToolSpec[] = [
         };
       }
 
-      const [info, file] = await Promise.all([readPdgInfoMap(dbPath), getFileMetadata(dbPath)]);
+      const { info, file } = await readPdgInfoSnapshot(dbPath);
 
       const parseNumberMaybe = (v: string | null | undefined): number | undefined => {
         if (v === undefined || v === null || v.trim().length === 0) return undefined;
@@ -273,7 +273,7 @@ export const TOOL_SPECS: ToolSpec[] = [
       };
 
       return {
-        server: { name: 'pdg-mcp', version: '0.6.1' },
+        server: { name: 'pdg-mcp', version: '0.7.0' },
         db: {
           configured: true,
           db_path: dbPath,
@@ -808,7 +808,7 @@ WHERE parent_pdgid = ${sqlStringLiteral(row.pdgid)};
       };
 
       const artifactName =
-        params.artifact_name ?? defaultArtifactName('pdg_get', `${row.pdgid}__${chosenEdition ?? 'all'}`, 'json');
+        params.artifact_name ?? { prefix: 'pdg_get', key: `${row.pdgid}__${chosenEdition ?? 'all'}` };
       const artifact = writeJsonArtifact(artifactName, detail);
 
       const summaryRow = (() => {
@@ -1018,7 +1018,7 @@ ORDER BY pdgid_id ASC, sort ASC;
 
       const artifactName =
         params.artifact_name
-        ?? defaultArtifactName('pdg_decays', `${basePdgid}__${chosenEdition ?? 'all'}__${params.start}__${params.limit}`, 'jsonl');
+        ?? { prefix: 'pdg_decays', key: `${basePdgid}__${chosenEdition ?? 'all'}__${params.start}__${params.limit}` };
       const artifact = writeJsonlArtifact(artifactName, lines);
 
       return {
@@ -1056,24 +1056,15 @@ ORDER BY pdgid_id ASC, sort ASC;
     title: 'PDG measurements',
     description:
       'List PDG measurements for an identifier (writes JSONL artifact; includes references/values/footnotes; local-only; requires `PDG_DB_PATH`). Can be called with pdgid, particle selector, or property_pdgid directly. ' +
-      'CRITICAL: If the result has kind="series_options" or stop_here=true, you MUST STOP querying and select one series using property_pdgid or data_type from example_next_calls. ' +
-      'Do NOT call again with the same particle/pdgid - this will cause infinite loops. ' +
+      'An extra property_pdgid or data_type must agree with an explicit property identifier. ' +
+      'At stop_here=true, stop. If requires_selection=true, choose a series from the artifact using property_pdgid or data_type (see example_next_calls). ' +
       'If has_more=true, use start parameter to paginate (e.g., start=previous_start+limit).',
     exposure: 'standard',
     zodSchema: PdgGetMeasurementsToolSchema,
     handler: async params => {
       const dbPath = requirePdgDbPathFromEnv();
 
-      type SeriesCandidate = {
-        pdgid: string;
-        pdgid_id: number;
-        parent_pdgid: string | null;
-        description: string | null;
-        data_type: string | null;
-        flags: string | null;
-        sort: number | null;
-        measurement_count: number;
-      };
+      type SeriesCandidate = PdgIdRow & { measurement_count: number };
 
       const isNumericId = (s: string): boolean => /^\d+$/.test(s.trim());
       const toNumber = (v: unknown): number | null => {
@@ -1105,8 +1096,7 @@ SELECT
   (SELECT COUNT(*) FROM pdgmeasurement m WHERE m.pdgid_id = g.id) AS measurement_count
 FROM pdgid g
 WHERE g.parent_pdgid = ${sqlStringLiteral(basePdgid)}
-ORDER BY measurement_count DESC, (g.flags LIKE 'D%') DESC, COALESCE(g.sort, 0) ASC, g.id ASC
-LIMIT 500;
+ORDER BY measurement_count DESC, (g.flags LIKE 'D%') DESC, COALESCE(g.sort, 0) ASC, g.id ASC;
 `.trim()
         );
 
@@ -1119,7 +1109,7 @@ LIMIT 500;
           if (id === null || pdgid === null) continue;
           parsed.push({
             pdgid,
-            pdgid_id: id,
+            id,
             parent_pdgid: toStringOrNull(r.parent_pdgid),
             description: toStringOrNull(r.description),
             data_type: toStringOrNull(r.data_type),
@@ -1131,31 +1121,17 @@ LIMIT 500;
         return parsed;
       };
 
+      const matchesDataType = (row: PdgIdRow, type: string) => row.data_type?.toLowerCase() === type.toLowerCase();
+      const matchesProperty = (row: PdgIdRow, needle: string) =>
+        row.pdgid === needle || (!params.case_sensitive && row.pdgid.toLowerCase() === needle.toLowerCase());
+
       const resolveFromBaseParticle = async (
         basePdgid: string,
-        overrides?: Partial<Pick<typeof params, 'property_pdgid' | 'data_type'>>
       ): Promise<{ target?: SeriesCandidate; series: SeriesCandidate[] }> => {
         const series = await listMeasurementSeries(basePdgid);
-
-        const matchesDataType = (s: SeriesCandidate): boolean => {
-          const dtRaw =
-            overrides && Object.prototype.hasOwnProperty.call(overrides, 'data_type') ? overrides.data_type : params.data_type;
-          if (!dtRaw) return true;
-          const dt = dtRaw.trim();
-          if (dt.length === 0) return true;
-          return (s.data_type ?? '').toLowerCase() === dt.toLowerCase();
-        };
-
-        const propertyNeedle =
-          overrides && Object.prototype.hasOwnProperty.call(overrides, 'property_pdgid') ? overrides.property_pdgid : params.property_pdgid;
-        if (propertyNeedle) {
-          const needle = propertyNeedle.trim();
-          let match: SeriesCandidate | undefined;
-          if (params.case_sensitive) {
-            match = series.find(s => s.pdgid === needle);
-          } else {
-            match = series.find(s => s.pdgid === needle) ?? series.find(s => s.pdgid.toLowerCase() === needle.toLowerCase());
-          }
+        const needle = params.pdgid || params.particle ? params.property_pdgid : undefined;
+        if (needle) {
+          const match = series.find(s => s.pdgid === needle) ?? series.find(s => matchesProperty(s, needle));
           if (!match) {
             const levenshtein = (a: string, b: string): number => {
               if (a === b) return 0;
@@ -1201,7 +1177,7 @@ LIMIT 500;
 
             throw invalidParams(messageParts.join(' '), {
               base_pdgid: basePdgid,
-              property_pdgid: propertyNeedle,
+              property_pdgid: needle,
               suggestion: closest.length > 0 ? closest : pdgidDirectHint ?? undefined,
               series: series.slice(0, 50).map(s => ({
                 pdgid: s.pdgid,
@@ -1215,10 +1191,9 @@ LIMIT 500;
           return { target: match, series };
         }
 
-        const dataType =
-          overrides && Object.prototype.hasOwnProperty.call(overrides, 'data_type') ? overrides.data_type : params.data_type;
+        const dataType = params.data_type;
         if (dataType) {
-          const filtered = series.filter(matchesDataType);
+          const filtered = series.filter(s => matchesDataType(s, dataType));
           if (filtered.length === 1) return { target: filtered[0], series };
           if (filtered.length === 0) {
             throw invalidParams('No PDG identifiers match data_type under particle', {
@@ -1245,109 +1220,45 @@ LIMIT 500;
         return { series };
       };
 
-      const resolvedParticleContext = await (async (): Promise<
-        | { kind: 'identifier'; pdgidRow: NonNullable<Awaited<ReturnType<typeof getPdgidRowByPdgid>>> }
-        | { kind: 'series_options'; base_pdgid: string; normalized?: { pdgid?: string; name?: string } | null; particle?: unknown; series: SeriesCandidate[] }
-      > => {
-        if (params.property_pdgid && !params.pdgid && !params.particle) {
-          const direct = await getPdgidRowByPdgid(dbPath, params.property_pdgid, params.case_sensitive);
-          if (!direct) {
-            throw notFound('PDG identifier not found', {
-              pdgid: params.property_pdgid,
-              suggestion: `Did you mean to use pdgid: "${params.property_pdgid}" instead?`,
+      const resolvedParticleContext = await (async () => {
+        const raw = params.particle ? params.particle.pdgid : params.pdgid ?? params.property_pdgid;
+        const direct = raw
+          ? await getPdgidRowByPdgid(dbPath, raw, params.particle?.case_sensitive ?? params.case_sensitive)
+          : undefined;
+        if (direct?.data_type === 'PART' && params.property_pdgid && !params.pdgid && !params.particle) {
+          throw invalidParams('property_pdgid must name a property. Use pdgid for a particle.', {
+            property_pdgid: params.property_pdgid,
+          });
+        }
+        if (direct && direct.data_type !== 'PART') {
+          if ((params.data_type && !matchesDataType(direct, params.data_type))
+            || (params.property_pdgid && !matchesProperty(direct, params.property_pdgid))) {
+            throw invalidParams('Measurement selector conflicts with the supplied PDG identifier', {
+              pdgid: direct.pdgid,
+              data_type: direct.data_type,
+              requested_data_type: params.data_type,
+              property_pdgid: params.property_pdgid,
             });
           }
-          if (direct.data_type !== 'PART') {
-            return { kind: 'identifier', pdgidRow: direct };
-          }
-
-          const basePdgid = direct.pdgid;
-          const picked = await resolveFromBaseParticle(basePdgid, { property_pdgid: undefined });
-          if (!picked.target) {
-            return {
-              kind: 'series_options',
-              base_pdgid: basePdgid,
-              normalized: null,
-              particle: null,
-              series: picked.series,
-            };
-          }
-          const pdgidRow = await getPdgidRowByPdgid(dbPath, picked.target.pdgid, false);
-          if (!pdgidRow) {
-            throw notFound('PDG identifier not found', { pdgid: picked.target.pdgid });
-          }
-          return { kind: 'identifier', pdgidRow };
+          return { kind: 'identifier' as const, pdgidRow: direct };
         }
 
-        if (params.particle) {
-          const resolved = await requireUniqueBaseParticle(dbPath, params.particle);
-          const base = resolved.base_pdgid;
-          const picked = await resolveFromBaseParticle(base);
-          if (!picked.target) {
-            return {
-              kind: 'series_options',
-              base_pdgid: base,
-              normalized: resolved.normalized ?? null,
-              particle: resolved.particle,
-              series: picked.series,
-            };
-          }
+        const selector = params.particle ?? (!direct && params.pdgid && isNumericId(params.pdgid)
+          ? { mcid: Number(params.pdgid), case_sensitive: false }
+          : undefined);
+        const resolved = selector ? await requireUniqueBaseParticle(dbPath, selector) : undefined;
+        const base = resolved?.base_pdgid ?? direct?.pdgid;
+        if (!base) throw notFound('PDG identifier not found', { pdgid: raw });
 
-          const pdgidRow = await getPdgidRowByPdgid(dbPath, picked.target.pdgid, false);
-          if (!pdgidRow) {
-            throw notFound('PDG identifier not found', { pdgid: picked.target.pdgid });
-          }
-          return { kind: 'identifier', pdgidRow };
-        }
-
-        const raw = params.pdgid ?? '';
-        const direct = await getPdgidRowByPdgid(dbPath, raw, params.case_sensitive);
-        if (direct && direct.data_type !== 'PART') {
-          return { kind: 'identifier', pdgidRow: direct };
-        }
-
-        const basePdgid = direct?.data_type === 'PART' ? direct.pdgid : null;
-        if (basePdgid) {
-          const picked = await resolveFromBaseParticle(basePdgid);
-          if (!picked.target) {
-            return {
-              kind: 'series_options',
-              base_pdgid: basePdgid,
-              normalized: null,
-              particle: null,
-              series: picked.series,
-            };
-          }
-          const pdgidRow = await getPdgidRowByPdgid(dbPath, picked.target.pdgid, false);
-          if (!pdgidRow) {
-            throw notFound('PDG identifier not found', { pdgid: picked.target.pdgid });
-          }
-          return { kind: 'identifier', pdgidRow };
-        }
-
-        if (isNumericId(raw)) {
-          const mcid = Number(raw.trim());
-          const resolved = await requireUniqueBaseParticle(dbPath, { mcid, case_sensitive: false });
-          const base = resolved.base_pdgid;
-          const picked = await resolveFromBaseParticle(base);
-          if (!picked.target) {
-            return {
-              kind: 'series_options',
-              base_pdgid: base,
-              normalized: resolved.normalized ?? null,
-              particle: resolved.particle,
-              series: picked.series,
-            };
-          }
-
-          const pdgidRow = await getPdgidRowByPdgid(dbPath, picked.target.pdgid, false);
-          if (!pdgidRow) {
-            throw notFound('PDG identifier not found', { pdgid: picked.target.pdgid });
-          }
-          return { kind: 'identifier', pdgidRow };
-        }
-
-        throw notFound('PDG identifier not found', { pdgid: raw });
+        const { target, series } = await resolveFromBaseParticle(base);
+        if (target) return { kind: 'identifier' as const, pdgidRow: target };
+        return {
+          kind: 'series_options' as const,
+          base_pdgid: base,
+          normalized: resolved?.normalized,
+          particle: resolved?.particle,
+          series,
+        };
       })();
 
       if (resolvedParticleContext.kind === 'series_options') {
@@ -1356,7 +1267,7 @@ LIMIT 500;
           .slice(0, 100)
           .map(s => ({
             pdgid: s.pdgid,
-            pdgid_id: s.pdgid_id,
+            pdgid_id: s.id,
             data_type: s.data_type,
             flags: s.flags,
             description: s.description,
@@ -1378,49 +1289,40 @@ LIMIT 500;
         const artifactName =
           params.artifact_name
             ? params.artifact_name.replace(/\.jsonl$/i, '.json')
-            : defaultArtifactName('pdg_measurement_series', `${resolvedParticleContext.base_pdgid}`, 'json');
+            : { prefix: 'pdg_measurement_series', key: `${resolvedParticleContext.base_pdgid}` };
         const artifact = writeJsonArtifact(artifactName, detail);
 
-        const exampleParticleSelector = (() => {
-          const normalized = resolvedParticleContext.normalized ?? null;
-          if (normalized?.name && normalized.name.trim().length > 0) return { name: normalized.name };
-          if (normalized?.pdgid && normalized.pdgid.trim().length > 0) return { pdgid: normalized.pdgid };
-
-          const p = resolvedParticleContext.particle;
-          if (p && typeof p === 'object') {
-            const maybe = p as { pdgid?: unknown; variants?: unknown };
-            const variants = Array.isArray(maybe.variants) ? maybe.variants : null;
-            if (variants) {
-              for (const v of variants) {
-                if (!v || typeof v !== 'object') continue;
-                const name = (v as { name?: unknown }).name;
-                if (typeof name === 'string' && name.trim().length > 0) return { name };
-              }
-            }
-            if (typeof maybe.pdgid === 'string' && maybe.pdgid.trim().length) return { pdgid: maybe.pdgid };
-          }
-
-          return { pdgid: resolvedParticleContext.base_pdgid };
-        })();
+        // Disambiguation examines all children, including those without rows.
+        // Check uniqueness against the same set, before any preview limit.
+        const exampleNextCalls = seriesWithMeasurements.slice(0, 3).flatMap(s => {
+          const type = s.data_type;
+          const uniqueType = type && type.length <= 8 && type.trim() === type
+            && resolvedParticleContext.series.filter(row => matchesDataType(row, type)).length === 1;
+          if (!uniqueType && (!s.pdgid.trim() || s.pdgid.trim() !== s.pdgid
+            || resolvedParticleContext.series.filter(row => row.pdgid === s.pdgid).length !== 1)) return [];
+          return [{
+            pdgid: resolvedParticleContext.base_pdgid,
+            case_sensitive: true,
+            ...(uniqueType ? { data_type: type } : { property_pdgid: s.pdgid }),
+            ...(!params.include_reference && { include_reference: false }),
+            ...(!params.include_values && { include_values: false }),
+            ...(!params.include_footnotes && { include_footnotes: false }),
+          }];
+        });
 
         return {
           uri: artifact.uri,
           summary: {
             kind: 'series_options' as const,
-            requires_selection: true,
+            requires_selection: seriesWithMeasurements.length > 0,
             stop_here: true,
             base_pdgid: resolvedParticleContext.base_pdgid,
             series: seriesWithMeasurements.length,
             hint:
               seriesWithMeasurements.length > 0
-                ? 'STOP: Multiple measurement series found. You MUST choose ONE series before continuing. ' +
-                  'Do NOT call pdg_get_measurements again with the same particle/pdgid - instead, use one of the example_next_calls below with property_pdgid or data_type to select a specific series.'
+                ? 'Choose one measured series from the artifact via property_pdgid or a unique data_type. Do not repeat the original query.'
                 : 'This particle has no measurement series in pdgmeasurement.',
-            example_next_calls: [
-              { particle: exampleParticleSelector, data_type: 'T' },
-              { particle: exampleParticleSelector, property_pdgid: seriesWithMeasurements[0]?.pdgid ?? null },
-              { pdgid: resolvedParticleContext.base_pdgid, data_type: 'T' },
-            ],
+            example_next_calls: exampleNextCalls,
           },
           artifact: {
             name: artifact.name,
@@ -1631,7 +1533,7 @@ ORDER BY mf.pdgmeasurement_id ASC, COALESCE(f.footnote_index, 0) ASC, f.id ASC;
 
       const artifactName =
         params.artifact_name ??
-        defaultArtifactName('pdg_get_measurements', `${pdgidRow.pdgid}__${params.start}__${params.limit}`, 'jsonl');
+        { prefix: 'pdg_get_measurements', key: `${pdgidRow.pdgid}__${params.start}__${params.limit}` };
       const artifact = writeJsonlArtifact(artifactName, lines);
 
       const uniqueRef = new Set(lines.map(l => l.reference?.id).filter((id): id is number => typeof id === 'number'));
@@ -1780,6 +1682,9 @@ ORDER BY mf.pdgmeasurement_id ASC, COALESCE(f.footnote_index, 0) ASC, f.id ASC;
         }
       });
 
+      for (const entry of results) {
+        if (entry.ok) verifyArtifactReference(entry.result);
+      }
       const finished_at = new Date().toISOString();
 
       const ok = results.filter(r => r.ok).length;
@@ -1794,7 +1699,7 @@ ORDER BY mf.pdgmeasurement_id ASC, COALESCE(f.footnote_index, 0) ASC, f.id ASC;
         calls: results,
       };
 
-      const artifactName = params.artifact_name ?? defaultArtifactName('pdg_batch', `${started_at}__${results.length}`, 'json');
+      const artifactName = params.artifact_name ?? { prefix: 'pdg_batch', key: `${started_at}__${results.length}` };
       const artifact = writeJsonArtifact(artifactName, detail);
 
       return {

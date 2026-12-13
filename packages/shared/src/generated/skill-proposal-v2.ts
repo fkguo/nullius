@@ -26,7 +26,7 @@ export interface SkillProposalV2 {
   trigger: SkillTrigger;
   action: SkillAction;
   /**
-   * Concrete trace events that evidence this pattern. Must include ≥3 instances for agent_trace origin.
+   * Supporting references. An agent trace requires at least three references, which may include a manifest and receipts from two distinct executions. Count observations separately.
    *
    * @minItems 1
    */

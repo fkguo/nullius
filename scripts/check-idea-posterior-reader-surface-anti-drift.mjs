@@ -59,8 +59,9 @@ const required = new Map([
   ]],
   [ciPath, [
     'Check idea-posterior reader-surface anti-drift',
-    'test_reader_surface_interactions.py -q',
+    'run: make test-skills',
   ]],
+  ['Makefile', ['test-skills:', 'python3 -m pytest -q -rs skills/idea-posterior/tests\n']],
 ]);
 
 for (const [relativePath, anchors] of required) {

@@ -118,7 +118,7 @@ def valid_entry():
             "conclusion_outlook",
         ],
         "same_scope": "not_same_scope",
-        "supports_subclaims": ["testability_timing"],
+        "supports_subclaims": ["testability"],
         "weakens_novelty_claims": [],
         "stale_or_provisional": False,
         "identity_triangulation": identity(),
@@ -143,7 +143,7 @@ def valid_matrix():
         "gaia_anchors": [
             {
                 "anchor_source": "claim_grounding",
-                "proposition": "The close-prior fixture supports testability timing.",
+                "proposition": "The close-prior fixture supports the proposed discriminating test.",
                 "quote": "short checked source span",
                 "locator": "source.tex lines 42-45",
                 "source_link": "https://arxiv.org/abs/2601.00001",
@@ -159,7 +159,7 @@ REPORT = """
 
 | reference | read status | same-scope | supports | weakens | stale |
 |---|---|---|---|---|---|
-| [Example2026](https://arxiv.org/abs/2601.00001) | full_text_read | not_same_scope | testability_timing | none | no |
+| [Example2026](https://arxiv.org/abs/2601.00001) | full_text_read | not_same_scope | testability | none | no |
 """
 
 
@@ -1066,6 +1066,66 @@ def test_report_requires_clickable_source_links():
     assert_problem_contains(problems(report=report), "clickable source link")
 
 
+def test_source_link_is_a_destination_not_a_header_keyword_or_substring():
+    link = valid_entry()["source_link"]
+    citation = f"[原文]({link})"
+    localized = f"## 文献比较\n\n{citation}。已读全文，适用范围不同，支持可检验性，未削弱新颖性，结论仍有效。"
+    assert problems(report=localized) == []
+    assert problems(report=localized.replace(citation, f"<{link}>")) == []
+    for invalid in (f"[{link}](https://example.org/other)", f"[原文]({link}9)",
+                    f"{link} [其他文献](https://example.org/other)", f"![图]({link})",
+                    f"`{citation}`", f"<!-- {citation} -->", f"\n~~~\n{citation}\n~~~\n"):
+        report = REPORT.replace(f"[Example2026]({link})", invalid)
+        assert_problem_contains(problems(report=report), "clickable source link")
+    for field, empty in (("same_scope", ""), ("weakens_novelty_claims", None), ("locator", "")):
+        matrix = valid_matrix()
+        matrix["entries"][0][field] = empty
+        assert problems(matrix, report=localized)
+
+
+def test_provider_titles_preserve_identifiers_signs_and_non_latin_words():
+    matrix = valid_matrix()
+    a, b = matrix["entries"][0]["identity_triangulation"]["providers"]
+    a["title"], b["title"] = "Café   Samples", "Cafe\u0301 samples"
+    assert problems(matrix) == []
+    for first, second in (("The shift is +1", "The shift is −1"), ("Bound x²", "Bound x2"),
+                          ("结果一", "结果二"), ("Limit at 1 m", "Limit at 1 M")):
+        a["title"], b["title"] = first, second
+        assert_problem_contains(problems(matrix), "conflicting titles")
+    a["provider"], b["provider"] = "资料库", "资料库"
+    assert_problem_contains(problems(matrix), "independent provider names")
+
+
+def test_read_entry_uses_citation_title_comparison():
+    corpus = Path(__file__).resolve().parents[2] / "citation-triangulation/tests/title-identity.json"
+    for case, left, right, verdict in json.loads(corpus.read_text(encoding="utf-8")):
+        entry = valid_entry()
+        a, b = entry["identity_triangulation"]["providers"]
+        a["title"], b["title"] = left, right
+        issues = []
+        gate._validate_read_entry(entry, "row", issues, require_source_read=False)
+        assert (not issues) == (verdict == "matched"), (case, issues)
+
+
+def test_unresolved_provider_title_cannot_be_dropped_from_core_records():
+    from literature_ledger_primitives import survey_core_records
+    survey = valid_survey()
+    survey["papers"][0]["identity_triangulation"]["providers"][0]["title"] = "Results for $x"
+    issues = []
+    survey_core_records(survey, issues)
+    assert_problem_contains(issues, "unresolved provider title")
+
+
+def test_a_required_phrase_may_wrap_inside_one_caveat_only():
+    matrix = valid_matrix()
+    entry = matrix["entries"][0]
+    entry["required_caveat_terms"] = ["limited coverage"]
+    entry["key_caveats"] = ["Limited\n  coverage of the second case."]
+    assert problems(matrix) == []
+    entry["key_caveats"] = ["The first result is limited", "Coverage here is complete"]
+    assert_problem_contains(problems(matrix), "required late-section caveat terms")
+
+
 def test_source_fidelity_audit_is_required_for_deep_read_summaries():
     matrix = valid_matrix()
     matrix["entries"][0].pop("source_fidelity_audit")
@@ -1184,6 +1244,7 @@ def test_gaia_anchor_source_link_must_match_source_read_matrix_entry():
 
 
 def test_cli_fails_closed(tmp_path: Path):
+    (tmp_path / ".nullius").mkdir()
     survey = tmp_path / "survey.json"
     matrix = tmp_path / "matrix.json"
     report = tmp_path / "posterior_report.md"
@@ -1208,3 +1269,118 @@ def test_cli_fails_closed(tmp_path: Path):
     )
     assert result.returncode == 2
     assert "close-prior gate failed" in result.stderr
+    assert "critique_search" in result.stderr
+
+
+def test_allocation_prohibition_cannot_be_overridden():
+    matrix = valid_matrix()
+    matrix["allocation_eligible"] = False
+    assert_problem_contains(problems(matrix), "allocation_eligible=false")
+    matrix.update(coverage_status="coverage_incomplete", exploratory_allocation=True)
+    for flag in (True, False):
+        assert_problem_contains(problems(matrix, allow_exploratory=flag), "allocation_eligible=true")
+    del matrix["allocation_eligible"]
+    assert_problem_contains(problems(matrix, allow_exploratory=True), "allocation_eligible=true")
+
+
+def test_standalone_gate_derives_material_pins_and_rejects_wrong_assertions(tmp_path, capsys):
+    survey, _ = _write_bound_ledger(tmp_path)
+    matrix = valid_matrix()
+    del matrix["survey_ref"], matrix["close_prior_matrix_ref"]
+    survey_path = tmp_path / "survey.json"
+    matrix_path = tmp_path / "matrix.json"
+    report_path = tmp_path / "report.md"
+    survey_path.write_text(json.dumps(survey))
+    matrix_path.write_text(json.dumps(matrix))
+    report_path.write_text(REPORT)
+    args = [
+        "--project-root", str(tmp_path), "--survey-json", str(survey_path),
+        "--matrix-json", str(matrix_path), "--report-md", str(report_path),
+    ]
+    assert gate.main(args) == 0
+    checked = json.loads(capsys.readouterr().out)["literature_coverage"]
+    assert checked == {
+        "status": "saturated", "survey_ref": _project_ref(survey_path, tmp_path),
+        "close_prior_matrix_ref": _project_ref(matrix_path, tmp_path),
+        "report_ref": _project_ref(report_path, tmp_path),
+    }
+    matrix["survey_ref"] = checked["report_ref"]
+    matrix_path.write_text(json.dumps(matrix))
+    assert gate.main(args) == 2
+    assert "matrix survey_ref does not match" in capsys.readouterr().err
+
+
+def test_non_scalar_coverage_is_a_gate_failure():
+    matrix = valid_matrix()
+    matrix["coverage_status"] = ["saturated"]
+    assert_problem_contains(problems(matrix), "coverage_status must be")
+
+
+def test_provider_and_read_link_must_not_identify_different_works():
+    for source, problem in [
+        ("https://doi.org/10.1000/other", "conflicting DOIs"),
+        ("https://arxiv.org/abs/2601.00002v3", "conflicting arXiv ids"),
+        ("https://inspirehep.net/literature/2601002", "conflicting INSPIRE recids"),
+    ]:
+        matrix = valid_matrix()
+        entry = matrix["entries"][0]
+        for provider in entry["identity_triangulation"]["providers"]:
+            provider["doi"] = "10.1000/Example"
+        previous = entry["source_link"]
+        entry["source_link"] = source
+        matrix["gaia_anchors"][0]["source_link"] = source
+        assert_problem_contains(problems(matrix, report=REPORT.replace(previous, source)), problem)
+
+
+def test_cross_index_and_versioned_sources_remain_legal():
+    matrix = valid_matrix()
+    entry = matrix["entries"][0]
+    entry["identity_triangulation"]["providers"][0]["doi"] = "10.1000/Example.2020.12345"
+    entry["source_links"] = [
+        "https://doi.org/10.1000%2Fexample.2020.12345?view=full#methods",
+        "https://doi.org/10.48550/arXiv.2601.00001",
+        "https://arxiv.org/pdf/2601.00001v4.pdf#page=2",
+        "https://inspirehep.net/literature/2601001",
+        "https://catalog.example/2601.00002",
+    ]
+    assert problems(matrix) == []
+    entry["source_links"].append("https://doi.org/10.1000/other")
+    assert_problem_contains(problems(matrix), "conflicting DOIs")
+
+
+def test_only_a_declared_index_binds_bare_numeric_record_ids():
+    matrix = valid_matrix()
+    entry = matrix["entries"][0]
+    a, b = entry["identity_triangulation"]["providers"]
+    a.update(provider="other-index", identifier="4211008")
+    b.update(provider="INSPIRE-HEP", identifier="1234")
+    entry["identifiers"] = {"recid": "1234"}
+    assert problems(matrix) == []
+    entry["identifiers"]["recid"] = "4321"
+    assert_problem_contains(problems(matrix), "conflicting INSPIRE recids")
+    entry["identifiers"]["recid"] = "1234"
+    a["identifier"] = "INSPIRE recid: 4211008"
+    assert_problem_contains(problems(matrix), "conflicting INSPIRE recids")
+
+
+def test_a_declared_survey_key_cannot_switch_to_a_different_doi(tmp_path):
+    survey, _ = _write_bound_ledger(tmp_path)
+    matrix = valid_matrix()
+    entry = matrix["entries"][0]
+    assert entry["reference"] == survey["papers"][0]["ref_key"]
+    survey["papers"][0]["identity_triangulation"]["providers"][0]["doi"] = "10.1000/A"
+    entry["identity_triangulation"]["providers"][0]["doi"] = "10.1000/B"
+    issues = gate.validate_gate(survey, matrix, REPORT, project_root=tmp_path)
+    assert_problem_contains(issues, "conflicting DOIs")
+    entry["identity_triangulation"]["providers"][0]["doi"] = "10.1000/a"
+    assert gate.validate_gate(survey, matrix, REPORT, project_root=tmp_path) == []
+
+
+def test_stale_matrix_entry_is_only_eligible_for_provisional_recording():
+    matrix = valid_matrix()
+    for invalid in [None, 0, "false", True]:
+        matrix["entries"][0]["stale_or_provisional"] = invalid
+        assert_problem_contains(problems(matrix), "stale_or_provisional")
+    matrix.update(coverage_status="coverage_incomplete", posterior_status="provisional",
+                  allocation_eligible=False)
+    assert problems(matrix) == []

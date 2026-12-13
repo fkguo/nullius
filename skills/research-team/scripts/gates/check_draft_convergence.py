@@ -5,7 +5,7 @@ Deterministic convergence gate for the LaTeX draft cycle (A/B/Leader).
 Convergence criterion (strict):
 - Every report declares:
   - Verdict: ready for review cycle
-  - Blocking issues count: 0
+  - No blocking issues. A supplied count must agree with the evidence.
 
 Exit codes:
   0  converged
@@ -26,6 +26,10 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
 
+from md_utils import (
+    BLOCKING_HEADINGS, VERDICT_HEADINGS, field_parts, no_blockers, report_field_values, report_sections,
+    report_verdict, reviewer_text,
+)
 from convergence_schema import (
     build_gate_meta,
     default_member_status,
@@ -39,82 +43,23 @@ def _utc_now() -> str:
     return _dt.datetime.utcnow().replace(microsecond=0).isoformat() + "Z"
 
 
-def _extract_section_by_heading_prefix(text: str, prefix: str) -> str:
-    """
-    Extract a section starting at a "## ..." heading whose title starts with `prefix`
-    (case-insensitive), ending before the next "## " heading.
-    """
-    pat = re.compile(rf"^##\s+{re.escape(prefix)}\b.*$", re.MULTILINE | re.IGNORECASE)
-    m = pat.search(text)
-    if not m:
-        return ""
-    start = m.end()
-    m2 = re.compile(r"^##\s+", re.MULTILINE).search(text, start)
-    end = m2.start() if m2 else len(text)
-    return text[start:end].strip()
+def _one_section(text: str, *names: str) -> str:
+    matches = report_sections(text, *names)
+    return matches[0].strip("\r\n") if len(matches) == 1 else ""
 
 
-def _first_match(pattern: str, text: str) -> str:
-    m = re.search(pattern, text, flags=re.IGNORECASE | re.MULTILINE)
-    return (m.group(1).strip() if m else "").strip()
-
-
-def _parse_verdict_value(value: str, ready_tokens: tuple[str, ...], needs_tokens: tuple[str, ...]) -> str:
-    v = (value or "").strip()
-    if not v:
-        return "unknown"
-    vl = v.lower()
-    ready_l = tuple(t.lower() for t in ready_tokens)
-    needs_l = tuple(t.lower() for t in needs_tokens)
-
-    has_needs = ("needs revision" in vl) or ("not ready" in vl) or any(t in vl for t in needs_l)
-    has_ready = ("ready for review cycle" in vl) or ("ready for next milestone" in vl) or any(t in vl for t in ready_l)
-
-    if has_needs and has_ready:
-        return "unknown"
-    if has_needs:
-        return "needs_revision"
-    if has_ready:
-        return "ready"
-    return "unknown"
-
-
-def _count_list_items(section_text: str) -> int:
-    """
-    Count top-level list items in a section.
-    - Counts *top-level* items only (indentation == 0; no leading whitespace):
-      - `- ...` / `* ...`
-      - `1. ...`
-    - Ignores explicit empty markers like `(none)` / `none`.
-    """
-    count = 0
-    for ln in (section_text or "").splitlines():
-        raw = ln.rstrip("\n")
-        if not raw.strip():
-            continue
-        if raw.strip().lower() in {"(none)", "none"}:
-            continue
-        m = re.match(r"^(\s*)([-*])\s+(.*)$", raw)
-        if m:
-            indent = len(m.group(1).replace("\t", "    "))
-            if indent != 0:
-                continue
-            item = (m.group(3) or "").strip()
-            if item.lower() in {"(none)", "none"}:
-                continue
-            count += 1
-            continue
-        m = re.match(r"^(\s*)(\d+)\.\s+(.*)$", raw)
-        if m:
-            indent = len(m.group(1).replace("\t", "    "))
-            if indent != 0:
-                continue
-            item = (m.group(3) or "").strip()
-            if item.lower() in {"(none)", "none"}:
-                continue
-            count += 1
-            continue
-    return count
+def _count_list_items(section: str) -> int | None:
+    lines = [line.expandtabs(4) for line in section.splitlines() if line.strip()]
+    if len(lines) == 1 and no_blockers(re.sub(r"^([-*+]|\d+[.)])\s+", "", lines[0].strip())):
+        return 0
+    items = [re.match(r"^( *)(?:[-*+]|\d+[.)])\s+(\S.*)", line) for line in lines]
+    # Prose or unfilled text cannot silently count as zero blockers.
+    if not items or not items[0] or len(items[0][1]) > 3:
+        return None
+    indent = len(items[0][1])
+    if any(not m and len(line) - len(line.lstrip()) <= indent for line, m in zip(lines, items)):
+        return None
+    return sum(1 for m in items if m and len(m[1]) <= indent)
 
 
 def _extract_list_like(section_text: str) -> str:
@@ -146,11 +91,11 @@ class DraftReportStatus:
 
 
 def _parse_report(name: str, path: Path) -> DraftReportStatus:
-    text = path.read_text(encoding="utf-8", errors="replace")
+    text = reviewer_text(path.read_text(encoding="utf-8", errors="replace"))
     cfg = load_team_config(path)
     _pass_tokens, _fail_tokens, ready_tokens, needs_tokens = get_language_tokens(cfg)
 
-    verdict_sec = _extract_section_by_heading_prefix(text, "Verdict")
+    verdict_sec = _one_section(text, *VERDICT_HEADINGS)
     if not verdict_sec:
         return DraftReportStatus(
             name=name,
@@ -163,28 +108,33 @@ def _parse_report(name: str, path: Path) -> DraftReportStatus:
             minimal_fix_list="",
         )
 
-    verdict_value = _first_match(r"^\s*Verdict\s*:\s*(.+?)\s*$", verdict_sec)
-    verdict = _parse_verdict_value(verdict_value, ready_tokens, needs_tokens)
+    fields = [field_parts(line) for line in verdict_sec.splitlines()]
+    verdict = report_verdict(verdict_sec, (*ready_tokens, "ready for review cycle", "ready for next milestone"), needs_tokens)
+    counts = [v.strip(" *_`.。") for k, v in fields if k in {"blocking count", "blocking issues count"}]
+    blocking_declared = int(counts[0]) if len(counts) == 1 and counts[0].isdecimal() else None
 
-    blocking_declared_s = _first_match(r"^\s*Blocking issues count\s*:\s*(\d+)\s*$", verdict_sec)
-    blocking_declared: int | None = None
-    if blocking_declared_s.isdigit():
-        blocking_declared = int(blocking_declared_s)
-
-    blocking_sec = _extract_section_by_heading_prefix(text, "Blocking")
-    minimal_sec = _extract_section_by_heading_prefix(text, "Minimal Fix List")
+    blocks = report_sections(text, *BLOCKING_HEADINGS)
+    inline = report_field_values(text, *BLOCKING_HEADINGS)
+    if not blocks:
+        blocks = inline
+    blocking_sec = blocks[0].strip("\r\n") if len(blocks) == 1 else ""
+    minimal_sec = _one_section(text, "Minimal Fix List", "Minimal Fix List (Author Actions)")
 
     errors: list[str] = []
-    if verdict_value == "":
-        errors.append("missing 'Verdict: ...' line in ## Verdict")
-    elif verdict == "unknown":
-        errors.append(f"unparseable Verdict value: {verdict_value!r}")
-    if blocking_declared is None:
-        errors.append("missing 'Blocking issues count: N' line in ## Verdict")
+    if verdict == "unknown":
+        errors.append("missing or conflicting verdict")
+    if counts and blocking_declared is None:
+        errors.append("missing or conflicting blocking count")
     if not blocking_sec:
         errors.append("missing section: ## Blocking ...")
 
     blocking_count = _count_list_items(blocking_sec) if blocking_sec else None
+    if verdict == "ready" and (blocking_count or any(_count_list_items(v) != 0 for v in inline)):
+        errors.append("ready verdict conflicts with stated blocking issues")
+    if not counts:
+        blocking_declared = blocking_count
+    if blocking_sec and blocking_count is None:
+        errors.append("unclear blocking issues: list the issues or state none")
     if blocking_declared is not None and blocking_count is not None and blocking_declared != blocking_count:
         errors.append(f"blocking count mismatch: declared={blocking_declared} vs bullets={blocking_count}")
 

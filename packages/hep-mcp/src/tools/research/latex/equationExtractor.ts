@@ -5,9 +5,11 @@
  * Enhanced with physics context classification (120+ equation types)
  */
 
+import * as path from 'node:path';
 import { latexParser } from 'latex-utensils';
-import type { LatexAst, LatexNode, Locator } from './parser.js';
-import { nodeToLocator } from './locator.js';
+import type { LatexAst, LatexNode, Locator, ParsedDocument } from './parser.js';
+import { createSourceLocatorMapper, nodeToLocator } from './locator.js';
+import { sha256Hex } from '../semantic/semanticProvenance.js';
 import { stringifyLatexNodes } from './astStringify.js';
 import {
   buildMacroWrappedEnvironmentPairsFromContent,
@@ -20,9 +22,6 @@ import {
   isKeyEquation,
   type EquationType,
 } from './equationTypeSignals.js';
-
-// Use latexParser's find helper
-const { find } = latexParser;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Types
@@ -158,35 +157,36 @@ function shouldSkipRecursingIntoCommand(name: string): boolean {
   return MACRO_DEFINITION_COMMANDS.has(normalized) || METADATA_COMMANDS.has(normalized);
 }
 
-/**
- * Extract label from nodes using find()
- * Falls back to regex on stringified content if AST search fails
- */
+/** The parser uses the same node kind for labels and references. */
 function extractLabel(nodes: LatexNode[]): string | undefined {
-  // Try AST-based search first
-  const result = find(nodes, latexParser.isLabelCommand);
-  if (result?.node.label) {
-    return result.node.label;
-  }
+  return latexParser.findAll(nodes, latexParser.isLabelCommand)
+    .find(({ node }) => node.name === 'label')?.node.label;
+}
 
-  // Fallback: latex-utensils often parses \label{...} as kind "command.label" with a "label" field.
-  // We avoid relying on stringify here to prevent label-key leakage.
-  const stack: LatexNode[] = [...nodes];
-  while (stack.length > 0) {
-    const node = stack.pop()!;
-    if ((node as any).kind === 'command.label' && (node as any).name === 'label' && typeof (node as any).label === 'string') {
-      return (node as any).label;
-    }
-    if (latexParser.isEnvironment(node)) stack.push(...node.content);
-    if (latexParser.isGroup(node)) stack.push(...node.content);
-    if (latexParser.isCommand(node)) {
-      for (const arg of node.args ?? []) {
-        if (latexParser.isGroup(arg)) stack.push(...arg.content);
-      }
+/**
+ * A text rendering of a math AST can drop grouping, references or control-word
+ * boundaries. Slice the actual equation body and remove only label declarations
+ * identified by the parser. The source-free AST helper remains a preview.
+ */
+function equationBody(nodes: LatexNode[], content: string, start?: number, end?: number, wrapped = false): string {
+  if (!content || start === undefined || end === undefined || start > end || end > content.length) {
+    return stringifyLatexNodes(nodes);
+  }
+  let body = content.slice(start, end);
+  const labels = latexParser.findAll(nodes, latexParser.isLabelCommand)
+    .map(({ node }) => node).filter(node => node.name === 'label').reverse();
+  for (const label of labels) {
+    const from = label.location?.start.offset;
+    const to = label.location?.end.offset;
+    if (from !== undefined && to !== undefined && from >= start && to <= end) {
+      body = body.slice(0, from - start) + ' ' + body.slice(to - start);
     }
   }
-
-  return undefined;
+  if (!wrapped) {
+    body = body.replace(/^(?:\\begin\s*\{[^{}]+\}|\\\[|\\\(|\${1,2})/, '')
+      .replace(/(?:\\end\s*\{[^{}]+\}|\\\]|\\\)|\${1,2})$/, '');
+  }
+  return body.trim();
 }
 
 /**
@@ -254,7 +254,7 @@ export function extractEquations(
         const endLoc = nodeToLocator(wrapped.endNode, file, content);
         equations.push({
           type: getEnvType(wrapped.envName),
-          latex: stringifyLatexNodes(innerNodes),
+          latex: equationBody(innerNodes, content, startLoc.endOffset, endLoc.offset, true),
           label: extractLabel(innerNodes),
           envName: wrapped.envName,
           location: mergeSpanLocator(startLoc, endLoc),
@@ -271,7 +271,7 @@ export function extractEquations(
         const envNode = node as { name: string; content: LatexNode[] };
         equations.push({
           type: getEnvType(envNode.name),
-          latex: stringifyLatexNodes(envNode.content),
+          latex: equationBody(envNode.content, content, node.location?.start.offset, node.location?.end.offset),
           label: extractLabel(envNode.content),
           envName: envNode.name,
           location: nodeToLocator(node, file),
@@ -283,7 +283,7 @@ export function extractEquations(
       if (latexParser.isDisplayMath(node)) {
         equations.push({
           type: 'display',
-          latex: stringifyLatexNodes(node.content),
+          latex: equationBody(node.content, content, node.location?.start.offset, node.location?.end.offset),
           label: extractLabel(node.content),
           location: nodeToLocator(node, file),
         });
@@ -294,7 +294,7 @@ export function extractEquations(
       if (includeInline && latexParser.isInlineMath(node)) {
         equations.push({
           type: 'inline',
-          latex: stringifyLatexNodes(node.content),
+          latex: equationBody(node.content, content, node.location?.start.offset, node.location?.end.offset),
           location: nodeToLocator(node, file),
         });
         continue;
@@ -311,6 +311,73 @@ export function extractEquations(
   traverse(docContent);
 
   return equations;
+}
+
+export interface EquationOccurrence extends Equation {
+  /** Independent of author labels and stable across project root relocations. */
+  candidate_key: string;
+  /** One-based visit to this source interval in document order. */
+  occurrence: number;
+  /** Half-open UTF-16 offsets in the expanded document, distinct from the source locator. */
+  expanded_range?: { start: number; end: number };
+}
+
+/** Use the same occurrence list for the complete extraction and semantic selection. */
+export function extractEquationOccurrences(
+  doc: ParsedDocument,
+  options: { includeInline?: boolean; revision?: string; manifestSha256?: string } = {},
+): EquationOccurrence[] {
+  const content = doc.activeContent ?? doc.content;
+  const equations = extractEquations(doc.ast, {
+    file: doc.filePath,
+    content,
+    includeInline: options.includeInline ?? false,
+  });
+  const revision = sha256Hex(JSON.stringify([
+    options.revision, options.manifestSha256, sha256Hex(doc.content),
+  ]));
+  const mapLocation = doc.sourceMap
+    ? createSourceLocatorMapper(doc.sourceMap, file => doc.sourceFiles?.get(file) ?? '')
+    : undefined;
+  const visits = new Map<string, number>();
+  return equations.map(equation => {
+    const expanded = equation.location;
+    const start = expanded?.offset;
+    const end = expanded?.endOffset;
+    let location: Locator | undefined;
+    if (expanded && !expanded.unknown && !expanded.inherited && start !== undefined && end !== undefined
+      && Number.isSafeInteger(start) && Number.isSafeInteger(end) && start >= 0 && start < end
+      && end <= doc.content.length && content.length === doc.content.length) {
+      if (!mapLocation) {
+        location = expanded;
+      } else {
+        const mapped = mapLocation(expanded);
+        // A missing mapping or a cross-file span cannot be attributed to one source interval.
+        if (mapped !== expanded && mapped.endOffset !== undefined && mapped.offset >= 0
+          && mapped.endOffset - mapped.offset === end - start
+          && doc.sourceFiles?.get(mapped.file)?.slice(mapped.offset, mapped.endOffset) === doc.content.slice(start, end)) {
+          location = mapped;
+        }
+      }
+    }
+    // Unknown branches may have been masked for structural parsing. Do not
+    // present an expression with the condition and both alternatives erased.
+    const conditional = doc.unresolvedIncludes?.some(issue => issue.reason === 'conditional'
+      && (!location || (issue.file === location.file && issue.offset >= location.offset
+        && issue.offset < (location.endOffset ?? location.offset))));
+    const source = location ? path.relative(path.dirname(doc.filePath), location.file).split(path.sep).join('/') : null;
+    const interval = JSON.stringify([source, location?.offset, location?.endOffset]);
+    const occurrence = (visits.get(interval) ?? 0) + 1;
+    visits.set(interval, occurrence);
+    return {
+      ...equation,
+      latex: conditional && start !== undefined && end !== undefined ? doc.content.slice(start, end) : equation.latex,
+      location,
+      expanded_range: location && start !== undefined && end !== undefined ? { start, end } : undefined,
+      occurrence,
+      candidate_key: sha256Hex(JSON.stringify([revision, interval, occurrence])),
+    };
+  });
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -541,7 +608,7 @@ export function extractNumberedEquations(
         const endLoc = nodeToLocator(wrapped.endNode, file, content);
         equations.push({
           type: getEnvType(wrapped.envName),
-          latex: stringifyLatexNodes(innerNodes),
+          latex: equationBody(innerNodes, content, startLoc.endOffset, endLoc.offset, true),
           label: extractLabel(innerNodes),
           envName: wrapped.envName,
           location: mergeSpanLocator(startLoc, endLoc),
@@ -565,7 +632,7 @@ export function extractNumberedEquations(
 
         equations.push({
           type: getEnvType(envName),
-          latex: stringifyLatexNodes(envNode.content),
+          latex: equationBody(envNode.content, content, node.location?.start.offset, node.location?.end.offset),
           label: extractLabel(envNode.content),
           envName,
           location: nodeToLocator(node, file),

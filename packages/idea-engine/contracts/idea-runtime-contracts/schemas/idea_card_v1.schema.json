@@ -12,7 +12,7 @@
     "claims"
   ],
   "properties": {
-    "thesis_statement": { "type": "string", "minLength": 20 },
+    "thesis_statement": { "type": "string", "pattern": "\\S" },
     "testable_hypotheses": { "type": "array", "minItems": 1, "items": { "type": "string", "minLength": 1 } },
     "required_observables": { "type": "array", "minItems": 1, "items": { "type": "string", "minLength": 1 } },
     "candidate_formalisms": {

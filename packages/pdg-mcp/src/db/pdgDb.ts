@@ -1,18 +1,12 @@
 import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
+import * as os from 'os';
+import { pipeline } from 'stream/promises';
+import { readPdgInfoMap } from './pdgInfo.js';
 import { invalidParams } from '@nullius/shared';
 
 export const PDG_DB_PATH_ENV = 'PDG_DB_PATH';
-
-let sha256Cache:
-  | {
-    filePath: string;
-    sizeBytes: number;
-    mtimeMs: number;
-    sha256: string;
-  }
-  | undefined;
 
 export function getPdgDbPathFromEnv(): string | undefined {
   const raw = process.env[PDG_DB_PATH_ENV];
@@ -47,44 +41,48 @@ export function requirePdgDbPathFromEnv(): string {
   return p;
 }
 
-export async function sha256File(filePath: string): Promise<string> {
-  const stat = fs.statSync(filePath);
-  if (
-    sha256Cache
-    && sha256Cache.filePath === filePath
-    && sha256Cache.sizeBytes === stat.size
-    && sha256Cache.mtimeMs === stat.mtimeMs
-  ) {
-    return sha256Cache.sha256;
+// sqlite3 opens by pathname in another process. Give it a private, read-only
+// image of the exact bytes hashed from the open file, even if the source path
+// changes while the query is queued. Only pdg_info needs this fingerprint.
+export async function readPdgInfoSnapshot(filePath: string) {
+  const source = fs.realpathSync(filePath);
+  const handle = await fs.promises.open(source, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+  try {
+    const initial = await handle.stat({ bigint: true });
+    const checkSource = () => {
+      const current = fs.statSync(filePath, { bigint: true, throwIfNoEntry: false });
+      if (!current || !initial.isFile() || initial.dev !== current.dev || initial.ino !== current.ino
+        || initial.size !== current.size || initial.mtimeNs !== current.mtimeNs || initial.ctimeNs !== current.ctimeNs) {
+        throw invalidParams('PDG database changed during pdg_info. Retry with a stable snapshot.');
+      }
+      if (['-wal', '-journal'].some(suffix => fs.existsSync(source + suffix))) {
+        throw invalidParams('pdg_info requires a standalone SQLite snapshot without a WAL or rollback journal.');
+      }
+    };
+    checkSource();
+
+    const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'pdg-info-'));
+    try {
+      const snapshot = path.join(dir, 'snapshot.sqlite');
+      const hash = crypto.createHash('sha256');
+      const input = handle.createReadStream();
+      input.on('data', chunk => hash.update(chunk));
+      await pipeline(input, fs.createWriteStream(snapshot, { flags: 'wx', mode: 0o400 }));
+      checkSource();
+      const info = await readPdgInfoMap(snapshot);
+      checkSource();
+      return {
+        info,
+        file: {
+          size_bytes: Number(initial.size),
+          mtime_iso: initial.mtime.toISOString(),
+          sha256: hash.digest('hex'),
+        },
+      };
+    } finally {
+      await fs.promises.rm(dir, { recursive: true, force: true });
+    }
+  } finally {
+    await handle.close();
   }
-
-  const hash = crypto.createHash('sha256');
-  const stream = fs.createReadStream(filePath);
-  for await (const chunk of stream) {
-    hash.update(chunk as Buffer);
-  }
-  const digest = hash.digest('hex');
-
-  sha256Cache = {
-    filePath,
-    sizeBytes: stat.size,
-    mtimeMs: stat.mtimeMs,
-    sha256: digest,
-  };
-
-  return digest;
-}
-
-export async function getFileMetadata(filePath: string): Promise<{
-  size_bytes: number;
-  mtime_iso: string;
-  sha256: string;
-}> {
-  const stat = fs.statSync(filePath);
-  const digest = await sha256File(filePath);
-  return {
-    size_bytes: stat.size,
-    mtime_iso: stat.mtime.toISOString(),
-    sha256: digest,
-  };
 }

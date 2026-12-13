@@ -1,10 +1,7 @@
-import { existsSync, readdirSync, readFileSync } from 'fs';
-import { basename, dirname } from 'path';
-import { fileURLToPath } from 'url';
+import { existsSync, readFileSync } from 'fs';
 import type { IdeaEngineStore } from '../store/engine-store.js';
 import { canonicalJson, payloadHash } from '../hash/payload-hash.js';
-import { writeJsonFileAtomic, writeTextFileAtomic } from '../store/file-io.js';
-import { exhaustedDimensions } from './budget-snapshot.js';
+import { accountForPublishedNodes, type CampaignRecord } from './campaign-state.js';
 import { RpcError } from './errors.js';
 import { NOVELTY_DELTA_CLAIM_DELIMITER } from './node-shared.js';
 
@@ -205,29 +202,21 @@ function loadArchiveOrNull(store: IdeaEngineStore, campaignId: string, ref: stri
   }
 }
 
-function readArchiveFileOrNull(path: string): ImportArchive | null {
-  try {
-    return JSON.parse(readFileSync(path, 'utf8')) as ImportArchive;
-  } catch {
-    return null;
+/** The embedded reference pins the input pack. The record separately pins
+ * the complete archive, including the assembled nodes that contain the ref. */
+function verifyImportArchive(
+  campaignId: string, archive: ImportArchive, ref: string, packHash: string, archiveHash: string,
+): void {
+  if (archive.pack?.campaign_id !== campaignId || archive.pack_hash !== packHash || payloadHash(archive.pack) !== packHash) {
+    throw recoveryConflict(campaignId, 'archived pack does not match recorded campaign and pack_hash', {
+      pack_artifact_ref: ref,
+    });
   }
-}
-
-function replacePackArtifactRefInNode(node: Record<string, unknown>, oldRef: string, newRef: string): boolean {
-  const trace = node.operator_trace;
-  if (!trace || typeof trace !== 'object' || Array.isArray(trace)) {
-    return false;
+  if (payloadHash(archive) !== archiveHash) {
+    throw recoveryConflict(campaignId, 'archived artifact does not match recorded archive_hash', {
+      pack_artifact_ref: ref,
+    });
   }
-  const inputs = (trace as Record<string, unknown>).inputs;
-  if (!inputs || typeof inputs !== 'object' || Array.isArray(inputs)) {
-    return false;
-  }
-  const inputRecord = inputs as Record<string, unknown>;
-  if (inputRecord.pack_artifact !== oldRef) {
-    return false;
-  }
-  inputRecord.pack_artifact = newRef;
-  return true;
 }
 
 function markReplay(payload: Record<string, unknown>, isReplay: boolean): void {
@@ -237,206 +226,8 @@ function markReplay(payload: Record<string, unknown>, isReplay: boolean): void {
   }
 }
 
-function updateReplayIdempotencyRecord(
-  store: IdeaEngineStore,
-  campaignId: string,
-  idempotencyKeyValue: string,
-  payload: Record<string, unknown>,
-): void {
-  const idempotencyStore = store.loadIdempotency<Record<string, unknown>>(campaignId);
-  const key = `${IMPORT_GENERATED_METHOD}:${idempotencyKeyValue}`;
-  const record = idempotencyStore[key] as Record<string, unknown> | undefined;
-  if (!record || typeof record !== 'object' || Array.isArray(record)) {
-    throw recoveryConflict(campaignId, 'idempotency record missing during import replay migration', {
-      idempotency_key: idempotencyKeyValue,
-    });
-  }
-  const response = record.response;
-  if (!response || typeof response !== 'object' || Array.isArray(response)) {
-    throw recoveryConflict(campaignId, 'idempotency record response malformed during import replay migration', {
-      idempotency_key: idempotencyKeyValue,
-    });
-  }
-  (response as Record<string, unknown>).payload = payload;
-  record.state = 'committed';
-  idempotencyStore[key] = record as Record<string, unknown>;
-  store.saveIdempotency(campaignId, idempotencyStore);
-}
-
-function updateNodeLogRefs(
-  store: IdeaEngineStore,
-  campaignId: string,
-  imported: ImportedEntry[],
-  oldRef: string,
-  newRef: string,
-): void {
-  const logPath = store.nodesLogPath(campaignId);
-  if (!existsSync(logPath)) {
-    return;
-  }
-  const importedIds = new Set(imported.map(entry => String(entry.node_id)));
-  const content = readFileSync(logPath, 'utf8');
-  let changed = false;
-  const lines = content.split('\n').map(line => {
-    if (!line.trim()) {
-      return line;
-    }
-    try {
-      const entry = JSON.parse(line) as Record<string, unknown>;
-      let entryChanged = false;
-      if (entry.pack_artifact_ref === oldRef) {
-        entry.pack_artifact_ref = newRef;
-        entryChanged = true;
-      }
-      const node = entry.node;
-      if (importedIds.has(String(entry.node_id)) && node && typeof node === 'object' && !Array.isArray(node)) {
-        entryChanged = replacePackArtifactRefInNode(node as Record<string, unknown>, oldRef, newRef) || entryChanged;
-      }
-      if (!entryChanged) {
-        return line;
-      }
-      changed = true;
-      return JSON.stringify(entry);
-    } catch {
-      return line;
-    }
-  });
-  if (!changed) {
-    return;
-  }
-  writeTextFileAtomic(logPath, lines.join('\n'));
-}
-
-function legacyFileBasename(artifactRef: string): string | null {
-  try {
-    return basename(fileURLToPath(new URL(artifactRef)));
-  } catch {
-    return null;
-  }
-}
-
-function candidateGenerationArtifactPaths(store: IdeaEngineStore, campaignId: string, legacyRef: string): string[] {
-  const candidates = new Set<string>();
-  try {
-    const directPath = store.artifactPathFromRef(legacyRef);
-    if (existsSync(directPath)) {
-      candidates.add(directPath);
-    }
-  } catch {
-    // A legacy file:// ref may point at the old machine/path after the project
-    // moved. The current store copy is still discoverable by content below.
-  }
-
-  const generationDir = dirname(store.artifactPath(campaignId, IMPORT_ARTIFACT_TYPE, '__scan__.json'));
-  if (!existsSync(generationDir)) {
-    return [...candidates];
-  }
-
-  const legacyName = legacyFileBasename(legacyRef);
-  const entries = readdirSync(generationDir)
-    .filter(name => name.endsWith('.json'))
-    .sort((left, right) => {
-      if (left === legacyName) return -1;
-      if (right === legacyName) return 1;
-      return left.localeCompare(right);
-    });
-  for (const entry of entries) {
-    candidates.add(store.artifactPath(campaignId, IMPORT_ARTIFACT_TYPE, entry));
-  }
-  return [...candidates];
-}
-
-function archiveWithRefsReplaced(
-  archive: ImportArchive,
-  imported: ImportedEntry[],
-  oldRef: string,
-  newRef: string,
-): ImportArchive {
-  const clone = structuredClone(archive) as ImportArchive;
-  const assembled = clone.engine_assembled?.nodes ?? {};
-  for (const entry of imported) {
-    const node = assembled[String(entry.node_id)];
-    if (node) {
-      replacePackArtifactRefInNode(node, oldRef, newRef);
-    }
-  }
-  return clone;
-}
-
-interface LegacyArchiveMigration {
-  archive: ImportArchive;
-  artifactPath: string;
-  newRef: string;
-}
-
-function searchLegacyArchiveForMigration(options: {
-  campaignId: string;
-  imported: ImportedEntry[];
-  legacyRef: string;
-  recordedArchiveHash: string;
-  recordedPackHash: string;
-  store: IdeaEngineStore;
-}): { match: LegacyArchiveMigration | null; packHashMatchCount: number } {
-  let packHashMatchCount = 0;
-  for (const artifactPath of candidateGenerationArtifactPaths(options.store, options.campaignId, options.legacyRef)) {
-    const archive = readArchiveFileOrNull(artifactPath);
-    if (!archive || !archive.pack || !archive.engine_assembled) {
-      continue;
-    }
-    if (payloadHash(archive.pack) !== options.recordedPackHash) {
-      continue;
-    }
-    packHashMatchCount += 1;
-    const newRef = options.store.portableArtifactRef(artifactPath, options.recordedPackHash);
-    if (payloadHash(archive as unknown as Record<string, unknown>) === options.recordedArchiveHash) {
-      return { match: { archive, artifactPath, newRef }, packHashMatchCount };
-    }
-
-    // Resumability: if a previous replay died after rewriting the archive but
-    // before updating idempotency, the current archive contains newRef while
-    // the stored record still carries legacyRef + the old archive_hash.
-    const legacyEquivalent = archiveWithRefsReplaced(archive, options.imported, newRef, options.legacyRef);
-    if (payloadHash(legacyEquivalent as unknown as Record<string, unknown>) === options.recordedArchiveHash) {
-      return { match: { archive, artifactPath, newRef }, packHashMatchCount };
-    }
-  }
-
-  return { match: null, packHashMatchCount };
-}
-
-function legacyArchiveNotFoundConflict(options: {
-  campaignId: string;
-  legacyRef: string;
-  packHashMatchCount: number;
-}): never {
-  throw recoveryConflict(options.campaignId, 'current pack artifact not found for legacy replay migration', {
-    matching_pack_hash_artifacts: options.packHashMatchCount,
-    pack_artifact_ref: options.legacyRef,
-  });
-}
-
-function findLegacyArchiveForMigration(options: {
-  campaignId: string;
-  imported: ImportedEntry[];
-  legacyRef: string;
-  recordedArchiveHash: string;
-  recordedPackHash: string;
-  store: IdeaEngineStore;
-}): LegacyArchiveMigration {
-  const search = searchLegacyArchiveForMigration(options);
-  if (search.match) {
-    return search.match;
-  }
-  legacyArchiveNotFoundConflict({
-    campaignId: options.campaignId,
-    legacyRef: options.legacyRef,
-    packHashMatchCount: search.packHashMatchCount,
-  });
-}
-
 export function refreshImportGeneratedReplay(
   store: IdeaEngineStore,
-  idempotencyKeyValue: string,
   replayPayload: Record<string, unknown>,
 ): Record<string, unknown> {
   const payload = structuredClone(replayPayload);
@@ -456,48 +247,16 @@ export function refreshImportGeneratedReplay(
         pack_artifact_ref: packArtifactRef,
       });
     }
+    const archive = loadArchiveOrNull(store, campaignId, packArtifactRef);
+    if (!archive) {
+      throw recoveryConflict(campaignId, 'committed generation archive is missing', { pack_artifact_ref: packArtifactRef });
+    }
+    verifyImportArchive(campaignId, archive, packArtifactRef, recordedPackHash, recordedArchiveHash);
     markReplay(payload, true);
     return payload;
   }
 
-  if (!packArtifactRef.startsWith('file://')) {
-    throw recoveryConflict(campaignId, 'pack artifact ref is neither project:// nor legacy file://', {
-      pack_artifact_ref: packArtifactRef,
-    });
-  }
-
-  const { archive, artifactPath, newRef } = findLegacyArchiveForMigration({
-    campaignId,
-    imported,
-    legacyRef: packArtifactRef,
-    recordedArchiveHash,
-    recordedPackHash,
-    store,
-  });
-  const migratedArchive = archiveWithRefsReplaced(archive, imported, packArtifactRef, newRef);
-  const newArchiveHash = payloadHash(migratedArchive as unknown as Record<string, unknown>);
-  writeJsonFileAtomic(artifactPath, migratedArchive as unknown as Record<string, unknown>);
-
-  const nodes = store.loadNodes<Record<string, unknown>>(campaignId);
-  let nodesMutated = false;
-  for (const entry of imported) {
-    const node = nodes[String(entry.node_id)];
-    if (node) {
-      nodesMutated = replacePackArtifactRefInNode(node, packArtifactRef, newRef) || nodesMutated;
-    }
-  }
-  if (nodesMutated) {
-    store.saveNodes(campaignId, nodes);
-  }
-  updateNodeLogRefs(store, campaignId, imported, packArtifactRef, newRef);
-
-  payload.pack_artifact_ref = newRef;
-  payload.archive_hash = newArchiveHash;
-  const storedPayload = structuredClone(payload);
-  markReplay(storedPayload, false);
-  updateReplayIdempotencyRecord(store, campaignId, idempotencyKeyValue, storedPayload);
-  markReplay(payload, true);
-  return payload;
+  throw recoveryConflict(campaignId, 'historical generation archives are read-only; original evidence retained');
 }
 
 /**
@@ -539,43 +298,10 @@ export function recoverImportGenerated(
   const nodes = store.loadNodes<Record<string, unknown>>(campaignId);
   const anyNodePresent = imported.some(entry => nodes[String(entry.node_id)] !== undefined);
 
-  let archive: ImportArchive | null;
-  let effectivePackArtifactRef = packArtifactRef;
-  let effectiveArchiveHash = recordedArchiveHash;
-  let legacyMigrationPath: string | null = null;
-  let legacyMigrationOldRef: string | null = null;
-  let legacyMigrationNewRef: string | null = null;
-  if (packArtifactRef.startsWith('file://')) {
-    const search = searchLegacyArchiveForMigration({
-      campaignId,
-      imported,
-      legacyRef: packArtifactRef,
-      recordedArchiveHash,
-      recordedPackHash,
-      store,
-    });
-    if (!search.match) {
-      if (!anyNodePresent) {
-        // Crash landed between the prepared record and the first store write:
-        // zero effects exist, so the generic delete-and-re-execute path is safe.
-        return false;
-      }
-      legacyArchiveNotFoundConflict({
-        campaignId,
-        legacyRef: packArtifactRef,
-        packHashMatchCount: search.packHashMatchCount,
-      });
-    }
-    legacyMigrationPath = search.match.artifactPath;
-    legacyMigrationOldRef = packArtifactRef;
-    legacyMigrationNewRef = search.match.newRef;
-    effectivePackArtifactRef = search.match.newRef;
-    archive = archiveWithRefsReplaced(search.match.archive, imported, packArtifactRef, search.match.newRef);
-    effectiveArchiveHash = payloadHash(archive as unknown as Record<string, unknown>);
-  } else {
-    archive = loadArchiveOrNull(store, campaignId, packArtifactRef);
+  if (!packArtifactRef.startsWith('project://')) {
+    throw recoveryConflict(campaignId, 'historical generation archives are read-only; original evidence retained');
   }
-
+  const archive = loadArchiveOrNull(store, campaignId, packArtifactRef);
   if (!archive) {
     if (!anyNodePresent) {
       // Crash landed between the prepared record and the first store write:
@@ -587,27 +313,30 @@ export function recoverImportGenerated(
     });
   }
 
-  const refHash = store.artifactHashFromRef(effectivePackArtifactRef);
+  const refHash = store.artifactHashFromRef(packArtifactRef);
   if (refHash !== null && refHash !== recordedPackHash) {
     throw recoveryConflict(campaignId, 'pack artifact ref hash disagrees with recorded pack_hash', {
-      pack_artifact_ref: effectivePackArtifactRef,
+      pack_artifact_ref: packArtifactRef,
     });
   }
 
-  // archive_hash covers the ENTIRE artifact — verbatim pack AND the
-  // engine-assembled node payloads completion may re-write below. Verifying
-  // it first means recovery only ever completes from content the original
-  // execution produced and schema-validated (pinned, not trusted); a
-  // tampered/corrupted engine_assembled section can never be imported.
-  if (legacyMigrationPath === null && payloadHash(archive as unknown as Record<string, unknown>) !== recordedArchiveHash) {
-    throw recoveryConflict(campaignId, 'archived artifact does not match recorded archive_hash', {
-      pack_artifact_ref: packArtifactRef,
-    });
-  }
-  if (payloadHash(archive.pack) !== recordedPackHash) {
-    throw recoveryConflict(campaignId, 'archived pack content does not match recorded pack_hash', {
-      pack_artifact_ref: packArtifactRef,
-    });
+  verifyImportArchive(campaignId, archive, packArtifactRef, recordedPackHash, recordedArchiveHash);
+
+  // A crash can leave a verified archive but no published nodes. Another
+  // pack may since have occupied the same slot or imported the same card.
+  // Already published nodes may legitimately have been revised after import.
+  if (imported.some(entry => !nodes[entry.node_id])) {
+    const priorNodes = { ...nodes };
+    for (const entry of imported) delete priorNodes[entry.node_id];
+    const nodesHash = payloadHash(priorNodes);
+    const candidates = archive.pack.candidates;
+    if (!Array.isArray(candidates) || candidates.length !== imported.length
+      || candidates.some(candidate => candidate?.dedup?.nodes_hash !== nodesHash)) {
+      throw recoveryConflict(campaignId, 'campaign nodes changed before the archived import was published');
+    }
+    if (store.loadCampaign(campaignId)?.status !== 'running') {
+      throw recoveryConflict(campaignId, 'cannot publish imported nodes into an inactive campaign');
+    }
   }
 
   const assembled = archive.engine_assembled?.nodes ?? {};
@@ -627,47 +356,27 @@ export function recoverImportGenerated(
       nodesMutated = true;
       continue;
     }
-    const comparableCurrent = structuredClone(current);
-    if (legacyMigrationOldRef !== null && legacyMigrationNewRef !== null) {
-      replacePackArtifactRefInNode(comparableCurrent, legacyMigrationOldRef, legacyMigrationNewRef);
-    }
-    if (!provenanceRewriteChainMatches(comparableCurrent, expected, idempotencyRecords, campaignId, nodeId)) {
+    if (!provenanceRewriteChainMatches(current, expected, idempotencyRecords, campaignId, nodeId)) {
       throw recoveryConflict(campaignId, 'stored node operator-trace novelty provenance does not form a valid rewrite chain from the archived import', {
         node_id: nodeId,
       });
     }
-    if (canonicalJson(immutableNodeProjectionExcludingProvenanceChain(comparableCurrent)) !== canonicalJson(immutableNodeProjectionExcludingProvenanceChain(expected))) {
+    if (canonicalJson(immutableNodeProjectionExcludingProvenanceChain(current)) !== canonicalJson(immutableNodeProjectionExcludingProvenanceChain(expected))) {
       throw recoveryConflict(campaignId, 'stored node disagrees with the archived import on immutable fields', {
         node_id: nodeId,
       });
     }
-    if (
-      legacyMigrationOldRef !== null
-      && legacyMigrationNewRef !== null
-      && replacePackArtifactRefInNode(current, legacyMigrationOldRef, legacyMigrationNewRef)
-    ) {
-      nodesMutated = true;
-    }
-  }
-  if (legacyMigrationPath !== null) {
-    writeJsonFileAtomic(legacyMigrationPath, archive as unknown as Record<string, unknown>);
   }
   if (nodesMutated) {
     store.saveNodes(campaignId, nodes);
   }
-  if (legacyMigrationOldRef !== null && legacyMigrationNewRef !== null) {
-    updateNodeLogRefs(store, campaignId, imported, legacyMigrationOldRef, legacyMigrationNewRef);
-    payload.pack_artifact_ref = legacyMigrationNewRef;
-    payload.archive_hash = effectiveArchiveHash;
-  }
-
   const logged = loggedCreateNodeIds(store, campaignId);
   for (const entry of imported) {
     const nodeId = String(entry.node_id);
     if (!logged.has(nodeId)) {
       store.appendNodeLog(campaignId, assembled[nodeId]!, 'create', {
         method: IMPORT_GENERATED_METHOD,
-        pack_artifact_ref: effectivePackArtifactRef,
+        pack_artifact_ref: packArtifactRef,
       });
     }
   }
@@ -675,20 +384,11 @@ export function recoverImportGenerated(
   // usage.nodes_used is derived state (total node count, as campaign.init
   // defines it), so recovery recomputes rather than comparing a recorded
   // counter — robust to imports/promotions that ran between crash and retry.
-  const campaign = store.loadCampaign<Record<string, unknown> & { campaign_id: string }>(campaignId);
+  const campaign = store.loadCampaign<CampaignRecord>(campaignId);
   if (!campaign) {
     throw recoveryConflict(campaignId, 'campaign manifest missing during import recovery');
   }
-  const usage = campaign.usage as Record<string, number>;
-  const nodeCount = Object.keys(store.loadNodes<Record<string, unknown>>(campaignId)).length;
-  if (Number(usage.nodes_used) !== nodeCount) {
-    usage.nodes_used = nodeCount;
-    const budgeted = campaign as unknown as { budget: Record<string, number | null>; usage: Record<string, number> };
-    if (campaign.status === 'running' && exhaustedDimensions(budgeted).length > 0) {
-      // Only running → exhausted: recovery never resurrects paused/completed
-      // campaigns and never un-exhausts one.
-      campaign.status = 'exhausted';
-    }
+  if (accountForPublishedNodes(campaign, Object.keys(nodes).length)) {
     store.saveCampaign(campaign);
   }
 

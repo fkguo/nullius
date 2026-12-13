@@ -208,7 +208,21 @@ export const ConnectionsResultSchema = z.object({
     })
   ),
   isolated_papers: z.array(z.string()),
+  // Completeness of the requested adjacency lookups, not of title enrichment.
+  complete: z.boolean(),
+  unknown_papers: z.array(z.string()),
+  reference_lookups: z.array(z.object({
+    recid: z.string(),
+    status: z.enum(['returned', 'unavailable']),
+    returned_count: z.number().int().nonnegative(),
+    unresolved_count: z.number().int().nonnegative(),
+    truncated_by_limit: z.boolean(),
+    error: z.string().optional(),
+    // Partial results retain the resolved targets needed to resume traversal.
+    targets: z.array(z.object({ recid: z.string(), title: z.string() })).optional(),
+  })),
   external_hubs: z.array(PaperSummarySchema).optional(),
+  external_hubs_missing_metadata: z.array(z.string()).optional(),
 });
 export type ConnectionsResult = z.infer<typeof ConnectionsResultSchema>;
 

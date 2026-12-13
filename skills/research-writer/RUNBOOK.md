@@ -35,9 +35,19 @@ python3 scripts/bin/check_result_traceability.py \
 
 Use the traceability check for manuscripts using project result figures/numbers.
 Its input is the actual `traceability_manifest.json` described in [SKILL.md](SKILL.md).
-Read the report and repair missing or stale bindings. Reviewers check unannotated
+Choose a fresh Markdown path for `--report` or refresh the same manifest's own
+report. Inputs, outputs, run evidence and unrelated documents are protected
+even if validation fails. Read the report and repair missing or stale bindings. Reviewers check unannotated
 values and whether declared values match the cited result; the checker only
 checks the declared bindings and metadata.
+
+Include a table or plot for quantitative literature comparisons, including
+discrepancies. For a few entries show both values, signed differences and
+resolution. Compare curves at the same coordinates and units with uncertainties,
+separating incompatible conditions and clearly identifying updated inputs.
+A new prediction without a comparison needs no artificial reference series.
+Check the quantities before preparing the display and inspect the rendered
+version before inclusion. Layout changes reuse the checked data.
 
 For scientific result figures/tables, use the existing `figure-hygiene` skill to
 check values, units, source identity and final display. After preparing real
@@ -67,11 +77,21 @@ all doubled backslashes: `\\` can be a legitimate TeX row break.
 
 ## Build and inspect
 
-For a normal paper directory, use its actual entry point:
+The default traceability check is static. It can be `READY` with
+`compiled figures: pending`, even when a checksum is absent. Source-only
+work needs no PDF. A paper with no result figures needs no extra figure
+build (`not_applicable`). Use its own build command if a PDF is requested.
+
+For a trusted ordinary manuscript with result figures, run this in place
+of the normal PDF build. The entry point is relative to `--root`. This
+uses latexmk, writes the PDF, recorder, log and available bibliography
+output in the paper directory, and leaves the bibliography source and
+scaffold manifest alone.
 
 ```bash
-cd /path/to/project/paper
-latexmk -pdf main.tex
+python3 scripts/bin/check_result_traceability.py \
+  --root /path/to/project/paper --compile main.tex \
+  --report /path/to/project/paper/result_traceability_report.md
 ```
 
 Read build warnings and inspect the current PDF, especially equations, figure and
@@ -86,8 +106,15 @@ bash scripts/bin/research_writer_consume_paper_manifest.sh \
   --paper-manifest /path/to/paper/paper_manifest.json --compile
 ```
 
-The consumer validates the manifest's files, applies bibliography hygiene and
-records its operations in `build_trace.jsonl` and `export_manifest.json`.
+Add `--dry-run` to preview bibliography changes on standard output. A preview
+writes no files or audit entries, even on failure or with `--compile`.
+
+The consumer expects one active literal `\bibliography{...}` in the main
+source. A commented command does not count. The first edit saves the original
+bytes in a sibling `.bak`. Work on a writable paper copy outside run evidence
+directories, using unaliased regular files for the entry point, manual
+bibliography and output paths. A normal invocation records its operations
+in `build_trace.jsonl` and `export_manifest.json`.
 `--compile` is a real build request: absence of `latexmk` or a failed build returns
 failure and does not advertise an old PDF as current output. Without that flag,
 validation alone does not certify a PDF. Scientific review and display checks
@@ -99,6 +126,30 @@ manifest. `--writer-export` rechecks these bindings before copying. Rebuild afte
 changing a bound source/output, and rebuild older compiled receipts without
 bindings before presenting them as a current build. Use explicit inclusion for
 historical files whose status is intentionally retained.
+
+When that build includes result figures, reuse the consumer's current
+receipt in the original directory and environment. This command only reads
+the build and writes the requested report.
+
+```bash
+python3 scripts/bin/check_result_traceability.py \
+  --root /path/to/project/paper \
+  --build-receipt /path/to/project/paper/export_manifest.json \
+  --report /path/to/project/paper/result_traceability_report.md
+```
+
+Check for exit 0 and `compiled figures: verified`. Both routes require an
+unexempted whole-paper scan, unique literal paths, figure checksums and the
+same build's input files, recorder and PDF. The configuration digest covers
+the writer command, detected latexmk and pdfLaTeX executables, local and user
+latexmk settings and TeX search settings. It does not capture arbitrary code
+run by a custom build, or reproduce another host's TeX installation.
+
+Use explicit directories and extensions for ambiguous names or macros.
+For a stale or incomplete receipt, retain the old evidence and check a fresh
+build. A standalone recorder cannot establish what produced an existing PDF.
+The recorder shows which graphic files were read. It cannot tell which panel
+appeared on a page or whether cropping and captions are correct. Inspect them.
 
 For a submission bundle, use `research_writer_package_arxiv.py --help` and its
 existing packaging contract. Recheck the packaged sources/dependencies; packaging
@@ -142,6 +193,7 @@ python3 scripts/bin/fetch_prl_style_corpus.py \
 ### Prepare reading packs
 
 This produces per-paper packs (Abstract/Intro/Conclusions + semantically curated diagnostics paragraphs, with deterministic fallback candidates) to enable clean-room, auditable extraction of discussion logic.
+Paragraph length does not decide relevance. Check the original passages at the supplied line references before reusing a lesson. A completed model file means the runner exited successfully and the required prose sections are populated. Review the argument map and its source support separately. Keep offline stub runs in a separate output directory.
 
 ```bash
 python3 scripts/bin/research_writer_learn_discussion_logic.py \

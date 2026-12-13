@@ -12,7 +12,7 @@ SKILLS = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(SKILLS / "research-team/scripts/gates"))
 sys.path.insert(0, str(SKILLS / "derivation-verify/scripts"))
 from check_independent_reproduction import MEMBERS, _collect_member_sources, _safe_tag, assessment_packet
-from run_multi_backend import MultiTaskRunner, extract_json, _DEFAULT_RUNNER
+from run_multi_backend import MultiTaskRunner, comparison_object, _DEFAULT_RUNNER
 from request_capacity import request_budgets, validate_request_bytes, validate_request_capacity
 
 
@@ -39,7 +39,8 @@ ASSESSOR_SYSTEM = (
         "{index:1,source_span:exact construction_body excerpt,reason:substantive analysis}]}]. Distinguish a legitimate "
         "library from reuse of the claimant computation; unaddressed shared code prevents confirmation. "
         "Also read the exact project requirements. "
-        "If requires_method_diversity is true, assess the declared shared-failure risk and return "
+        "If requires_method_diversity is true, return exactly one assessment of the member pair. "
+        "Copy method_diversity_risk verbatim into risk and explain the mechanisms in method_analysis. Return "
         "method_risk_assessments: array of {indices:[i,j], addresses_shared_failure:boolean, "
         "methods_distinct:boolean (actual mechanisms, never labels), risk:string, method_analysis:string, "
         "evidence:[{index:i,source_span:string,reason:string},{index:j,source_span:string,reason:string}]}. Both spans must be exact "
@@ -68,7 +69,7 @@ def main() -> int:
         p.error("--timeout-secs must be nonnegative")
     from team_config import load_strict_team_config
     try:
-        cfg = load_strict_team_config(a.notes)
+        cfg = load_strict_team_config(a.notes, project_root=a.project_root)
     except (ValueError, OSError, UnicodeError) as error:
         print(f"UNAVAILABLE: review configuration invalid: {error}", file=sys.stderr)
         return 1
@@ -98,7 +99,7 @@ def main() -> int:
                              timeout=a.timeout_secs, tools=False, config=None,
                              live_capture=a.live_capture or a.model.startswith("claude/"),
                              context_tokens=budgets["context_tokens"], context_bytes=budgets["context_bytes"])
-    result = extract_json(runner.run(a.model, ASSESSOR_SYSTEM, prompt, "source-assessment"))
+    result = comparison_object(runner.run(a.model, ASSESSOR_SYSTEM, prompt, "source-assessment"))
     if not result:
         return 1
     # Bind the parsed assessment to the exact actual launcher request/output.

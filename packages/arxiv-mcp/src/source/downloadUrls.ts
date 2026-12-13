@@ -5,7 +5,7 @@
  * without fetching full metadata.
  */
 
-import { normalizeArxivId, checkSourceAvailability } from './arxivSource.js';
+import { normalizeArxivRevision, checkSourceAvailability } from './arxivSource.js';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Constants
@@ -20,7 +20,7 @@ const ARXIV_DOWNLOAD_BASE = 'https://arxiv.org';
 // Types
 // ─────────────────────────────────────────────────────────────────────────────
 
-/** Tri-state: true=available, false=unavailable, null=not checked */
+/** Tri-state: true=available, false=unavailable, null=not checked or inconclusive */
 export type SourceAvailability = boolean | null;
 
 export interface GetDownloadUrlsParams {
@@ -52,7 +52,7 @@ export async function getDownloadUrls(
 ): Promise<GetDownloadUrlsResult> {
   const { identifier, check_availability = false } = params;
 
-  const arxivId = normalizeArxivId(identifier);
+  const arxivId = normalizeArxivRevision(identifier);
 
   if (!arxivId) {
     return { has_source: false, source_available: null };
@@ -71,7 +71,7 @@ export async function getDownloadUrls(
   if (check_availability) {
     const available = await checkSourceAvailability(arxivId);
     result.source_available = available;
-    result.has_source = available;
+    result.has_source = available === true;
   }
 
   return result;

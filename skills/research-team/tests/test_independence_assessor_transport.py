@@ -119,6 +119,38 @@ def test_crlf_constructed_bodies_match_quotes_written_with_plain_newlines():
     assert evaluate_assessment(packet, result)[0] == []
 
 
+def test_method_risk_requires_one_assessment_of_the_declared_failure():
+    from check_independent_reproduction import evaluate_assessment
+    risk = "Initial offset"
+    bodies = ["accumulate from zero", "count the union of disjoint intervals"]
+    lanes = [{"execution_id": str(i), "derivation": body, "construction_body": body}
+             for i, body in enumerate(bodies)]
+    packet = {"input_sha256": "fixture", "derivations": lanes,
+              "requirements": {"requires_method_diversity": True, "method_diversity_risk": risk}}
+    quotes = [{"index": i, "source_span": body, "reason": "This source shows the starting convention."}
+              for i, body in enumerate(bodies)]
+    records = [{"index": i, "input_independent": True, "execution_independent": True,
+                "construction_independent": True, "method_applicable": True, "diagnostic": True,
+                "unresolved_defects": [], "evidence": {axis: quote for axis in
+                    ("input", "execution", "construction", "applicability", "diagnostic")}}
+               for i, quote in enumerate(quotes)]
+    assessment = {"input_sha256": packet["input_sha256"], "assessor_role": "independent_source_review",
+                  "independence_assessments": records}
+    pair = {"indices": [0, 1], "methods_distinct": True, "addresses_shared_failure": True, "risk": risk,
+            "method_analysis": "Counting the intervals avoids the explicit initial accumulator.", "evidence": quotes}
+
+    def accepted(*rows):
+        return evaluate_assessment(packet, {**assessment, "method_risk_assessments": list(rows)})[0]
+
+    assert accepted(pair) == [0, 1]
+    assert accepted({**pair, "risk": "A completely different rounding risk."}) == []
+    assert accepted({**pair, "evidence": quotes[:1]}) == []
+    veto = {**pair, "indices": [1, 0], "addresses_shared_failure": False}
+    assert accepted(pair, veto) == accepted(veto, pair) == []
+    packet["requirements"]["method_diversity_risk"] = ""
+    assert accepted(pair) == []
+
+
 def test_recursive_shared_library_and_raw_input_closure(tmp_path):
     proj = _make_project(tmp_path)
     _write(proj / "shared_math.py", "import nested_math\ndef combine(values):\n    return nested_math.combine(values)\n")
@@ -200,15 +232,20 @@ def test_consumer_rejects_nonempty_prose_and_skip_bypass(tmp_path, gate_enabled)
     assert json.loads(proc.stdout)["meta"]["independent_confirmations"] == 0
 
 
+def _consumer_command(proj, aev, bev, model="claude/fixture"):
+    a = proj / json.loads(aev.read_text())["original_transport"]["stages"]["final"]["output"]["path"]
+    b = proj / json.loads(bev.read_text())["original_transport"]["stages"]["final"]["output"]["path"]
+    return [sys.executable, str(TEAM_GATE), "--member-a", str(a), "--member-b", str(b),
+        "--notes", str(proj / "notes.md"), "--project-root", str(proj), "--tag", TAG,
+        "--member-a-evidence", str(aev), "--member-b-evidence", str(bev),
+        "--assessor-context-tokens", "1000000", "--assessor-context-bytes", "800000",
+        "--assessor-model", model, "--assessor-runner", str(proj / "fixture_assessor_launcher.py")]
+
+
 def test_consumer_carries_only_fresh_confirmation_refs(tmp_path):
     proj = _make_project(tmp_path)
     aev, bev, assessment = setup(proj, structured_reports=True)
-    a = proj / json.loads(aev.read_text())["original_transport"]["stages"]["final"]["output"]["path"]
-    b = proj / json.loads(bev.read_text())["original_transport"]["stages"]["final"]["output"]["path"]
-    cmd = [sys.executable, str(TEAM_GATE), "--member-a", str(a), "--member-b", str(b),
-        "--notes", str(proj / "notes.md"), "--project-root", str(proj), "--tag", TAG,
-        "--member-a-evidence", str(aev), "--member-b-evidence", str(bev),
-        "--assessor-context-tokens", "1000000", "--assessor-context-bytes", "800000", "--assessor-model", "claude/fixture", "--assessor-runner", str(proj / "fixture_assessor_launcher.py")]
+    cmd = _consumer_command(proj, aev, bev)
     proc = subprocess.run(cmd, capture_output=True, text=True)
     assert proc.returncode == 0, proc.stderr
     meta = json.loads(proc.stdout)["meta"]
@@ -216,8 +253,54 @@ def test_consumer_carries_only_fresh_confirmation_refs(tmp_path):
     actual = Path(meta["confirmation_refs"][0]["path"])
     assert actual != assessment and actual.is_file()
     assert meta["confirmation_refs"][0]["sha256"] == hashlib.sha256(actual.read_bytes()).hexdigest()
+    gate = json.loads((assessment.parent / "independent_reproduction_gate.json").read_text())
+    assert gate["meta"]["independence"]["method_diversity"] == ["independent direct sum"] * 2
+    assert not gate["reasons"]
     (proj / "raw_inputs.json").write_text('{"values":[17,26]}')
-    assert subprocess.run(cmd, capture_output=True).returncode == 1
+    stale = subprocess.run(cmd, capture_output=True)
+    assert stale.returncode == 1 and json.loads(stale.stdout)["meta"]["confirmation_refs"] == []
+
+
+@pytest.mark.parametrize("variant", ["methods-absent", "methods-empty", "methods-boolean",
+                                     "methods-blank", "families-invalid"])
+def test_group_descriptions_are_diagnostic_only(tmp_path, variant):
+    proj = _make_project(tmp_path)
+    a, b, prior = setup(proj, structured_reports=True)
+    cmd = _consumer_command(proj, a, b, f"claude/{variant}")
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+    meta = json.loads(proc.stdout)["meta"]
+    gate = json.loads((prior.parent / "independent_reproduction_gate.json").read_text())
+    assert gate["meta"]["independence"]["accepted_evidence_indices"] == [0, 1]
+    field = variant.split("-")[0]
+    diagnostic = "method_diversity" if field == "methods" else "model_family_diversity"
+    assert gate["meta"]["independence"][diagnostic] == []
+    assert any(field in note for note in gate["reasons"]) and field in proc.stderr
+    assert meta["independent_confirmations"] == 2
+    assert meta["confirmation_refs"] == gate["meta"]["confirmation_refs"]
+    assert Path(meta["confirmation_refs"][0]["path"]) != prior
+
+
+@pytest.mark.parametrize("variant, indices, reason", [
+    ("missing-construction", [1], "member_a lacks an accepted source-grounded assessment"),
+    ("methods-renamed", [], "project shared-failure/method-risk"),
+])
+def test_method_labels_cannot_replace_construction_or_risk_evidence(tmp_path, variant, indices, reason):
+    proj = _make_project(tmp_path)
+    if variant == "methods-renamed":
+        config = proj / "research_team_config.json"
+        cfg = json.loads(config.read_text())
+        cfg["independent_reproduction"] = {"requires_method_diversity": True,
+            "method_diversity_risk": "Shared initialization error in a direct accumulator."}
+        config.write_text(json.dumps(cfg))
+    a, b, prior = setup(proj, structured_reports=True)
+    proc = subprocess.run(_consumer_command(proj, a, b, f"claude/{variant}"), capture_output=True, text=True)
+    gate = json.loads((prior.parent / "independent_reproduction_gate.json").read_text())
+    assert gate["meta"]["independence"]["accepted_evidence_indices"] == indices
+    assert proc.returncode == 1, proc.stderr
+    assert reason in " ".join(json.loads(proc.stdout)["reasons"])
+    meta = json.loads(proc.stdout)["meta"]
+    assert meta["independent_confirmations"] == 0 and meta["confirmation_refs"] == []
 
 
 def test_imported_author_receipt_has_no_current_invocation_authority(tmp_path):
@@ -232,6 +315,8 @@ def test_imported_author_receipt_has_no_current_invocation_authority(tmp_path):
     result = json.loads(proc.stdout)
     assert proc.returncode == 1 and result["meta"]["independent_confirmations"] == 0
     assert "fresh source-assessor invocation" in " ".join(result["reasons"])
+    assert result["meta"]["independence"]["method_diversity"] == []
+    assert result["meta"]["independence"]["model_family_diversity"] == []
 
 
 def test_consumer_cannot_promote_a_historical_receipt_without_fresh_call(tmp_path):
@@ -268,3 +353,13 @@ def test_substituted_ready_reports_cannot_mask_the_executed_report(tmp_path):
     result=json.loads(proc.stdout)
     assert proc.returncode == 1 and result['meta']['independent_confirmations'] == 0
     assert 'original executed member report' in ' '.join(result['reasons'])
+
+
+@pytest.mark.parametrize("model", ["claude/two-replies", "claude/repeated-key"])
+def test_ambiguous_assessor_cannot_certify_a_member(tmp_path, model):
+    proj = _make_project(tmp_path)
+    a, b = _seed_member(proj, "member_a"), _seed_member(proj, "member_b")
+    executed, receipt = create_assessment(proj, TAG, a, b, model=model)
+    assert executed.returncode == 1 and not receipt.exists()
+    proc, payload = _run_gate(proj, a, b, assess=False)
+    assert proc.returncode != 0 and payload["meta"]["independent_confirmations"] == 0

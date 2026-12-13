@@ -4,10 +4,10 @@ import * as path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 
 vi.mock('../../../src/utils/arxivCompat.js', () => ({
-  getPaperContent: vi.fn(),
+  loadLatexSource: vi.fn(),
 }));
 
-const { getPaperContent } = await import('../../../src/utils/arxivCompat.js');
+const { loadLatexSource } = await import('../../../src/utils/arxivCompat.js');
 const { parseLatexContent } = await import('../../../src/tools/research/parseLatexContent.js');
 
 describe('source citation extraction after stance-tool retirement', () => {
@@ -21,12 +21,15 @@ For $L \to \infty$, the comparison with \cite{Gamma:2022} requires different ass
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'nullius-citation-source-'));
     const mainTex = path.join(directory, 'main.tex');
     fs.writeFileSync(mainTex, source);
-    vi.mocked(getPaperContent).mockResolvedValueOnce({
-      success: true,
-      source_type: 'latex',
-      arxiv_id: '2301.12345',
-      main_tex: mainTex,
-    } as Awaited<ReturnType<typeof getPaperContent>>);
+    vi.mocked(loadLatexSource).mockResolvedValueOnce({
+      content: {
+        success: true,
+        source_type: 'latex',
+        arxiv_id: '2301.12345',
+        main_tex: mainTex,
+      },
+      files: new Map([[mainTex, source]]),
+    } as Awaited<ReturnType<typeof loadLatexSource>>);
     const createMessage = vi.fn().mockRejectedValue(new Error('citation extraction must not invoke sampling'));
 
     try {
@@ -37,9 +40,9 @@ For $L \to \infty$, the comparison with \cite{Gamma:2022} requires different ass
         _mcp: { createMessage },
       });
 
-      expect(getPaperContent).toHaveBeenCalledWith({
-        identifier: '2301.12345', prefer: 'latex', extract: true,
-      });
+      expect(loadLatexSource).toHaveBeenCalledWith(expect.objectContaining({
+        identifier: '2301.12345',
+      }));
       expect(result.metadata.source_file).toBe(mainTex);
       expect(result.citations).toHaveLength(2);
       expect(result.citations?.[0]).toMatchObject({

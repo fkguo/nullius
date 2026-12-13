@@ -26,7 +26,7 @@ ev_tension = observe(
     "within an explicitly stated scope.",
     rationale=(
         "evidence_family: executed-trial; correlation_model: single; "
-        "anchor: executed discriminating-trial artifact (test fixture)"
+        "anchor: artifact runs/trial/response.json"
     ),
 )
 infer(
@@ -55,15 +55,14 @@ infer(
 '''
 
 IDEA_SPECIFIC_CLAIMS = {
-    "The idea merits sustained verification effort.": (
-        "The executed comparison merits sustained verification because it "
-        "can distinguish two recorded explanations."
+    "The idea would make a substantive scientific contribution.": (
+        "The executed comparison can resolve an ambiguity between two recorded explanations."
     ),
-    "The idea resolves an anchored open tension.": (
+    "The idea resolves a significant open question or exposes a faulty premise.": (
         "The executed comparison rules out one recorded explanation within "
         "the stated range."
     ),
-    "The idea's results feed an anchored chain of downstream problems.": (
+    "The idea enables a specific new application.": (
         "The resulting discriminator can be applied to two subsequent "
         "comparisons that use the same measured response."
     ),
@@ -71,13 +70,14 @@ IDEA_SPECIFIC_CLAIMS = {
         "The proposed mechanism predicts a response distinct from the "
         "recorded alternative under the trial condition."
     ),
-    "The idea is testable within an open verification window.": (
-        "The required response and comparison data are available for an "
-        "immediate discriminating trial."
+    "The conclusion holds across distinct settings.": (
+        "The response remains distinct under a second set of assumptions."
     ),
-    "A bounded, decisive first check of the idea exists.": (
-        "One bounded trial at the specified condition decides whether the "
-        "predicted separation is present."
+    "The prediction distinguishes the idea from a competing explanation.": (
+        "The two explanations predict opposite signs of the recorded response."
+    ),
+    "The idea yields a result absent from the closest prior work.": (
+        "The closest study did not determine the response sign."
     ),
 }
 
@@ -103,6 +103,7 @@ def run_extract(package_dir, gaia_bin, capsys, extra_args=()):
             "--package", str(package_dir),
             "--project-root", str(Path(package_dir).parent),
             "--gaia-bin", gaia_bin,
+            "--campaign-id", "campaign-e2e", "--node-id", "node-e2e", "--revision", "2",
             *extra_args,
         ]
     )
@@ -243,9 +244,9 @@ def test_exclusive_is_binary_and_pairwise_expansion_compiles(
     capsys.readouterr()
     package_dir = tmp_path / "rivals-idea-gaia"
     module_init = scaffold.find_module_dir(package_dir) / "__init__.py"
-    module_init.write_text(
-        module_init.read_text(encoding="utf-8") + EXCLUSIVITY_SNIPPET,
-        encoding="utf-8",
-    )
+    text = module_init.read_text(encoding="utf-8")
+    for generic, specific in IDEA_SPECIFIC_CLAIMS.items():
+        text = text.replace(generic, specific)
+    module_init.write_text(text + EXCLUSIVITY_SNIPPET, encoding="utf-8")
     posterior = run_extract(package_dir, gaia_bin, capsys)
     assert posterior["evidence_count"] == 0  # exclusivity is not evidence

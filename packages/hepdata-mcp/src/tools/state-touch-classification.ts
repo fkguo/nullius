@@ -5,11 +5,8 @@
  * through the hepdata-mcp standalone dispatcher are NO_STATE_TOUCH:
  *
  *   - search / get_record / get_table → pure HTTP, no fs writes
- *   - download → writes submission artifacts (zip/json/tar.gz depending on
- *     format) to `getArtifactsDir()/submissions/<id>/`
- *     = `~/.hep-mcp/hepdata/artifacts/submissions/` or
- *     `$HEPDATA_DATA_DIR/...` (`src/data/dataDir.ts:8,17-31,44-46`);
- *     generic cache, never project-keyed.
+ *   - download → stores immutable submission revisions in the configured
+ *     data directory. Project routing belongs to the hep-mcp dispatcher.
  */
 export function isStateTouchingHepdataMcp(_toolName: string): boolean {
   return false;

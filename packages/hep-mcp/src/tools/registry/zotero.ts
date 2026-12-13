@@ -31,7 +31,7 @@ const RAW_ZOTERO_TOOL_SPECS: Omit<ToolSpec, 'riskLevel'>[] = ZOTERO_INTEGRATION_
         tier: 'core',
         exposure: 'standard',
         description:
-          'Map Zotero items to INSPIRE recids (Zotero item → identifiers → INSPIRE recid), writing `zotero_map_v1.json` + the requests/responses of its INSPIRE lookups into output_dir inside project_root. Requires Zotero Local API; resolves via INSPIRE when needed (network).',
+          'Map Zotero items to INSPIRE recids (Zotero item → identifiers → INSPIRE recid), writing `zotero_map_v1.json` + the requests/responses of its INSPIRE lookups into output_dir inside project_root. Requires Zotero Local API; checks DOI or arXiv against INSPIRE (network), including when the item also supplies a record number. A missing secondary arXiv match is marked unverified.',
         zodSchema: HepImportFromZoteroToolSchema,
         handler: async (params, ctx) => {
           const raw = ctx.rawArgs ?? {};
@@ -58,7 +58,7 @@ const RAW_ZOTERO_TOOL_SPECS: Omit<ToolSpec, 'riskLevel'>[] = ZOTERO_INTEGRATION_
             const d = String(spec.description ?? '').trim();
             if (!d) return d;
             const needsLocal = !/\blocal-only\b/i.test(d);
-            if (!needsLocal) return d;
+            if (!needsLocal || spec.name === 'zotero_add') return d;
             const base = d.replace(/\.\s*$/, '');
             return `${base} (local-only).`;
           })(),

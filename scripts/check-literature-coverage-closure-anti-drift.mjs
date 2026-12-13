@@ -82,9 +82,11 @@ const anchoredFiles = new Map([
   ['.github/workflows/ci.yml', [
     // The trace-gate tests run as part of the research-team directory suite step.
     'skills/research-team/tests -q',
-    'skills/idea-posterior/tests/test_close_prior_gate.py',
-    'skills/idea-posterior/tests/test_writeback.py',
+    'run: make test-skills',
   ]],
+  ['Makefile', ['test-skills:', 'python3 -m pytest -q -rs skills/idea-posterior/tests\n']],
+  ['skills/idea-posterior/tests/test_close_prior_gate.py', ['def test_']],
+  ['skills/idea-posterior/tests/test_writeback.py', ['def test_']],
 ]);
 
 for (const [relativePath, anchors] of anchoredFiles) {

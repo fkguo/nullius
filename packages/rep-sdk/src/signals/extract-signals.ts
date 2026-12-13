@@ -1,3 +1,5 @@
+import { collectRunEvidence } from './cycle-evidence.js';
+import { assertSingleRun } from './run-input.js';
 import type { ResearchEvent } from '../model/research-event.js';
 import type { ResearchSignal } from '../model/research-signal.js';
 import { dedupSignals } from './dedup.js';
@@ -9,8 +11,9 @@ export function extractSignals(
   events: readonly ResearchEvent[],
   options: ExtractSignalsOptions = {},
 ): ResearchSignal[] {
-  const eventNativeSignals = detectEventNativeSignals(events);
-  const dedupedSignals = dedupSignals(eventNativeSignals, options.dedupWindowsMs);
-  const stagnationSignals = synthesizeStagnation(events, dedupedSignals, options);
-  return dedupSignals([...dedupedSignals, ...stagnationSignals], options.dedupWindowsMs);
+  assertSingleRun('event', events);
+  const evidence = collectRunEvidence(events);
+  const eventNativeSignals = detectEventNativeSignals(evidence);
+  const stagnationSignals = synthesizeStagnation(evidence, options);
+  return [...dedupSignals(eventNativeSignals, options.dedupWindowsMs), ...stagnationSignals];
 }

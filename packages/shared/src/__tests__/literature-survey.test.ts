@@ -1,4 +1,5 @@
 // CONTRACT-EXEMPT: CODE-01.1 sunset:2026-10-31 Pre-existing survey contract suite; this change adds only fail-closed coverage cases.
+import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import {
   assembleLiteratureSurvey,
@@ -634,6 +635,75 @@ describe('safeParseLiteratureSurveyV1', () => {
     if (!parsed.ok) {
       expect(parsed.issues.some(i => i.path === 'papers[0].read_sections' && /section_read/.test(i.message))).toBe(true);
     }
+  });
+
+  const titlePairs: [string, string, string, string][] = JSON.parse(readFileSync(
+    new URL('../../../../skills/citation-triangulation/tests/title-identity.json', import.meta.url), 'utf8',
+  ));
+  it.each(titlePairs)('checks original provider titles before accepting a consistent verdict: %s',
+    (_, original, shown, verdict) => {
+      const survey = valid();
+      const providers = survey.papers[0]!.identity_triangulation!.providers;
+      providers[0]!.title = original;
+      providers[1]!.title = shown;
+      const parsed = safeParseLiteratureSurveyV1(survey);
+      expect(parsed.ok).toBe(verdict === 'matched');
+      if (!parsed.ok) expect(parsed.issues.some(i => /titles/.test(i.message))).toBe(true);
+    });
+
+  it('keeps non-Latin names distinct and rejects a repeated provider or changed title', () => {
+    const survey = valid();
+    const [a, b] = survey.papers[0]!.identity_triangulation!.providers;
+    a!.provider = '资料库甲';
+    b!.provider = '资料库乙';
+    a!.title = 'Café  样本';
+    b!.title = 'Cafe\u0301 样本';
+    expect(safeParseLiteratureSurveyV1(survey).ok).toBe(true);
+    b!.title = 'Café  对照';
+    expect(safeParseLiteratureSurveyV1(survey).ok).toBe(false);
+    b!.title = a!.title;
+    b!.provider = a!.provider;
+    expect(safeParseLiteratureSurveyV1(survey).ok).toBe(false);
+  });
+
+  it('checks journal and archive identifiers independently, including links and provider aliases', () => {
+    const survey = valid();
+    const paper = survey.papers[0]!;
+    const [a, b] = paper.identity_triangulation!.providers;
+    a!.doi = '10.48550/arXiv.2401.00001';
+    b!.identifier = '10.1000/example.2020.12345';
+    b!.doi = '10.1000/Example.2020.12345';
+    paper.source_links = [
+      'https://doi.org/10.1000%2Fexample.2020.12345?view=full#methods',
+      'https://arxiv.org/pdf/2401.00001v2.pdf#page=3',
+      'https://catalog.example/2401.99999',
+    ];
+    expect(safeParseLiteratureSurveyV1(survey).ok).toBe(true);
+    b!.identifier = 'doi:10.1000/other';
+    expect(safeParseLiteratureSurveyV1(survey).ok).toBe(false);
+    b!.identifier = 'recid:2401001';
+    a!.doi = '10.48550/arXiv.2401.99999';
+    expect(safeParseLiteratureSurveyV1(survey).ok).toBe(false);
+    a!.doi = null;
+    paper.source_links = ['https://arxiv.org/abs/2401.99999'];
+    expect(safeParseLiteratureSurveyV1(survey).ok).toBe(false);
+  });
+
+  it('keeps bare database record numbers local to the declared index', () => {
+    const survey = valid();
+    const paper = survey.papers[0]!;
+    const [a, b] = paper.identity_triangulation!.providers;
+    a!.provider = 'other-index';
+    a!.identifier = '4211008';
+    b!.provider = 'INSPIRE-HEP';
+    b!.identifier = '1234';
+    paper.identifiers = { recid: '1234' };
+    expect(safeParseLiteratureSurveyV1(survey).ok).toBe(true);
+    paper.identifiers.recid = '4321';
+    expect(safeParseLiteratureSurveyV1(survey).ok).toBe(false);
+    paper.identifiers.recid = '1234';
+    a!.identifier = 'https://inspirehep.net/literature/4211008';
+    expect(safeParseLiteratureSurveyV1(survey).ok).toBe(false);
   });
 
   it('rejects core papers without consistent citation identity triangulation', () => {

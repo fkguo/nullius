@@ -6,6 +6,7 @@ import { findLifecycleProjectRoot } from './cli-project-root.js';
 import { ensureNulliusHarnessSentinel } from './nullius-harness-sentinel.js';
 import { ensureProjectLocalNulliusLauncher, projectLocalNulliusRelativePath } from './project-local-nullius.js';
 import { ensureProjectScaffold, type ProjectScaffoldResult } from './project-scaffold.js';
+import { projectGitScope } from './run-origin.js';
 import { type CliIo } from './cli-lifecycle.js';
 import { StateManager } from './state-manager.js';
 import type { ExecutionMode } from './types.js';
@@ -76,13 +77,8 @@ function ensureGitPresence(
   const git = (args: string[]): string => execFileSync('git', ['-C', repoRoot, ...args], {
     encoding: 'utf-8', timeout: 30_000, stdio: ['ignore', 'pipe', 'pipe'],
   });
-  let insideWorkTree = false;
-  try {
-    insideWorkTree = git(['rev-parse', '--is-inside-work-tree']).trim() === 'true';
-  } catch {
-    insideWorkTree = false;
-  }
-  if (insideWorkTree) return;
+  const scope = projectGitScope(repoRoot);
+  if (scope === 'project') return;
   // The explicit decline wins over every other branch — a user who passed
   // --no-git (even with --runtime-only) gets the decline RECORDED, not a
   // bootstrap suggestion that ignores what they just said.
@@ -90,16 +86,21 @@ function ensureGitPresence(
     manager.appendLedger('git_bootstrap_declined', { details: { reason: '--no-git' } });
     io.stdout(
       '[ok] git bootstrap declined (--no-git); recorded. The status/current traceability surface '
-      + 'will report the code-revision clause as unanswerable on every reconnect. Record the '
+      + 'will show that Git is unavailable. Results can still use origin events. You may record the '
       + 'rationale durably with: nullius decision record "declined git bootstrap: <why>"\n',
+    );
+    return;
+  }
+  if (scope === 'enclosing') {
+    io.stdout(
+      '[info] ignoring the enclosing Git checkout. No nested repository was created. '
+      + 'Results can use origin events without a code revision.\n',
     );
     return;
   }
   if (options.runtimeOnly) {
     io.stdout(
-      '[warn] this project root is not a git repository: results cannot be bound to an exact code '
-      + 'revision until one exists. Bootstrap with a full `nullius init` (or plain `git init`), '
-      + 'then backfill run bindings.\n',
+      '[info] this project root is not a git repository. Results can use origin events. Preserve the files used by each calculation.\n',
     );
     return;
   }
@@ -191,6 +192,7 @@ function emitRefreshSummary(io: CliIo, scaffold: ProjectScaffoldResult, dryRun: 
       // Only exit 1 means "definitely not ignored"; a non-repo root
       // (exit 128) or a missing git binary is indeterminate, and an
       // ignore nudge in a project with no git status to pollute is noise.
+      if (projectGitScope(repoRoot) !== 'project') return;
       try {
         execFileSync('git', ['-C', repoRoot, 'check-ignore', '-q', '.nullius/backups'], {
           stdio: ['ignore', 'ignore', 'ignore'],
@@ -209,7 +211,9 @@ function emitRefreshSummary(io: CliIo, scaffold: ProjectScaffoldResult, dryRun: 
   }
 }
 
-export async function runInitCommand(projectRoot: string | null, cwd: string, args: string[], io: CliIo): Promise<void> {
+export async function runInitCommand(
+  projectRoot: string | null, cwd: string, args: string[], io: CliIo, initialMode?: ExecutionMode,
+): Promise<void> {
   const options = parseInitArgs(args);
   const repoRoot = assertProjectRootAllowed(projectRoot ? resolveUserPath(projectRoot, cwd) : path.resolve(cwd));
   if (path.basename(repoRoot) === '.nullius') {
@@ -234,11 +238,11 @@ export async function runInitCommand(projectRoot: string | null, cwd: string, ar
     ? null
     : ensureProjectScaffold(repoRoot, options.refresh ? { refresh: true } : { force: options.force });
   const statePath = manager.statePath;
-  const stateExisted = fs.existsSync(statePath);
+  const { state, exists: stateExisted } = manager.readStateSnapshot();
+  if (!stateExisted && !options.runtimeOnly && initialMode) options.mode ??= initialMode;
   if (stateExisted && !options.force) {
     io.stdout(`[ok] already initialized: ${statePath}\n`);
     if (options.mode !== null) {
-      const state = manager.readState();
       if (state.execution_mode === options.mode) {
         io.stdout(`[ok] execution mode already declared: ${options.mode}\n`);
       } else {
@@ -248,9 +252,6 @@ export async function runInitCommand(projectRoot: string | null, cwd: string, ar
       }
     }
   } else {
-    // readState() returns the EXISTING state when the file is present (the
-    // --force path), so a prior declaration survives unless --mode changes it.
-    const state = manager.readState();
     const priorMode = state.execution_mode ?? null;
     if (options.checkpointIntervalSeconds !== null) {
       state.checkpoints.checkpoint_interval_seconds = options.checkpointIntervalSeconds;
@@ -282,7 +283,7 @@ export async function runInitCommand(projectRoot: string | null, cwd: string, ar
         paper_edits: { timeout_seconds: 604800, on_timeout: 'block' },
         final_conclusions: { timeout_seconds: 604800, on_timeout: 'block' },
       },
-      notes: 'A1/A2/A4 are advisory checkpoints (no machine pause). A3 (compute_runs) is the one machine-enforced gate and defaults off — set compute_runs=true to require approval before compute, e.g. on unattended runs. A5 finalization always goes through the approve flow.',
+      notes: 'A1/A2/A4 are advisory checkpoints (no machine pause). A3 (compute_runs) defaults off. Set compute_runs=true to require approval before compute. A5 always requires supported evidence and an explicit local decision.',
     };
     writeJsonAtomicDurable(manager.policyPath, policy);
     io.stdout(`[ok] wrote: ${manager.policyPath}\n`);

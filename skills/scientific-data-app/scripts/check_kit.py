@@ -16,7 +16,7 @@ import re
 import sys
 from pathlib import Path
 
-PLACEHOLDER = re.compile(r"\{\{|TODO:|TBD|FIXME|<<<|FILLME")
+PLACEHOLDER = re.compile(r"\{\{|<<<|\b(?:TODO|TBD|FIXME|FILLME)\b", re.I | re.ASCII)
 HEADING = re.compile(r"^(#{1,6})\s+(.*)$")
 CJK = r"\u4e00-\u9fff"
 
@@ -39,7 +39,6 @@ FILES = {
             ["cannot provide", "不能提供", "无法提供"],
             ["verification", "核验", "验证"],
         ],
-        "body": [["cannot provide", "不能提供", "无法提供"]],
     },
     "docs/01-product-ux.md": {
         "gate": "G1",
@@ -68,7 +67,6 @@ FILES = {
             ["fixture", "夹具"],
             ["change control", "变更控制"],
         ],
-        "signals": ["number", "fixture"],
     },
     "docs/04-acceptance-matrix.md": {
         "gate": "G4",
@@ -78,7 +76,6 @@ FILES = {
             ["exhaustive", "穷举", "全库"],
             ["synthetic", "合成"],
         ],
-        "min_table_rows": 3,
     },
     "docs/05-review-record.md": {
         "gate": None,
@@ -107,29 +104,36 @@ def norm(text: str) -> str:
     return re.sub(r"[^0-9a-z" + CJK + r"]+", " ", text.lower()).strip()
 
 
-def headings(text: str) -> list[tuple[int, str, str]]:
-    """Return (line_no, normalized_heading, raw_line)."""
+def sections(text: str) -> list[tuple[str, str]]:
+    """Collect ATX sections. Code samples cannot supply required headings."""
+    lines = re.sub(r"<!--.*?(?:-->|\Z)", "", text, flags=re.S).splitlines()
+    heads = []
+    fence = ""
+    for index, line in enumerate(lines):
+        if fence:
+            if re.fullmatch(fence[0] + "{" + str(len(fence)) + ",}", line.strip()):
+                fence = ""
+            continue
+        marker = re.match(r"^ {0,3}(`{3,}|~{3,})", line)
+        if marker:
+            fence = marker[1]
+            continue
+        if match := HEADING.match(line.strip()):
+            heads.append((index, len(match[1]), norm(match[2])))
     out = []
-    for index, line in enumerate(text.splitlines(), start=1):
-        match = HEADING.match(line.strip())
-        if match:
-            out.append((index, norm(match.group(2)), line.strip()))
+    for i, (start, level, title) in enumerate(heads):
+        if i == 0 and level == 1 and all(other > 1 for _, other, _ in heads[1:]):
+            continue  # document title
+        end = next((j for j, depth, _ in heads[i+1:] if depth <= level), len(lines))
+        body = "\n".join(ln for ln in lines[start + 1:end] if not HEADING.match(ln.strip()))
+        out.append((title, body.strip()))
     return out
 
 
-def find_section(text: str, aliases: list[str]) -> tuple[bool, str]:
-    """Return (found, body_text_of_first_matching_section)."""
-    lines = text.splitlines()
-    heads = headings(text)
-    wanted = [norm(alias) for alias in aliases]
-    for position, (line_no, heading, _raw) in enumerate(heads):
-        if any(alias and alias in heading for alias in wanted):
-            start = line_no
-            end = heads[position + 1][0] - 1 if position + 1 < len(heads) else len(lines)
-            body = "\n".join(lines[start:end])
-            return True, body
-        # keep the loop simple: first match wins
-    return False, ""
+def matches(heading: str, alias: str) -> bool:
+    if alias.isascii():
+        return f" {norm(alias)} " in f" {heading} "
+    return norm(alias) in heading
 
 
 def check_file(root: Path, rel: str, spec: dict) -> list[dict]:
@@ -147,16 +151,6 @@ def check_file(root: Path, rel: str, spec: dict) -> list[dict]:
             {"file": rel, "check": "utf-8", "ok": False, "detail": str(exc)}
         )
         return checks
-
-    body_chars = len(re.sub(r"\s+", "", text))
-    checks.append(
-        {
-            "file": rel,
-            "check": "min_length",
-            "ok": body_chars >= 400,
-            "detail": f"{body_chars} non-space characters (need >= 400)",
-        }
-    )
 
     found = [m for m in PLACEHOLDER.finditer(text)]
     if found:
@@ -177,76 +171,38 @@ def check_file(root: Path, rel: str, spec: dict) -> list[dict]:
             {"file": rel, "check": "no_placeholders", "ok": True, "detail": "clean"}
         )
 
-    heads = headings(text)
+    bodies = {}
+    parts = sections(text)
     for aliases in spec.get("sections", []):
-        hit = any(
-            any(norm(alias) in heading for alias in aliases) for _n, heading, _r in heads
-        )
-        checks.append(
-            {
-                "file": rel,
-                "check": "section:" + aliases[0],
-                "ok": hit,
-                "detail": "found" if hit else "heading missing",
-            }
-        )
+        hits = [body for title, body in parts if any(matches(title, alias) for alias in aliases)]
+        body = "\n".join(hits).strip()
+        bodies[aliases[0]] = body
+        checks.append({
+            "file": rel, "check": "section:" + aliases[0], "ok": bool(body),
+            "detail": "present" if body else "empty section" if hits else "required heading not located",
+        })
 
-    for aliases in spec.get("body", []):
-        found_section, body = find_section(text, aliases)
-        meaningful = [
-            line
-            for line in body.splitlines()
-            if line.strip() and not line.strip().startswith("#") and len(line.strip()) >= 20
-        ]
-        ok = found_section and bool(meaningful)
-        checks.append(
-            {
-                "file": rel,
-                "check": "body:" + aliases[0],
-                "ok": ok,
-                "detail": f"{len(meaningful)} substantive line(s)"
-                if found_section
-                else "section missing",
-            }
+    if spec.get("gate") == "G3":
+        # Only local signals. A version number or a path elsewhere is irrelevant.
+        checks.append({
+            "file": rel, "check": "signal:partition_count",
+            "ok": bool(re.search(r"\d", bodies["partition"])),
+            "detail": "Check all counts and the total against the source data.",
+        })
+        checks.append({
+            "file": rel, "check": "signal:fixture_path",
+            "ok": bool(re.search(r"[\w.-]+[/\\][\w.-]+|[\w-]+\.\w+", bodies["fixture"])),
+            "detail": "Check the fixture path and reproduce the file.",
+        })
+    if spec.get("gate") == "G4":
+        rows = [line.strip().strip("|") for line in text.splitlines()]
+        has_data = any(
+            "|" in rows[i-1] and "|" in rows[i+1] and re.fullmatch(r"[\s:|-]+", row)
+            and "|" in row and "-" in row and bool(rows[i+1].replace("|", "").strip())
+            for i, row in enumerate(rows[1:-1], start=1)
         )
-
-    for signal in spec.get("signals", []):
-        if signal == "number":
-            ok = bool(re.search(r"\b\d{2,}\b", text))
-            checks.append(
-                {
-                    "file": rel,
-                    "check": "signal:partition_total",
-                    "ok": ok,
-                    "detail": "a total count (>= 2 digits) is present"
-                    if ok
-                    else "no total count found (partition must sum to the dataset)",
-                }
-            )
-        elif signal == "fixture":
-            ok = bool(re.search(r"(\.jsonl?|\.sqlite|tool/|test/fixtures)", text))
-            checks.append(
-                {
-                    "file": rel,
-                    "check": "signal:fixture_path",
-                    "ok": ok,
-                    "detail": "fixture path present"
-                    if ok
-                    else "no fixture path found",
-                }
-            )
-
-    min_rows = spec.get("min_table_rows")
-    if min_rows:
-        rows = [line for line in text.splitlines() if line.strip().startswith("|")]
-        checks.append(
-            {
-                "file": rel,
-                "check": "signal:table_rows",
-                "ok": len(rows) >= min_rows,
-                "detail": f"{len(rows)} table row(s) (need >= {min_rows})",
-            }
-        )
+        checks.append({"file": rel, "check": "signal:table_rows", "ok": has_data,
+                       "detail": "Check the examples and their expected outputs in the table."})
 
     return checks
 

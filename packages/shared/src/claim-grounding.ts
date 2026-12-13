@@ -43,16 +43,14 @@
 // `source_unavailable`; any mismatch downgrades to `not_substantiated`. A
 // full-text span can never compensate for a citation-identity failure.
 //
-// Pre-release v1 tightening: reports created before citation identity became
-// mandatory are intentionally rejected rather than grandfathered as grounded.
-// The repository has no released compatibility surface; regenerate such a
-// report with canonical metadata instead of trusting its earlier positive
-// verdict.
+// Stored verdicts bind the claim and its sources. Unbound reports remain
+// available for inspection but cannot authorize verification or write-back.
 //
 // Style mirrors staged-content.ts: locally-defined types + a hand-rolled
 // safeParse/parse (no zod) — the same runtime-parser shape used across the shared
 // *-bridge / verification-lift modules.
 
+import { createHash } from 'node:crypto';
 import {
   compareNumericClaim,
   NUMERIC_COMPARISON_DECISION_PATHS,
@@ -67,7 +65,7 @@ import {
   canonicalCitationLocatorKeys,
   evaluateCitationIdentity,
   normalizeCitationAuthorFamily,
-  normalizeCitationTitle,
+  citationTitleKey,
   safeParseCitationIdentityCheck,
   type CitationIdentityCheck,
   type CitationIdentityInput,
@@ -91,7 +89,7 @@ export type ClaimSupportingSpan = {
   evidence_uri: string;
   /** Verbatim excerpt from the fetched source that bears on the claim. */
   quote: string;
-  /** Optional in-source locator: section / equation / table / figure / page. */
+  /** Required with every supporting literature quote, optional on drafts. */
   locator?: string;
 };
 
@@ -115,8 +113,10 @@ export type ClaimNumericComparisonInputRecord = {
 };
 
 export type ClaimGroundingEntry = {
-  /** Index into the source claims[] this entry grounds. */
+  /** Original ordinal in the grounded subset, never a write-back key. */
   claim_index: number;
+  /** Use the source's stable ID when it has one. Idea cards have none. */
+  claim_id?: string;
   claim_text: string;
   /** Mirrors the idea-card claim.support_type. */
   support_type: string;
@@ -151,7 +151,8 @@ export type ClaimGroundingReportV1 = {
   generated_at: string;
   /** Where the grounded claims came from (idea-card uri / run-dir path). */
   source_ref?: string;
-  claims: ClaimGroundingEntry[];
+  /** The binding is derived only after the verdict rules have run. */
+  claims: (ClaimGroundingEntry & { claim_binding_sha256: string })[];
   summary: ClaimGroundingSummary;
 };
 
@@ -166,6 +167,7 @@ export const CLAIM_GROUNDING_VERDICTS: readonly ClaimGroundingVerdict[] = [
 const GROUNDING_METHODS: readonly ClaimGroundingMethod[] = ['text_entailment', 'numeric_match', 'existence_only'];
 const EVIDENCE_DOMAINS: readonly EvidenceDomain[] = ['hep', 'general'];
 const VERIFICATION_STATUSES: readonly ClaimVerificationStatus[] = ['verified', 'unverified', 'falsified'];
+const CITED_SUPPORT = new Set(['literature', 'expert_consensus', 'data']);
 
 /** Risk weight per verdict (0 = fully grounded, 1 = actively contradicted). */
 const RISK_WEIGHT: Record<ClaimGroundingVerdict, number> = {
@@ -210,11 +212,28 @@ export function verdictToVerificationStatus(verdict: ClaimGroundingVerdict): Cla
   }
 }
 
-function hasVerbatimSpan(spans: readonly unknown[]): boolean {
-  // Defensive: this runs on already-typed entries (enforceSpanRule) AND on raw parsed
-  // JSON at the contract boundary (validateEntry), where an element may be null/undefined
-  // or a non-object. Guard before dereferencing so safeParse rejects (not throws) on it.
-  return spans.some(span => isObject(span) && typeof span.quote === 'string' && span.quote.trim().length > 0);
+function hasSupportingEvidence(
+  supportType: unknown,
+  evidenceUris: readonly string[],
+  spans: readonly unknown[],
+): boolean {
+  if (supportType !== 'literature') {
+    return spans.some(span => isObject(span) && isNonEmptyString(span.quote));
+  }
+  // A quote from one work and a location in another cannot be combined.
+  // Check co-location structurally. Reading the passage is still necessary.
+  const located = new Set<string>();
+  for (const span of spans) {
+    if (!isObject(span) || !isNonEmptyString(span.evidence_uri)
+      || !isNonEmptyString(span.quote) || !isNonEmptyString(span.locator)
+      || !/[^\s\p{C}]/u.test(span.quote) || !/[^\s\p{C}]/u.test(span.locator)) return false;
+    if (/[\s\p{C}]/u.test(span.evidence_uri) || !URL.canParse(span.evidence_uri)) return false;
+    const locator = span.locator.trim();
+    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(locator)
+      && (!locator.startsWith(span.evidence_uri + '#') || !locator.split('#')[1]?.trim())) return false;
+    located.add(span.evidence_uri);
+  }
+  return evidenceUris.length > 0 && evidenceUris.every(uri => located.has(uri));
 }
 
 function appendNote(existing: string | undefined, addition: string): string {
@@ -224,12 +243,23 @@ function appendNote(existing: string | undefined, addition: string): string {
 /** Anti-fakery invariant: a substantiated/partial verdict with no verbatim span is
  *  downgraded to not_substantiated (and verification_status recomputed). */
 export function enforceSpanRule(entry: ClaimGroundingEntry): ClaimGroundingEntry {
-  if ((entry.verdict === 'substantiated' || entry.verdict === 'partial') && !hasVerbatimSpan(entry.supporting_spans)) {
+  if (entry.method === 'existence_only' && isContentVerdict(entry.verdict)) {
+    return {
+      ...entry,
+      verdict: 'not_substantiated',
+      verification_status: 'unverified',
+      notes: appendNote(entry.notes, 'existence_only checks source availability, not content'),
+    };
+  }
+  if ((entry.verdict === 'substantiated' || entry.verdict === 'partial')
+    && !hasSupportingEvidence(entry.support_type, entry.evidence_uris, entry.supporting_spans)) {
     return {
       ...entry,
       verdict: 'not_substantiated',
       verification_status: verdictToVerificationStatus('not_substantiated'),
-      notes: appendNote(entry.notes, 'downgraded to not_substantiated: no verbatim supporting span provided'),
+      notes: appendNote(entry.notes, entry.support_type === 'literature'
+        ? 'downgraded to not_substantiated: no verbatim supporting span with a source URI and locator for each work'
+        : 'downgraded to not_substantiated: no verbatim supporting span provided'),
     };
   }
   return entry;
@@ -406,6 +436,27 @@ export type ClaimGroundingEntryInput = Omit<
   citation_identities?: CitationIdentityInput[];
 };
 
+type ClaimSubject = Pick<ClaimGroundingEntry, 'claim_id' | 'claim_text' | 'support_type' | 'evidence_uris'>;
+
+// No bibliographic aliases or URL folding here: even a version in a query or
+// fragment matters. Only the order of the cited sources is immaterial.
+function claimKey(claim: ClaimSubject): string {
+  return JSON.stringify([claim.claim_id, claim.claim_text, claim.support_type, [...claim.evidence_uris].sort()]);
+}
+
+/** Detect stale or transposed decisions, including edits to a quoted location
+ * or source revision. This checksum is not an attestation of source content. */
+function claimBinding(entry: ClaimGroundingEntry, sourceRef?: string): string {
+  const record = [
+    sourceRef, claimKey(entry), entry.method, entry.verdict, entry.supporting_spans,
+    entry.citation_identities.map(check => check.input), entry.numeric_comparison?.input,
+  ];
+  const canonical = JSON.stringify(record, (_, value: unknown) => isObject(value)
+    ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]]))
+    : value);
+  return createHash('sha256').update(canonical).digest('hex');
+}
+
 /** Build a validated report from per-claim entries.
  *  - verification_status is ALWAYS derived from verdict (any supplied value is ignored);
  *  - the numeric-match rule is enforced (comparison verdict recomputed from its
@@ -432,9 +483,10 @@ export function assembleClaimGroundingReport(input: {
       citation_identities: (entry.citation_identities ?? []).map(evaluateCitationIdentity),
       verification_status: verdictToVerificationStatus(entry.verdict),
     };
-    return enforceSpanRule(
+    const checked = enforceSpanRule(
       enforceCitationIdentityRule(enforceNumericMatchRule(prepared)),
     );
+    return { ...checked, claim_binding_sha256: claimBinding(checked, input.source_ref) };
   });
   const report: ClaimGroundingReportV1 = {
     version: 1,
@@ -457,25 +509,31 @@ export function assembleClaimGroundingReport(input: {
 }
 
 /** Shape of an idea-card-style claim that grounding writes back into. */
-export type GroundableClaim = {
-  claim_text: string;
+export type GroundableClaim = ClaimSubject & {
   verification_status?: ClaimVerificationStatus;
   verification_notes?: string;
   [key: string]: unknown;
 };
 
-/** Pure write-back: return a new claims array with verification_status/notes set from
- *  the report (matched by claim_index). Other claim fields are preserved untouched, so
- *  the result stays valid against the idea-card schema (both fields are schema-allowed).
- *  Does no I/O — the caller decides whether to overwrite the source or emit a copy. */
+/** Validate the entire in-scope set before returning any updates. Order may
+ * change. Missing, edited and ambiguous claims require a fresh decision. */
 export function applyGroundingToClaims<T extends GroundableClaim>(
   claims: T[],
   report: ClaimGroundingReportV1,
-): T[] {
-  const byIndex = new Map<number, ClaimGroundingEntry>();
-  for (const entry of report.claims) byIndex.set(entry.claim_index, entry);
+): Array<T & GroundableClaim> {
+  const entries = parseClaimGroundingReportV1(report).claims;
+  const remaining = new Map(entries.map(entry => [claimKey(entry), entry]));
+  const matches = claims.map((claim, index) => {
+    if (!CITED_SUPPORT.has(claim.support_type)) return undefined;
+    const key = claimKey(claim);
+    const entry = remaining.get(key);
+    if (!entry) throw new Error('unmatched or duplicate claim at claims[' + index + ']');
+    remaining.delete(key);
+    return entry;
+  });
+  if (remaining.size) throw new Error('report contains claims absent from the target');
   return claims.map((claim, index) => {
-    const entry = byIndex.get(index);
+    const entry = matches[index];
     if (!entry) return claim;
     const note = `claim-grounding: ${entry.verdict}${entry.notes ? ` (${entry.notes})` : ''}`;
     return {
@@ -492,7 +550,12 @@ export function applyGroundingToClaims<T extends GroundableClaim>(
 
 export type ClaimGroundingParseIssue = { path: string; message: string };
 type ParseSuccess = { ok: true; value: ClaimGroundingReportV1 };
-type ParseFailure = { ok: false; issues: ClaimGroundingParseIssue[] };
+type ParseFailure = {
+  ok: false;
+  issues: ClaimGroundingParseIssue[];
+  /** Unvalidated original for display or export only, never a bound report. */
+  history_only?: Readonly<Record<string, unknown>>;
+};
 
 function issue(path: string, message: string): ClaimGroundingParseIssue {
   return { path, message };
@@ -644,6 +707,10 @@ function validateNumericComparison(value: unknown, path: string, issues: ClaimGr
   }
 }
 
+function isContentVerdict(verdict: unknown): boolean {
+  return verdict === 'substantiated' || verdict === 'partial' || verdict === 'conflicting';
+}
+
 function validateEntry(entry: unknown, path: string, issues: ClaimGroundingParseIssue[]): void {
   if (!isObject(entry)) {
     issues.push(issue(path, 'must be an object'));
@@ -652,8 +719,13 @@ function validateEntry(entry: unknown, path: string, issues: ClaimGroundingParse
   if (typeof entry.claim_index !== 'number' || !Number.isInteger(entry.claim_index) || entry.claim_index < 0) {
     issues.push(issue(`${path}.claim_index`, 'must be a non-negative integer'));
   }
+  if (entry.claim_id !== undefined && !isNonEmptyString(entry.claim_id)) {
+    issues.push(issue(path + '.claim_id', 'must be a non-empty string when provided'));
+  }
   if (!isNonEmptyString(entry.claim_text)) issues.push(issue(`${path}.claim_text`, 'must be a non-empty string'));
-  if (!isNonEmptyString(entry.support_type)) issues.push(issue(`${path}.support_type`, 'must be a non-empty string'));
+  if (!isNonEmptyString(entry.support_type) || !CITED_SUPPORT.has(entry.support_type)) {
+    issues.push(issue(path + '.support_type', 'expected literature, expert_consensus or data'));
+  }
   const evidenceUris = Array.isArray(entry.evidence_uris)
     && entry.evidence_uris.every(u => typeof u === 'string' && u.trim().length > 0)
     ? entry.evidence_uris as string[]
@@ -709,11 +781,10 @@ function validateEntry(entry: unknown, path: string, issues: ClaimGroundingParse
       issues.push(issue(`${path}.citation_identities`, `must contain at most one check for ${uri}`));
     }
   }
-  if (
-    entry.verdict === 'substantiated'
-    || entry.verdict === 'partial'
-    || entry.verdict === 'conflicting'
-  ) {
+  if (isContentVerdict(entry.verdict)) {
+    if (entry.method === 'existence_only') {
+      issues.push(issue(path + '.verdict', 'existence_only cannot establish or contradict source content'));
+    }
     if (evidenceUris.length === 0) {
       issues.push(issue(`${path}.evidence_uris`, `must be non-empty for verdict '${entry.verdict}'`));
     }
@@ -769,9 +840,11 @@ function validateEntry(entry: unknown, path: string, issues: ClaimGroundingParse
   if (
     (entry.verdict === 'substantiated' || entry.verdict === 'partial')
     && Array.isArray(entry.supporting_spans)
-    && !hasVerbatimSpan(entry.supporting_spans)
+    && !hasSupportingEvidence(entry.support_type, evidenceUris, entry.supporting_spans)
   ) {
-    issues.push(issue(`${path}.supporting_spans`, `must contain a verbatim span for verdict '${String(entry.verdict)}'`));
+    issues.push(issue(path + '.supporting_spans', entry.support_type === 'literature'
+      ? 'must contain a source URI, verbatim quote and locator for each cited work'
+      : 'must contain a verbatim span'));
   }
   // Re-assert the numeric-match invariants at the contract boundary (parse-side
   // mirror of enforceNumericMatchRule — reject what assemble would have altered).
@@ -826,7 +899,7 @@ function validateCanonicalMetadataConsistency(
       if (!parsed.ok || !parsed.value.input.canonical) return;
       const canonical = parsed.value.input.canonical;
       const locators = canonicalCitationLocatorKeys(canonical);
-      const title = normalizeCitationTitle(canonical.title);
+      const title = citationTitleKey(canonical.title) ?? canonical.title;
       const authors = canonical.authors?.map(normalizeCitationAuthorFamily);
       const path = `claims[${claimIndex}].citation_identities[${identityIndex}].input.canonical.title`;
       for (const locator of locators) {
@@ -871,7 +944,26 @@ export function safeParseClaimGroundingReportV1(value: unknown): ParseSuccess | 
   if (!Array.isArray(value.claims)) {
     issues.push(issue('claims', 'must be an array'));
   } else {
-    value.claims.forEach((entry, i) => validateEntry(entry, `claims[${i}]`, issues));
+    const indices = new Set<number>();
+    const identities = new Set<string>();
+    for (const [i, raw] of value.claims.entries()) {
+      const path = 'claims[' + i + ']';
+      const previous = issues.length;
+      validateEntry(raw, path, issues);
+      if (issues.length !== previous) continue;
+      const entry = raw as ClaimGroundingReportV1['claims'][number];
+      if (entry.claim_index >= value.claims.length || indices.has(entry.claim_index)) {
+        issues.push(issue(path + '.claim_index', 'duplicate or out-of-range claim index'));
+      }
+      indices.add(entry.claim_index);
+      const identity = entry.claim_id === undefined ? claimKey(entry) : 'id:' + entry.claim_id;
+      if (identities.has(identity)) issues.push(issue(path, 'duplicate claim identity'));
+      identities.add(identity);
+      const sourceRef = typeof value.source_ref === 'string' ? value.source_ref : undefined;
+      if (entry.claim_binding_sha256 !== claimBinding(entry, sourceRef)) {
+        issues.push(issue(path + '.claim_binding_sha256', 'missing or stale claim and evidence binding'));
+      }
+    }
     validateCanonicalMetadataConsistency(value.claims, issues);
   }
   const summary = value.summary;
@@ -943,7 +1035,13 @@ export function safeParseClaimGroundingReportV1(value: unknown): ParseSuccess | 
       }
     }
   }
-  if (issues.length > 0) return { ok: false, issues };
+  if (issues.length > 0) {
+    if (value.version === 1 && Array.isArray(value.claims) && value.claims.length > 0
+      && value.claims.every(entry => isObject(entry) && entry.claim_binding_sha256 === undefined)) {
+      return { ok: false, issues, history_only: value };
+    }
+    return { ok: false, issues };
+  }
   return { ok: true, value: value as unknown as ClaimGroundingReportV1 };
 }
 

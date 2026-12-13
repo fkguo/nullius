@@ -40,15 +40,13 @@ Goal: make prework decomposition executable (Problem Interpretation + P/D separa
 
 - Principles (P): (>=1; each must have a source pointer)
   - P1:  | Source:  | Confidence: high/med/low | Verification: unverified/spot-checked/replicated
-- Derivation trace (D): (>=3 atomic steps; link to where each step lives)
+- Derivation or proposed test (D). Include the steps needed to check the argument.
   - D1:
-  - D2:
-  - D3:
 
 ### Sequential Review Checklist (do not skip)
 
 - [ ] Problem interpretation complete and consistent
-- [ ] P/D separation: principles have sources; derivation has >=3 atomic steps
+- [ ] P/D separation: principles have sources and the reasoning can be checked
 - [ ] At least one external consistency check planned (limit / baseline / literature)
 - [ ] Trust-but-verify: identify one place the literature could be wrong (sign/normalization/regime) and how you will detect it (a discriminant test + kill criterion)
 

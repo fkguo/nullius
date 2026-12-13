@@ -5,19 +5,19 @@ idea match.
 Materials directory contract (produced in protocol Steps 1 and 2):
 
     commitment.json      criteria commitment written by commit_criteria.py
+    sources.json         identified primary passages for each side
     card_summary_a.md    deterministic summary of idea card A
     card_summary_b.md    deterministic summary of idea card B
     statement_a.md       anchored advocacy statement for idea A
     statement_b.md       anchored advocacy statement for idea B
 
-Stage order is enforced, not assumed: the commitment file must validate
-(hash recomputed from its own criteria), and each statement must open with a
-"criteria_commitment:" line carrying the same hash, or this script refuses to
-run the panel. Every collected vote record is stamped with the commitment
+The commitment file must validate (hash recomputed from its own criteria).
+Each statement must declare the same hash exactly once in its
+"criteria_commitment:" field. Every collected vote record is stamped with the commitment
 hash and a collection timestamp, which assemble_match.py re-checks.
 
-The statement a judge reads is REBUILT from verified elements, never passed
-through verbatim: after NFKC normalization only headings that name a committed
+The statement a judge reads is rebuilt from verified elements. Only
+headings that name a committed
 criterion or the weaknesses section, argument lines whose anchor reference
 cross-matches the side's card evidence, and weakness admissions survive into
 the rebuilt text (see load_materials / analyze_statement / reconstruct_
@@ -73,8 +73,7 @@ independence = "single_family" (and independent_runners = false) in
 panel_run_report.json, and assemble_match.py carries the same record into
 the artifact, so a degraded panel can never pass for a cross-family one.
 
-Vote JSON is extracted fence-first: fenced ```json blocks are tried before
-the whole text and before a brace-delimited substring.
+Accept one unambiguous JSON answer, bare or in a single code fence.
 
 Standard library only. Python >= 3.9.
 """
@@ -91,6 +90,9 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
+import signal
+import time
 import unicodedata
 from pathlib import Path
 
@@ -99,6 +101,7 @@ if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 
 import commit_criteria  # noqa: E402
+import scientific_review  # noqa: E402
 
 MIN_FAMILIES = 3
 MAX_ATTEMPTS = 2
@@ -183,16 +186,14 @@ RUNNER_BINARIES = {
     "claude-cli": "claude",
     "opencode": "opencode",
     "gemini": "gemini",
-    "kimi": "kimi",
+    "kimi": os.environ.get("KIMI_BIN") or "kimi",
 }
 
 
 def runner_executable_exists(runner):
     """Whether the runner's CLI executable is present on this machine. The
-    native runner is the host itself and always passes. The probe is the
-    CLI binary, not this skill's runner script: the script is part of the
-    repository, while the binary is the machine-dependent prerequisite the
-    usable definition is about."""
+    native runner is the host itself and always passes. This roster floor
+    probe is separate from preflight of the scripts for a chosen route."""
     if runner == "native":
         return True
     binary = RUNNER_BINARIES.get(runner)
@@ -511,30 +512,91 @@ def direct_runner_path(runner):
     env_name, default_path = DIRECT_RUNNER_ENV[runner]
     return Path(os.environ.get(env_name, default_path))
 
+
+def launcher_runner_path(runner):
+    backend = LAUNCHER_BACKENDS[runner]
+    return SKILLS_ROOT / (backend + "-cli-runner") / "scripts" / ("run_%s.sh" % backend)
+
+
+def runner_files(runner, multi_task):
+    """Check the exact sibling files used by the bundled routes.
+
+    Explicit replacement scripts own their own internal dependencies.
+    """
+    if runner in LAUNCHER_BACKENDS:
+        if multi_task.resolve() != DEFAULT_MULTI_TASK.resolve():
+            return [multi_task]
+        entries = [multi_task, launcher_runner_path(runner)]
+    else:
+        entry = direct_runner_path(runner)
+        if entry.resolve() != DIRECT_RUNNER_ENV[runner][1].resolve():
+            return [entry]
+        entries = [entry]
+
+    declaration = _SCRIPTS_DIR / "runner_requirements.json"
+    try:
+        requirements = json.loads(declaration.read_text(encoding="utf-8"))
+        paths = [
+            SKILLS_ROOT / package / name
+            for package in requirements["runners"][runner]
+            for name in requirements["packages"][package]
+        ]
+        if not all(entry in paths for entry in entries):
+            raise ValueError("missing runner entry")
+    except (KeyError, ValueError, TypeError) as exc:
+        raise PanelError("invalid dependencies for %s in %s" % (runner, declaration)) from exc
+    return paths
+
+
+def check_runners(roster, families, overrides, multi_task, *, preview=False):
+    """Inspect the whole requested dispatch set before starting even one seat."""
+    errors = []
+    for family in families:
+        entry = roster["families"][family]
+        runner = entry["runner"]
+        label = "%s (%s)" % (family, runner)
+        if not entry["available"]:
+            if preview:
+                print("%s: %s" % (label, _unavailable_reason(entry)))
+            continue
+        if family in overrides:
+            try:
+                command = shlex.split(overrides[family])
+            except ValueError as exc:
+                raise PanelError("invalid --runner for %s: %s" % (family, exc)) from exc
+            if not command or not shutil.which(command[0]):
+                errors.append("%s: --runner executable not found" % label)
+            elif preview:
+                print("%s: custom executable %s" % (label, command[0]))
+            continue
+        if runner == "native":
+            if preview:
+                print("%s: host-injected votes, no external dependencies" % label)
+            continue
+        binary = RUNNER_BINARIES[runner]
+        executable = shutil.which(binary)
+        files = runner_files(runner, multi_task)
+        if not executable:
+            errors.append("%s: executable %s not on PATH" % (label, binary))
+        missing = [str(path) for path in files if not path.is_file() or not os.access(path, os.R_OK)]
+        if missing:
+            errors.append("%s: missing or unreadable: %s" % (label, ", ".join(missing)))
+        if preview and executable and not missing:
+            print("%s: %s, %s" % (label, executable, ", ".join(map(str, files))))
+    if errors:
+        raise PanelError("runner preflight failed before dispatch:\n" + "\n".join(errors))
+
+
 VOTE_VALUES = ("a", "b", "tie")
 ANCHOR_TYPES = ("literature", "computation")
+# Reserved by the engine for seeds with no supplied source.
+PLACEHOLDER_EVIDENCE_URI = "https://example.org/reference"
 
-# Appended after the rendered judge-prompt body in the on-disk
-# judge_prompt.md a host subagent reads. A native reply is formed in a
-# separate invocation from the one that collects it, so the reply must
-# carry proof of WHICH rendered prompt it answered: the subagent echoes
-# this hash inside its vote JSON, and collection verifies the echo against
-# the current recorded digest (judge_prompt_sha256_of, which covers the
-# rendered body, the system prompt template, and this block's own wording;
-# see collect_injected_vote). CLI seats receive their prompt and return
-# their reply within one invocation, so they carry no echo.
-# clean_vote_payload drops the extra key after verification, keeping the
-# stored vote record and the pairwise_match_v1 artifact unchanged.
-INJECTED_BINDING_TEMPLATE = (
-    "\n---\n\n"
-    "Native-seat binding — the one exception to the exactly-three-keys rule\n"
-    "in the Required output section, and it applies ONLY when you are\n"
-    "answering from this file as a host subagent whose reply will be\n"
-    "injected with --native-vote. In that case (and no other), include one\n"
-    "extra key in your vote JSON, copied verbatim from this line:\n"
+# All seats echo the digest. A runner can return an earlier answer just
+# as a host can accidentally supply an old reply file.
+PROMPT_BINDING_TEMPLATE = (
+    "\n---\n\nPrompt binding. Copy this field verbatim into your JSON reply.\n"
     '"judge_prompt_sha256": "%s"\n'
-    "Every other judge ignores this block and replies with exactly the\n"
-    "three keys stated in the Required output section.\n"
 )
 
 REQUIRED_MATERIALS = {
@@ -543,18 +605,21 @@ REQUIRED_MATERIALS = {
     "card_summary_b": "card_summary_b.md",
     "statement_a": "statement_a.md",
     "statement_b": "statement_b.md",
+    "sources": "sources.json",
 }
 
-STATEMENT_HASH_LINE_RE = re.compile(r"^criteria_commitment:\s*(sha256:[0-9a-f]{64})\s*$")
-STATEMENT_NODE_LINE_RE = re.compile(r"^idea_node_id:\s*(\S+)\s*$")
-FENCE_RE = re.compile(r"```(?:json)?[ \t]*\n(.*?)\n?```", re.DOTALL)
+STATEMENT_FIELD_RE = re.compile(
+    r"^(?:[-*+]\s+)?[*_`]*(criteria_commitment|idea_node_id)[*_`]*\s*[:：](?:[*_`]+(?=\s))?\s*(.*)$",
+    re.IGNORECASE,
+)
+FENCE_RE = re.compile(r"(?P<fence>`{3,}|~{3,})\s*(?:json)?\s*(?P<body>\{.*\})\s*(?P<end>`+|~+)",
+                      re.DOTALL | re.IGNORECASE)
 DEFAULT_WORD_CAP = 600
 
 # An anchored argument line ends with a tag naming one of the allowed anchor
 # kinds and a reference: "[anchor: literature -> ref]" or
-# "[anchor: computation -> ref]". This is the ONLY line shape that counts as a
-# merit argument; every other non-heading prose line is an unanchored argument
-# and is dropped. Parsed independently of anything the judge reports.
+# "[anchor: computation -> ref]". A trailing tag may wrap onto its own line.
+# Parse it independently of anything the judge reports.
 #
 # The reference must look like a URI or an artifact path, not an arbitrary
 # scrap of text: it either carries a scheme ("something://" or "something:")
@@ -564,7 +629,8 @@ DEFAULT_WORD_CAP = 600
 # binding check; this pattern only screens the tag's surface shape.
 ANCHOR_REF_RE = re.compile(r"^(?:[A-Za-z][A-Za-z0-9+.-]*:\S+|\S*/\S+)$")
 ANCHOR_TAG_RE = re.compile(
-    r"\[anchor:\s*(literature|computation)\s*->\s*(\S[^\]]*?)\s*\]\s*$"
+    r"[\[［]\s*anchor\s*[:：]\s*(literature|computation)\s*(?:->|→)\s*([^\]］]+?)\s*[\]］]\s*[.。]?$",
+    re.IGNORECASE,
 )
 
 # Only ATX headings ("# ...", "## ...") are recognized as structure. A heading
@@ -586,8 +652,12 @@ class PanelError(RuntimeError):
 # Materials
 # ---------------------------------------------------------------------------
 
+def sha256(data):
+    return "sha256:" + hashlib.sha256(data).hexdigest()
+
+
 def load_materials(materials_dir, word_cap=DEFAULT_WORD_CAP):
-    """Load and verify the five materials files; return a dict of texts plus
+    """Load and verify the materials files; return a dict of texts plus
     the parsed commitment. Raises PanelError on any contract violation.
 
     The two advocacy statements are hash-bound to the commitment and then
@@ -602,12 +672,14 @@ def load_materials(materials_dir, word_cap=DEFAULT_WORD_CAP):
     later reconciliation against the judges' self-reported counts.
     """
     materials_dir = Path(materials_dir)
-    texts = {}
+    texts = {"_materials_sha256": {}, "_anchors": set()}
     for label, name in REQUIRED_MATERIALS.items():
         path = materials_dir / name
         if not path.is_file():
             raise PanelError("materials file missing: %s" % path)
-        texts[label] = path.read_text(encoding="utf-8")
+        data = path.read_bytes()
+        texts["_materials_sha256"][label] = sha256(data)
+        texts[label] = data.decode("utf-8")
 
     try:
         commitment = json.loads(texts["commitment"])
@@ -620,11 +692,12 @@ def load_materials(materials_dir, word_cap=DEFAULT_WORD_CAP):
         )
 
     criteria = commitment["criteria"]
+    supported = {}
     for label in ("statement_a", "statement_b"):
         declared = statement_hash_line(texts[label])
         if declared is None:
             raise PanelError(
-                "%s does not open with a 'criteria_commitment: sha256:...' line; "
+                "%s must declare 'criteria_commitment: sha256:...' exactly once; "
                 "statements must be drafted after (and against) the commitment"
                 % REQUIRED_MATERIALS[label]
             )
@@ -639,33 +712,60 @@ def load_materials(materials_dir, word_cap=DEFAULT_WORD_CAP):
         # card summary. An argument line whose reference is not in this set is
         # unanchored as far as the panel is concerned, and is dropped.
         summary_label = "card_summary_" + label[-1]
+        card_ids = re.findall(r"^node_id:[ \t]*(\S+)[ \t]*\r?$", texts[summary_label], re.M)
+        if card_ids != [statement_node_line(texts[label])]:
+            raise PanelError("%s and %s must name the same node" % (summary_label, label))
+        states = re.findall(r"^status:[ \t]*(.*)$", texts[summary_label], re.M)
+        if len(states) > 1 or any(state.strip() in INELIGIBLE_STATES for state in states):
+            raise PanelError("%s has an ineligible or ambiguous status" % summary_label)
+        for campaign in re.findall(r"^campaign_id:[ \t]*(\S+)[ \t]*\r?$", texts[summary_label], re.M):
+            if texts.setdefault("_campaign_id", campaign) != campaign:
+                raise PanelError("idea nodes come from different campaigns")
         allowed_evidence = card_summary_evidence(texts[summary_label])
         # Rebuild the statement from verified elements BEFORE it is ever
         # substituted into the judge prompt. A statement that yields no anchored
         # argument, or overflows the word cap, stops the match here with no
         # judge run, exactly like a hash mismatch.
-        rebuilt, discarded = verify_statement_contract(
+        rebuilt, discarded, anchors, supported[label[-1]] = verify_statement_contract(
             label, texts[label], criteria, allowed_evidence, word_cap
         )
         texts[label] = rebuilt
         texts["_discarded_" + label[-1]] = discarded
+        texts["_anchors"].update(anchors)
 
+    try:
+        sources = scientific_review.read_sources(texts["sources"])
+    except ValueError as exc:
+        raise PanelError("invalid sources.json: %s" % exc) from exc
+    texts["_review"] = {"sources": sources, "criteria": criteria,
+                        "anchors": texts["_anchors"], "supported": supported}
     return texts, commitment
 
 
+def _statement_field(text, field):
+    """Allow a title and Markdown decoration. Never select among competing declarations."""
+    values = [
+        match[2].strip()
+        for line in text.lstrip("\ufeff").splitlines()
+        if (match := STATEMENT_FIELD_RE.fullmatch(line.strip())) and match[1].lower() == field
+    ]
+    if len(values) != 1 or not values[0]:
+        return None
+    decorated = re.fullmatch(r"([*_`]+)(\S+?)\1", values[0])
+    return decorated[2] if decorated else values[0]
+
+
 def statement_hash_line(text):
-    """Return the sha256 declared on the statement's first non-empty line,
-    or None if the line is absent or malformed."""
-    for line in text.splitlines():
-        if not line.strip():
-            continue
-        match = STATEMENT_HASH_LINE_RE.match(line.strip())
-        return match.group(1) if match else None
-    return None
+    value = _statement_field(text, "criteria_commitment")
+    return value if value and commit_criteria.HASH_RE.fullmatch(value) else None
+
+
+def statement_node_line(text):
+    return _statement_field(text, "idea_node_id")
 
 
 def card_summary_evidence(summary_text):
-    """Return the set of evidence references named in a rendered card summary.
+    """Return (support type, reference) pairs from rendered claim suffixes.
 
     render_card_summary emits each claim as
     "N. text [support: type; evidence: uri1, uri2]"; the evidence URIs come
@@ -674,27 +774,28 @@ def card_summary_evidence(summary_text):
     anchor to, without threading the raw card JSON through load_materials.
     """
     evidence = set()
-    for match in re.finditer(r"\[support:[^\];]*;\s*evidence:\s*([^\]]*)\]", summary_text):
-        for ref in match.group(1).split(","):
+    for line in summary_text.splitlines():
+        match = re.fullmatch(
+            r"\d+\. .* \[support: (literature|computation); evidence: ([^\]]*)\]", line
+        )
+        if not match:
+            continue
+        # The renderer separates entries with comma-space. A URI may
+        # contain a literal comma, which does not split that reference.
+        for ref in match.group(2).split(", "):
             ref = ref.strip()
-            if ref:
-                evidence.add(ref)
+            if ref and ref != PLACEHOLDER_EVIDENCE_URI:
+                evidence.add((match.group(1), ref))
     return evidence
-
-
-def _normalized_heading(text):
-    """NFKC-normalized, lowercased, whitespace-collapsed text for heading and
-    criterion comparison. Both sides pass through here, so a heading matches a
-    criterion under one shared normalization rather than by raw code points."""
-    return " ".join(unicodedata.normalize("NFKC", text).strip().lower().split())
 
 
 def analyze_statement(text, criteria, allowed_evidence):
     """Parse a statement into a controlled structure the judge prompt is
     rebuilt from, trusting nothing the author or a judge reports.
 
-    NFKC-normalize the whole statement first, then walk it line by line. The
-    only elements admitted into the structure are:
+    Normalize headings alone. Compatibility normalization of scientific
+    prose or identifiers could turn a superscript into an ordinary digit.
+    Only the following elements are admitted:
 
       - a heading whose normalized text names a committed criterion or the
         "Honest weaknesses" section (ATX headings only);
@@ -720,19 +821,23 @@ def analyze_statement(text, criteria, allowed_evidence):
     line is reassembled from parts rather than echoed. The word cap is checked
     by the caller against the actual rebuilt text, not estimated here.
     """
-    text = unicodedata.normalize("NFKC", text)
-    criteria_lookup = {_normalized_heading(c): c for c in criteria}
+    criteria_lookup = {commit_criteria.rubric_label(c): c for c in criteria}
     sections = {c: [] for c in criteria}
     weaknesses = []
     unanchored = []
     current = None  # a committed criterion, WEAKNESS_HEADING, or None
-    for raw_line in text.splitlines():
+    lines = text.splitlines()
+    consumed = -1
+    for i, raw_line in enumerate(lines):
+        if i == consumed:
+            continue
         stripped = raw_line.strip()
         if not stripped:
             continue
-        heading = HEADING_LINE_RE.match(stripped)
+        heading = HEADING_LINE_RE.match(unicodedata.normalize("NFKC", stripped))
         if heading:
-            title = _normalized_heading(heading.group(2))
+            title = re.sub(r"^\d+[.)]\s+", "", heading.group(2)).strip(" *_`:")
+            title = commit_criteria.rubric_label(title)
             if title in criteria_lookup:
                 current = criteria_lookup[title]
             elif title == WEAKNESS_HEADING:
@@ -743,7 +848,7 @@ def analyze_statement(text, criteria, allowed_evidence):
                 current = None
             continue
         # Protocol scaffolding lines are neither arguments nor weaknesses.
-        if STATEMENT_HASH_LINE_RE.match(stripped) or STATEMENT_NODE_LINE_RE.match(stripped):
+        if STATEMENT_FIELD_RE.fullmatch(stripped.lstrip("\ufeff")):
             continue
         if current == WEAKNESS_HEADING:
             weaknesses.append(stripped)
@@ -756,6 +861,11 @@ def analyze_statement(text, criteria, allowed_evidence):
             # unanchored argument line so the drop is visible in the report.
             unanchored.append(stripped)
             continue
+        # Only fold an adjacent tag into this claim. Never collect a whole
+        # paragraph under a single source or cross a blank line or heading.
+        if i + 1 < len(lines) and ANCHOR_TAG_RE.fullmatch(lines[i + 1].strip()):
+            stripped += " " + lines[i + 1].strip()
+            consumed = i + 1
         parsed = parse_anchored_line(stripped, allowed_evidence)
         if parsed is None:
             unanchored.append(stripped)
@@ -783,14 +893,14 @@ def parse_anchored_line(stripped, allowed_evidence):
     match = ANCHOR_TAG_RE.search(stripped)
     if not match:
         return None
-    anchor_type = match.group(1)
+    anchor_type = match.group(1).lower()
     anchor_ref = match.group(2).strip()
-    if not ANCHOR_REF_RE.match(anchor_ref):
+    if anchor_ref == PLACEHOLDER_EVIDENCE_URI or not ANCHOR_REF_RE.match(anchor_ref):
         return None
-    if anchor_ref not in allowed_evidence:
+    if (anchor_type, anchor_ref) not in allowed_evidence:
         return None
     body = stripped[: match.start()].rstrip()
-    if not body:
+    if not body or re.search(r"[\[［]\s*anchor\s*[:：]", body, re.I):
         return None
     return {"text": body, "anchor_type": anchor_type, "anchor_ref": anchor_ref}
 
@@ -836,9 +946,9 @@ def verify_statement_contract(label, text, criteria, allowed_evidence, word_cap)
     when the rebuilt statement overflows the word cap or holds no anchored
     argument at all, so such a statement never reaches a judge.
 
-    Returns (rebuilt_text, discarded_count): the text the judge should see and
-    the number of unanchored argument lines the parser dropped, for
-    reconciliation against a judge's self-reported count.
+    Return the rebuilt text, discard count and exactly the typed anchors
+    retained in arguments. A card-only citation or a tag in a discarded
+    line or weakness cannot authorize a judge's argument.
 
     Rejection is the default at the element level: anything not validated is
     dropped during the rebuild rather than passed through. The word cap and the
@@ -854,8 +964,11 @@ def verify_statement_contract(label, text, criteria, allowed_evidence, word_cap)
             "bound to an idea node" % name
         )
     analysis = analyze_statement(text, criteria, allowed_evidence)
-    total_anchored = sum(len(args) for _c, args in analysis["criteria_sections"])
-    if total_anchored == 0:
+    anchors = {
+        (arg["anchor_type"], arg["anchor_ref"])
+        for _, args in analysis["criteria_sections"] for arg in args
+    }
+    if not anchors:
         raise PanelError(
             "%s has no anchored argument line that matches the card's evidence "
             "('... [anchor: literature -> ref]' or "
@@ -875,16 +988,8 @@ def verify_statement_contract(label, text, criteria, allowed_evidence, word_cap)
             "statement is refused before any judge runs"
             % (name, rebuilt_words, word_cap)
         )
-    return rebuilt, len(analysis["unanchored_arguments"])
-
-
-def statement_node_line(text):
-    """Return the idea_node_id declared in the statement, or None if absent."""
-    for line in text.splitlines():
-        match = STATEMENT_NODE_LINE_RE.match(line.strip())
-        if match:
-            return match.group(1)
-    return None
+    supported = {key for key, arguments in analysis["criteria_sections"] if arguments}
+    return rebuilt, len(analysis["unanchored_arguments"]), anchors, supported
 
 
 # ---------------------------------------------------------------------------
@@ -914,6 +1019,8 @@ def render_judge_prompt(texts, commitment):
         {
             "COMMITMENT_HASH": commitment["commitment_hash"],
             "COMMITMENT_JSON": json.dumps(commitment, ensure_ascii=False, indent=2),
+            "RUBRIC": json.dumps(commit_criteria.standard(commitment["criteria"], commitment.get("same_goal")), ensure_ascii=False, indent=2),
+            "SOURCES": texts["sources"].strip(),
             "CARD_SUMMARY_A": texts["card_summary_a"].strip(),
             "CARD_SUMMARY_B": texts["card_summary_b"].strip(),
             "STATEMENT_A": texts["statement_a"].strip(),
@@ -924,12 +1031,12 @@ def render_judge_prompt(texts, commitment):
 
 def judge_prompt_sha256_of(body_text, system_text=None):
     """The digest recorded as judge_prompt_sha256 in the panel report,
-    embedded in the on-disk binding block, and echoed by native replies.
+    embedded in the on-disk binding block, and echoed by every reply.
 
     It covers the three code-and-materials inputs a judge's answer depends
     on: the rendered judge-prompt BODY (materials + judge_prompt.md
     template), the judge SYSTEM prompt read from the skill's prompts/
-    template (every seat answers under it), and the native binding-block
+    template (every seat answers under it), and the prompt binding-block
     TEMPLATE (the rendered block embeds this very digest, so its constant
     wording is the part a hash can cover without self-reference). A digest
     over the body alone left the other two out: a code upgrade changing the
@@ -950,32 +1057,111 @@ def judge_prompt_sha256_of(body_text, system_text=None):
     if system_text is None:
         system_text = (PROMPTS_DIR / "judge_system.md").read_text(encoding="utf-8")
     digest = hashlib.sha256()
-    for part in (body_text, system_text, INJECTED_BINDING_TEMPLATE):
+    for part in (body_text, system_text, PROMPT_BINDING_TEMPLATE):
         digest.update(hashlib.sha256(part.encode("utf-8")).digest())
     return "sha256:" + digest.hexdigest()
 
 
-def render_statement_prompt(label, card_json_text, commitment, word_cap):
-    template = (PROMPTS_DIR / "statement_prompt.md").read_text(encoding="utf-8")
-    card = json.loads(card_json_text)
-    node_id = card.get("node_id")
-    if not isinstance(node_id, str) or not node_id:
+INELIGIBLE_STATES = ("archived", "waiting_activation", "admission_blocked", "parked")
+
+
+def panel_card(label, card_json_text):
+    """Read a node.get response, a stored node, or a standalone comparison card."""
+    try:
+        node = json.loads(card_json_text, object_pairs_hook=scientific_review.unique_fields)
+    except ValueError as exc:
+        raise PanelError("invalid idea card JSON for %s: %s" % (label, exc))
+    if isinstance(node, dict) and "jsonrpc" in node:
+        if node["jsonrpc"] != "2.0" or "error" in node or "result" not in node:
+            raise PanelError("expected a successful node.get response for %s" % label)
+        node = node["result"]
+    if (not isinstance(node, dict) or not isinstance(node.get("node_id"), str)
+            or not re.fullmatch(r"\S+", node["node_id"])):
         raise PanelError("idea card for %s has no node_id" % label)
-    # A card with no claims cannot be argued for: every argument must anchor to
-    # a card claim's evidence. The card-summary path already rejects this; the
-    # statement path must too, or a claimless card would silently produce a
-    # request for an unanchorable statement.
-    claims = card.get("claims")
+    audit = node.get("grounding_audit")
+    if audit is not None and (not isinstance(audit, dict)
+                              or audit.get("status") != "pass" or audit.get("failures") != []):
+        raise PanelError("idea card for %s has unresolved grounding failures" % label)
+    if ("lifecycle_state" in node and node["lifecycle_state"] not in (
+        "candidate", "admission_review", "admitted", "needs_refresh",
+    )) or node.get("status") in INELIGIBLE_STATES:
+        raise PanelError("idea card for %s is archived, blocked or parked" % label)
+    source = node.get("idea_card", node)
+    claims = source.get("claims") if isinstance(source, dict) else None
     if not isinstance(claims, list) or not claims:
         raise PanelError("idea card for %s has no claims" % label)
+    if "idea_card" in node:
+        # Keep the judge's input symmetric. Exclude model, operator, posterior
+        # and rankings from the advocacy request as well as the summary.
+        draft = node.get("rationale_draft", {})
+        if not isinstance(draft, dict):
+            raise PanelError("invalid rationale_draft for %s" % label)
+        card = {
+            "node_id": node["node_id"],
+            "title": draft.get("title", ""),
+            "gist": source.get("thesis_statement", ""),
+            "status": node.get("lifecycle_state", ""),
+            "claims": [],
+        }
+        for field in ("campaign_id", "revision"):
+            if field in node:
+                card[field] = node[field]
+        for claim in claims:
+            if not isinstance(claim, dict) or claim.get("support_type") == "computation":
+                raise PanelError("invalid engine claim for %s" % label)
+            item = dict(claim)
+            item["claim"] = item.pop("claim_text", None)
+            if item.get("support_type") == "calculation":
+                item["support_type"] = "computation"
+            card["claims"].append(item)
+    else:
+        card = node
+    for item in card["claims"]:
+        if (not isinstance(item, dict) or not isinstance(item.get("claim"), str)
+                or not item["claim"].strip() or not isinstance(item.get("support_type"), str)
+                or not isinstance(item.get("evidence_uris"), list)
+                or any(not isinstance(uri, str) or not uri or re.search(r"\s", uri)
+                       for uri in item["evidence_uris"])):
+            raise PanelError("invalid claim text or evidence for %s" % label)
+        item["evidence_uris"] = [
+            ref for ref in item["evidence_uris"] if ref != PLACEHOLDER_EVIDENCE_URI
+        ]
+    if "campaign_id" in card and (
+        not isinstance(card["campaign_id"], str) or not re.fullmatch(r"\S+", card["campaign_id"])
+    ):
+        raise PanelError("invalid campaign_id for %s" % label)
+    if not any(usable_claim(item) for item in card["claims"]):
+        raise PanelError("idea card for %s has no usable literature or computation evidence" % label)
+    # Use the same limited fields for standalone cards and campaign nodes.
+    # Resource estimates remain in the source record for the researcher.
+    public = {key: card[key] for key in (
+        "campaign_id", "node_id", "revision", "title", "gist", "status"
+    ) if key in card}
+    public["claims"] = [
+        {key: item[key] for key in ("claim", "support_type", "evidence_uris", "verification_status")
+         if key in item}
+        for item in card["claims"]
+    ]
+    return public
+
+
+def usable_claim(claim):
+    return (claim["support_type"] in ANCHOR_TYPES and bool(claim["evidence_uris"])
+            and claim.get("verification_status") != "falsified")
+
+
+def render_statement_prompt(label, card_json_text, commitment, word_cap):
+    template = (PROMPTS_DIR / "statement_prompt.md").read_text(encoding="utf-8")
+    card = panel_card(label, card_json_text)
     return fill_template(
         template,
         {
             "IDEA_LABEL": label.upper(),
+            "RUBRIC": json.dumps(commit_criteria.standard(commitment["criteria"], commitment.get("same_goal")), ensure_ascii=False, indent=2),
             "COMMITMENT_HASH": commitment["commitment_hash"],
             "COMMITMENT_JSON": json.dumps(commitment, ensure_ascii=False, indent=2),
             "IDEA_CARD_JSON": json.dumps(card, ensure_ascii=False, indent=2),
-            "NODE_ID": node_id,
+            "NODE_ID": card["node_id"],
             "WORD_CAP": str(word_cap),
         },
     )
@@ -984,29 +1170,32 @@ def render_statement_prompt(label, card_json_text, commitment, word_cap):
 def render_card_summary(label, card_json_text):
     """Deterministic card summary: same template for both sides, no model
     involvement, so the panel's card views are symmetric by construction."""
-    card = json.loads(card_json_text)
-    node_id = card.get("node_id", "")
-    title = card.get("title", "")
-    gist = card.get("gist", "")
-    status = card.get("status", "")
+    card = panel_card(label, card_json_text)
+
+    def line(value):
+        return " ".join(str(value).splitlines())
+
     lines = [
         "# Idea card summary: Idea %s" % label.upper(),
         "",
-        "node_id: %s" % node_id,
-        "title: %s" % title,
-        "status: %s" % status,
+        "node_id: %s" % line(card["node_id"]),
+        *("%s: %s" % (key, line(card[key])) for key in ("campaign_id", "revision") if key in card),
+        "title: %s" % line(card.get("title", "")),
+        "status: %s" % line(card.get("status", "")),
         "",
-        "gist: %s" % gist,
+        "gist: %s" % line(card.get("gist", "")),
         "",
         "claims:",
     ]
-    claims = card.get("claims", [])
-    if not isinstance(claims, list) or not claims:
-        raise PanelError("idea card for %s has no claims" % label)
-    for index, claim in enumerate(claims, start=1):
-        text = claim.get("claim", "")
-        support = claim.get("support_type", "")
-        uris = claim.get("evidence_uris", [])
+    for index, claim in enumerate(card["claims"], start=1):
+        text = line(claim["claim"])
+        if "verification_status" in claim:
+            text += " [verification: %s]" % line(claim["verification_status"])
+        support = line(claim["support_type"])
+        uris = claim["evidence_uris"]
+        if not usable_claim(claim):
+            lines.append("Context only: %s [%s, %s]" % (text, support, ", ".join(uris)))
+            continue
         lines.append(
             "%d. %s [support: %s; evidence: %s]"
             % (index, text, support, ", ".join(uris))
@@ -1019,46 +1208,44 @@ def render_card_summary(label, card_json_text):
 # ---------------------------------------------------------------------------
 
 def extract_json_object(text):
-    """Fence-first JSON extraction: fenced blocks, then the whole text, then
-    the outermost brace-delimited substring. Returns a dict or None."""
-    candidates = [match.group(1) for match in FENCE_RE.finditer(text)]
-    candidates.append(text)
-    first = text.find("{")
-    last = text.rfind("}")
-    if first != -1 and last > first:
-        candidates.append(text[first : last + 1])
-    for candidate in candidates:
-        candidate = candidate.strip()
-        if not candidate:
-            continue
-        try:
-            obj = json.loads(candidate)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(obj, dict):
-            return obj
-    return None
+    """Reject competing blocks, duplicate fields and narrative corrections."""
+    stripped = text.strip()
+    block = FENCE_RE.fullmatch(stripped)
+    if block and not block["end"].startswith(block["fence"]):
+        return None
+    try:
+        obj = json.loads(block["body"] if block else stripped,
+                         object_pairs_hook=scientific_review.unique_fields)
+    except ValueError:
+        return None
+    return obj if isinstance(obj, dict) else None
 
 
-def validate_vote_payload(obj):
+def validate_vote_payload(obj, review):
     """Structurally validate a judge's vote JSON. Returns problem strings."""
     errors = []
     if not isinstance(obj, dict):
         return ["vote payload is not a JSON object"]
+    anchors = review["anchors"]
+    errors.extend(scientific_review.check_assessment(obj, review["criteria"], review["sources"], review["supported"]))
     vote = obj.get("vote")
-    if vote not in VOTE_VALUES:
+    if not isinstance(vote, str) or vote not in VOTE_VALUES:
         errors.append("vote must be one of %s, got %r" % (", ".join(VOTE_VALUES), vote))
     arguments = obj.get("anchored_arguments")
     if not isinstance(arguments, list):
         errors.append("anchored_arguments must be an array")
+    elif vote in ("a", "b") and not arguments:
+        errors.append("a non-tie vote requires at least one anchored argument")
     else:
         for index, entry in enumerate(arguments):
             if not isinstance(entry, dict):
                 errors.append("anchored_arguments[%d] is not an object" % index)
                 continue
+            if set(entry) != {"argument", "anchor_type", "anchor_ref"}:
+                errors.append("unexpected argument fields")
             for key in ("argument", "anchor_type", "anchor_ref"):
                 value = entry.get(key)
-                if not isinstance(value, str) or not value.strip():
+                if not scientific_review.has_content(value):
                     errors.append(
                         "anchored_arguments[%d].%s must be a non-empty string"
                         % (index, key)
@@ -1069,6 +1256,14 @@ def validate_vote_payload(obj):
                     "anchored_arguments[%d].anchor_type must be one of %s, got %r"
                     % (index, ", ".join(ANCHOR_TYPES), anchor_type)
                 )
+            ref = entry.get("anchor_ref")
+            if isinstance(anchor_type, str) and isinstance(ref, str) and (
+                ref == PLACEHOLDER_EVIDENCE_URI or (anchor_type, ref) not in anchors
+            ):
+                errors.append(
+                    "anchored_arguments[%d]: %s -> %r is not an anchor in the "
+                    "current statements" % (index, anchor_type, ref)
+                )
     discarded = obj.get("unanchored_arguments_discarded")
     if isinstance(discarded, bool) or not isinstance(discarded, int) or discarded < 0:
         errors.append("unanchored_arguments_discarded must be an integer >= 0")
@@ -1076,10 +1271,11 @@ def validate_vote_payload(obj):
 
 
 def clean_vote_payload(obj):
-    """Keep exactly the three contract keys; drop anything extra a judge
-    volunteered. Assumes validate_vote_payload returned no errors."""
+    """Normalize the assessment and contract keys. Assumes validate_vote_payload returned no errors."""
     return {
         "vote": obj["vote"],
+        "research": obj["research"],
+        "scores": obj["scores"],
         "anchored_arguments": [
             {
                 "argument": entry["argument"].strip(),
@@ -1143,6 +1339,8 @@ def family_command(runner, model, judge_system, judge_prompt, attempt_dir,
             str(judge_system),
             "--out",
             str(out_file),
+            "--timeout-secs",
+            str(timeout_secs),
             "--max-attempts",
             "1",
         ]
@@ -1152,13 +1350,13 @@ def family_command(runner, model, judge_system, judge_prompt, attempt_dir,
     if runner == "gemini":
         argv = [
             "bash",
-            str(direct_runner_path("gemini")),
+            str(direct_runner_path("gemini").absolute()),
             "--prompt-file",
-            str(judge_prompt),
+            str(judge_prompt.absolute()),
             "--system-prompt-file",
-            str(judge_system),
+            str(judge_system.absolute()),
             "--out",
-            str(out_file),
+            str(out_file.absolute()),
         ]
         if model != "default":
             argv += ["--model", model, "--no-fallback"]
@@ -1180,6 +1378,10 @@ def family_command(runner, model, judge_system, judge_prompt, attempt_dir,
         "--timeout-secs",
         str(timeout_secs),
     ]
+    if multi_task.resolve() == DEFAULT_MULTI_TASK.resolve():
+        # Pin the preflighted sibling rather than letting a partial installation
+        # pick an unrelated runner from a host configuration directory.
+        argv += ["--%s-runner" % LAUNCHER_BACKENDS[runner], str(launcher_runner_path(runner))]
     return argv, out_file
 
 
@@ -1198,8 +1400,35 @@ def model_label_from_meta(attempt_dir, fallback):
     return fallback
 
 
+def run_gemini(argv, timeout_secs):
+    # This wrapper has no internal deadline. Give its TERM trap a chance
+    # to stop the supervised CLI before reclaiming the runner group.
+    deadline = time.monotonic() + timeout_secs
+    with tempfile.TemporaryDirectory() as cwd, subprocess.Popen(
+        argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        cwd=cwd, env=launcher_env(), start_new_session=True,
+    ) as child:
+        try:
+            stdout, stderr = child.communicate(timeout=max(0, deadline - time.monotonic()))
+            if time.monotonic() >= deadline:
+                raise subprocess.TimeoutExpired(argv, timeout_secs)
+        except subprocess.TimeoutExpired:
+            for sig in (signal.SIGTERM, signal.SIGKILL):
+                if child.returncode is not None:
+                    break
+                try:
+                    os.killpg(child.pid, sig)
+                except (ProcessLookupError, PermissionError):
+                    # macOS can report EPERM once only the unreaped leader remains.
+                    break
+                if sig == signal.SIGTERM:
+                    time.sleep(0.6)
+            raise
+        return subprocess.CompletedProcess(argv, child.returncode, stdout, stderr)
+
+
 def run_family(family, runner, model, override_cmd, judge_system, judge_prompt,
-               family_dir, timeout_secs, multi_task):
+               family_dir, timeout_secs, multi_task, prompt_hash, review):
     """Run one family with up to MAX_ATTEMPTS attempts.
 
     `runner` and `model` come from the roster (model is the family's default
@@ -1213,6 +1442,7 @@ def run_family(family, runner, model, override_cmd, judge_system, judge_prompt,
         model_label = launcher_model_spec(runner, model)
     else:
         model_label = "%s/%s" % (runner, model)
+    requested_label = model_label
     for attempt in range(1, MAX_ATTEMPTS + 1):
         attempt_dir = family_dir / ("attempt%d" % attempt)
         attempt_dir.mkdir(parents=True, exist_ok=True)
@@ -1227,32 +1457,33 @@ def run_family(family, runner, model, override_cmd, judge_system, judge_prompt,
                 proc = subprocess.run(
                     argv,
                     capture_output=True,
-                    text=True,
                     timeout=timeout_secs + 60,
                     env=launcher_env(),
                 )
-                raw_text = proc.stdout
-                (attempt_dir / "vote_raw.txt").write_text(raw_text, encoding="utf-8")
+                raw = proc.stdout
+                (attempt_dir / "vote_raw.txt").write_bytes(raw)
             else:
                 argv, out_file = family_command(
                     runner, model, judge_system, judge_prompt, attempt_dir,
                     timeout_secs, multi_task,
                 )
                 attempt_info["argv"] = argv
-                proc = subprocess.run(
-                    argv,
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout_secs + 120,
-                    env=launcher_env(),
-                )
-                raw_text = out_file.read_text(encoding="utf-8") if out_file.is_file() else ""
+                if runner == "gemini":
+                    proc = run_gemini(argv, timeout_secs)
+                else:
+                    proc = subprocess.run(
+                        argv,
+                        capture_output=True,
+                        timeout=timeout_secs + 120,
+                        env=launcher_env(),
+                    )
+                raw = out_file.read_bytes() if out_file.is_file() else b""
                 if runner in LAUNCHER_BACKENDS:
-                    model_label = model_label_from_meta(attempt_dir, model_label)
+                    model_label = model_label_from_meta(attempt_dir, requested_label)
             attempt_info["exit_code"] = proc.returncode
-            stderr_tail = (proc.stderr or "")[-2000:]
+            stderr_tail = proc.stderr[-2000:]
             if stderr_tail:
-                (attempt_dir / "stderr_tail.txt").write_text(stderr_tail, encoding="utf-8")
+                (attempt_dir / "stderr_tail.txt").write_bytes(stderr_tail)
         except subprocess.TimeoutExpired:
             attempt_info["failure"] = "timeout after %ds" % timeout_secs
             detail["attempts"].append(attempt_info)
@@ -1266,66 +1497,84 @@ def run_family(family, runner, model, override_cmd, judge_system, judge_prompt,
             attempt_info["failure"] = "runner exit code %d" % proc.returncode
             detail["attempts"].append(attempt_info)
             continue
-        if not raw_text.strip():
-            attempt_info["failure"] = "empty output"
-            detail["attempts"].append(attempt_info)
-            continue
-        payload = extract_json_object(raw_text)
-        if payload is None:
-            attempt_info["failure"] = "no JSON object found in output"
-            detail["attempts"].append(attempt_info)
-            continue
-        problems = validate_vote_payload(payload)
-        if problems:
-            attempt_info["failure"] = "invalid vote payload: " + "; ".join(problems)
+        payload, failure = parse_reply(raw, prompt_hash, review)
+        if failure:
+            attempt_info["failure"] = failure
             detail["attempts"].append(attempt_info)
             continue
         attempt_info["ok"] = True
         detail["attempts"].append(attempt_info)
-        return clean_vote_payload(payload), model_label, detail
+        detail["reply_sha256"] = sha256(raw)
+        return payload, model_label, detail
     return None, model_label, detail
 
 
-def collect_injected_vote(vote_file, expected_prompt_sha256):
-    """Parse a host-provided judge reply (a native seat). No retry is possible
-    for an injected file; failures make the seat absent.
-
-    The reply must echo the recorded prompt digest it answered
-    (judge_prompt_sha256, per the binding block appended to the on-disk
-    judge_prompt.md; the digest covers the rendered body and the two
-    code-owned templates -- see judge_prompt_sha256_of); a missing or
-    mismatched echo means the reply was
-    formed against some other rendering -- an earlier one, a different
-    out-dir's, or none at all -- and the seat fails rather than binding a
-    reply to a prompt it never saw. clean_vote_payload drops the key after
-    this check, so the stored vote record is unchanged.
-    """
+def parse_reply(raw, prompt_hash, review):
+    """Apply identical rules at collection and when replaying the archived bytes."""
+    if not raw.strip():
+        return None, "empty output"
     try:
-        raw_text = Path(vote_file).read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError) as exc:
-        return None, "cannot read injected vote file as UTF-8 text: %s" % exc
-    payload = extract_json_object(raw_text)
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        return None, "reply is not UTF-8 text: %s" % exc
+    payload = extract_json_object(text)
     if payload is None:
-        return None, "no JSON object found in injected vote file"
-    problems = validate_vote_payload(payload)
+        return None, "no JSON object found in output"
+    if "judge_prompt_sha256" not in payload:
+        return None, "reply carries no judge_prompt_sha256 echo from judge_prompt.md"
+    if payload["judge_prompt_sha256"] != prompt_hash:
+        return None, "reply was formed against a different prompt (expected %s)" % prompt_hash
+    expected = {"judge_prompt_sha256", "research", "scores", "vote",
+                "anchored_arguments", "unanchored_arguments_discarded"}
+    if set(payload) - expected:
+        return None, "unexpected fields in judge reply"
+    scores = payload.get("scores")
+    if isinstance(scores, dict):
+        payload["scores"] = {commit_criteria.rubric_label(key): pair for key, pair in scores.items()}
+        if len(payload["scores"]) != len(scores):
+            return None, "duplicate criterion in judge reply"
+    if isinstance(payload.get("vote"), str):
+        payload["vote"] = payload["vote"].strip().lower()
+    spacing_review = []
+    error = scientific_review.bind_passages(payload.get("research"), review["sources"], spacing_review)
+    if error:
+        return None, "invalid vote payload: " + error
+    arguments = payload.get("anchored_arguments")
+    if isinstance(arguments, list):
+        for argument in arguments:
+            if isinstance(argument, dict):
+                if isinstance(argument.get("anchor_type"), str):
+                    argument["anchor_type"] = argument["anchor_type"].strip().lower()
+                if isinstance(argument.get("anchor_ref"), str):
+                    argument["anchor_ref"] = argument["anchor_ref"].strip()
+    problems = validate_vote_payload(payload, review)
     if problems:
         return None, "invalid vote payload: " + "; ".join(problems)
-    echoed = payload.get("judge_prompt_sha256")
-    if echoed != expected_prompt_sha256:
-        if echoed is None:
-            return None, (
-                "injected vote carries no judge_prompt_sha256 echo; a native "
-                "reply must copy the hash from the binding block at the end "
-                "of judge_prompt.md so collection can verify which rendered "
-                "prompt it answered"
-            )
-        return None, (
-            "injected vote echoes judge_prompt_sha256 %s but the current "
-            "rendering is %s; the reply was formed against a different "
-            "prompt. Re-run --render-prompt-only, have the reply re-formed "
-            "against the fresh prompt, then retry" % (echoed, expected_prompt_sha256)
-        )
-    return clean_vote_payload(payload), None
+    result = clean_vote_payload(payload)
+    if spacing_review:
+        # The original reply already binds the prompt, including its sources.
+        # Only the host can confirm the meaning after reading both versions.
+        digest = hashlib.sha256(raw).hexdigest()
+        result["spacing_review"] = {
+            side: f"spacing-review/{digest}-{side}.json" for side in spacing_review
+        }
+    return result, None
+
+
+def matching_replies(payloads):
+    """Group equal vote content, ignoring JSON layout."""
+    groups = {}
+    for key in sorted(payloads):
+        value = json.dumps(clean_vote_payload(payloads[key]), sort_keys=True)
+        groups.setdefault(value, []).append(key)
+    return [group for group in groups.values() if len(group) > 1]
+
+
+def warn_matching_replies(groups):
+    for group in groups:
+        print("warning: matching vote content for %s; check reply sources. "
+              "Different formatting does not establish independence." % ", ".join(group),
+              file=sys.stderr)
 
 
 # ---------------------------------------------------------------------------
@@ -1496,8 +1745,7 @@ def main(argv=None):
         "--out-dir",
         type=Path,
         default=None,
-        help="Panel output directory (required except for the two "
-        "materials-rendering modes).",
+        help="Panel output directory for judge-prompt rendering and vote collection.",
     )
     parser.add_argument(
         "--roster",
@@ -1555,6 +1803,11 @@ def main(argv=None):
     )
     parser.add_argument("--timeout-secs", type=int, default=900)
     parser.add_argument(
+        "--check-runners", action="store_true",
+        help="Check selected roster CLI and helper paths without reading judge materials, "
+        "writing files or starting a runner.",
+    )
+    parser.add_argument(
         "--render-prompt-only",
         action="store_true",
         help="Render judge_prompt.md and judge_system.md into --out-dir, then stop.",
@@ -1575,10 +1828,12 @@ def main(argv=None):
     parser.add_argument("--card-b", type=Path, help="Idea card JSON for idea B.")
     parser.add_argument("--word-cap", type=int, default=DEFAULT_WORD_CAP)
     args = parser.parse_args(argv)
+    if args.timeout_secs <= 0:
+        parser.error("--timeout-secs must be positive")
 
     try:
         return _run(args)
-    except PanelError as exc:
+    except (PanelError, OSError, UnicodeError) as exc:
         print("error: %s" % exc, file=sys.stderr)
         return 1
 
@@ -1631,6 +1886,14 @@ def _executable_missing_reason(entry):
 def _run(args):
     materials_dir = Path(args.materials_dir)
 
+    multi_task = Path(os.environ.get("IDEA_PAIRWISE_MULTI_TASK", DEFAULT_MULTI_TASK))
+    if args.check_runners:
+        roster, _, _ = resolve_roster(args.roster, materials_dir)
+        families = _parse_requested_families(args.families, roster)
+        overrides = dict(family_assignments(args.runner, "--runner", families))
+        check_runners(roster, families, overrides, multi_task, preview=True)
+        return 0
+
     # Rendering modes that only need the commitment (and cards).
     if args.render_statement_prompts or args.render_card_summaries:
         if not args.card_a or not args.card_b:
@@ -1649,18 +1912,23 @@ def _run(args):
             "a": args.card_a.read_text(encoding="utf-8"),
             "b": args.card_b.read_text(encoding="utf-8"),
         }
-        if args.render_card_summaries:
-            for side in ("a", "b"):
-                out = materials_dir / ("card_summary_%s.md" % side)
-                out.write_text(render_card_summary(side, card_texts[side]), encoding="utf-8")
-                print("rendered %s" % out)
-        if args.render_statement_prompts:
-            for side in ("a", "b"):
-                text = render_statement_prompt(
-                    side, card_texts[side], commitment, args.word_cap
-                )
-                out = materials_dir / ("statement_request_%s.md" % side)
-                out.write_text(text, encoding="utf-8")
+        # Check both projections even when the host renders them in separate calls.
+        outputs = {}
+        for side, raw in card_texts.items():
+            outputs["card_summary_%s.md" % side] = (
+                args.render_card_summaries, render_card_summary(side, raw))
+            outputs["statement_request_%s.md" % side] = (
+                args.render_statement_prompts,
+                render_statement_prompt(side, raw, commitment, args.word_cap))
+        for name, (_, text) in outputs.items():
+            out = materials_dir / name
+            if out.is_symlink() or (out.exists() and out.read_bytes() != text.encode("utf-8")):
+                raise PanelError("%s differs from the existing record. Use a new match directory" % out)
+        for name, (requested, text) in outputs.items():
+            out = materials_dir / name
+            if requested and not out.exists():
+                with out.open("x", encoding="utf-8") as handle:
+                    handle.write(text)
                 print("rendered %s" % out)
         return 0
 
@@ -1674,6 +1942,10 @@ def _run(args):
         raise PanelError("--out-dir is required to render the judge prompt or run the panel")
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    # Never overwrite a prior collection or adopt a leftover runner output.
+    # Rendering and below-floor guidance alone produce no reply archives.
+    if any((out_dir / name).exists() for name in ("votes", "raw")):
+        raise PanelError("existing panel evidence in %s; use a fresh --out-dir" % out_dir)
     judge_prompt_path = out_dir / "judge_prompt.md"
     judge_system_path = out_dir / "judge_system.md"
     judge_prompt_text = render_judge_prompt(texts, commitment)
@@ -1693,11 +1965,11 @@ def _run(args):
     # vote JSON. An injected native reply is formed in a separate invocation
     # from the one that collects it, so the reply itself must carry proof of
     # WHICH rendered prompt it answered; collection verifies the echoed
-    # hash against the current digest (see collect_injected_vote). The block
+    # hash against the current digest (see parse_reply). The block
     # is a deterministic function of the digest's inputs (materials and the
     # two templates), so comparing full file texts below detects exactly a
     # change in what the judges would be answering.
-    judge_prompt_file_text = judge_prompt_text + INJECTED_BINDING_TEMPLATE % judge_prompt_sha256
+    judge_prompt_file_text = judge_prompt_text + PROMPT_BINDING_TEMPLATE % judge_prompt_sha256
     # The documented native-vote workflow is two invocations: one
     # --render-prompt-only pass a host subagent reads and answers from, then
     # a SEPARATE --native-vote pass that injects the reply. If materials
@@ -1711,13 +1983,10 @@ def _run(args):
     # collection closes the remaining variants -- a deleted or missing
     # earlier rendering, a different out-dir, an intermediate re-render --
     # this early check just gives the clearest message for the common case.)
-    previous_prompt_text = (
-        judge_prompt_path.read_text(encoding="utf-8") if judge_prompt_path.is_file() else None
-    )
-    if (
-        args.native_vote
-        and previous_prompt_text is not None
-        and previous_prompt_text != judge_prompt_file_text
+    rendered = {judge_prompt_path: judge_prompt_file_text.encode("utf-8"),
+                judge_system_path: judge_system_text.encode("utf-8")}
+    if args.native_vote and any(
+        path.is_file() and path.read_bytes() != data for path, data in rendered.items()
     ):
         raise PanelError(
             "%s reflects an earlier rendering that no longer matches the "
@@ -1727,21 +1996,11 @@ def _run(args):
             "materials, have the reply re-formed against the fresh prompt, "
             "then retry --native-vote" % judge_prompt_path
         )
-    judge_prompt_path.write_text(judge_prompt_file_text, encoding="utf-8")
-    judge_system_path.write_text(judge_system_text, encoding="utf-8")
+    for path, data in rendered.items():
+        path.write_bytes(data)
     print("rendered %s" % judge_prompt_path)
     if args.render_prompt_only:
         return 0
-
-    # Panel execution starts here, and the judge prompt above was just
-    # rebuilt from the CURRENT materials. Invalidate any earlier run's report
-    # NOW, before roster resolution and every later refusal: a run that stops
-    # at any point past this line — a roster problem, a usage refusal, a
-    # duplicated seat reply, a crash — must never leave an old panel_valid
-    # report through which the previous run's votes could be assembled
-    # against materials that may since have changed. Assembly refuses a
-    # panel directory without a report.
-    (out_dir / "panel_run_report.json").unlink(missing_ok=True)
 
     roster, roster_source, roster_path = resolve_roster(args.roster, materials_dir)
     families = _parse_requested_families(args.families, roster)
@@ -1801,8 +2060,6 @@ def _run(args):
             label_families.discard(native_family)
     labels = parse_model_labels(args.model_label, roster["families"], label_families)
 
-    multi_task = Path(os.environ.get("IDEA_PAIRWISE_MULTI_TASK", DEFAULT_MULTI_TASK))
-
     # Created lazily by the first stored vote, so a run refused before any
     # seat executes (a shared-runner guard trip, a roster problem) leaves no
     # empty votes directory behind.
@@ -1813,16 +2070,37 @@ def _run(args):
     voted_families = {}   # vote key -> family label
     absent = []
     seats_failed = []
-    details = {}
+    bindings = {}
+    payloads = {}
+
+    def injected_vote(key, vote_file):
+        try:
+            raw = vote_file.read_bytes()
+        except OSError as exc:
+            return None, "cannot read injected vote file: %s" % exc, {}
+        path = out_dir / "raw" / key / "attempt1" / "vote_raw.txt"
+        path.parent.mkdir(parents=True, exist_ok=False)
+        path.write_bytes(raw)
+        payload, failure = parse_reply(raw, judge_prompt_sha256, texts["_review"])
+        detail = {
+            "source": "injected",
+            "vote_file": str(vote_file),
+            "reply_sha256": sha256(raw),
+            "attempts": [{"attempt": 1, "ok": payload is not None}],
+        }
+        return payload, failure, detail
 
     def store_vote(key, family, payload, model_label, detail, seat=None):
         record = {
             "reviewer_family": family,
             "model": labels.get(family, model_label),
             "vote": payload["vote"],
+            "research": payload["research"],
+            "scores": payload["scores"],
             "anchored_arguments": payload["anchored_arguments"],
             "unanchored_arguments_discarded": payload["unanchored_arguments_discarded"],
             "commitment_hash": commitment["commitment_hash"],
+            "judge_prompt_sha256": judge_prompt_sha256,
             "collected_at": commit_criteria.utc_now_iso(),
             "collection": detail,
         }
@@ -1833,10 +2111,23 @@ def _run(args):
         commit_criteria.write_json_atomic(vote_path, record)
         votes[key] = str(vote_path.relative_to(out_dir))
         voted_families[key] = family
-        details[key] = detail
+        payloads[key] = payload
+        bindings[key] = {
+            "record_sha256": sha256(vote_path.read_bytes()),
+            "reply_sha256": detail["reply_sha256"],
+        }
+        if "spacing_review" in payload:
+            bindings[key]["spacing_review"] = payload["spacing_review"]
+            for side, note in payload["spacing_review"].items():
+                raw = out_dir / "raw" / key / ("attempt%d" % len(detail["attempts"])) / "vote_raw.txt"
+                print(f"Review quotation spacing for {key}, side {side}, before tallying. "
+                      f"Compare {raw} with {vote_path} and the cited source. Record "
+                      f"same_meaning (true, false or null) and reason in {out_dir / note}.")
 
     def finish(independence, independent_runners, panel_valid, extra):
         """Write panel_run_report.json and print the shared summary lines."""
+        if any(path.read_bytes() != data for path, data in rendered.items()):
+            raise PanelError("rendered judge prompt changed during collection")
         # The parser's own count of unanchored argument lines it dropped, per
         # side and in total. This is the authoritative discard count; each
         # judge also self-reports one, and any voter whose number disagrees is
@@ -1844,8 +2135,7 @@ def _run(args):
         parsed_total = parsed_discarded["statement_a"] + parsed_discarded["statement_b"]
         discard_reconciliation = []
         for key in sorted(votes):
-            record = json.loads((out_dir / votes[key]).read_text(encoding="utf-8"))
-            reported = record.get("unanchored_arguments_discarded")
+            reported = payloads[key]["unanchored_arguments_discarded"]
             discard_reconciliation.append(
                 {
                     "voter": key,
@@ -1861,6 +2151,9 @@ def _run(args):
             },
             "families_requested": families,
             "votes_collected": {key: votes[key] for key in sorted(votes)},
+            "materials_sha256": texts["_materials_sha256"],
+            "vote_bindings": bindings,
+            "matching_replies": matching_replies(payloads),
             "families_present": sorted(set(voted_families.values())),
             "absent": sorted(absent, key=lambda item: item["family"]),
             "independence": independence,
@@ -1888,6 +2181,7 @@ def _run(args):
         }
         report.update(extra)
         commit_criteria.write_json_atomic(out_dir / "panel_run_report.json", report)
+        warn_matching_replies(report["matching_replies"])
         for key in sorted(votes):
             print("vote collected: %s -> %s" % (key, votes[key]))
         for item in discard_reconciliation:
@@ -1909,7 +2203,7 @@ def _run(args):
             roster, families, roster_usable, floor, native_family,
             native_votes, overrides, specs_override, absent, seats_failed,
             store_vote, finish, votes, judge_prompt_path, judge_system_path,
-            judge_prompt_sha256,
+            injected_vote,
         )
 
     # ------------------------------------------------------------------
@@ -1936,13 +2230,13 @@ def _run(args):
             "both --native-vote and a --runner override target the native "
             "family %r; give one or the other" % native_family
         )
+    check_runners(roster, usable_requested, overrides, multi_task)
     raw_dir = out_dir / "raw"
     raw_dir.mkdir(parents=True, exist_ok=True)
 
     def handle_result(family, payload, model_label, failure_reason, detail):
         if payload is None:
             absent.append({"family": family, "reason": failure_reason})
-            details[family] = detail
             return
         store_vote(family, family, payload, model_label, detail)
 
@@ -1968,12 +2262,7 @@ def _run(args):
     if native_family in usable_requested and not overrides.get(native_family):
         runner_families.remove(native_family)
         if native_votes:
-            payload, failure = collect_injected_vote(native_votes[0], judge_prompt_sha256)
-            detail = {
-                "source": "injected",
-                "vote_file": str(native_votes[0]),
-                "attempts": [{"attempt": 1, "ok": payload is not None}],
-            }
+            payload, failure, detail = injected_vote(native_family, native_votes[0])
             native_label = "%s/%s" % (native_family, NATIVE_MODEL_UNDECLARED)
             handle_result(native_family, payload, native_label, failure, detail)
         else:
@@ -2015,7 +2304,10 @@ def _run(args):
             family_dir,
             args.timeout_secs,
             multi_task,
+            judge_prompt_sha256,
+            texts["_review"],
         )
+        detail["distinct_commands"] = independent_runners
         failure = None
         if payload is None:
             failures = [a.get("failure", "unknown") for a in detail["attempts"]]
@@ -2062,7 +2354,7 @@ def _run_native_panel(roster, families, roster_usable, floor, native_family,
                       native_votes, overrides, specs_override, absent,
                       seats_failed, store_vote, finish, votes,
                       judge_prompt_path, judge_system_path,
-                      judge_prompt_sha256):
+                      injected_vote):
     """Degraded panel: the roster cannot field the cross-family floor with
     USABLE families (declared available AND runner executable present), so
     per policy when_below_minimum = native_subagents the seats are
@@ -2147,74 +2439,24 @@ def _run_native_panel(roster, families, roster_usable, floor, native_family,
     seen_replies = {}
     validated = []
     for seat, vote_file in enumerate(native_votes, start=1):
-        # Hash the RAW BYTES: reading in text mode first would fold CRLF into
-        # LF (universal newlines), so two byte-distinct replies could hash
-        # alike and the recorded digest would not be the file's true sha256.
-        try:
-            raw_bytes = Path(vote_file).read_bytes()
-        except OSError as exc:
-            seats_failed.append(
-                {"seat": seat, "reason": "cannot read injected vote file: %s" % exc}
-            )
-            continue
-        digest = hashlib.sha256(raw_bytes).hexdigest()
+        key = "%s_seat_%d" % (native_family, seat)
+        payload, failure, detail = injected_vote(key, vote_file)
+        digest = detail.get("reply_sha256")
         if digest in seen_replies:
             raise PanelError(
                 "seat %d's reply file (%s) is byte-identical to seat %d's; "
                 "independent subagent seats cannot share one reply"
                 % (seat, vote_file, seen_replies[digest])
             )
-        seen_replies[digest] = seat
-        try:
-            raw_text = raw_bytes.decode("utf-8")
-        except UnicodeDecodeError as exc:
-            seats_failed.append(
-                {"seat": seat, "reason": "reply is not UTF-8 text: %s" % exc}
-            )
-            continue
-        payload = extract_json_object(raw_text)
-        failure = None
-        if payload is None:
-            failure = "no JSON object found in injected vote file"
-        else:
-            problems = validate_vote_payload(payload)
-            if problems:
-                failure = "invalid vote payload: " + "; ".join(problems)
-            else:
-                # Same prompt binding as the cross-family injected seat
-                # (collect_injected_vote): each seat's reply is formed in a
-                # separate invocation, so it must echo the hash of the
-                # rendered prompt it actually answered.
-                echoed = payload.get("judge_prompt_sha256")
-                if echoed != judge_prompt_sha256:
-                    if echoed is None:
-                        failure = (
-                            "reply carries no judge_prompt_sha256 echo; copy "
-                            "the hash from the binding block at the end of "
-                            "judge_prompt.md into the vote JSON"
-                        )
-                    else:
-                        failure = (
-                            "reply echoes judge_prompt_sha256 %s but the "
-                            "current rendering is %s; the reply was formed "
-                            "against a different prompt" % (echoed, judge_prompt_sha256)
-                        )
-        if failure is not None:
+        if digest:
+            seen_replies[digest] = seat
+        if failure:
             seats_failed.append({"seat": seat, "reason": failure})
             continue
-        validated.append((seat, vote_file, digest, clean_vote_payload(payload)))
+        validated.append((key, seat, payload, detail))
 
-    for seat, vote_file, digest, payload in validated:
-        detail = {
-            "source": "injected",
-            "vote_file": str(vote_file),
-            "reply_sha256": "sha256:" + digest,
-            "attempts": [{"attempt": 1, "ok": True}],
-        }
-        store_vote(
-            "%s_seat_%d" % (native_family, seat), native_family,
-            payload, model_label, detail, seat=seat,
-        )
+    for key, seat, payload, detail in validated:
+        store_vote(key, native_family, payload, model_label, detail, seat=seat)
 
     panel_valid = len(votes) >= floor
     finish("single_family", False, panel_valid, dict(extra, seats_failed=seats_failed))

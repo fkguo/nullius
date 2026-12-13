@@ -1,7 +1,9 @@
+import { sha256File } from '../src/computation/io.js';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { withExplicitHandoffMethod } from './explicitArtifactWriterMethod.js';
+import { writeReviewedMethod } from './reviewedMethodFixture.js';
+import { explicitHandoffMethod } from './explicitArtifactWriterMethod.js';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import { handleToolCall } from '../src/tooling.js';
@@ -21,7 +23,7 @@ function extractPayload(res: unknown): Record<string, unknown> {
 }
 
 function makeHandoff(): Record<string, unknown> {
-  return withExplicitHandoffMethod({
+  return {
     campaign_id: 'cccccc01',
     node_id: 'nnnnnn02',
     idea_id: 'dddddd03',
@@ -41,7 +43,7 @@ function makeHandoff(): Record<string, unknown> {
       failures: [],
       timestamp: '2026-03-13T00:00:00Z',
     },
-  });
+  };
 }
 
 const CLEANUP_DIRS: string[] = [];
@@ -61,7 +63,8 @@ describe('orch_run_plan_computation', () => {
     const handoffPath = path.join(handoffDir, 'idea_handoff_c2_v1.json');
     CLEANUP_DIRS.push(projectRoot, runDir, handoffDir);
 
-    writeJson(handoffPath, makeHandoff());
+    const handoff = makeHandoff();
+    writeJson(handoffPath, handoff);
 
     const staged = extractPayload(await handleToolCall(
       'orch_run_stage_idea',
@@ -69,7 +72,7 @@ describe('orch_run_plan_computation', () => {
         project_root: projectRoot,
         run_id: 'run-plan-001',
         run_dir: runDir,
-        handoff_path: handoffPath,
+        handoff_path: handoffPath, external_handoff_sha256: sha256File(handoffPath),
       },
       'full',
     ));
@@ -86,12 +89,20 @@ describe('orch_run_plan_computation', () => {
       ],
     });
 
+    const missing = await handleToolCall('orch_run_plan_computation', {
+      project_root: projectRoot, run_id: 'run-plan-001', run_dir: runDir, dry_run: true,
+    }, 'full');
+    expect(missing.isError).toBe(true);
+    expect(missing.content[0]?.text).toMatch(/method_path/);
+    expect(fs.existsSync(path.join(runDir, 'computation'))).toBe(false);
+
     const planned = extractPayload(await handleToolCall(
       'orch_run_plan_computation',
       {
         project_root: projectRoot,
         run_id: 'run-plan-001',
         run_dir: runDir,
+        ...writeReviewedMethod(projectRoot, handoff, explicitHandoffMethod(handoff)),
         dry_run: true,
       },
       'full',

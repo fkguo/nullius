@@ -4,6 +4,7 @@ import base64
 import hashlib
 import importlib.util
 import json
+import os
 import pathlib
 import shutil
 import subprocess
@@ -30,8 +31,8 @@ def _write_nullius_workspace(root):
     (root / "package.json").write_text(json.dumps({"name": "nullius"}))
     package = root / "packages/orchestrator/package.json"
     package.parent.mkdir(parents=True, exist_ok=True)
-    package.write_text(json.dumps({"name": "@nullius/orchestrator", "bin": {"nullius": "dist/cli.js"}}))
-    for relative in ("packages/orchestrator/src/cli.ts", "packages/literature-workflows/src/index.ts",
+    package.write_text(json.dumps({"name": "@nullius/orchestrator", "bin": {"nullius": "bin/nullius.js"}}))
+    for relative in ("packages/orchestrator/bin/nullius.js", "packages/orchestrator/src/cli.ts", "packages/literature-workflows/src/index.ts",
                      "packages/project-contracts/src/project_contracts/research_contract.py"):
         target = root / relative
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -128,12 +129,23 @@ def test_real_install_uses_skill_local_venv_and_writes_runtime_record(tmp_path: 
     distribution = "market_dummy_local_only"
     wheel_path = _write_dummy_wheel(tmp_path, distribution)
     market_root, source_root = _make_market(tmp_path, "runtime-skill", [str(wheel_path)])
-    target_root = tmp_path / "target"
+    target_root = tmp_path / "target with spaces"
     assert install_main(["--platform", "codex", "--market-root", str(market_root), "--source-root", str(source_root), "--target-root", str(target_root), "--package", "runtime-skill"]) == 0
     install_dir = target_root / "runtime-skill"
     expected_venv_python = python_bin_relative_path().as_posix()
     venv_python = _installed_venv_python(install_dir)
     assert venv_python.is_file()
+    assert not list(target_root.glob(".runtime-skill-stage-*"))
+    module = subprocess.check_output([str(venv_python), "-m", "pip", "--version"], text=True)
+    launcher = venv_python.with_name("pip.exe" if os.name == "nt" else "pip")
+    assert subprocess.check_output([str(launcher), "--version"], text=True) == module
+    assert str(install_dir / ".venv") in module
+    if os.name == "posix":
+        activated = subprocess.check_output([
+            "/bin/sh", "-c", '. "$1" && echo "$VIRTUAL_ENV" && command -v python && pip --version',
+            "activate", str(venv_python.with_name("activate")),
+        ], text=True)
+        assert activated.splitlines() == [str(install_dir / ".venv"), str(venv_python), module.strip()]
     local_import = subprocess.run([str(venv_python), "-c", f"import {distribution}; print({distribution}.VALUE)"], text=True, capture_output=True, check=True)
     assert local_import.stdout.strip() == "ok"
     global_import = subprocess.run([sys.executable, "-c", f"import {distribution}"], text=True, capture_output=True)
@@ -207,6 +219,41 @@ def test_kimi_code_platform_installs_to_selected_target_root(tmp_path: pathlib.P
         == 0
     )
     assert (target_root / "kimi-skill" / "SKILL.md").is_file()
+
+
+@pytest.mark.parametrize("platform", ["codex", "claude_code", "kimi_code", "opencode"])
+def test_posterior_copy_loads_ledger_and_citation_checks(platform, tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    root = tmp_path / "skills"
+    assert install_main([
+        "--platform", platform, "--market-root", str(ROOT), "--source-root", str(ROOT.parents[1]),
+        "--target-root", str(root), "--package", "idea-posterior",
+    ]) == 0
+    assert {file.parent.name for file in root.glob("*/SKILL.md")} == {
+        "idea-posterior", "research-team", "citation-triangulation",
+    }
+    # Load only the installed copies and exercise the dynamically loaded comparator.
+    subprocess.run([
+        sys.executable, "-I", "-B", "-c",
+        "import sys; sys.path.insert(0, sys.argv[1]); import posterior_writeback; "
+        "from validate_close_prior_gate import title_identity_key as key; "
+        "assert key('Study of X⁺') and key('Study of X⁺') != key('Study of X⁻')",
+        str(root / "idea-posterior/scripts"),
+    ], cwd=tmp_path, check=True, timeout=10)
+
+
+def test_posterior_copy_without_dependencies_supports_extraction(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("PYTHONPATH", raising=False)
+    root = tmp_path / "skills"
+    assert install_main([
+        "--platform", "codex", "--market-root", str(ROOT), "--source-root", str(ROOT.parents[1]),
+        "--target-root", str(root), "--package", "idea-posterior", "--no-deps",
+    ]) == 0
+    assert {file.parent.name for file in root.glob("*/SKILL.md")} == {"idea-posterior"}
+    subprocess.run([
+        sys.executable, "-B", str(root / "idea-posterior/scripts/run_infer_and_extract.py"), "--help",
+    ], cwd=tmp_path, check=True, timeout=10)
 
 
 def test_moved_research_team_copy_uses_current_runtime(monkeypatch, tmp_path: pathlib.Path) -> None:
@@ -445,3 +492,300 @@ def test_template_filename_does_not_exempt_secret_content(tmp_path):
     (source / ".env.example").write_text("sk-" + "a" * 40)
     with pytest.raises(RuntimeError, match="high-confidence credential"):
         collect_payload_files(source, ["**/*"], [])
+
+
+def _replacement(tmp_path, runtime=None):
+    market, source = _make_market(tmp_path, "replace-me", runtime)
+    destination = tmp_path / "target" / "replace-me"
+    destination.mkdir(parents=True)
+    (destination / "SKILL.md").write_bytes(b"previous skill\n")
+    (destination / "run.py").write_bytes(b"print('previous')\n")
+    (destination / "personal").write_bytes(b"\x00\xff")
+    args = ["--platform", "codex", "--market-root", str(market), "--source-root", str(source),
+            "--target-root", str(destination.parent), "--package", destination.name]
+    return destination, args
+
+
+def _old_still_runs(destination):
+    assert (destination / "SKILL.md").read_bytes() == b"previous skill\n"
+    assert (destination / "personal").read_bytes() == b"\x00\xff"
+    assert (destination / "run.py").read_bytes() == b"print('previous')\n"
+    assert subprocess.check_output([sys.executable, str(destination / "run.py")]) == b"previous\n"
+
+
+@pytest.mark.parametrize("failure", ["copy", "move-old", "move-final", "corrupt", "environment", "smoke"])
+def test_replacement_failure_restores_previous_installation(tmp_path, monkeypatch, failure):
+    from install_skill_runtime import install_flow
+
+    def fail(*args, **kwargs):
+        raise OSError("injected failure")
+
+    destination, args = _replacement(tmp_path, [] if failure in {"environment", "smoke"} else None)
+    rename = pathlib.Path.rename
+
+    def move(path, target):
+        if failure == "move-old" and path == destination:
+            fail()
+        if target == destination and path.name == "payload":
+            if failure == "move-final":
+                fail()
+            if failure == "corrupt":
+                (path / "run.py").write_text("print('changed')\n")
+        return rename(path, target)
+
+    monkeypatch.setattr(pathlib.Path, "rename", move)
+    if failure == "copy":
+        monkeypatch.setattr(shutil, "copy2", fail)
+    if failure == "environment":
+        monkeypatch.setattr(install_flow, "create_isolated_venv", fail)
+    if failure == "smoke":
+        monkeypatch.setattr(install_flow, "create_isolated_venv", lambda directory, packages: {})
+        monkeypatch.setattr(install_flow, "verify_isolated_venv", fail)
+    assert install_main([*args, "--force"]) == 1
+    _old_still_runs(destination)
+    assert not (destination.parent / ".replace-me.replacing").exists()
+
+
+def test_force_requires_skill_and_changes_target_once(tmp_path, monkeypatch):
+    destination, args = _replacement(tmp_path)
+    assert install_main(args) == 1
+    assert install_main([*args, "--force", "--dry-run"]) == 0
+    _old_still_runs(destination)
+    (destination / "SKILL.md").unlink()
+    assert install_main([*args, "--force"]) == 1
+    assert (destination / "personal").read_bytes() == b"\x00\xff"
+    (destination / "SKILL.md").write_bytes(b"previous skill\n")
+    moves = []
+    rename = pathlib.Path.rename
+
+    def move(path, target):
+        if target == destination:
+            moves.append(path)
+        return rename(path, target)
+
+    monkeypatch.setattr(pathlib.Path, "rename", move)
+    assert install_main([*args, "--force"]) == 0
+    assert len(moves) == 1
+    assert not (destination / "personal").exists()
+    assert subprocess.check_output([sys.executable, str(destination / "run.py")]) == b"hello\n"
+    record = json.loads((destination / ".market_install.json").read_text())
+    assert record["files_sha256"] == {
+        name: hashlib.sha256((destination / name).read_bytes()).hexdigest()
+        for name in ["SKILL.md", "run.py"]
+    }
+
+
+@pytest.mark.parametrize("cut", ["previous", "replace-me", "verified.json"])
+def test_process_exit_recovery_is_not_a_second_install(tmp_path, cut):
+    destination, args = _replacement(tmp_path)
+    code = """
+import os, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from install_skill_runtime.cli import main
+rename = Path.rename
+def move(path, target):
+    result = rename(path, target)
+    if Path(target).name == sys.argv[2]:
+        os._exit(94)
+    return result
+Path.rename = move
+raise SystemExit(main(sys.argv[3:]))
+"""
+    proc = subprocess.run([sys.executable, "-c", code, str(ROOT / "scripts"), cut, *args, "--force"],
+                          timeout=20, capture_output=True)
+    assert proc.returncode == 94, proc.stderr
+    journal = destination.parent / ".replace-me.replacing"
+    _old_still_runs(journal / "previous")
+    if cut == "replace-me":
+        (destination / "personal-addition").write_bytes(b"keep this")
+    assert install_main([*args, "--force", "--dry-run"]) == 0
+    _old_still_runs(journal / "previous")
+    # Recovery has to work even if the source is no longer available.
+    (tmp_path / "source").rename(tmp_path / "source-offline")
+    assert install_main([*args, "--force"]) == 1
+    assert not journal.exists()
+    if cut == "verified.json":
+        assert subprocess.check_output([sys.executable, str(destination / "run.py")]) == b"hello\n"
+    else:
+        _old_still_runs(destination)
+    if cut == "replace-me":
+        saved, = destination.parent.glob(".replace-me-interrupted-*/snapshot/interrupted/personal-addition")
+        assert saved.read_bytes() == b"keep this"
+
+
+def test_restore_failure_and_conflicting_new_occupant_keep_backup(tmp_path, monkeypatch):
+    destination, args = _replacement(tmp_path)
+    rename = pathlib.Path.rename
+
+    def move(path, target):
+        if target == destination:
+            raise OSError("both activation and rollback unavailable")
+        return rename(path, target)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pathlib.Path, "rename", move)
+        assert install_main([*args, "--force"]) == 1
+    journal = destination.parent / ".replace-me.replacing"
+    _old_still_runs(journal / "previous")
+    destination.mkdir()
+    (destination / "unrelated").write_text("another user's material")
+    assert install_main([*args, "--force"]) == 1
+    assert (destination / "unrelated").read_text() == "another user's material"
+    _old_still_runs(journal / "previous")
+    destination.rename(destination.parent / "moved-by-user")
+    assert install_main([*args, "--force"]) == 1
+    _old_still_runs(destination)
+
+
+@pytest.mark.parametrize("target_case", ["same", "link", "child", "parent", "sibling"])
+def test_source_overlap_is_rejected_before_recovery_or_copy(tmp_path, monkeypatch, target_case):
+    from install_skill_runtime import cli
+
+    package = "demo"
+    market, source = _make_market(tmp_path, package, None)
+    skill = source / "skills" / package
+    (skill / "local-only").write_bytes(b"excluded\xff")
+    target_root = source / "skills"
+    if target_case == "link":
+        target_root = tmp_path / "linked"
+        target_root.symlink_to(source / "skills", target_is_directory=True)
+    if target_case == "child":
+        target_root = skill / "target"
+    if target_case == "parent":
+        source.rename(tmp_path / package)
+        source = tmp_path / package
+        (source / "SKILL.md").write_bytes(b"must not be replaced")
+        target_root = tmp_path
+    if target_case == "sibling":
+        target_root = source / "installed"
+    before = {p.relative_to(source): p.read_bytes() for p in source.rglob("*") if p.is_file()}
+    recovered = []
+    original = cli.recover
+
+    def observe(*paths):
+        recovered.extend(paths)
+        return original(*paths)
+
+    monkeypatch.setattr(cli, "recover", observe)
+    args = ["--platform", "codex", "--market-root", str(market), "--source-root", str(source),
+            "--target-root", str(target_root), "--package", package, "--force"]
+    result = install_main(args)
+    if target_case == "sibling":
+        assert result == 0
+        assert (target_root / package / "SKILL.md").read_bytes() == (skill / "SKILL.md").read_bytes()
+        assert not (target_root / package / "local-only").exists()
+        assert (skill / "local-only").read_bytes() == b"excluded\xff"
+    else:
+        after = {p.relative_to(source): p.read_bytes() for p in source.rglob("*") if p.is_file()}
+        assert before == after
+        assert result == 1 and not recovered
+
+
+def test_verification_failure_preserves_concurrent_additions(tmp_path, monkeypatch, capsys):
+    from install_skill_runtime import install_flow
+
+    destination, args = _replacement(tmp_path)
+    check = install_flow.check_files
+
+    def interrupted(directory, expected):
+        check(directory, expected)
+        if directory == destination:
+            (directory / "personal-addition").write_bytes(b"keep my changes")
+            raise RuntimeError("verification failed")
+
+    monkeypatch.setattr(install_flow, "check_files", interrupted)
+    assert install_main([*args, "--force"]) == 1
+    _old_still_runs(destination)
+    saved, = destination.parent.glob(".replace-me-interrupted-*/snapshot/interrupted/personal-addition")
+    assert saved.read_bytes() == b"keep my changes"
+    error = capsys.readouterr().err
+    assert str(saved.parents[2]) in error and "verification failed" in error
+
+
+def test_force_does_not_follow_linked_skill_marker(tmp_path):
+    destination, args = _replacement(tmp_path)
+    marker = destination / "SKILL.md"
+    retained = tmp_path / "existing-note"
+    marker.rename(retained)
+    marker.symlink_to(retained)
+    assert install_main([*args, "--force"]) == 1
+    _old_still_runs(destination)
+    assert marker.is_symlink()
+
+
+def test_target_of_one_package_must_not_replace_source_of_another(tmp_path):
+    market, source = _make_market(tmp_path, "first", None)
+    second = source / "skills/second"
+    shutil.copytree(source / "skills/first", second)
+    (second / "local").write_bytes(b"not distributed")
+    config = market / "packages/first.json"
+    data = json.loads(config.read_text())
+    data["package_id"] = "second"
+    data["source"]["subpath"] = "skills/other"
+    shutil.copytree(second, source / "skills/other")
+    config.rename(market / "packages/second.json")
+    (market / "packages/second.json").write_text(json.dumps(data))
+    data["package_id"] = "first"
+    data["source"]["subpath"] = "skills/second"
+    config.write_text(json.dumps(data))
+    (market / "packages/index.json").write_text(json.dumps({"packages": ["second.json", "first.json"]}))
+    args = ["--platform", "codex", "--market-root", str(market), "--source-root", str(source),
+            "--target-root", str(source / "skills"), "--package", "second", "--package", "first", "--force"]
+    assert install_main(args) == 1
+    assert (second / "local").read_bytes() == b"not distributed"
+    assert not (source / "skills/first/.market_install.json").exists()
+
+
+@pytest.mark.parametrize("pending", [("alpha",), ("alpha", "beta")])
+def test_manual_dependency_recovery_precedes_first_source_read(tmp_path, monkeypatch, pending):
+    market, source = _make_market(tmp_path, "alpha", None)
+    shutil.copytree(source / "skills/alpha", source / "skills/beta")
+    config = market / "packages/alpha.json"
+    data = json.loads(config.read_text())
+    config.write_text(json.dumps({**data, "depends_on": {"beta": ">=0.1.0"}}))
+    data["package_id"] = "beta"
+    data["source"]["subpath"] = "skills/beta"
+    (market / "packages/beta.json").write_text(json.dumps(data))
+    (market / "packages/index.json").write_text(json.dumps({"packages": ["alpha.json", "beta.json"]}))
+    target = tmp_path / "target"
+    args = ["--platform", "codex", "--market-root", str(market), "--source-root", str(source),
+            "--target-root", str(target), "--force"]
+    rename = pathlib.Path.rename
+
+    def interrupted(path, destination):
+        if destination in (target / "alpha", target / "beta"):
+            raise OSError("activation and rollback unavailable")
+        return rename(path, destination)
+
+    for name in pending:
+        destination = target / name
+        destination.mkdir(parents=True)
+        (destination / "SKILL.md").write_text("original " + name)
+        with monkeypatch.context() as patch:
+            patch.setattr(pathlib.Path, "rename", interrupted)
+            assert install_main([*args, "--package", name, "--no-deps"]) == 1
+        assert not destination.exists()
+
+    source.rename(tmp_path / "source-offline")
+    assert install_main([*args, "--package", "alpha"]) == 1
+    for name in pending:
+        assert (target / name / "SKILL.md").read_text() == "original " + name
+        assert not (target / f".{name}.replacing").exists()
+
+
+def test_environment_failure_keeps_files_added_during_creation(tmp_path, monkeypatch):
+    destination, args = _replacement(tmp_path, [])
+
+    def fail_creation(command):
+        environment = pathlib.Path(command[-1])
+        assert environment == destination / ".venv"
+        environment.mkdir()
+        (environment / "local").write_bytes(b"keep me")
+        raise RuntimeError("could not initialize environment")
+
+    monkeypatch.setattr(python_runtime, "run_checked", fail_creation)
+    assert install_main([*args, "--force"]) == 1
+    _old_still_runs(destination)
+    saved, = destination.parent.glob(".replace-me-interrupted-*/snapshot/interrupted/.venv/local")
+    assert saved.read_bytes() == b"keep me"

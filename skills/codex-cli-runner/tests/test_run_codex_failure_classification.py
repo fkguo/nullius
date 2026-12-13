@@ -80,6 +80,20 @@ case "${mode}" in
     echo "codex: line 1: CODEX_FAKE_VAR: unbound variable" >&2
     exit 1
     ;;
+  empty)
+    : >"${out_file}"
+    ;;
+  stale)
+    exit 0
+    ;;
+  quoted_failure)
+    if [[ "${call_index}" -le 1 ]]; then
+      echo "Explain this error: permission denied."
+      echo "stream error: connection reset by peer" >&2
+      exit 1
+    fi
+    echo OK_RETRY >"${out_file}"
+    ;;
   transient_reset_then_success)
     if [[ "${call_index}" -le 1 ]]; then
       echo "stream error: connection reset by peer" >&2
@@ -190,3 +204,29 @@ def test_unknown_flag_identifies_the_client_without_redispatch(tmp_path):
     proc, _ = _run_runner(tmp_path, args=[], fake_mode="incompatible_option")
     assert proc.returncode == 2 and _fake_call_count(tmp_path) == 1
     assert "version 0.10.0" in proc.stderr and "rejected the option --sandbox" in proc.stderr
+
+
+def test_unrelated_log_text_does_not_override_terminal_diagnostic(tmp_path):
+    proc, out = _run_runner(tmp_path, args=[], fake_mode="quoted_failure")
+    assert proc.returncode == 0 and _fake_call_count(tmp_path) == 2
+    assert _out_text(out) == "OK_RETRY\n"
+
+
+def test_exhausted_empty_call_never_returns_success(tmp_path):
+    proc, out = _run_runner(tmp_path, args=["--max-retries", "1"], fake_mode="empty")
+    assert proc.returncode != 0 and _fake_call_count(tmp_path) == 1
+    assert not out.exists()
+
+
+def test_older_output_cannot_complete_a_noop(tmp_path):
+    (tmp_path / "out.txt").write_text("earlier result")
+    proc, out = _run_runner(tmp_path, args=["--max-retries", "1"], fake_mode="stale")
+    assert proc.returncode != 0
+    assert out.read_text() == "earlier result"
+
+
+def test_output_alias_cannot_replace_the_prompt(tmp_path):
+    (tmp_path / "out.txt").symlink_to(tmp_path / "prompt.txt")
+    proc, _ = _run_runner(tmp_path, args=[], fake_mode="success")
+    assert proc.returncode == 2 and _fake_call_count(tmp_path) == 0
+    assert (tmp_path / "prompt.txt").read_text() == "hello\n"

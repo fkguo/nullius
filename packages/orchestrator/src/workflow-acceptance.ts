@@ -61,8 +61,9 @@ export function readWorkflowAcceptance(projectRoot: string, state: RunState, dep
 }
 
 /** Execute package-selected checks and append an immutable, hash-bound receipt. */
-export function evaluateWorkflowAcceptance(manager: StateManager, deps: WorkflowAcceptanceDeps = {}): WorkflowAcceptanceView {
-  const state = manager.readState();
+export function evaluateWorkflowAcceptance(
+  manager: StateManager, deps: WorkflowAcceptanceDeps = {}, state = manager.readState(),
+): WorkflowAcceptanceView {
   let context: AcceptanceContext;
   try { context = acceptanceContext(manager.projectRoot, state, deps); } catch (error) { return unavailable(error); }
   if (!context.specs.length) return view(context, 'not_required', 'No workflow acceptance checks are declared; this is not research approval.');
@@ -84,7 +85,7 @@ export function evaluateWorkflowAcceptance(manager: StateManager, deps: Workflow
       for (const check of checks) verifyInputs(context.project, check.inputs);
     } catch (error) { findings.push(message(error)); codeFailure = message(error); }
     const status = codeFailure || checks.some(c => c.status === 'unavailable') ? 'unavailable'
-      : checks.some(c => c.status === 'failed') ? 'failed'
+      : state.run_status === 'failed' || checks.some(c => c.status === 'failed') ? 'failed'
       : findings.length || checks.some(c => c.status === 'incomplete') ? 'incomplete' : 'passed';
     const summary = status === 'passed'
       ? 'Declared workflow evidence checks passed; independent content review and research approval remain separate.'

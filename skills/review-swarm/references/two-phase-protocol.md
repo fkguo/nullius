@@ -23,7 +23,8 @@ How it works:
    `categories` array (each entry: a `name` plus a one-sentence `blocking_criteria`) and a
    `severity_scale` sentence. The `severity_scale` sentence binds the reviewer's categories
    to the canonical BLOCKING/HIGH/LOW ladder defined in the gate-loop discipline section —
-   it maps categories onto that shared scale, it does not invent a private one.
+   the three grade names must appear as distinct words, in any capitalization.
+   The lead checks whether the criteria actually use that scale.
 2. **Phase 2 — review per committed criteria.** The same reviewer is called again with the
    full diff packet (the normal `--prompt` / per-backend override) plus its own phase-1
    criteria block, verbatim. Every BLOCKING finding must carry a declared category:
@@ -72,7 +73,7 @@ Notes:
   project config file, so a config can never silently flip a default run into two-phase.
 - In Markdown phase-2 output, findings under `## Blockers` must be bullets. Untagged
   indented lines are continuations of the bullet above; an indented bullet that itself
-  carries a `[<category>]` tag counts as a finding (nesting is not an evasion channel);
+  carries a `[<category>]` tag counts as a finding. Code examples cannot revise criteria, and
   column-0 prose other than a no-blocker placeholder is flagged as unstructured content.
 - Phase transcripts stay auditable: composite prompts live under `{out-dir}/two_phase/`,
   phase-1 outputs sit next to the final outputs with a `.phase1` suffix (both paths are

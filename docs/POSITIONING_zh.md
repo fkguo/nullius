@@ -61,7 +61,7 @@ surface 层面的保证。
 
 该 skill 是 prompt-level 纪律。它的 receipt 在审批门做 **机器强制**：
 `nullius approve` 之前必须先用
-`nullius integrity-record --approval-id <id> --modes <Mx,...>` 写
+`nullius integrity-record --approval-id <id> --modes <Mx,...> --notes "<findings>"` 写
 receipt；缺少 receipt 时审批 fail-closed，返回
 `INTEGRITY_RECEIPT_REQUIRED`。实现见
 [`packages/shared/src/integrity-receipt.ts`](../packages/shared/src/integrity-receipt.ts)，

@@ -345,7 +345,11 @@ def _finish(state: dict | None, proc: subprocess.Popen) -> dict | None:
             if "--final-response-only" not in state["cmd"]:
                 raise ValueError("unavailable: OpenCode observation requires final-response delivery")
             try:
-                original_files, complete_output = validate_opencode_capture(root, report)
+                cmd = state["cmd"]
+                workspace = ("--tool-mode", "workspace") in zip(cmd, cmd[1:])
+                original_files, complete_output = validate_opencode_capture(root, report, allow_tools=workspace)
+                if workspace:
+                    state["workspace"] = True
             except (ValueError, OSError):
                 output = state["output"]
                 output.replace(output.with_name(output.name + ".unverified"))
@@ -361,6 +365,7 @@ def _finish(state: dict | None, proc: subprocess.Popen) -> dict | None:
                    "budget_sha256": hashlib.sha256(_canonical(budget)).hexdigest(), "files": files,
                    "complete_output": complete_output}
     payload = {"kind": "runtime_capture_observation", "observation_id": str(uuid.uuid4()),
+               **({"workspace": True} if state.get("workspace") else {}),
                "issued_at": datetime.now(timezone.utc).isoformat(), "process_id": proc.pid,
                "process_exit_code": proc.returncode, "request": state["inputs"],
                "capacity_policy": state["capacity_policy"],
@@ -440,7 +445,8 @@ def verify_capture_observation(budget_path: Path | None, report_path: Path, inpu
         if hashlib.sha256(_canonical(unsigned)).hexdigest() != capture["budget_sha256"]:
             raise ValueError("unavailable: runtime observation budget mismatch")
         if payload.get("backend") == "opencode":
-            originals, complete_output = validate_opencode_capture(budget_path.parent, report_path.read_bytes().decode("utf-8"))
+            originals, complete_output = validate_opencode_capture(
+                budget_path.parent, report_path.read_bytes().decode("utf-8"), allow_tools=payload.get("workspace") is True)
             files = {p.name: _identity(p) for p in originals}
         else:
             files = _capture_files(budget_path.parent)

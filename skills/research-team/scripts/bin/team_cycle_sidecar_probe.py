@@ -7,6 +7,10 @@ import re
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
+from capsule_fields import extract_capsule, milestone_kind
+from team_config import load_team_config
+
 # Numerical artifact extensions that suggest a numerics sidecar would be useful.
 _NUMERIC_EXTS = frozenset({
     ".csv", ".tsv", ".json", ".jsonl",
@@ -16,27 +20,11 @@ _NUMERIC_EXTS = frozenset({
 
 
 def _parse_milestone_kind(notes: Path) -> str:
-    kind = "computational"
     try:
         text = notes.read_text(encoding="utf-8", errors="replace")
-        start = "<!-- REPRO_CAPSULE_START -->"
-        end = "<!-- REPRO_CAPSULE_END -->"
-        if start in text and end in text:
-            a = text.index(start) + len(start)
-            b = text.index(end)
-            capsule = text[a:b]
-            m = re.search(r"^\s*(?:-\s*)?Milestone kind\s*:\s*(.+?)\s*$", capsule, flags=re.IGNORECASE | re.MULTILINE)
-            if m:
-                v = m.group(1).strip().lower()
-                if v in ("theory", "theory-only", "analytic", "derivation"):
-                    kind = "theory"
-                elif v in ("dataset", "data_prep", "data-prep", "dataprep", "data", "generate-data"):
-                    kind = "dataset"
-                else:
-                    kind = "computational"
-    except Exception:
-        pass
-    return kind
+    except OSError:
+        return "computational"
+    return milestone_kind(extract_capsule(text) or "")
 
 
 def _has_numerical_artifacts(notes: Path) -> bool:
@@ -91,9 +79,6 @@ def main() -> int:
     )
     ap.add_argument("--notes", type=Path, required=True, help="Path to research_contract.md (or equivalent).")
     args = ap.parse_args()
-
-    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
-    from team_config import load_team_config  # type: ignore
 
     notes = args.notes
     cfg = load_team_config(notes)

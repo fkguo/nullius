@@ -32,7 +32,7 @@ def actual(tmp_path, monkeypatch, mode='complete', *, budget=None):
     def run(model, system, prompt, tag):
         # One directory per comparator request: the joint request and each per-lane request.
         d=tmp_path/'current'/tag.replace('/','__');d.mkdir(parents=True)
-        reply={'majority_answer':'42','majority_size':2,'majority_indices':[0,1],'adjudicated_matches_majority':True}
+        reply={'majority_answer':'42','majority_size':2,'majority_indices':[0,1],'correct_answer_adjudicated': '42', 'adjudication_reason': 'Direct integer addition.', 'adjudicated_matches_majority':True}
         if 'FULL_DERIVATION_RECORDS_JSON:\n' in prompt:
             ds,_=json.JSONDecoder().raw_decode(prompt.split('FULL_DERIVATION_RECORDS_JSON:\n')[1])
             reply={**reply,'independence_assessments':assessments(ds)}
@@ -129,7 +129,7 @@ def test_host_token_window_refuses_before_dispatch_without_capture():
 
 def test_binding_omission_and_change_cannot_skip_current_original_input():
     ds=lanes();aa=assessments(ds)
-    cmp={'majority_answer':'42','majority_size':2,'majority_indices':[0,1],'adjudicated_matches_majority':True,'independence_assessments':aa}
+    cmp={'majority_answer':'42','majority_size':2,'majority_indices':[0,1],'correct_answer_adjudicated': '42', 'adjudication_reason': 'Direct integer addition.', 'adjudicated_matches_majority':True,'independence_assessments':aa}
     assert not mb.claim_status(cmp,ds,['host','host'])[0]
     assert not mb.decide_converged(cmp,['host','host'],derivations=ds)
     cmp['assessment_input_sha256']=hashlib.sha256(json.dumps(ds,ensure_ascii=False,sort_keys=True).encode()).hexdigest()

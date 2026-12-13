@@ -337,6 +337,13 @@ describe('traceability view and CLI (review-locked)', () => {
     expect(ok.current_report_id).toBe('m9-report');
     expect(ok.current_report_link).toBe('reports/the_report.md');
     expect(ok.validation).toBe('deferred');
+    const template = fs.readFileSync(indexPath, 'utf8');
+    for (const link of ['`[x](wrong)`', '![x](wrong)', '\\[x](wrong)', '<!-- [x](wrong) -->', '[x](a) [y](b)']) {
+      fs.writeFileSync(indexPath, template.replace('[The report](reports/the_report.md)', link));
+      expect(readManuscriptPointer(projectRoot).current_report_link).toBeNull();
+    }
+    fs.writeFileSync(indexPath, template.replace('the_report.md', 'the%20report(1).md'));
+    expect(readManuscriptPointer(projectRoot).current_report_link).toBe('reports/the%20report(1).md');
   });
 
   it('reports unborn HEAD and parse-failed pointers as their own unanswerable reasons', () => {
@@ -648,12 +655,14 @@ describe('worstValidity', () => {
 
 describe('sanitizeRunRefComponent', () => {
   it('maps arbitrary run ids onto valid ref components', () => {
-    expect(sanitizeRunRefComponent('20260806-m9-r246-matched-r1')).toBe('20260806-m9-r246-matched-r1');
-    expect(sanitizeRunRefComponent('weird name:with*chars?')).toBe('weird-name-with-chars-');
-    expect(sanitizeRunRefComponent('..dots..everywhere..')).toBe('dots.everywhere');
-    expect(sanitizeRunRefComponent('ends.lock')).toBe('ends');
-    expect(sanitizeRunRefComponent('***')).toBe('---');
-    expect(sanitizeRunRefComponent('...')).toBe('run');
+    const ids = ['20260806-m9-r246-matched-r1', 'weird name:with*chars?', '..dots..everywhere..',
+      'ends.lock', 'ends', '***', '...', 'run', 'A', 'a', 'z'.repeat(255), 'z'.repeat(256)];
+    const names = ids.map(sanitizeRunRefComponent);
+    expect(new Set(names.map(name => name.toLowerCase())).size).toBe(ids.length);
+    for (const name of names) {
+      expect(name).toMatch(/^[A-Za-z0-9._-]{1,64}\+[a-f0-9]{64}$/);
+      execFileSync('git', ['check-ref-format', 'refs/nullius/runs/' + name]);
+    }
   });
 });
 
@@ -696,7 +705,7 @@ describe('captureRunOrigin (real git fixtures)', () => {
     expect(parent).toBe(head);
     // The pin survives gc reachability: the ref exists and points at it.
     const ref = execFileSync(
-      'git', ['-C', projectRoot, 'rev-parse', 'refs/nullius/runs/run-dirty'],
+      'git', ['-C', projectRoot, 'rev-parse', 'refs/nullius/runs/' + sanitizeRunRefComponent('run-dirty')],
       { encoding: 'utf-8' },
     ).trim();
     expect(ref).toBe(snapshot);

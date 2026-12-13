@@ -272,7 +272,21 @@
       "type": "object",
       "required": ["consecutive_empty_cycles", "threshold"],
       "properties": {
-        "consecutive_empty_cycles": { "type": "integer", "minimum": 1 },
+        "consecutive_empty_cycles": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Consecutive recorded strategy cycles without a non-low alert or a newly published outcome alongside a passed computation check. Absence of these records does not establish lack of scientific progress."
+        },
+        "publication_count": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Number of publication events in these cycles, including repeated outcome IDs."
+        },
+        "repeat_publication_count": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Publications in these cycles whose outcome ID already occurred earlier in this run's input."
+        },
         "threshold": { "type": "integer" },
         "current_strategy": { "type": "string" },
         "last_productive_cycle": { "type": "string", "format": "date-time" },

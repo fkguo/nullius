@@ -3,7 +3,8 @@
  * Optional usability-first bibliography audit + optional INSPIRE cross-check.
  */
 
-import { extractBibliography } from './extractBibliography.js';
+import type { SourceSelection } from '../../utils/arxivCompat.js';
+import { extractBibliography, type ExtractBibliographyResult } from './extractBibliography.js';
 import {
   validateBibliography as validateAgainstInspire,
   type ValidationResult,
@@ -17,9 +18,7 @@ import type { BibEntry } from './latex/bibliographyExtractor.js';
 
 export type BibliographyAuditScope = 'manual_only' | 'all';
 
-export interface ValidateBibliographyParams {
-  /** Paper identifier: recid, arXiv ID, or DOI */
-  identifier: string;
+export interface ValidateBibliographyParams extends SourceSelection {
   /** Scope for audit (default: manual_only) */
   scope?: BibliographyAuditScope;
   /** Check discrepancies when INSPIRE cross-check is enabled (default: true) */
@@ -44,7 +43,10 @@ export interface BibliographyUsabilityWarning {
   };
 }
 
-export interface ValidateBibliographyResult {
+export interface ValidateBibliographyResult extends Pick<ExtractBibliographyResult,
+  'source_file' | 'arxiv_id' | 'manifest_sha256' | 'manifest_path' | 'source_sha256' |
+  'resolved_arxiv_id' | 'bibliography_sources' | 'audit_basis' | 'unresolved_includes'
+> {
   /** Validation results for each entry (non-empty only when validate_against_inspire=true) */
   results: ValidationResult[];
   /** Summary statistics */
@@ -70,10 +72,6 @@ export interface ValidateBibliographyResult {
       note: string;
     };
   };
-  /** Source file path */
-  source_file: string;
-  /** arXiv ID */
-  arxiv_id: string;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -129,13 +127,17 @@ export async function validateBibliography(
     max_entries,
   } = params;
 
-  const bibResult = await extractBibliography({ identifier });
+  const bibResult = await extractBibliography({
+    identifier,
+    manifest_sha256: params.manifest_sha256,
+    source_output_dir: params.source_output_dir,
+  });
 
   const scopeFilteredEntries = scope === 'manual_only'
     ? bibResult.entries.filter(entry => !isLikelyInspireManaged(entry))
     : bibResult.entries;
 
-  const entriesToAudit = max_entries
+  const entriesToAudit = max_entries !== undefined
     ? scopeFilteredEntries.slice(0, Math.max(0, Math.trunc(max_entries)))
     : scopeFilteredEntries;
 
@@ -206,6 +208,13 @@ export async function validateBibliography(
         note: 'Usability-first audit only. Warnings do not block research conclusions.',
       },
     },
+    bibliography_sources: bibResult.bibliography_sources,
+    unresolved_includes: bibResult.unresolved_includes,
+    audit_basis: bibResult.audit_basis,
+    manifest_sha256: bibResult.manifest_sha256,
+    manifest_path: bibResult.manifest_path,
+    resolved_arxiv_id: bibResult.resolved_arxiv_id,
+    source_sha256: bibResult.source_sha256,
     source_file: bibResult.source_file,
     arxiv_id: bibResult.arxiv_id,
   };

@@ -4,13 +4,13 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { describe, expect, it } from 'vitest';
 
-import type { ArtifactRefV1 } from '@nullius/shared';
+import type { ArtifactRefV1, ComputationResultV1 } from '@nullius/shared';
 import { runCli } from '../src/cli.js';
 import { buildProductionEnvironment } from '../src/computation/dependency-closure.js';
 import type { NativeRuntimeIdentity } from '../src/computation/runtime-identity.js';
 import { handleOrchRunRequestFinalConclusions } from '../src/orch-tools/final-conclusions.js';
 import { handleOrchRunRecordVerification } from '../src/orch-tools/verification.js';
-import { resolveVerifiedRunArtifact } from '../src/orch-tools/validation-chain-binding.js';
+import { resolveVerifiedRunArtifact, verificationDigest } from '../src/orch-tools/validation-chain-binding.js';
 import { StateManager } from '../src/state-manager.js';
 
 type CheckerStatus = 'pass' | 'fail' | 'blocked';
@@ -128,6 +128,16 @@ async function prepareCompletedRun() {
   const checkerPath = path.join(runDir, 'verification', 'decisive_checker.py');
   fs.mkdirSync(path.dirname(checkerPath), { recursive: true });
   return { checkerPath, dataPath, entryPath, helperPath, lockPath, manifestPath, postPath, projectRoot, runDir, runId };
+}
+
+function currentPaths(fixture: Awaited<ReturnType<typeof prepareCompletedRun>>) {
+  const result = readJson<Record<string, any>>(path.join(fixture.runDir, 'artifacts/computation_result_v1.json'));
+  const resolve = (ref: ArtifactRefV1) => resolveVerifiedRunArtifact(fixture.runDir, fixture.runId, ref, 'verification').filePath;
+  const refs = result.verification_refs;
+  const check = resolve(refs.check_run_refs.at(-1));
+  const receipt = resolve(readJson<Record<string, any>>(check).validation_chain_binding_ref);
+  const request = resolve(readJson<Record<string, any>>(receipt).checker_request_ref);
+  return { check, receipt, request, verdict: resolve(refs.subject_verdict_refs[0]), coverage: resolve(refs.coverage_refs[0]) };
 }
 
 function writeChecker(
@@ -258,13 +268,26 @@ describe('Nullius-owned validation-chain binding at the A5 boundary', () => {
     }
   });
 
+  it('rejects a decision claimed by a result that conflicts with the dispatch record', async () => {
+    const fixture = await prepareCompletedRun();
+    writeChecker(fixture);
+    const file = path.join(fixture.runDir, 'artifacts/computation_result_v1.json');
+    const result = readJson<Record<string, any>>(file);
+    expect(result.executor_provenance.approval.decision).toBe('not_required');
+    result.executor_provenance.approval = {
+      required: true, decision: 'approved', approval_id: 'A3-01', packet_sha256: 'a'.repeat(64),
+    };
+    writeJson(file, result);
+    await expect(record(fixture)).rejects.toThrow(/approval.*dispatch/i);
+  });
+
   it('directly hashes every required output and records a narrow decisive verdict', async () => {
     const fixture = await prepareCompletedRun();
     writeChecker(fixture, { summary: 'Only the declared output identity passed.' });
     await record(fixture, { operatorSummary: 'All science is final.' });
 
     const checkRun = readJson<Record<string, unknown>>(
-      path.join(fixture.runDir, 'artifacts', 'verification_check_run_computation_result_v1.json'),
+      currentPaths(fixture).check,
     );
     expect(checkRun.summary).toBe('Only the declared output identity passed.');
     expect(checkRun.executor_provenance).toMatchObject({ executor_kind: 'nullius_direct_checker' });
@@ -285,7 +308,7 @@ describe('Nullius-owned validation-chain binding at the A5 boundary', () => {
     })).resolves.toMatchObject({ status: 'passed' });
 
     const request = readJson<Record<string, any>>(
-      path.join(fixture.runDir, 'artifacts', 'validation-chain', 'checker_request_v1.json'),
+      currentPaths(fixture).request,
     );
     expect(request.output_targets.map((target: { path: string }) => target.path)).toEqual(canonicalPaths);
   });
@@ -304,7 +327,7 @@ describe('Nullius-owned validation-chain binding at the A5 boundary', () => {
     await expect(record(aliased, {
       evidenceOrder: evidencePaths(fixture).map(relativePath => viaAlias(path.join(fixture.runDir, relativePath))),
     })).resolves.toMatchObject({ status: 'passed' });
-    const receipt = readJson<Record<string, any>>(path.join(fixture.runDir, 'artifacts', 'validation_chain_binding_v1.json'));
+    const receipt = readJson<Record<string, any>>(currentPaths(fixture).receipt);
     expect(receipt.checker_ref.uri).toBe(`rep://runs/${fixture.runId}/artifact/${encodeURIComponent('verification/decisive_checker.py')}`);
     expect(receipt.checker_ref.sha256).toBe(sha256File(fixture.checkerPath));
 
@@ -328,7 +351,7 @@ describe('Nullius-owned validation-chain binding at the A5 boundary', () => {
     fs.renameSync(fixture.checkerPath, dotted);
     for (const checkerPath of [dotted, '..checker.py']) {
       await expect(record({ ...fixture, checkerPath })).resolves.toMatchObject({ status: 'passed' });
-      const receipt = readJson<Record<string, any>>(path.join(fixture.runDir, 'artifacts', 'validation_chain_binding_v1.json'));
+      const receipt = readJson<Record<string, any>>(currentPaths(fixture).receipt);
       expect(receipt.checker_ref.uri).toBe(`rep://runs/${fixture.runId}/artifact/${encodeURIComponent('..checker.py')}`);
       const verified = resolveVerifiedRunArtifact(fixture.runDir, fixture.runId, receipt.checker_ref, 'checker');
       expect(verified.filePath).toBe(dotted);
@@ -355,7 +378,7 @@ describe('Nullius-owned validation-chain binding at the A5 boundary', () => {
     // A declared imported helper is available under the recorded sanitized
     // Python search path and remains content-bound in request and receipt.
     await expect(record(fixture, { helperPaths: [helperPath] })).resolves.toMatchObject({ status: 'passed' });
-    const receipt = readJson<Record<string, any>>(path.join(fixture.runDir, 'artifacts', 'validation_chain_binding_v1.json'));
+    const receipt = readJson<Record<string, any>>(currentPaths(fixture).receipt);
     expect(receipt.checker_helper_refs).toHaveLength(1);
     expect(receipt.checker_helper_refs[0].sha256).toBe(sha256File(helperPath));
     // The checker runs from the admitted project root, which is the
@@ -375,7 +398,7 @@ describe('Nullius-owned validation-chain binding at the A5 boundary', () => {
     const subjectRef = result.verification_refs.subject_refs[0] as ArtifactRefV1;
     const decisiveRef = result.verification_refs.check_run_refs[0] as ArtifactRefV1;
     const decisive = readJson<Record<string, any>>(
-      path.join(fixture.runDir, 'artifacts', 'verification_check_run_computation_result_v1.json'),
+      currentPaths(fixture).check,
     );
     const supportingPath = path.join(fixture.runDir, 'artifacts', 'verification_check_run_supporting_v1.json');
     const timestamp = new Date().toISOString();
@@ -396,12 +419,11 @@ describe('Nullius-owned validation-chain binding at the A5 boundary', () => {
       finished_at: timestamp,
     });
     const supportingRef = artifactRef(fixture.runId, fixture.runDir, supportingPath, 'verification_check_run');
-    const verdictPath = path.join(fixture.runDir, 'artifacts', 'verification_subject_verdict_computation_result_v1.json');
+    const { verdict: verdictPath, coverage: coveragePath } = currentPaths(fixture);
     const verdict = readJson<Record<string, any>>(verdictPath);
     verdict.check_run_refs = [supportingRef, decisiveRef];
     writeJson(verdictPath, verdict);
     const verdictRef = artifactRef(fixture.runId, fixture.runDir, verdictPath, 'verification_subject_verdict');
-    const coveragePath = path.join(fixture.runDir, 'artifacts', 'verification_coverage_v1.json');
     const coverage = readJson<Record<string, any>>(coveragePath);
     coverage.subject_verdict_refs = [verdictRef];
     writeJson(coveragePath, coverage);
@@ -409,10 +431,35 @@ describe('Nullius-owned validation-chain binding at the A5 boundary', () => {
     result.verification_refs.subject_verdict_refs = [verdictRef];
     result.verification_refs.coverage_refs = [artifactRef(fixture.runId, fixture.runDir, coveragePath, 'verification_coverage')];
     writeJson(resultPath, result);
+    // This synthetic aggregate is well formed but has not been published.
+    await expect(handleOrchRunRequestFinalConclusions({
+      project_root: fixture.projectRoot, run_id: fixture.runId,
+    })).resolves.toMatchObject({ gate_decision: 'unavailable', requires_approval: false,
+      gate_summary: expect.stringMatching(/latest committed/i) });
+    await expect(record(fixture)).rejects.toThrow(/latest committed/i);
+    // Model a publisher of supporting diagnostics, keeping the decisive
+    // check second and preserving the original full positive control.
+    new StateManager(fixture.projectRoot).appendLedger('verification_recorded', {
+      run_id: fixture.runId, workflow_id: 'computation',
+      details: { verification_index_sha256: verificationDigest(result as ComputationResultV1) },
+    });
     await expect(handleOrchRunRequestFinalConclusions({
       project_root: fixture.projectRoot,
       run_id: fixture.runId,
-    })).resolves.toMatchObject({ gate_decision: 'unavailable', requires_approval: false });
+    })).resolves.toMatchObject({ gate_decision: 'unavailable', requires_approval: false, gate_summary: expect.stringMatching(/closure.*incomplete/i) });
+
+    // Appending must preserve a supporting pass without letting it clear a decisive failure.
+    const failure = { ...fixture, checkerPath: path.join(fixture.runDir, 'verification/failing.py') };
+    writeChecker(failure, { status: 'fail' });
+    await record(failure, { operatorStatus: 'failed' });
+    await record(fixture);
+    const updated = readJson<Record<string, any>>(resultPath);
+    expect(updated.verification_refs.check_run_refs).toHaveLength(4);
+    expect(updated.verification_refs.check_run_refs[0]).toEqual(supportingRef);
+    await expect(handleOrchRunRequestFinalConclusions({
+      project_root: fixture.projectRoot,
+      run_id: fixture.runId,
+    })).resolves.toMatchObject({ gate_decision: 'block', requires_approval: false });
   });
 
   it('rejects a caller-authored pass receipt without executing a checker', async () => {
@@ -467,7 +514,7 @@ describe('Nullius-owned validation-chain binding at the A5 boundary', () => {
     try {
       await expect(record(fixture)).resolves.toMatchObject({ status: 'passed' });
       const receipt = readJson<Record<string, any>>(
-        path.join(fixture.runDir, 'artifacts', 'validation_chain_binding_v1.json'),
+        currentPaths(fixture).receipt,
       );
       expect(Object.keys(receipt.checker_environment.variables)).not.toEqual(
         expect.arrayContaining(keys as unknown as string[]),
@@ -502,7 +549,7 @@ describe('Nullius-owned validation-chain binding at the A5 boundary', () => {
     try {
       await expect(record(fixture)).resolves.toMatchObject({ status: 'passed' });
       const receipt = readJson<Record<string, any>>(
-        path.join(fixture.runDir, 'artifacts', 'validation_chain_binding_v1.json'),
+        currentPaths(fixture).receipt,
       );
       expect(receipt.checker_runtime.canonical_path).not.toBe(fakeRuntime);
       expect(receipt.checker_runtime.executable_format).toMatch(/^(?:elf|mach_o|pe)$/u);
@@ -583,12 +630,11 @@ describe('Nullius-owned validation-chain binding at the A5 boundary', () => {
     const fixture = await prepareCompletedRun();
     writeChecker(fixture);
     await record(fixture);
-    const checkRunPath = path.join(fixture.runDir, 'artifacts', 'verification_check_run_computation_result_v1.json');
+    const { check: checkRunPath, verdict: subjectVerdictPath, coverage: coveragePath } = currentPaths(fixture);
     const checkRun = readJson<Record<string, unknown>>(checkRunPath);
     delete checkRun.validation_chain_binding_ref;
     writeJson(checkRunPath, checkRun);
     const checkRunRef = artifactRef(fixture.runId, fixture.runDir, checkRunPath, 'verification_check_run');
-    const subjectVerdictPath = path.join(fixture.runDir, 'artifacts', 'verification_subject_verdict_computation_result_v1.json');
     const subjectVerdict = readJson<Record<string, unknown>>(subjectVerdictPath);
     subjectVerdict.check_run_refs = [checkRunRef];
     writeJson(subjectVerdictPath, subjectVerdict);
@@ -596,6 +642,10 @@ describe('Nullius-owned validation-chain binding at the A5 boundary', () => {
     const result = readJson<Record<string, any>>(resultPath);
     result.verification_refs.check_run_refs = [checkRunRef];
     result.verification_refs.subject_verdict_refs = [artifactRef(fixture.runId, fixture.runDir, subjectVerdictPath, 'verification_subject_verdict')];
+    const coverage = readJson<Record<string, any>>(coveragePath);
+    coverage.subject_verdict_refs = result.verification_refs.subject_verdict_refs;
+    writeJson(coveragePath, coverage);
+    result.verification_refs.coverage_refs = [artifactRef(fixture.runId, fixture.runDir, coveragePath, 'verification_coverage')];
     writeJson(resultPath, result);
     await expect(handleOrchRunRequestFinalConclusions({
       project_root: fixture.projectRoot,

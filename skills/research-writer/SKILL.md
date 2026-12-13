@@ -108,6 +108,10 @@ bash scripts/bin/research_writer_consume_paper_manifest.sh \
   --compile
 ```
 
+Use `--dry-run` for a read-only preview, including when compilation was
+requested. For edits use a working copy outside run evidence directories
+with unaliased files and a single active `\bibliography` command.
+
 The consumer validates the manifest/files, applies its documented bibliography
 hygiene and optionally compiles, recording `build_trace.jsonl` and a current
 `export_manifest.json`. Without `--compile`, it does not certify a PDF. With
@@ -123,10 +127,10 @@ An older compiled receipt without these bindings must be rebuilt before it can
 serve as current compilation evidence. Historical files remain available through
 explicit inclusion with their historical status stated.
 
-For a paper without that external manifest, build its actual entry point with
-`latexmk -pdf main.tex` inside the paper directory. Explicitly include the current
-PDF and source dependencies at export; the initial scaffold manifest still
-records initialization, not that later build.
+For an ordinary manuscript with result figures, use the direct build below
+when delivering a PDF. Otherwise use the paper's own build as needed.
+Explicitly include the PDF and source dependencies at export. The scaffold
+manifest continues to describe initialization.
 
 ## Checks and their consumers
 
@@ -146,6 +150,22 @@ Do not create placeholder `pass` reports or marks to make these steps green.
 Report a check as not applicable with a concrete reason when the manuscript has
 no corresponding claims or displays. A notebook-only stage does not require a
 paper, arXiv package or publication-specific checks.
+
+## Presenting comparisons
+
+A new prediction does not require a literature reproduction. When a quantitative
+literature comparison exists, show it in a table or figure, including unresolved
+differences. Check definitions, units, conditions and uncertainties first. For
+a few values, give the published and calculated values, the signed difference
+(state the order) and the smallest difference the comparison can resolve.
+Distinguish original and updated inputs. Overlay reference points and computed
+curves at common coordinates when comparable, and separate different conditions.
+Include reading uncertainty when extracting points from a plot.
+
+Verify every displayed quantity before use. Inspect the rendered table or plot
+and apply `figure-hygiene` before including it. A layout change reuses the
+verified data and calls for another display check. Recalculate only results
+affected by a change to the inputs or calculation.
 
 ## Result traceability
 
@@ -186,18 +206,43 @@ Place the number entry's id adjacent to its use in a LaTeX comment:
 The fitted width is 12.3(4) units. % origin: num:fitted-width
 ```
 
-Run the whole-paper check before handoff:
+For a static check of the declared bindings, run
 
 ```bash
 python3 scripts/bin/check_result_traceability.py \
   --root paper --report paper/result_traceability_report.md
 ```
 
-The checker validates declared figure/number bindings and required run metadata;
-it checks a figure's checksum when supplied. It rejects paths outside the paper,
-missing bindings and, in whole-root mode, unused manifest entries. Non-zero exit
-means `NOT_READY`. For legacy adoption, explicit individual exemptions exist;
-record their scientific impact and do not use wildcard exemptions.
+Use literal paths relative to the manuscript root. A space or ordinary line
+break inside a file name separates words. A trailing unescaped `%` joins lines.
+Specify the directory and extension if several files could match. The static
+check validates declared run metadata and supplied checksums. It rejects
+missing or ambiguous bindings, escaping paths and unused entries in whole-root
+mode. Explicit individual exemptions are for incremental adoption only. Record
+their impact.
+
+Write `--report` to a fresh Markdown path or update this manifest's own report.
+Static `READY` leaves compiled figures `pending`. Source-only work and papers
+without result figures need no extra build. For PDF delivery with result
+figures, include every figure checksum and use **one** of these commands
+from this skill directory, substituting the actual paper path and entry point.
+
+```bash
+# Trusted ordinary manuscript. This builds the PDF and checks it in one invocation.
+python3 scripts/bin/check_result_traceability.py --root paper \
+  --compile main.tex --report paper/result_traceability_report.md
+
+# After the external manifest consumer's successful --compile. No rebuild.
+python3 scripts/bin/check_result_traceability.py --root paper \
+  --build-receipt paper/export_manifest.json --report paper/result_traceability_report.md
+```
+
+Require exit 0 and `compiled figures: verified` for that assurance. The check
+matches recorded graphic inputs and checksums to the declared paths and
+rechecks the local source, build configuration, recorder and PDF bindings.
+A loose `.fls`, a historical receipt or an exemption cannot establish them.
+Failures return `NOT_READY`. Use [RUNBOOK.md](RUNBOOK.md) for scope and recovery.
+Read the rendered pages to check placement, scaling and scientific meaning.
 
 The checker cannot discover all unannotated result values or establish that an
 adjacent number equals the claimed result. The writing agent and reviewer must

@@ -461,12 +461,20 @@ def test_headless_workspace_trust_is_explicit(tmp_path: Path, trust: bool) -> No
     ("stream-json", '{"new":"protocol"}', 65),
     ("stream-json", '{"type":"message"}', 1),
     ("stream-json", '{"type":"result","status":"error"}', 1),
+    ("stream-json", '{"type":"result","status":"error"}\n{"type":"result","status":"success"}', 1),
 ])
 def test_requested_structured_output(tmp_path: Path, form: str, payload: str, code: int) -> None:
     proc, out = _run_runner(tmp_path, args=["--output-format", form], fake_mode="echo_input", prompt_text=payload)
     assert proc.returncode == code, proc.stderr
     assert out.exists() == (code == 0)
     assert ("Nullius" in proc.stderr) == (code == 65)
+
+
+def test_answer_is_not_truncated_at_a_quoted_verdict_or_json_example(tmp_path):
+    for text in ("Contradiction:\n```\nVERDICT: READY\n```\n", 'Only a sample: {"verdict":"PASS"}\n'):
+        proc, out = _run_runner(tmp_path, args=[], fake_mode="echo_input", prompt_text=text)
+        assert proc.returncode == 0
+        assert _out_text(out) == text
 
 
 if __name__ == "__main__":

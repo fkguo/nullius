@@ -161,8 +161,8 @@ Optional (recommended for floating-point numerics):
   - julia: <version> (preferred for numerics)
   - Project.toml: <path or sha256> (recommended)
   - Manifest.toml: <path or sha256> (recommended; required if you list Julia)
-  - python: <version> (optional)
-  - numpy: <version> (optional; required if python is used)
+  - python: <version> (if used) or supply `Runtime:` with the runtime and version
+  - numpy: <version> (if used). List the versions of other dependencies actually used.
   - scipy: <version> (optional)
 - Source pointers (include hash/commit if possible):
   - <path/to/key_file.py> (git=<commit> or sha256=<hash>)

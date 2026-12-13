@@ -116,7 +116,7 @@ they become the regression anchors of the new package.
 
 **6 · composite-gates.** Collect the three sibling verdicts side by side
 (`composite_gates_v1`): the `derivation-verify` output (all claims converged),
-the `numerical-reliability-gate` matrix (nothing not-reliable), and the
+the `numerical-reliability-gate` matrix (all rows reliable, full sibling checker required), and the
 performance verdict (`julia-perf` for Julia packages; the equivalent
 performance gate elsewhere). Any gate that does not apply is waived
 **explicitly with a reason** — a silent omission fails.

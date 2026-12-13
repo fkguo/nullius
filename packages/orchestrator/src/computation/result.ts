@@ -10,78 +10,71 @@ import type {
   VerificationSubjectVerdictV1,
 } from '@nullius/shared';
 import { createRunArtifactRef, makeRunArtifactUri } from './artifact-refs.js';
-import { assertExecutionPlanValid } from './execution-plan.js';
 import { planComputationFollowupBridges, writeComputationFollowupBridgeArtifacts } from './followup-bridges.js';
-import { writeJsonAtomic } from './io.js';
+import { toPosixRelative, writeJsonAtomic } from './io.js';
+import { assertNoSymlinkComponents } from './path-safety.js';
+import { verifiedStepOutputs } from './production-evidence.js';
 import { deriveFeedbackLowering, deriveNextIdeaLoopState } from './loop-feedback.js';
 import { assertComputationResultValid } from './result-schema.js';
 import { readFeedbackDeclaration } from './result-signal.js';
 import type { ExecutionStatusFile, PreparedManifest } from './types.js';
 
-function listFilesRecursive(dirPath: string): string[] {
-  if (!fs.existsSync(dirPath)) return [];
-  const entries = fs.readdirSync(dirPath, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
-  const files: string[] = [];
-  for (const entry of entries) {
-    const fullPath = path.join(dirPath, entry.name);
-    if (entry.isDirectory()) {
-      files.push(...listFilesRecursive(fullPath));
-      continue;
-    }
-    files.push(fullPath);
-  }
-  return files;
-}
+export class MissingOutputEvidence extends Error {}
 
 function buildSummary(status: ExecutionStatusFile, producedCount: number): string {
   if (status.status === 'completed') {
-    return `Approved execution completed ${status.steps.length} step(s) and produced ${producedCount} declared output artifact(s).`;
+    return `Execution completed ${status.steps.length} step(s) and produced ${producedCount} declared output artifact(s).`;
   }
   const failedStep = status.steps.find(step => step.status === 'failed');
   const completedSteps = status.steps.filter(step => step.status === 'completed').length;
-  return `Approved execution failed at ${failedStep?.id ?? 'an unknown step'} after ${completedSteps}/${status.steps.length} completed step(s).`;
+  return `Execution failed at ${failedStep?.id ?? 'an unknown step'} after ${completedSteps}/${status.steps.length} completed step(s).`;
 }
 
 function loadExecutionPlanTitle(prepared: PreparedManifest): string {
-  const planPath = path.join(prepared.workspaceDir, 'execution_plan_v1.json');
-  if (!fs.existsSync(planPath)) {
-    return prepared.manifest.title ?? `Approved computation for ${prepared.runId}`;
-  }
-  try {
-    const parsed = JSON.parse(fs.readFileSync(planPath, 'utf-8')) as unknown;
-    return assertExecutionPlanValid(parsed).objective;
-  } catch {
-    return prepared.manifest.title ?? `Approved computation for ${prepared.runId}`;
-  }
+  return prepared.manifest.title ?? `Computation for ${prepared.runId}`;
 }
 
 function collectProducedArtifactRefs(params: {
   prepared: PreparedManifest;
+  status: ExecutionStatusFile;
   statusPath: string;
-  logsDir: string;
-  producedOutputs: string[];
-  fileRef?: (filePath: string, kind: string) => ArtifactRefV1;
-}): ArtifactRefV1[] {
-  const files = [
-    params.statusPath,
-    ...params.producedOutputs.filter(filePath => fs.existsSync(filePath)).sort(),
-    ...listFilesRecursive(params.logsDir),
+  executionLogs: string[];
+  fileRef: (filePath: string, kind: string) => ArtifactRefV1;
+}) {
+  const { prepared, status, fileRef } = params;
+  const declared = new Map(prepared.steps.map(step => [step.id, new Set(step.expectedOutputPaths)]));
+  const logs = new Set(params.executionLogs);
+  const outputs = new Map<string, ArtifactRefV1>();
+  for (const step of status.steps) {
+    // Only a snapshot written in this invocation can publish outputs.
+    if (!step.post_snapshot_path || !logs.has(path.join(prepared.workspaceDir, step.post_snapshot_path))) continue;
+    for (const ref of verifiedStepOutputs(prepared.workspaceDir, step, prepared.manifestSha256)) {
+      const filePath = path.join(prepared.workspaceDir, ref.relative_path);
+      if (!declared.get(step.id)?.has(filePath)) continue;
+      // Use the verified digest itself. Rehashing a replacement here would
+      // silently credit it to the child whose snapshot we just checked.
+      outputs.set(filePath, createArtifactRefV1({
+        uri: makeRunArtifactUri(prepared.runId, toPosixRelative(prepared.runDir, filePath)),
+        sha256: ref.sha256, size_bytes: ref.size_bytes, kind: 'structured_result', produced_by: '@nullius/orchestrator',
+      }));
+    }
+  }
+  if (status.status === 'completed' && outputs.size !== prepared.steps.flatMap(step => step.expectedOutputPaths).length) {
+    throw new MissingOutputEvidence('completed execution is missing verified output evidence');
+  }
+  const producedOutputs = [...outputs.keys()];
+  const producedArtifactRefs = [
+    fileRef(params.statusPath, 'execution_status'),
+    ...[...producedOutputs].sort().map(file => outputs.get(file)!),
   ];
-  const seen = new Set<string>();
-  return files
-    .filter(filePath => {
-      if (seen.has(filePath)) return false;
-      seen.add(filePath);
-      return true;
-    })
-    .map(filePath => (params.fileRef ?? ((file, kind) => createRunArtifactRef(params.prepared.runId, params.prepared.runDir, file, kind)))(
-      filePath,
-      filePath === params.statusPath
-        ? 'execution_status'
-        : filePath.startsWith(params.logsDir)
-          ? 'execution_log'
-          : 'structured_result',
-    ));
+  // Never sweep a pre-existing logs/ tree into this receipt. A child can
+  // also delete a previous log or replace it with a link before failing.
+  for (const file of logs) {
+    if (outputs.has(file) || !fs.lstatSync(file, { throwIfNoEntry: false })?.isFile()) continue;
+    assertNoSymlinkComponents(prepared.workspaceDir, file, 'execution log');
+    producedArtifactRefs.push(fileRef(file, 'execution_log'));
+  }
+  return { producedOutputs, producedArtifactRefs };
 }
 
 function writeComputationVerificationArtifacts(params: {
@@ -178,14 +171,14 @@ export function writeComputationResultArtifact(params: {
   prepared: PreparedManifest;
   status: ExecutionStatusFile;
   statusPath: string;
-  logsDir: string;
-  producedOutputs: string[];
+  executionLogs: string[];
   failureReason?: string;
   deferPublication?: boolean;
 }): {
   computationResult: ComputationResultV1;
   computationResultPath: string;
   computationResultRef: ArtifactRefV1;
+  producedOutputs: string[];
   commit: (guard?: () => void) => void;
   rollback: () => void;
   release: () => void;
@@ -213,13 +206,13 @@ export function writeComputationResultArtifact(params: {
     params.prepared.manifestPath,
     'computation_manifest',
   );
-  const producedArtifactRefs = collectProducedArtifactRefs({...params,fileRef});
+  const { producedArtifactRefs, producedOutputs } = collectProducedArtifactRefs({ ...params, fileRef });
   const objectiveTitle = loadExecutionPlanTitle(params.prepared);
-  const summary = buildSummary(params.status, params.producedOutputs.length);
+  const summary = buildSummary(params.status, producedOutputs.length);
   const computationResultPath = path.join(params.prepared.runDir, 'artifacts', 'computation_result_v1.json');
   const declaration = readFeedbackDeclaration({
     executionStatus: params.status.status,
-    producedOutputs: params.producedOutputs,
+    producedOutputs,
   });
   const feedbackLowering = deriveFeedbackLowering({
     runId: params.prepared.runId,
@@ -242,6 +235,7 @@ export function writeComputationResultArtifact(params: {
       orchestrator_component: '@nullius/orchestrator',
       execution_surface: 'computation_manifest_executor',
       approval_gate: 'A3' as const,
+      ...(params.status.approval ? { approval: params.status.approval } : {}),
       step_tools: [...new Set(params.prepared.steps.map(step => step.tool))],
       step_ids: [...params.prepared.stepOrder],
     },
@@ -299,6 +293,7 @@ export function writeComputationResultArtifact(params: {
     computationResult,
     computationResultPath,
     computationResultRef: fileRef(computationResultPath,'computation_result'),
+    producedOutputs,
     rollback,
     release: () => { written.length = 0; },
     commit: guard => {

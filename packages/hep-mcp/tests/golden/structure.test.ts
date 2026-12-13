@@ -24,7 +24,7 @@ vi.mock('../../src/api/client.js', () => ({
     ...MOCK_PAPER_SUMMARIES[0],
     abstract: 'Test abstract',
   }),
-  getReferences: vi.fn().mockResolvedValue(MOCK_PAPER_SUMMARIES),
+  getReferencePage: vi.fn().mockResolvedValue({ papers: MOCK_PAPER_SUMMARIES, truncated_by_limit: false }),
   getCitations: vi.fn().mockResolvedValue({
     total: 10,
     papers: MOCK_PAPER_SUMMARIES,
@@ -104,7 +104,11 @@ describe('Golden Master: Tool Response Structure', () => {
 
       expect(result).toHaveProperty('content');
       const data = JSON.parse(result.content[0].text);
-      expect(Array.isArray(data)).toBe(true);
+      expect(data).toMatchObject({
+        returned_count: MOCK_PAPER_SUMMARIES.length, unresolved_count: 0, truncated_by_limit: false,
+      });
+      expect(data.papers).toHaveLength(MOCK_PAPER_SUMMARIES.length);
+      expect(data.papers[0].doi).toBe(MOCK_PAPER_SUMMARIES[0].doi);
     });
   });
 });

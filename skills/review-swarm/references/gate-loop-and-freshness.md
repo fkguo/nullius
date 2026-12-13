@@ -60,13 +60,12 @@ forces the narrowing rule: narrow the artifact's scope, reduce the claim's stren
 blocking question to the project owner. The mandatory confirmation round after an applied fix batch
 is unaffected — the cap bounds how many candidate revisions the loop may consume, not whether a
 revision gets its confirmation. Batch fixes: one confirmation round
-covers the whole accumulated fix batch, scoped to the exact delta by default (see [packet composition](review-one-flags.md)). Review verdicts are judged on content: a source-grounded READY whose verdict string or label
-spelling deviates from the requested format is a normalization task, never a new blocking round —
-a same-model rerun re-emits it in contract shape (the [delivery disposition rule](delivery-and-runtime-evidence.md)).
-Leader transcription is NOT a convergence path: an output the reviewer did not re-deliver in
-contract shape stays out of the count no matter how unambiguous its verdict reads — archive the
-original for diagnosis and rerun the seat. An ambiguous verdict is never normalized into a pass;
-it fails closed as usual.
+covers the whole accumulated fix batch, scoped to the exact delta by default (see [packet composition](review-one-flags.md)). Run the [shared checker](delivery-and-runtime-evidence.md) on
+the original delivery. Use equivalent presentation variants it recognizes directly. When
+a required part is missing or a verdict conflicts with the findings, inspect the original
+and seek a targeted clarification within budget. Preserve the unresolved evidence and
+withhold credit until the reviewer resolves the discrepancy. The leader cannot supply
+a verdict by transcription.
 
 The verdict is scoped to the exact hashes in `inputs/review_input_manifest.json`.
 Before counting an older run toward a later convergence or closeout, rerun the

@@ -4,6 +4,7 @@ import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { IdeaEngineRpcService } from '../src/service/rpc-service.js';
+import { payloadHash } from '../src/hash/payload-hash.js';
 import { RpcError } from '../src/service/errors.js';
 
 const PROMPT_SNAPSHOT_CONTENT = 'rendered generation prompt for the provenance rewrite fixture';
@@ -89,7 +90,11 @@ function setPosterior(
       close_prior_matrix_ref: `project://artifacts/literature/${nodeId}-close-prior-matrix.json#sha256:${'d'.repeat(64)}`,
     },
     node_id: nodeId,
-    posterior: { evidence_count: evidenceCount, value },
+    posterior: {
+      assessment_scope: 'scientific_merit',
+      reviewed_revision: loadNode(service, campaignId, nodeId).revision,
+      evidence_count: evidenceCount, value,
+    },
   });
 }
 
@@ -99,8 +104,10 @@ function setGroundingAudit(
   nodeId: string,
   key: string,
   overrides: Record<string, unknown> = {},
+  expected = Number(loadNode(service, campaignId, nodeId).revision),
 ): Record<string, unknown> {
   return service.handle('node.set_grounding_audit', {
+    expected_revision: expected,
     campaign_id: campaignId,
     grounding_audit: {
       failures: [],
@@ -115,7 +122,7 @@ function setGroundingAudit(
 }
 
 /** A generated candidate whose closest_prior deliberately carries `closestPrior`. */
-function generatedCandidate(closestPrior: string): Record<string, unknown> {
+function generatedCandidate(closestPrior: string, receiptKey: string): Record<string, unknown> {
   return {
     card_fields: {
       claims: [
@@ -162,7 +169,7 @@ function generatedCandidate(closestPrior: string): Record<string, unknown> {
           statement: 'A and B disagree on the magnitude of effect X',
         },
         retrieval_receipts: [
-          { source: 'literature_survey_v1#papers/refA', uri: URI_A },
+          { source: `literature_survey_v1#papers/${receiptKey}`, uri: URI_A },
           { source: 'literature_survey_v1#papers/refB', uri: URI_B },
         ],
       },
@@ -184,13 +191,20 @@ function importGeneratedNode(
   campaignId: string,
   closestPrior: string,
   key = 'import-key-1',
+  receiptKey = 'refA',
 ): string {
+  const candidate = generatedCandidate(closestPrior, receiptKey);
+  const { dedup, ...content } = candidate;
+  Object.assign(dedup as Record<string, unknown>, {
+    candidate_hash: payloadHash(content),
+    nodes_hash: payloadHash(service.node.store.loadNodes(campaignId)),
+  });
   const result = service.handle('node.import_generated', {
     campaign_id: campaignId,
     idempotency_key: key,
     pack: {
       campaign_id: campaignId,
-      candidates: [generatedCandidate(closestPrior)],
+      candidates: [candidate],
       created_at: '2026-07-06T00:00:00Z',
       evidence_snapshot: {
         survey_artifact_ref: 'file:///tmp/survey-artifact.json',
@@ -415,7 +429,7 @@ describe('node.set_grounding_audit', () => {
 
     const first = setGroundingAudit(service, campaignId, nodeId!, 'ga-1');
     const revisionAfterFirst = Number(loadNode(service, campaignId, nodeId!).revision);
-    const replay = setGroundingAudit(service, campaignId, nodeId!, 'ga-1');
+    const replay = setGroundingAudit(service, campaignId, nodeId!, 'ga-1', {}, revisionAfterFirst - 1);
     expect((replay.idempotency as Record<string, unknown>).is_replay).toBe(true);
     expect(replay.node).toEqual(first.node);
     expect(Number(loadNode(service, campaignId, nodeId!).revision)).toBe(revisionAfterFirst);
@@ -434,6 +448,7 @@ describe('node.set_grounding_audit', () => {
     setPosterior(service, campaignId, nodeId!, 'sp-1', 0.42, 3);
 
     expectRpcError(() => service.handle('node.set_grounding_audit', {
+      expected_revision: loadNode(service, campaignId, nodeId!).revision,
       campaign_id: campaignId,
       grounding_audit: {
         failures: [],
@@ -455,7 +470,7 @@ describe('node.set_grounding_audit', () => {
 
     // Simulate a crash between saveNodes and the committed idempotency write.
     reopenPrepared(service, campaignId, 'node.set_grounding_audit', 'ga-1');
-    const recovered = setGroundingAudit(service, campaignId, nodeId!, 'ga-1');
+    const recovered = setGroundingAudit(service, campaignId, nodeId!, 'ga-1', {}, revisionAfterFirst - 1);
     expect((recovered.idempotency as Record<string, unknown>).is_replay).toBe(true);
     expect(recovered.node).toEqual(first.node);
     // The probe recognized the landed audit — no re-write, no second log entry.
@@ -485,6 +500,7 @@ describe('node.set_grounding_audit — additional guards', () => {
     const [nodeId] = allNodeIds(service, campaignId);
     setPosterior(service, campaignId, nodeId!, 'sp-1', 0.42, 3);
     expectRpcError(() => service.handle('node.set_grounding_audit', {
+      expected_revision: loadNode(service, campaignId, nodeId!).revision,
       campaign_id: campaignId,
       grounding_audit: { failures: [], folklore_risk_score: 0.1, report_ref: '   ', status: 'pass' },
       idempotency_key: 'ga-blankref',
@@ -500,6 +516,7 @@ describe('node.set_grounding_audit — additional guards', () => {
     // additionalProperties:false on the params object: a client timestamp is the
     // exact field whose forgery the engine-stamping guarantee must prevent.
     expect(() => service.handle('node.set_grounding_audit', {
+      expected_revision: loadNode(service, campaignId, nodeId!).revision,
       campaign_id: campaignId,
       grounding_audit: {
         failures: [], folklore_risk_score: 0.1, report_ref: 'project://r.json#sha256:' + 'a'.repeat(64),
@@ -894,7 +911,8 @@ describe('node.rewrite_provenance', () => {
 
     enterAdmissionReview(service, campaignId, generatedId, 'review-withdrawn-card');
     setGroundingAudit(service, campaignId, generatedId, 'ground-withdrawn-card');
-    const groundingBefore = structuredClone(loadNode(service, campaignId, generatedId).grounding_audit);
+    setPosterior(service, campaignId, generatedId, 'posterior-withdrawn', 0.5, 1);
+    const before = loadNode(service, campaignId, generatedId);
 
     const result = rewriteProvenance(service, campaignId, generatedId, 'rw-noclaim', URI_A);
     expect(result.delta_claim_updated).toBe(false);
@@ -902,7 +920,10 @@ describe('node.rewrite_provenance', () => {
     const after = loadNode(service, campaignId, generatedId);
     expect(nodeClosestPrior(after)).toBe(URI_A);
     expect(deltaClaims(after)).toHaveLength(0);
-    expect(after.grounding_audit).toEqual(groundingBefore);
+    expect(after.grounding_audit).toEqual(before.grounding_audit);
+    expect(after.posterior).toEqual(before.posterior);
+    expect(after.literature_coverage).toEqual(before.literature_coverage);
+    expect(after.lifecycle_state).toBe('admitted');
     expect(nodeRewriteHistory(after)).toHaveLength(1);
     const logEntry = lastLogEntry(service, campaignId);
     expect(logEntry.delta_claim_updated).toBe(false);
@@ -1210,6 +1231,83 @@ describe('node.rewrite_provenance', () => {
       -32002,
       'schema_invalid',
     );
+  });
+
+  it('requires fresh admission after replacing the prior behind a ranked claim', () => {
+    const service = freshService();
+    const campaignId = initCampaign(service);
+    const id = importGeneratedNode(service, campaignId, URI_A);
+    setPosterior(service, campaignId, id, 'first', 0.78, 3);
+    setGroundingAudit(service, campaignId, id, 'ground');
+    const before = loadNode(service, campaignId, id);
+    const ranked = (key: string) => service.handle('rank.compute', {
+      campaign_id: campaignId, idempotency_key: key, method: 'posterior',
+    }).ranked_nodes;
+    expect(ranked('before')).toMatchObject([{ node_id: id }]);
+    rewriteProvenance(service, campaignId, id, 'change', URI_B);
+    const after = loadNode(service, campaignId, id);
+    expect(after).toMatchObject({
+      lifecycle_state: 'candidate', posterior: null, literature_coverage: null,
+      grounding_audit: null, reduction_report: null, reduction_audit: null,
+    });
+    expect(lastLogEntry(service, campaignId).before_node).toEqual(before);
+    expect(ranked('after')).toEqual([]);
+    expect((rewriteProvenance(service, campaignId, id, 'change', URI_B).idempotency as Record<string, unknown>).is_replay).toBe(true);
+    expect(loadNode(service, campaignId, id)).toEqual(after);
+    enterAdmissionReview(service, campaignId, id, 'reevaluate');
+    setGroundingAudit(service, campaignId, id, 'ground-again');
+    setPosterior(service, campaignId, id, 'second', 0.43, 2);
+    expect(ranked('renewed')).toMatchObject([{ node_id: id, posterior_value: 0.43 }]);
+  });
+
+  it('retains the assessment for a uniquely receipted survey alias', () => {
+    const service = freshService();
+    const campaignId = initCampaign(service);
+    const id = importGeneratedNode(service, campaignId, 'refA');
+    setPosterior(service, campaignId, id, 'score', 0.67, 2);
+    setGroundingAudit(service, campaignId, id, 'ground');
+    const before = loadNode(service, campaignId, id);
+    const result = rewriteProvenance(service, campaignId, id, 'to-uri', URI_A);
+    expect(result.grounding_audit_reset).toBe(false);
+    expect(result.delta_claim_updated).toBe(true);
+    expect(loadNode(service, campaignId, id)).toMatchObject({
+      lifecycle_state: 'admitted', grounding_audit: before.grounding_audit,
+      posterior: before.posterior, literature_coverage: before.literature_coverage,
+    });
+    rewriteProvenance(service, campaignId, id, 'to-key', 'refA');
+    expect(loadNode(service, campaignId, id).posterior).toEqual(before.posterior);
+  });
+
+  it.each(['ambiguous alias', 'campaign handle'])('invalidates an apparent alias with a conflicting %s', conflict => {
+    const service = freshService();
+    const campaignId = initCampaign(service);
+    const prior = conflict === 'ambiguous alias' ? 'refB' : allNodeIds(service, campaignId)[0]!;
+    const id = importGeneratedNode(service, campaignId, prior, 'import', prior);
+    setPosterior(service, campaignId, id, 'score', 0.67, 2);
+    rewriteProvenance(service, campaignId, id, 'change', URI_A);
+    expect(loadNode(service, campaignId, id)).toMatchObject({
+      lifecycle_state: 'candidate', posterior: null, literature_coverage: null,
+    });
+  });
+
+  it.each(['archived', 'waiting_activation'])('preserves the %s hold while invalidating a changed claim', state => {
+    const service = freshService();
+    const campaignId = initCampaign(service);
+    const id = importGeneratedNode(service, campaignId, URI_A);
+    setPosterior(service, campaignId, id, 'score', 0.67, 2);
+    const condition = state === 'archived' ? null : {
+      description: 'independent measurement', kind: 'required_evidence', satisfied: false,
+    };
+    service.handle('node.set_lifecycle', {
+      campaign_id: campaignId, node_id: id, idempotency_key: 'hold',
+      lifecycle_state: state, reason: 'hold for evidence',
+      ...(condition ? { activation_condition: condition } : {}),
+    });
+    rewriteProvenance(service, campaignId, id, 'change', URI_B);
+    expect(loadNode(service, campaignId, id)).toMatchObject({
+      lifecycle_state: state, lifecycle_reason: 'hold for evidence', activation_condition: condition,
+      posterior: null, literature_coverage: null,
+    });
   });
 
   it('resets a stale grounding_audit when the rewrite changes the certified claim', () => {

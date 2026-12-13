@@ -29,6 +29,8 @@ bash scripts/bin/research_writer_consume_paper_manifest.sh \
 
 消费程序写入当次 `build_trace.jsonl` 与 `export_manifest.json`。请求编译但缺少工具链或编译失败时返回失败；旧 PDF 不能证明当次成功。该机械处理不代替科学审阅。
 
+交付含结果图的 PDF 时，按[编译与核对说明](RUNBOOK.md#build-and-inspect)操作。普通稿用 `--compile main.tex` 编译核对。外部清单稿用 `--build-receipt` 复核当次构建。仅做静态溯源时，实际编译读入的图件仍待核。
+
 ## 交付
 
 实际读取 export manifest，用已有 research-team export 流程收集它引用的文件，以及当前可阅读成品、源码和必要验证依赖。打开导出后的文件检查，再给用户直接链接和未解决问题。初始化 manifest 仅说明 scaffold 状态，后续直接编译产生的 PDF 等依赖须显式加入导出。

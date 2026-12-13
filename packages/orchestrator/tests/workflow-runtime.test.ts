@@ -543,3 +543,54 @@ describe('workflow runtime diagnostics', () => {
     });
   });
 });
+
+describe('workflow tool completeness', () => {
+  it.each(['fail_closed', 'partial_result', 'skip_with_reason'] as const)('never treats a truncated JSON page as %s evidence', degrade_mode => {
+    const result = normalizeWorkflowRuntimeResult(makeRequest({ degrade_mode }), {
+      ok: true, isError: false, rawText: '{"entries":[1,2\n... [TRUNCATED, original: 113360 bytes]', json: null, errorCode: null,
+    });
+    expect(result.status).toBe('failed');
+    expect(result.diagnostics[0].code).toBe('malformed_tool_result');
+  });
+
+  it('retains the recovery parameters without publishing the oversized result', () => {
+    const data = { reason: 'result_too_large', result_bytes: 113360, max_bytes: 80000, retry_changes: { max_results: 25, start: 0 } };
+    const json = { error: { code: 'INVALID_PARAMS', message: 'Reduce the page', data } };
+    const result = normalizeWorkflowRuntimeResult(makeRequest({ degrade_mode: 'partial_result' }), {
+      ok: false, isError: true, rawText: JSON.stringify(json), json, errorCode: null,
+    });
+    expect(result.status).toBe('failed');
+    expect(result.diagnostics[0].details).toMatchObject(data);
+  });
+
+  it('accepts ordinary text including prose about shortening the report', () => {
+    expect(normalizeWorkflowRuntimeResult(makeRequest(), {
+      ok: true, isError: false, rawText: 'Figure captions [TRUNCATED in preview].', json: null, errorCode: null,
+    }).status).toBe('completed');
+  });
+});
+
+describe('complete MCP responses', () => {
+  it('uses structured-only data and refuses conflicting JSON representations', async () => {
+    const { toMcpToolResult } = await import('../src/mcp-jsonrpc.js');
+    const structuredContent = { papers: [{ id: '1' }] };
+    const result = toMcpToolResult({ result: { structuredContent, content: [] } });
+    expect(normalizeWorkflowRuntimeResult(makeRequest(), result)).toMatchObject({ status: 'completed', payload: structuredContent });
+    const conflict = toMcpToolResult({ result: { structuredContent, content: [{ type: 'text', text: '{"papers":[]}' }] } });
+    expect(normalizeWorkflowRuntimeResult(makeRequest({ degrade_mode: 'partial_result' }), conflict).status).toBe('failed');
+  });
+
+  it('refuses empty analysis replies', () => {
+    const result = normalizeWorkflowRuntimeResult(makeRequest(), {
+      ok: true, isError: false, rawText: '', json: null, errorCode: null,
+    });
+    expect(result.status).toBe('failed');
+  });
+
+  it('refuses a severed JSON response even without a truncation marker', () => {
+    const result = normalizeWorkflowRuntimeResult(makeRequest({ action: 'discover.seed_search' }), {
+      ok: true, isError: false, rawText: '{"papers":[', json: null, errorCode: null,
+    });
+    expect(result.status).toBe('failed');
+  });
+});

@@ -1,17 +1,19 @@
 import type { IdeaEngineContractCatalog } from '../contracts/catalog.js';
 import { payloadHash as artifactPayloadHash } from '../hash/payload-hash.js';
 import type { IdeaEngineStore } from '../store/engine-store.js';
+import { handoffName, markCampaignEffect, type CampaignEffect } from './campaign-effects.js';
 import { budgetSnapshot } from './budget-snapshot.js';
 import { recordOrReplay, responseIdempotency, storeIdempotency } from './idempotency.js';
 import { RpcError, schemaValidationError } from './errors.js';
 import {
   PLACEHOLDER_EVIDENCE_URI,
   ensureNodeInCampaign,
+  lifecycleEntryPreconditionFailure,
   nodeLifecycleState,
   nodePosterior,
   validateFormalizationTrace,
 } from './node-shared.js';
-import { ensureCampaignRunning, loadCampaignOrError, setCampaignRunningIfBudgetAvailable } from './campaign-state.js';
+import { ensureCampaignRunning, loadCampaignWithNodes, setCampaignRunningIfBudgetAvailable } from './campaign-state.js';
 
 function reductionError(options: {
   campaignId: string;
@@ -91,10 +93,9 @@ export function executeNodePromote(options: {
       return replay.payload;
     }
 
-    const campaign = loadCampaignOrError(options.store, campaignId);
+    const { campaign, nodes } = loadCampaignWithNodes(options.store, campaignId);
     ensureCampaignRunning(campaign);
 
-    const nodes = options.store.loadNodes<Record<string, unknown>>(campaignId);
     const node = ensureNodeInCampaign({
       campaignId,
       contracts: options.contracts,
@@ -117,7 +118,7 @@ export function executeNodePromote(options: {
     )
       ? (groundingAudit as Record<string, unknown>)
       : null;
-    if (!groundingAuditRecord || groundingAuditRecord.status !== 'pass') {
+    if (!groundingAuditRecord || groundingAuditRecord.status !== 'pass' || !Array.isArray(groundingAuditRecord.failures) || groundingAuditRecord.failures.length) {
       const data = { campaign_id: campaignId, node_id: nodeId, reason: 'grounding_audit_not_pass' };
       options.contracts.validateErrorData(data);
       throw new RpcError(-32011, 'grounding_audit_failed', data);
@@ -131,6 +132,9 @@ export function executeNodePromote(options: {
       throw promotionBlockedError({ campaignId, contracts: options.contracts, nodeId, reason: 'posterior_missing' });
     }
 
+    if (lifecycleEntryPreconditionFailure('admitted', node)) {
+      throw promotionBlockedError({ campaignId, contracts: options.contracts, nodeId, reason: 'node_not_admitted' });
+    }
     const promotedIdeaCard = sanitizePromotedIdeaCard(node.idea_card as Record<string, unknown>);
     options.contracts.validateAgainstRef(
       './idea_card_v1.schema.json',
@@ -170,7 +174,7 @@ export function executeNodePromote(options: {
     }
 
     const now = options.now();
-    const handoffArtifactName = `handoff-${nodeId}.json`;
+    const revision = Number(node.revision) + 1;
     const handoffPayload: Record<string, unknown> = {
       campaign_id: campaignId,
       grounding_audit: groundingAudit,
@@ -178,12 +182,14 @@ export function executeNodePromote(options: {
       idea_id: node.idea_id,
       node_id: nodeId,
       promoted_at: now,
+      revision,
     };
     if (hasReductionReport) {
       handoffPayload.reduction_audit = node.reduction_audit as Record<string, unknown>;
       handoffPayload.reduction_report = node.reduction_report as Record<string, unknown>;
     }
     options.contracts.validateAgainstRef('./idea_handoff_c2_v1.schema.json', handoffPayload, `node.promote/handoff/${nodeId}`);
+    const handoffArtifactName = handoffName(nodeId, revision, artifactPayloadHash(handoffPayload));
     const handoffArtifactPath = options.store.artifactPath(campaignId, 'handoff', handoffArtifactName);
     const handoffArtifactRef = options.store.portableArtifactRef(
       handoffArtifactPath,
@@ -214,10 +220,14 @@ export function executeNodePromote(options: {
     options.contracts.validateResult('node.promote', result);
 
     const promotedNode = structuredClone(node);
-    promotedNode.revision = Number(promotedNode.revision ?? 0) + 1;
+    promotedNode.revision = revision;
     promotedNode.updated_at = now;
     options.contracts.validateAgainstRef('./idea_node_v1.schema.json', promotedNode, `node.promote/node/${nodeId}`);
     nodes[nodeId] = promotedNode;
+    const effect: CampaignEffect = {
+      kind: 'promote', revision, before: artifactPayloadHash(node), after: artifactPayloadHash(promotedNode), ref: handoffArtifactRef,
+    };
+    const operationId = markCampaignEffect(plannedCampaign, idempotencyKeyValue, options.payloadHash, effect);
 
     storeIdempotency({
       campaignId,
@@ -228,12 +238,15 @@ export function executeNodePromote(options: {
       payload: result,
       payloadHash: options.payloadHash,
       state: 'prepared',
+      effect,
       store: options.store,
     });
 
     options.store.writeArtifact(campaignId, 'handoff', handoffArtifactName, handoffPayload);
     options.store.saveNodes(campaignId, nodes);
-    options.store.appendNodeLog(campaignId, promotedNode, 'promote');
+    options.store.appendNodeLog(campaignId, promotedNode, 'promote', {
+      operation_id: operationId, handoff_artifact_ref: handoffArtifactRef,
+    });
     options.store.saveCampaign(plannedCampaign as Record<string, unknown> & { campaign_id: string });
 
     storeIdempotency({

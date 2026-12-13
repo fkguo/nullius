@@ -6,7 +6,6 @@ import './utils/stdioHygiene.js';
 import 'dotenv/config';
 
 import * as fs from 'fs';
-import * as path from 'path';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import {
@@ -19,17 +18,8 @@ import { getTools, handleToolCall } from './tools/index.js';
 import type { ToolExposureMode } from './tools/index.js';
 import { logConfigSummary } from './config.js';
 import { ensureDir, getDataDir, getDownloadsDir } from './data/dataDir.js';
-import { cleanupRegisteredDownloadDirs } from './data/downloadSession.js';
-import { isMarkedDirectory } from './data/markers.js';
 import { cleanupOldPdgArtifacts } from '@nullius/pdg-mcp/tooling';
 import { SERVER_INSTRUCTIONS } from './serverInstructions.js';
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Constants
-// ─────────────────────────────────────────────────────────────────────────────
-
-const TTL_HOURS = 24;
-const TTL_MS = TTL_HOURS * 60 * 60 * 1000;
 
 // Tool exposure mode: 'standard' or 'full'
 function parseToolMode(): ToolExposureMode {
@@ -83,85 +73,20 @@ function validateEnvironment(): void {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Session cleanup - track downloaded directories
-// ─────────────────────────────────────────────────────────────────────────────
-
-/**
- * Clean up all registered download directories
- */
-function cleanupOnExit(): void {
-  cleanupRegisteredDownloadDirs();
-}
-
-// Register cleanup handlers
-process.on('exit', cleanupOnExit);
-process.on('SIGTERM', () => {
-  cleanupOnExit();
-  process.exit(0);
-});
-process.on('SIGINT', () => {
-  cleanupOnExit();
-  process.exit(0);
-});
-
-// ─────────────────────────────────────────────────────────────────────────────
-// TTL Cleanup - remove old temporary directories on startup
-// ─────────────────────────────────────────────────────────────────────────────
-
-/**
- * Clean up old arxiv download directories (older than TTL_HOURS)
- * Runs on startup to prevent accumulation of temporary files
- */
-function cleanupOldDownloads(): void {
-  try {
-    const downloadDir = getDownloadsDir();
-    const entries = fs.readdirSync(downloadDir, { withFileTypes: true });
-    const now = Date.now();
-    let cleanedCount = 0;
-
-    for (const entry of entries) {
-      // Only clean arxiv-* directories created by this tool
-      if (!entry.isDirectory() || !entry.name.startsWith('arxiv-')) {
-        continue;
-      }
-
-      const dirPath = path.join(downloadDir, entry.name);
-      try {
-        if (!isMarkedDirectory(dirPath, 'download_dir')) continue;
-        const stat = fs.statSync(dirPath);
-        const age = now - stat.mtimeMs;
-
-        if (age > TTL_MS) {
-          fs.rmSync(dirPath, { recursive: true, force: true });
-          cleanedCount++;
-        }
-      } catch {
-        // Skip directories we can't access
-      }
-    }
-
-    if (cleanedCount > 0) {
-      console.error(`[hep-mcp] Cleaned up ${cleanedCount} old download directories`);
-    }
-  } catch {
-    // Ignore errors during cleanup
-  }
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
 // MCP Server
 // ─────────────────────────────────────────────────────────────────────────────
 
 const server = new Server(
   {
     name: 'hep-mcp',
-    version: '0.6.1',
+    version: '0.7.0',
   },
   {
     capabilities: {
       tools: {},
     },
     instructions: SERVER_INSTRUCTIONS,
+    enforceStrictCapabilities: true,
   }
 );
 
@@ -177,7 +102,15 @@ server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
     requestId: extra.requestId,
     progressToken,
     sendNotification: extra.sendNotification,
-    createMessage: server.createMessage.bind(server),
+    createMessage: server.getClientCapabilities()?.sampling
+      ? params => {
+        // The source download may have outlived the connection or its negotiated capabilities.
+        if (!server.transport || !server.getClientCapabilities()?.sampling || extra.signal.aborted) {
+          throw new Error('Sampling unavailable for this request');
+        }
+        return server.createMessage(params, { relatedRequestId: extra.requestId, signal: extra.signal });
+      }
+      : undefined,
   });
 });
 
@@ -185,9 +118,6 @@ server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
 async function main() {
   // Validate environment on startup
   validateEnvironment();
-
-  // Clean up old download directories on startup
-  cleanupOldDownloads();
 
   try {
     const cleaned = cleanupOldPdgArtifacts();

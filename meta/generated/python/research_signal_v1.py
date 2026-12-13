@@ -222,7 +222,27 @@ class RecommendedAction(StrEnum):
 
 
 class StagnationPayload(BaseModel):
-    consecutive_empty_cycles: Annotated[int, Field(ge=1)]
+    consecutive_empty_cycles: Annotated[
+        int,
+        Field(
+            description="Consecutive recorded strategy cycles without a non-low alert or a newly published outcome alongside a passed computation check. Absence of these records does not establish lack of scientific progress.",
+            ge=1,
+        ),
+    ]
+    publication_count: Annotated[
+        int | None,
+        Field(
+            description="Number of publication events in these cycles, including repeated outcome IDs.",
+            ge=0,
+        ),
+    ] = None
+    repeat_publication_count: Annotated[
+        int | None,
+        Field(
+            description="Publications in these cycles whose outcome ID already occurred earlier in this run's input.",
+            ge=0,
+        ),
+    ] = None
     threshold: int
     current_strategy: str | None = None
     last_productive_cycle: AwareDatetime | None = None

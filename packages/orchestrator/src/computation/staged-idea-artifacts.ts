@@ -1,4 +1,8 @@
-import { assertExecutionRunDirectory } from '../run-paths.js';
+import { validateIdeaHandoff, payloadHash, PLACEHOLDER_EVIDENCE_URI } from '@nullius/idea-engine/handoff';
+import { resolveHandoffUri, verifiedHandoffUri } from './idea-source.js';
+import { assertComputationStaging } from './staging.js';
+import { assertNoSymlinkComponents } from './path-safety.js';
+import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { invalidParams, isShortId } from '@nullius/shared';
@@ -6,15 +10,20 @@ import type { OutlineSeedInput, StagedIdeaHints, StagedIdeaSurface } from './exe
 import { writeJsonAtomic } from './io.js';
 
 export interface StagedIdeaHintsSnapshotV1 {
+  handoff: Record<string, unknown>;
   version: 1;
   source_handoff_uri: string;
   hints: StagedIdeaHints | null;
 }
 
-function parseJsonObject(filePath: string, label: string): Record<string, unknown> {
+function parseJsonObject(filePath: string, label: string, expectedHash?: string): Record<string, unknown> {
   let raw: unknown;
   try {
-    raw = JSON.parse(fs.readFileSync(filePath, 'utf-8')) as unknown;
+    const bytes = fs.readFileSync(filePath);
+    if (expectedHash !== undefined && createHash('sha256').update(bytes).digest('hex') !== expectedHash) {
+      throw invalidParams('external_handoff_sha256 mismatch');
+    }
+    raw = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)) as unknown;
   } catch (error) {
     throw invalidParams(`Failed to parse ${label}`, {
       file_path: filePath,
@@ -93,6 +102,7 @@ function parseHintsSnapshot(filePath: string): StagedIdeaHintsSnapshotV1 {
   return {
     version: 1,
     source_handoff_uri: record.source_handoff_uri,
+    handoff: record.handoff as Record<string, unknown>,
     hints: (hints ?? null) as StagedIdeaHints | null,
   };
 }
@@ -109,9 +119,8 @@ export function extractIdeaStagingHints(record: Record<string, unknown>): Staged
     ...(Array.isArray(typedIdeaCard.required_observables) ? { required_observables: typedIdeaCard.required_observables as string[] } : {}),
     ...(Array.isArray(typedIdeaCard.candidate_formalisms) ? { candidate_formalisms: typedIdeaCard.candidate_formalisms as string[] } : {}),
     ...(Array.isArray(typedIdeaCard.minimal_compute_plan) ? { minimal_compute_plan: typedIdeaCard.minimal_compute_plan as StagedIdeaHints['minimal_compute_plan'] } : {}),
-    ...(typedIdeaCard.method_spec && typeof typedIdeaCard.method_spec === 'object' && !Array.isArray(typedIdeaCard.method_spec)
-      ? { method_spec: typedIdeaCard.method_spec as Record<string, unknown> }
-      : {}),
+    handoff_sha256: payloadHash(record),
+    ...(typeof record.revision === 'number' ? { revision: record.revision } : {}),
   };
 }
 
@@ -169,6 +178,18 @@ export function parseIdeaHandoffRecord(params: {
     }
   }
 
+  try {
+    validateIdeaHandoff(handoffRecord);
+  } catch (error) {
+    throw invalidParams(`invalid IdeaHandoffC2: ${String(error)}`);
+  }
+  if (claims.some(claim => claim.evidence_uris.includes(PLACEHOLDER_EVIDENCE_URI))) {
+    throw invalidParams('placeholder evidence does not establish grounding');
+  }
+  if (((groundingAudit as Record<string, unknown>).failures as string[]).length) {
+    throw invalidParams('passing grounding_audit cannot list failures');
+  }
+
   return {
     outlineSeed: {
       thesis,
@@ -177,6 +198,7 @@ export function parseIdeaHandoffRecord(params: {
       source_handoff_uri: handoffUri,
     },
     hintsSnapshot: {
+      handoff: handoffRecord,
       version: 1,
       source_handoff_uri: handoffUri,
       hints: extractIdeaStagingHints(handoffRecord),
@@ -184,13 +206,14 @@ export function parseIdeaHandoffRecord(params: {
   };
 }
 
-export function readIdeaHandoffRecord(filePath: string): Record<string, unknown> {
+export function readIdeaHandoffRecord(filePath: string, expectedHash?: string): Record<string, unknown> {
   if (!fs.existsSync(filePath)) {
     throw invalidParams('IdeaHandoffC2 artifact not found', { handoff_path: filePath });
   }
-  return parseJsonObject(filePath, 'IdeaHandoffC2 artifact');
+  return parseJsonObject(filePath, 'IdeaHandoffC2 artifact', expectedHash);
 }
 
+// Materialization after ingress verification. Only the path reader is public.
 export function stageIdeaArtifactsIntoRun(params: {
   handoffRecord: Record<string, unknown>;
   handoffUri: string;
@@ -201,12 +224,13 @@ export function stageIdeaArtifactsIntoRun(params: {
   outlineSeedPath: string;
   hintsSnapshotPath: string;
 } {
-  assertExecutionRunDirectory(params.runDir);
+  const artifactsDir = path.join(params.runDir, 'artifacts');
+  assertNoSymlinkComponents(params.runDir, artifactsDir, 'staged idea artifacts', { allowMissingLeaf: true });
+  assertComputationStaging(params.runDir);
   const { outlineSeed, hintsSnapshot } = parseIdeaHandoffRecord({
     handoffRecord: params.handoffRecord,
     handoffUri: params.handoffUri,
   });
-  const artifactsDir = path.join(params.runDir, 'artifacts');
   const outlineSeedPath = path.join(artifactsDir, 'outline_seed_v1.json');
   const hintsSnapshotPath = path.join(artifactsDir, 'idea_handoff_hints_v1.json');
   writeJsonAtomic(outlineSeedPath, outlineSeed);
@@ -215,8 +239,10 @@ export function stageIdeaArtifactsIntoRun(params: {
 }
 
 export function stageIdeaArtifactsIntoRunFromPath(params: {
+  projectRoot: string;
   handoffPath: string;
   handoffUri?: string;
+  externalHandoffSha256?: string;
   runDir: string;
 }): {
   outlineSeed: OutlineSeedInput;
@@ -224,15 +250,15 @@ export function stageIdeaArtifactsIntoRunFromPath(params: {
   outlineSeedPath: string;
   hintsSnapshotPath: string;
 } {
-  const handoffRecord = readIdeaHandoffRecord(params.handoffPath);
+  const handoffRecord = readIdeaHandoffRecord(params.handoffPath, params.externalHandoffSha256);
   return stageIdeaArtifactsIntoRun({
     handoffRecord,
-    handoffUri: params.handoffUri ?? params.handoffPath,
+    handoffUri: verifiedHandoffUri(params.projectRoot, params.handoffPath, params.handoffUri, handoffRecord, params.externalHandoffSha256),
     runDir: params.runDir,
   });
 }
 
-export function loadStagedIdeaSurfaceFromRunDir(runDir: string): StagedIdeaSurface {
+export function loadStagedIdeaSurfaceFromRunDir(runDir: string, projectRoot?: string): StagedIdeaSurface {
   const outlineSeedPath = path.join(runDir, 'artifacts', 'outline_seed_v1.json');
   if (!fs.existsSync(outlineSeedPath)) {
     throw invalidParams('outline_seed_v1.json missing for run', {
@@ -247,6 +273,8 @@ export function loadStagedIdeaSurfaceFromRunDir(runDir: string): StagedIdeaSurfa
       expected_path: hintsSnapshotPath,
     });
   }
+  assertNoSymlinkComponents(runDir, outlineSeedPath, 'staged outline');
+  assertNoSymlinkComponents(runDir, hintsSnapshotPath, 'staged hints');
   const outlineSeed = parseOutlineSeed(outlineSeedPath);
   const hintsSnapshot = parseHintsSnapshot(hintsSnapshotPath);
   if (hintsSnapshot.source_handoff_uri !== outlineSeed.source_handoff_uri) {
@@ -256,6 +284,23 @@ export function loadStagedIdeaSurfaceFromRunDir(runDir: string): StagedIdeaSurfa
       snapshot_source_handoff_uri: hintsSnapshot.source_handoff_uri,
       outline_source_handoff_uri: outlineSeed.source_handoff_uri,
     });
+  }
+  if (!hintsSnapshot.handoff) throw invalidParams('staged handoff snapshot missing; restage the original reviewed handoff');
+  const expected = parseIdeaHandoffRecord({ handoffRecord: hintsSnapshot.handoff, handoffUri: outlineSeed.source_handoff_uri });
+  if (payloadHash(expected.hintsSnapshot) !== payloadHash(hintsSnapshot)
+    || payloadHash(expected.outlineSeed) !== payloadHash(outlineSeed)) {
+    throw invalidParams('staged inputs differ from the reviewed handoff');
+  }
+  if (hintsSnapshot.handoff.revision === undefined && outlineSeed.source_handoff_uri.startsWith('project://')) {
+    throw invalidParams('external handoffs cannot claim a native promotion reference');
+  }
+  if (hintsSnapshot.handoff.revision !== undefined) {
+    const project = projectRoot ?? path.resolve(runDir, '../../..');
+    const uri = outlineSeed.source_handoff_uri;
+    if (!uri.startsWith('project://') ||
+        verifiedHandoffUri(project, resolveHandoffUri(uri, project), uri, hintsSnapshot.handoff) !== uri) {
+      throw invalidParams('unverified native handoff');
+    }
   }
   return {
     outline_seed_path: path.relative(runDir, outlineSeedPath).split(path.sep).join('/'),

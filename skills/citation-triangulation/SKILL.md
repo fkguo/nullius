@@ -63,30 +63,15 @@ so in the run notes.
    means the host provides and write it as one more provider block. Two
    providers are the floor; three or more strengthen the verdict.
 
-2. **Admit a fetched record as denoting the same work — before transcribing
-   it.** An identifier lookup that resolves is authoritative. A title search
-   is not: its top hit is a candidate, and an over-admitted wrong-paper
-   record poisons every downstream comparison — the comparator then
-   faithfully reports disagreements about a work that was never the one
-   being cited. Admit a search candidate only when at least one of these
-   holds against the entry under test:
-
-   - its DOI equals the entry's DOI (under the normalization below), or
-   - its title matches the entry's title strongly after normalization, or
-   - its title matches weakly and at least one author family name is shared.
-
-   The working rule: **retrieval admission must be at least as strict as the
-   comparison it feeds.** A bare title-similarity gate with no identifier or
-   author corroboration sits below the comparator's strictness and admits
-   near-title neighbors (a survey of the cited work, a follow-up paper, an
-   unrelated paper with a generic title). In a public benchmark evaluation
-   of this skill as a citation-hallucination detector, wrong-paper records
-   admitted through such a gate caused roughly three-fifths of all false
-   flags; the rule above removed that class. (That evaluation's adapter read
-   a normalized title similarity of at least 0.85 as strong and at least
-   0.60 as weak; the exact scale matters less than the shape — identifier
-   equality, or overwhelming title agreement, or title plus author
-   corroboration.)
+2. **Confirm that each record denotes the cited work.** Check that the
+   returned record carries the requested identifier. For a title search,
+   use similarity to find candidates. Before admitting a hit, compare its
+   title, authors, publication or edition details and available identifiers
+   with the entry. Neither a high similarity score nor one shared surname
+   establishes identity. Check the title page when a generic title, a
+   companion work, or a version change leaves the match uncertain. Keep
+   unresolved candidates out of the comparison and record the missing
+   evidence.
 
    A provider whose search returns no admissible candidate contributes no
    block — never the least-bad hit. Note the outcome next to the run
@@ -154,7 +139,7 @@ so in the run notes.
 
    | Verdict | Exit | Disposition |
    | --- | --- | --- |
-   | `consistent` | 0 | Entry may be frozen / admitted. |
+   | `consistent` | 0 | The compared fields agree. Check source identity and the displayed entry in step 6 before admission. |
    | `conflicted` | 1 | Stop. Inspect the matrix, identify which provider record actually matches the work being cited, and fix the entry (or drop the citation). Do not average the records. |
    | `insufficient_sources` | 2 | Not a pass. Add another index, or record explicitly that the entry rests on a single source. |
    | invalid input | 3 | Fix the block schema; the comparator refuses to guess. |
@@ -243,10 +228,17 @@ see that. Two further identity rules close the remaining gaps: a record must
 positively show the identifier it was fetched by, or it is withdrawn; and
 every supplied identifier must be positively matched by at least one admitted
 record, or the run cannot pass as `consistent` (volume-and-page agreement
-without the journal name counts as partial evidence, not a match). An output directory that
-already holds a run's artifacts is refused unless `--overwrite` is given, so
-two generations never mix. After
-the direct lookups, if the fetched records yield exactly one distinct DOI (or
+without the journal name counts as partial evidence, not a match).
+
+Use a fresh output directory for each run. Use `--overwrite` only to
+replace an entire unmodified run at its original location. The command checks
+the generation digest in the fetch log or summary, including all child runs,
+before removing any files. Keep older runs without a digest, edited reports,
+copies and directories containing personal files in place. Choose a fresh
+directory for the next run. The checks do not protect against concurrent
+writers or recover a run after an interrupted replacement.
+
+After the direct lookups, if the fetched records yield exactly one distinct DOI (or
 one arXiv identifier) that the caller did not supply, it is followed for one
 further hop to providers not yet queried, and the chain is recorded in
 `fetch_log.json`. A wrong record admitted at the first hop would then yield
@@ -264,24 +256,23 @@ identifies the caller to the polite pools of Crossref and OpenAlex.
 Key fields — `title`, `authors`, `year`, `doi` — drive the verdict; each is
 compared after deterministic normalization:
 
-- **title** — case folding plus common LaTeX and Unicode symbol folding
-  (accent macros and combining accents, greek letters, superscripts and
-  subscripts, dashes, math-mode wrappers); relation symbols (=, <, >, ≤, ≥,
-  ≈, ≃, ≡, ∝, ≪, ≫, ∼, ∈ and their LaTeX spellings) fold to distinct tokens rather than
-  vanishing, and a negation — a precomposed ≠-type symbol, a combining
-  overlay, or LaTeX `\not` — folds to the same "not" form in every spelling,
-  so "A = B" and "A ≠ B" stay different titles (the tokens are ordinary
-  words, so the word "in" or the abbreviation "Eq." folds like ∈ or =). Mathematics beyond these
-  relations is still folded lossily; when a title is itself a formula, read
-  the full raw values in `report.json` (the Markdown table truncates cells
-  to 80 characters). The comparison is
-  whitespace-insensitive because LaTeX markup and Unicode spellings tokenize
-  differently around superscripts and hyphenation. The folding is
-  deliberately lossy: letter case of symbols is not diagnostic (an uppercase
-  and a lowercase greek letter fold to the same token), a symbol and its
-  spelled-out homograph fold together, and folding covers Latin and Greek
-  script only — a mixed-script title is not reliably compared, so eyeball
-  the raw title row when scripts beyond those appear.
+- **title** — compare the original strings, preserving signs, superscript and
+  subscript positions, overbars, decimal points, relations and negations.
+  Common LaTeX and Unicode spellings, initial capitals in prose and
+  prose hyphenation may agree. Preserve minus signs in marked mathematics
+  and case in marked mathematics, acronyms,
+  short symbols and possible units following a number. When capitalization
+  alone leaves the meaning unclear or a math delimiter may denote
+  currency, the title can remain unresolved. Inspect the cited edition,
+  retain both original records, and use the title page or corrected
+  provider metadata to recheck the displayed entry. Keep the unresolved
+  result if no authoritative comparison is available.
+  Search and author-name folding is too
+  lossy to establish title identity. Inspect the full raw titles in `report.json`
+  when a macro is unresolved or the displayed-entry and cross-index checks
+  disagree. Compare the cited edition's title page before accepting the
+  entry. A matching year or identifier cannot settle the notation. The
+  Markdown table shortens long cells to 80 characters.
 - **authors** — author count plus the ordered family-name sequence, with
   name particles (van, de, della, ...) folded into the family name and
   generational suffixes (Jr., III, ...) folded out in both comma and
@@ -314,10 +305,10 @@ compared against a journal record.
 
 Per-field status is `agree` (two or more providers supplied comparable values
 and all pairwise comparisons match), `disagree` (any pairwise mismatch), or
-`missing` (fewer than two providers supplied the field). The verdict is
-`conflicted` if any key field disagrees; `insufficient_sources` if fewer than
-two provider records were given or no key field has two comparable values;
-`consistent` otherwise.
+`missing` (too few comparable values or unresolved title notation).
+A disagreement gives `conflicted`. Otherwise, unresolved notation, fewer than
+two provider records or no comparable pair on any key field gives
+`insufficient_sources`. Only the remaining cases give `consistent`.
 
 ## What a verdict means — and does not mean
 

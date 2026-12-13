@@ -76,6 +76,10 @@ plus one source-text screening disposition for every reconciled candidate. A wor
 report `saturated` while any of those ledgers remains open; bounded stops remain
 explicit `coverage_incomplete` debt.
 
+A phase runs only its selected steps, in dependency order, using supplied inputs. For `literature_gap_analysis`, give `--analysis-seed` for the network and repeat `--recid` for the connection set. The landscape recipe takes `--seed-recid`. Empty required arguments and phases without steps are rejected at planning time.
+
+An incomplete connection lookup fails the step. Use `nullius run --retry-incomplete` in the original project to recover unresolved lookups. The final receipt binds the recovered output. Recheck evidence separately after recovery.
+
 ## Build & test
 
 ```bash
@@ -102,6 +106,8 @@ without config-disabled or exploration-stage skips. It requires a nonempty
 query trace at `knowledge_base/methodology_traces/literature_queries.md`, the
 recipe's saturation artifact, actual candidate-pool contents, expected provider
 entries and pinned full-text reading coverage for every selected core paper.
+Record the executed seed query under the actual provider, including the first page count and continuation. Reconcile all pages of that query with its known total independently of later searches. Include readable reference and citation artifacts for the checked directions, even for empty results. A cited method still awaiting classification is a coverage gap. Repeated copies of metadata or notes cannot stand in for full text. Check paper identity, revision and scientific content against the source itself.
+
 The saturation JSON retains its existing saturation fields and adds:
 
 ```json

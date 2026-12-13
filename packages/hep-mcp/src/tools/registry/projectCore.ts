@@ -31,7 +31,7 @@ export const RAW_PROJECT_CORE_TOOL_SPECS: Omit<ToolSpec, 'riskLevel'>[] = [
     tier: 'core',
     exposure: 'standard',
     description:
-      'Export an INSPIRE search (safe pagination) into output_dir inside project_root (jsonl/json records + meta + the INSPIRE requests/responses used). Network (INSPIRE); returns project-relative paths + summary.',
+      'Export an INSPIRE search (safe pagination) into output_dir inside project_root (jsonl/json records + meta + requests and hashed client projections). Use refresh for fresh data or replay for a pinned offline export. Returns project-relative paths and row and distinct-record counts.',
     zodSchema: HepInspireSearchExportToolSchema,
     handler: async (params, ctx) => {
       const raw = ctx.rawArgs ?? {};
@@ -39,6 +39,8 @@ export const RAW_PROJECT_CORE_TOOL_SPECS: Omit<ToolSpec, 'riskLevel'>[] = [
       const maxResultsProvided = Object.prototype.hasOwnProperty.call(raw, 'max_results');
       return hepInspireSearchExport({
         output_dir: params.output_dir,
+        refresh: params.refresh,
+        replay: params.replay,
         query: params.query,
         sort: params.sort,
         size: params.size,
@@ -59,7 +61,7 @@ export const RAW_PROJECT_CORE_TOOL_SPECS: Omit<ToolSpec, 'riskLevel'>[] = [
     tier: 'core',
     exposure: 'standard',
     description:
-      'Batch resolve identifiers (recid/arXiv/DOI) to INSPIRE recids, writing the mapping + meta + the INSPIRE requests/responses used into output_dir inside project_root (network; returns project-relative paths + summary).',
+      'Batch resolve identifiers (recid/arXiv/DOI) to INSPIRE recids, writing the mapping + meta + requests and hashed client projections into output_dir inside project_root (network; returns project-relative paths + summary).',
     zodSchema: HepInspireResolveIdentifiersToolSchema,
     handler: async params =>
       hepInspireResolveIdentifiers({

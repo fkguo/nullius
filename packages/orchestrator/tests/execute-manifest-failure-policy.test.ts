@@ -97,6 +97,9 @@ describe('computation manifest failure policy (on_failure)', () => {
 
   it('continue keeps executing independent steps, skips dependents, and still ends failed', async () => {
     const { projectRoot, runDir, runId, manifestPath } = scaffoldThreeStepProject('continue');
+    const residual = path.join(runDir, 'computation', 'outputs', 'c.txt');
+    fs.mkdirSync(path.dirname(residual));
+    fs.writeFileSync(residual, 'pre-existing');
 
     const result = await executeComputationManifest({ manifestPath, projectRoot, runDir, runId });
     expect(result.status).toBe('failed');
@@ -113,8 +116,50 @@ describe('computation manifest failure policy (on_failure)', () => {
     expect(child?.skip_reason).toContain('a_fail');
     // The independent step's paid-for output survives the failed run.
     expect(fs.existsSync(path.join(runDir, 'computation', 'outputs', 'b.txt'))).toBe(true);
-    expect(fs.existsSync(path.join(runDir, 'computation', 'outputs', 'c.txt'))).toBe(false);
+    expect(fs.readFileSync(residual, 'utf8')).toBe('pre-existing');
+    const outcome = JSON.parse(fs.readFileSync(path.join(runDir, 'artifacts/computation_result_v1.json'), 'utf8'));
+    const structured = outcome.produced_artifact_refs.filter((ref: { kind: string }) => ref.kind === 'structured_result');
+    expect(structured).toHaveLength(1);
+    expect(decodeURIComponent(structured[0].uri)).toMatch(/outputs\/b\.txt$/);
+    expect(outcome.feedback_lowering).toBeNull();
     expect(status.errors.some(message => message.includes('on_failure=continue'))).toBe(true);
+  });
+
+  it.each([0, 8])('ends a continue run on changed declared inputs even after exit %d', async exit => {
+    const input = scaffoldThreeStepProject('continue');
+    const workspace = path.dirname(input.manifestPath);
+    const manifest = JSON.parse(fs.readFileSync(input.manifestPath, 'utf8'));
+    manifest.dependencies.data_files = ['scale.dat'];
+    fs.writeFileSync(input.manifestPath, JSON.stringify(manifest));
+    fs.writeFileSync(path.join(workspace, 'scale.dat'), '13');
+    fs.writeFileSync(path.join(workspace, 'scripts/a_fail.py'),
+      `from pathlib import Path
+Path('scale.dat').write_text('7')
+raise SystemExit(${exit})
+`);
+    const result = await executeComputationManifest(input);
+    expect(result.status).toBe('failed');
+    const status = readStatus(input.runDir);
+    expect(status.status).toBe('failed');
+    expect(status.errors.join(' ')).toMatch(/scale.dat|inputs after exit/);
+    expect(status.steps[1].status).toBe('pending');
+    expect(fs.existsSync(path.join(workspace, 'outputs/b.txt'))).toBe(false);
+    expect(fs.existsSync(path.join(input.runDir, 'artifacts/computation_result_v1.json'))).toBe(true);
+  });
+
+  it('closes a failed continue run when a new file changes the meaning of an argument', async () => {
+    const input = scaffoldThreeStepProject('continue');
+    const workspace = path.dirname(input.manifestPath);
+    const manifest = JSON.parse(fs.readFileSync(input.manifestPath, 'utf8'));
+    manifest.steps[0].args = manifest.entry_point.args = ['cache.txt'];
+    fs.writeFileSync(input.manifestPath, JSON.stringify(manifest));
+    fs.writeFileSync(path.join(workspace, 'scripts/a_fail.py'),
+      "from pathlib import Path\nPath('cache.txt').write_text('7')\nraise SystemExit(7)\n");
+    const result = await executeComputationManifest(input);
+    expect(result.status).toBe('failed');
+    expect(readStatus(input.runDir).status).toBe('failed');
+    expect(readStatus(input.runDir).errors.join(' ')).toMatch(/inputs changed/);
+    expect(fs.existsSync(path.join(workspace, 'outputs/b.txt'))).toBe(false);
   });
 
   it('rejects unknown on_failure values at manifest validation', async () => {

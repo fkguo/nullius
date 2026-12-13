@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import re
 import stat
 import json
 
@@ -177,8 +178,10 @@ def assert_path_within_project(path: Path | str, *, project_root: Path, label: s
 
 def assert_run_id_writable(project_root: Path, run_id: str) -> None:
     """New execution cannot reuse an identity already present in history."""
-    if not run_id or Path(run_id).name != run_id or run_id in {".", ".."}:
-        raise ValueError("run id must be one path segment")
+    reserved = {".git", ".gitignore", ".gitattributes", "validity_ledger.jsonl", "validity_ledger.jsonl.lock", "round_chain_proposal.json", "bulk_manifest.json"}
+    if (not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", run_id) or run_id == "." or ".." in run_id
+            or run_id.lower() in reserved):
+        raise ValueError("run id must be one safe path segment of at most 128 characters, distinct from run-root files")
     historical = project_root / "team" / "runs" / run_id
     try:
         historical.lstat()

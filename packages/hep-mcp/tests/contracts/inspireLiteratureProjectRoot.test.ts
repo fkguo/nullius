@@ -7,7 +7,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vites
 vi.mock('../../src/api/client.js', () => ({
   getPaper: vi.fn(async () => ({ recid: '1' })),
   getPaperExplained: vi.fn(async () => ({ recid: '1' })),
-  getReferences: vi.fn(async () => []),
+  getReferencePage: vi.fn(async () => ({ papers: [], truncated_by_limit: false })),
   getByDoi: vi.fn(async () => ({ recid: '1' })),
   getByArxiv: vi.fn(async () => ({ recid: '1' })),
   getCitations: vi.fn(async () => ({ total: 0, papers: [], has_more: false })),
@@ -22,7 +22,7 @@ import { getToolSpec, getTools, handleToolCall } from '../../src/tools/index.js'
 
 const cases = [
   { mode: 'get_paper', args: { recid: '1', size: 2 }, method: 'getPaperExplained', call: ['1'], forbidden: { sort: 'mostrecent' } },
-  { mode: 'get_references', args: { recid: '1', size: 2 }, method: 'getReferences', call: ['1', 2], forbidden: { sort: 'mostrecent' } },
+  { mode: 'get_references', args: { recid: '1', size: 2 }, method: 'getReferencePage', call: ['1', 2], forbidden: { sort: 'mostrecent' } },
   { mode: 'lookup_by_id', args: { identifier: '10.1000/example', size: 2 }, method: 'getByDoi', call: ['10.1000/example'], forbidden: { sort: 'mostrecent' } },
   { mode: 'get_citations', args: { recid: '1', size: 2, sort: 'mostrecent' }, method: 'getCitations', call: ['1', { size: 2, sort: 'mostrecent' }], forbidden: { identifier: '1' } },
   { mode: 'search_affiliation', args: { affiliation: 'Example', size: 2, sort: 'mostrecent' }, method: 'search', call: ['aff:Example', { size: 2, sort: 'mostrecent' }], forbidden: { recid: '1' } },
@@ -81,7 +81,7 @@ describe('INSPIRE literature common project_root contract', () => {
 
   it.each([
     { mode: 'get_paper', args: { recid: 123 }, method: 'getPaperExplained', call: ['123'] },
-    { mode: 'get_references', args: { recid: 456, size: 2 }, method: 'getReferences', call: ['456', 2] },
+    { mode: 'get_references', args: { recid: 456, size: 2 }, method: 'getReferencePage', call: ['456', 2] },
     { mode: 'get_citations', args: { recid: 789 }, method: 'getCitations', call: ['789', { size: 25, sort: undefined }] },
     { mode: 'lookup_by_id', args: { identifier: 123 }, method: 'getPaperExplained', call: ['123'] },
     { mode: 'lookup_by_id', args: { identifier: ' 123 ' }, method: 'getPaperExplained', call: ['123'] },

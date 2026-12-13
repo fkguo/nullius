@@ -17,11 +17,20 @@ Commitment hash: {{COMMITMENT_HASH}}
 {{COMMITMENT_JSON}}
 ```
 
+{{RUBRIC}}
+
 ## The idea you argue for
 
 ```json
 {{IDEA_CARD_JSON}}
 ```
+
+Give scientific arguments and testable differences from prior work. Do
+not disclose hardware, staff, time or budget estimates in the statement.
+Distinguish a discriminating test in principle from access to resources.
+If "same_goal" is committed, include the algorithmic reasoning under
+"algorithmic performance". Use only rough work and storage scaling from the
+method at the stated quality. Do not run or request benchmarks.
 
 ## Contract
 
@@ -29,8 +38,12 @@ Commitment hash: {{COMMITMENT_HASH}}
   idea.
 - Use only facts present in the idea card and its claims. Do not introduce
   new results, new references, or new numbers.
-- Every argument line MUST end with an anchor tag:
+- Use only literature and computation claims with evidence as anchors.
+  Falsified claims and other source types provide context only.
+- Link each argument to the card evidence with a trailing tag such as
   "[anchor: literature -> reference]" or "[anchor: computation -> reference]".
+  The tag may wrap onto the next line. Either arrow (-> or →) works.
+  The type must match the claim's support_type.
   The reference must be one of the card's evidence entries (a URI or artifact
   path taken verbatim from the card). A tag whose reference is not a card
   evidence entry is treated as unanchored: the line is dropped from what the
@@ -42,7 +55,7 @@ Commitment hash: {{COMMITMENT_HASH}}
   limitations of the idea. Weakness admissions are not merit claims; anchor
   them where the card allows it.
 - Length: at most {{WORD_CAP}} words in total.
-- The first two lines of your output must be exactly:
+- Declare each field once, using the exact hash and node ID.
 
 criteria_commitment: {{COMMITMENT_HASH}}
 idea_node_id: {{NODE_ID}}

@@ -13,6 +13,10 @@ skill writes is designed to survive that, provided one rule is respected:
   `run_infer_and_extract.py` on the package to produce a fresh posterior
   and reference — the `#sha256:` pin tells you whether the graph is still
   the same one.
+- Sync the exact input snapshots in `artifacts/idea-posterior/`, any
+  content-addressed files reused in place and the report snapshot beside
+  the working report. These preserve the evidence behind earlier decisions
+  when a package is rebuilt or the report is revised.
 - Virtual environments must NOT ride the sync: `.gaia-venv/` and each
   package's `.venv/` contain machine-specific binaries. Exclude them from
   the sync tool, and rebuild on the new machine: the recipe above

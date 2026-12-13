@@ -58,6 +58,27 @@ describe('Contract: dispatcher harness-invocation anchor gate', () => {
     fs.rmSync(project, { recursive: true, force: true });
   });
 
+  it('checks the explicit destination of an export, independently of the host cwd', async () => {
+    const destination = path.join(project, 'other');
+    fs.mkdirSync(path.join(destination, '.nullius'), { recursive: true });
+    writeHarnessInvocationMarker(project);
+    for (const [name, args] of [
+      ['hepdata_download', {}],
+      ['openalex_filter', { max_results: '3 0' }],
+      ['openalex_search', { max_results: 8, per_page: 2 }],
+      ['openalex_citations', { max_results: 30, per_page: 'bad' }],
+    ] as const) {
+      // No required search terms: a gate miss cannot make a real request.
+      const result = await handleToolCall(name, { project_root: destination, ...args });
+      expect(JSON.parse(result.content[0].text).error.data.reason).toBe('MARKER_MISSING');
+    }
+    const page = await handleToolCall('openalex_search', { project_root: destination, max_results: 8 });
+    expect(JSON.parse(page.content[0].text).error.code).toBe('INVALID_PARAMS');
+    writeHarnessInvocationMarker(destination);
+    const admitted = await handleToolCall('openalex_search', { project_root: destination, max_results: 50 });
+    expect(JSON.parse(admitted.content[0].text).error.code).toBe('INVALID_PARAMS');
+  });
+
   it('rejects state-touching tool with MARKER_MISSING when no marker', async () => {
     expect(fs.existsSync(path.join(project, HARNESS_INVOCATION_FILE))).toBe(false);
 

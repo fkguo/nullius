@@ -23,6 +23,7 @@ export type CitationIdentityVerdict = (typeof CITATION_IDENTITY_VERDICTS)[number
 
 export const CITATION_IDENTITY_DIAGNOSTIC_CODES = [
   'canonical_metadata_unavailable',
+  'title_unresolved',
   'title_mismatch',
   'authors_unavailable',
   'authors_mismatch',
@@ -119,9 +120,7 @@ const LATEX_SYMBOL_ALIASES: Record<string, string> = {
   varsigma: 'sigma',
 };
 
-/** Title folding compatible with citation-triangulation's comparison shape:
- * case/spacing/punctuation, Unicode accents, Greek symbols, and common LaTeX
- * wrappers are normalized without erasing distinct non-ASCII letters. */
+/** Loose discovery/author fold. Never use this as evidence of title identity. */
 export function normalizeCitationTitle(value: string): string {
   let text = [...value].map(character => {
     const greek = GREEK_CHAR_TO_NAME.get(character);
@@ -141,6 +140,68 @@ export function normalizeCitationTitle(value: string): string {
     .replace(/[^\p{L}\p{N}]+/gu, ' ')
     .replace(/\s+/g, ' ')
     .trim();
+}
+
+// Compare the original typography before any compatibility decomposition.
+// A search key loses superscript signs, overbars and even whole relations.
+const TITLE_SYMBOLS = new Map(Object.entries({
+  lt: '<', gt: '>', le: '≤', leq: '≤', ge: '≥', geq: '≥', ne: '≠', neq: '≠',
+  nless: '≮', ngtr: '≯', nle: '≰', nleq: '≰', nge: '≱', ngeq: '≱',
+  approx: '≈', napprox: '≉', equiv: '≡', nequiv: '≢', ll: '≪', gg: '≫',
+  sim: '∼', nsim: '≁', simeq: '≃', nsimeq: '≄', propto: '∝', in: '∈', notin: '∉',
+  pm: '±', mp: '∓', times: '×', to: '→', rightarrow: '→', leftarrow: '←',
+  leftrightarrow: '↔', prime: '′', dagger: '†', ddagger: '‡', hbar: 'ℏ', infty: '∞',
+  ast: '∗', star: '⋆', degree: '°', varepsilon: 'ε', vartheta: 'θ', varphi: 'φ',
+  varrho: 'ρ', varsigma: 'ς', o: 'ø', O: 'Ø', l: 'ł', L: 'Ł', ss: 'ß',
+}));
+for (const [index, name] of GREEK_NAMES.entries()) {
+  TITLE_SYMBOLS.set(name, GREEK_LOWER[index]!);
+  TITLE_SYMBOLS.set(name[0]!.toUpperCase() + name.slice(1), GREEK_UPPER[index]!);
+}
+
+/** Conservative evidence key. Unknown notation requires reading the original.
+ * Keep word boundaries, script positions, number punctuation and relation signs. */
+export function citationTitleKey(value: string): string | null {
+  // Fold initial capitals and hyphens only in prose, before removing math delimiters.
+  // Short tokens, abbreviations, scripts and possible units are ambiguous.
+  const rawTitle = value.trim().replace(/\s+/g, ' ');
+  // A stray dollar can denote currency. Two prices can also resemble one expression.
+  const outside = rawTitle.replace(/\$\$[^$]+\$\$|\$[^$]+\$|\\\((?:(?!\\[()[\]]).)+\\\)|\\\[(?:(?!\\[()[\]]).)+\\\]/g, '');
+  if (/\$|\\[()[\]]/.test(outside) || /\$[0-9][^$]*\$[0-9]/.test(rawTitle)) return null;
+  const text = rawTitle
+    .replace(/\\[()[\]]/g, '$')
+    .replace(
+      /\$\$[^$]*\$\$|\$[^$]*\$|\\ensuremath\s*\{(?:[^{}]|\{[^{}]*\})*\}|[A-Za-z]+(?:-[A-Za-z]+)+ *(?=[=<>≠≤≥≈])|[=<>≠≤≥≈] *[A-Za-z]+(?:-[A-Za-z]+)+|(?<![\\A-Za-z0-9_{^])(?<![0-9] )([A-Z][a-z]{2,}|^A(?= [A-Za-z]{3}))(?![A-Za-z0-9_^}])|(?<=[a-z]{2})(-{1,3}|[‐‑–—])(?=[A-Za-z][a-z])/g,
+      (raw, word?: string, hyphen?: string) => hyphen ? ' ' : word?.toLowerCase() ?? raw,
+    )
+    .replace(/\$/g, '')
+    .replace(/\\[,;:!> ]/g, ' ')
+    .replace(/\\([A-Za-z]+)/g, (raw, name: string) => TITLE_SYMBOLS.get(name) ?? raw)
+    .replace(/\\(?:mathrm|text|textrm|textit|textbf|emph|ensuremath|mbox)\s*\{([^{}]+)\}/g, '$1')
+    .replace(/\\(?:bar|overline)(?![A-Za-z])\s*(?:\{(\p{L})\}|(\p{L}))/gu, '$1$2\u0305')
+    .replace(/\\not(?![A-Za-z])\s*([=<>≤≥≈≡≪≫∼≃∝∈≠≮≯≰≱≉≢≁≄∉])/g, '$1\u0338')
+    .normalize('NFD')
+    .replace(/\u0304/g, '\u0305')
+    .replace(/[⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁼⁽⁾ⁱⁿᵃᵇᶜᵈᵉᶠᵍʰʲᵏˡᵐᵒᵖʳˢᵗᵘᵛʷˣʸᶻ]+/g, run => '^{' + run.normalize('NFKC') + '}')
+    .replace(/[₀₁₂₃₄₅₆₇₈₉₊₋₌₍₎ₐₑₒₓₔₕₖₗₘₙₚₛₜᵢⱼᵣᵤᵥ]+/g, run => '_{' + run.normalize('NFKC') + '}')
+    .replace(/([_^])\s*([^\s{}])/gu, '$1{$2}')
+    .replace(/−/g, '-')
+    .replace(/\s+/g, ' ')
+    .replace(/\s*([=<>≤≥≈≡≪≫∼≃∝∈→←↔]\u0338*)\s*/g, '$1')
+    .trim();
+  return text.includes('\\') || !/[\p{L}\p{N}]/u.test(text) ? null : text;
+}
+
+/** A case-only difference between prose words needs the title page. */
+function uncertainCapitalization(left: string, right: string, originals: string[]): boolean {
+  if (left.toLowerCase() !== right.toLowerCase() || originals.some(raw => /[$\\_^]/.test(raw))) return false;
+  if ([left, right].some(key => /^[A-Z]+(?: [A-Z]+)+$/.test(key))) return true;
+  const words = left.split(' ');
+  const other = right.split(' ');
+  return words.every((word, i) => word === other[i] || (
+    !/[0-9]$/.test(words[i - 1] ?? '') &&
+    /^[A-Za-z][a-z]+$/.test(word) && /^[A-Za-z][a-z]+$/.test(other[i] ?? '')
+  ));
 }
 
 const AUTHOR_SUFFIXES = new Set(['jr', 'sr', 'ii', 'iii', 'iv', 'v']);
@@ -176,7 +237,11 @@ export function normalizeCitationAuthorFamily(value: string): string {
 function normalizeUrl(value: string): string | null {
   try {
     const parsed = new URL(value);
-    parsed.hash = '';
+    // A plain document anchor is not a different work. A route, query or
+    // content-addressed fragment may be the only record identifier.
+    if (/^#[a-z]+(?:[-_][a-z]+)*$/i.test(parsed.hash) && !/^#[a-f]{32,}$/i.test(parsed.hash)) {
+      parsed.hash = '';
+    }
     parsed.hostname = parsed.hostname.toLowerCase();
     return parsed.toString();
   } catch {
@@ -258,7 +323,15 @@ export function evaluateCitationIdentity(input: CitationIdentityInput): Citation
   const mismatchDiagnostics: CitationIdentityDiagnostic[] = [];
   const unavailableDiagnostics: CitationIdentityDiagnostic[] = [];
   const canonical = input.canonical;
-  if (normalizeCitationTitle(input.displayed.title) !== normalizeCitationTitle(canonical.title)) {
+  const shown = citationTitleKey(input.displayed.title);
+  const recorded = citationTitleKey(canonical.title);
+  if (shown === null || recorded === null ||
+      (shown !== recorded && uncertainCapitalization(shown, recorded, [input.displayed.title, canonical.title]))) {
+    unavailableDiagnostics.push(diagnostic(
+      'title_unresolved',
+      'title notation requires checking the original work',
+    ));
+  } else if (shown !== recorded) {
     mismatchDiagnostics.push(diagnostic(
       'title_mismatch',
       `displayed title does not match canonical metadata for ${input.evidence_uri}`,
@@ -352,7 +425,7 @@ function validateBibliographicMetadata(
       sound = false;
     }
   }
-  if (typeof value.title === 'string' && !normalizeCitationTitle(value.title)) {
+  if (typeof value.title === 'string' && !/[\p{L}\p{N}]/u.test(value.title)) {
     issues.push({ path: `${path}.title`, message: 'must normalize to non-empty bibliographic text' });
     sound = false;
   }

@@ -20,7 +20,7 @@ zotero_add { source: {...}, ... }     # Step 1: Preview — returns confirm_toke
 zotero_confirm { confirm_token: "..." } # Step 2: Execute — creates/updates the item
 ```
 
-The `zotero_add` call resolves metadata, checks for duplicates, and returns a `confirm_token` (valid for 10 minutes). The agent should present the preview to the user, then call `zotero_confirm` to execute.
+Review the source and the proposed target with the user. An existing match can be returned without a write or token. For a proposed write, call `zotero_confirm` only on the authorized preview while the token is valid (10 minutes).
 
 ## Source Types
 
@@ -101,7 +101,7 @@ To attach a local file (e.g., a downloaded PDF) to the created item:
 }
 ```
 
-- The path must be **absolute** and the file must exist.
+- The path must be **absolute** and the file must exist. Check the previewed path, mode and SHA-256. A changed file needs a new preview. Keep the file stable until the plugin finishes.
 - Attachment is performed via the zotero-inspire write endpoint (see the note at the top); the native Local API cannot attach files.
 - `attach_mode` (default **`import`**):
   - **`import`** — copies the file into Zotero storage. **Never mutates the source file** and is robust to file-management plugins. Recommended default.
@@ -119,9 +119,11 @@ The `dedupe` parameter controls behavior when the item already exists in Zotero:
 | `update_existing` | Add new collections/tags/notes to the existing item |
 | `error_on_existing` | Throw an error if the item exists |
 
-Dedup matches on DOI, arXiv ID, and INSPIRE recid.
+Check all supplied strong identifiers (DOI, arXiv ID, INSPIRE recid). Stop if the search is incomplete or the match is uncertain. Review the item key and version for an update. Changes to the candidates or the target require a new preview. Updating collections or tags needs a writable endpoint that supports conditional updates. After confirmation, check attachment status separately from item status.
 
 ## Tags and Notes
+
+Check the note result separately. If the main item succeeded and the note failed or its receipt is unclear, check the item in Zotero before retrying any part of the operation.
 
 ```json
 {
@@ -166,7 +168,7 @@ zotero_add {
 2. **Collection not selected**: If Zotero has no collection selected and no `collection_keys` given, the call fails. Check with `zotero_get_selected_collection` first.
 3. **Native Local API is read-only**: The native Local API cannot create attachments or delete items (`400 "Endpoint does not support method"`). File attachment and `zotero_delete` route through the zotero-inspire plugin endpoint (see the note at the top). If it is unavailable, item/note creation still works; attachment is reported as `file_attached:false` + `attach_error` rather than silently dropped.
 4. **`link` attach mutates source files**: With `attach_mode:"link"`, file-management plugins (Attanger/ZotFile) may rename or move your source file. Use the default `attach_mode:"import"`.
-5. **Large metadata**: The `item` source type has a 200KB JSON limit.
+5. **Large metadata**: The prepared item has a 200,000-byte JSON limit. A short author preview does not limit the author list for writing. Never shorten an author list to bypass this limit.
 
 ## Deleting Items
 
@@ -182,6 +184,7 @@ zotero_confirm { "confirm_token": "<token from step 1>" }
 
 - `mode: "trash"` (default) moves items to the Zotero trash — **recoverable**.
 - `mode: "erase"` permanently deletes them — **not recoverable**; the preview warns accordingly.
+- Check the version and title of each top-level target. If they change, preview again. Verify the per-item results before any further action. A missing or contradictory receipt requires checking the library first.
 - Missing keys are flagged in the preview and skipped on execute; per-item results are returned (`succeeded`/`skipped`/`failed`).
 - Deleting a top-level item removes its child attachments/notes too.
 

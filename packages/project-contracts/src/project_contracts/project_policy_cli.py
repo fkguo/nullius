@@ -3,7 +3,6 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-import re
 from pathlib import Path
 
 from .project_policy import (
@@ -74,8 +73,6 @@ def main() -> int:
         raise ValueError("team output path must be the canonical project artifacts directory; team/runs and custom output roots are unsupported.")
     paths = [project_root / "artifacts", project_root / "artifacts" / "runs"]
     if args.run_id:
-        if not re.fullmatch(r"[A-Za-z0-9._-]+", args.run_id) or args.run_id == "." or ".." in args.run_id:
-            raise ValueError("run id must be one safe path segment")
         assert_run_id_writable(project_root, args.run_id)
         run_root = paths[-1] / args.run_id
         paths += [run_root, run_root / "research_team"]

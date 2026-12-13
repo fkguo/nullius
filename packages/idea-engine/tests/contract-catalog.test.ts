@@ -112,6 +112,42 @@ const VALID_ALLOCATION_DECISION = {
 };
 
 describe('contract catalog: decision-layer schemas', () => {
+  it('requires a declared scientific scope and one reviewed revision source for a new score', () => {
+    const write = (posterior: unknown) => catalog.validateRequestParams('node.set_posterior', {
+      campaign_id: 'cmpn0001', node_id: 'ndae0001', idempotency_key: 'external',
+      posterior, literature_coverage: {
+        status: 'saturated', survey_ref: 'survey', close_prior_matrix_ref: 'matrix',
+      },
+    });
+    const score = { value: 0.58, evidence_count: 3 };
+    const scoped = { ...score, assessment_scope: 'scientific_merit' };
+    expect(() => write({ ...score, reviewed_revision: 2 })).toThrow();
+    expect(() => write(scoped)).toThrow();
+    expect(() => write({ ...scoped, reviewed_revision: 2 })).not.toThrow();
+  });
+
+  it('pairs the scientific scores with readings on both sides', () => {
+    const passage = { ref: 'record', locator: 'table', quote: 'reference value',
+      question: 'What did the closest comparison test?', finding: 'No measurement', challenge: 'Selection bias' };
+    const graded = {
+      ...VALID_PAIRWISE_MATCH,
+      criteria_commitment: { ...VALID_PAIRWISE_MATCH.criteria_commitment, criteria: ['novelty'] },
+      panel: VALID_PAIRWISE_MATCH.panel.map(seat => ({
+        ...seat, research: { a: passage, b: passage },
+        scores: { novelty: {
+          a: { score: seat.vote === 'a' ? 2 : 1, reason: 'Adds a measurement' },
+          b: { score: 1, reason: 'A measurement is possible' },
+        } },
+      })),
+    };
+    const validate = () => catalog.validateAgainstRef('./pairwise_match_v1.schema.json', graded, 'match');
+    expect(validate).not.toThrow();
+    graded.panel[0].scores.novelty.a.score = 3;
+    expect(validate).toThrow();
+    Reflect.deleteProperty(graded.panel[0], 'scores');
+    expect(validate).toThrow();
+  });
+
   it('accepts a valid pairwise_match_v1 record', () => {
     expect(() => catalog.validateAgainstRef(
       './pairwise_match_v1.schema.json',
@@ -259,6 +295,23 @@ describe('contract catalog: decision-layer schemas', () => {
       VALID_ALLOCATION_DECISION,
       'test/allocation_decision/valid',
     )).not.toThrow();
+  });
+
+  it('distinguishes historical allocation reads from current investment eligibility', () => {
+    const value = { ...structuredClone(VALID_ALLOCATION_DECISION), inputs: {
+      algorithm_version: 1, deep_slots: 1, recon_slots: 1, nodes_sha256: 'sha256:' + 'e'.repeat(64),
+    } };
+    const validate = () => catalog.validateAgainstRef('./allocation_decision_v1.schema.json', value, 'allocation');
+    expect(validate).not.toThrow();
+    value.candidates[0]!.exploratory_allocation = true;
+    expect(validate).toThrow();
+    Object.assign(value.candidates[0]!, {
+      allocation_eligible: false, posterior_status: 'provisional', lifecycle_state: 'needs_refresh',
+      sampled_value: null, literature_coverage_status: 'coverage_incomplete',
+    });
+    expect(validate).toThrow();
+    value.candidates[0]!.allocation = 'reconnaissance';
+    expect(validate).not.toThrow();
   });
 
   it('accepts a cold-start allocation_decision_v1 record with null posterior fields', () => {

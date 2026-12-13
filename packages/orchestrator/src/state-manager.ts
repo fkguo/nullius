@@ -1,3 +1,4 @@
+import { resolveEvidencePath } from './run-directories.js';
 import { assertWritableRunId } from './run-paths.js';
 // CONTRACT-EXEMPT: CODE-01.1 sunset:2026-10-31 Pre-existing lifecycle authority; this change only carries literature saturation contract flags.
 // @nullius/orchestrator — lifecycle state manager
@@ -5,14 +6,22 @@ import { assertWritableRunId } from './run-paths.js';
 // Durable atomic writes via @nullius/shared primitives:
 // file fsync + parent-dir fsync on every persisted change.
 
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import { conclusionHistory, readApprovalPacket, type prepareApprovalFiles } from './approval-packet.js';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import {
   APPROVAL_GATE_IDS,
+  appendBytesDurable,
   appendJsonlDurable,
   commitStagedDurable,
   getApprovalPolicyKey,
+  invalidParams,
+  type IntegrityMode,
+  McpError,
+  verifyIntegrityReceipt,
+  writeIntegrityReceipt,
   sortKeysRecursive,
   writeBytesAtomicDurable,
   writeJsonAtomicDurable,
@@ -591,7 +600,7 @@ function appendLedgerLine(
 const VALID_TRANSITIONS: Record<string, RunStatus[]> = {
   idle: ['running'],
   running: ['paused', 'awaiting_approval', 'completed', 'failed', 'needs_recovery', 'blocked'],
-  paused: ['running', 'blocked', 'needs_recovery'],
+  paused: ['running', 'blocked', 'needs_recovery', 'rejected'],
   awaiting_approval: ['running', 'paused', 'rejected', 'blocked', 'needs_recovery', 'completed'],
   blocked: ['running', 'paused', 'failed'],
   needs_recovery: ['running', 'paused', 'failed'],
@@ -603,6 +612,39 @@ const VALID_TRANSITIONS: Record<string, RunStatus[]> = {
 // A read identity follows the mutable state object across manager instances.
 // Untracked replacement objects may initialize an absent file only.
 const stateReadIdentities = new WeakMap<RunState, { path: string; raw: string | null }>();
+class ApprovalExpired extends Error {}
+
+type GuardedPause = { action: 'write' | 'remove'; content: string };
+
+function isTerminalComputation(state: RunState): boolean {
+  return (state.run_status === 'completed' || state.run_status === 'failed')
+    && (!!state.artifacts?.native_execution_status || !!state.approval_history?.some(entry => entry.category === 'A5'));
+}
+
+/** A pause may only be lifted for the exact request that was suspended,
+ * including its deadline and timeout policy. */
+function approvalPauseContent(state: RunState, projectRoot: string): string {
+  const ref = state.artifacts?.native_execution_status;
+  const receipt = ref ? fs.readFileSync(resolveEvidencePath(projectRoot, ref)) : null;
+  if (receipt) {
+    const previous = JSON.parse(receipt.toString('utf8'));
+    if (previous.run_id !== state.run_id || previous.active_child !== null
+      || !['awaiting_approval', 'completed', 'failed'].includes(previous.status)) {
+      throw new Error('Cannot suspend approval with an inconsistent or active native receipt.');
+    }
+  }
+  const request = sortKeysRecursive({
+    run_id: state.run_id, workflow_id: state.workflow_id, pending: state.pending_approval,
+  });
+  return JSON.stringify({
+    kind: 'awaiting_approval',
+    ...(receipt ? { execution_status: ref, execution_sha256: createHash('sha256').update(receipt).digest('hex') } : {}),
+    run_id: state.run_id,
+    approval_id: state.pending_approval?.approval_id,
+    request_sha256: createHash('sha256').update(JSON.stringify(request)).digest('hex'),
+  }) + '\n';
+}
+
 type StateEventOptions = {
   step_id?: string | null;
   details?: Record<string, unknown>;
@@ -610,28 +652,106 @@ type StateEventOptions = {
   before_commit?: () => void;
   commit_guard?: () => void;
   on_commit_failure?: () => void;
-  pause_sentinel?: 'write' | 'remove';
+  pause_sentinel?: 'write' | 'remove' | GuardedPause;
 };
+
+type ApprovalCommitOptions = {
+  final_status?: RunStatus;
+  state_note?: string;
+  details?: Record<string, unknown>;
+  artifact_updates?: Record<string, string>;
+  packet_sha256?: string;
+  publication?: ReturnType<typeof prepareApprovalFiles>;
+};
+
+function assertGenericEvent(eventType: string, details: Record<string, unknown> | undefined, pending: boolean): void {
+  // Old, unbound history has no authority. A bound A5 ledger event is part
+  // of the decision itself, including when querying a run after switching.
+  const bound = details?.category === 'A5' && (details.approval_id !== undefined
+    || details.packet_sha256 !== undefined || details.final_conclusions_sha256 !== undefined);
+  if ((eventType === 'approval_approved' && pending)
+    || (bound && ['approval_approved', 'approval_rejected', 'approval_timeout'].includes(eventType))) {
+    throw new Error('An A5 decision requires the dedicated final conclusions operation');
+  }
+}
+
+// A crash can leave a durable decision and an older, still pending state.
+// Check the captured prefix under the same lock that guards the append.
+function assertOpenFinalDecision(
+  ledger: Buffer | null, runId: string | null, eventType: string, details?: Record<string, unknown>,
+): void {
+  if (!runId || !ledger) throw invalidParams('Missing A5 request history. Reconcile state and ledger before retrying.');
+  const rows = ledger.toString('utf8').split('\n').filter(line => line.trim()).map(line => JSON.parse(line));
+  const { pending, expired } = conclusionHistory(rows, runId);
+  if (!pending || pending.approval_id !== details?.approval_id || pending.packet_sha256 !== details?.packet_sha256
+    || (expired && eventType !== 'approval_rejected')) {
+    throw invalidParams('No matching open A5 request. Reconcile state and ledger before retrying.');
+  }
+}
+
+function distinctIntegrityModes(
+  checked: readonly IntegrityMode[], skipped: ReadonlyArray<{ mode: IntegrityMode; reason: string }>,
+): boolean {
+  const modes = [...checked, ...skipped.map(item => item.mode)];
+  return checked.length > 0 && skipped.every(item => item.reason.trim()) && new Set(modes).size === modes.length;
+}
+
+// A real receipt belongs to this particular request. Test defaults and
+// replay overrides must never substitute for one at scientific closeout.
+function finalIntegrityReceipt(
+  projectRoot: string, binding: ReturnType<typeof readApprovalPacket>['binding'], requestedAt: string,
+) {
+  const receipt = verifyIntegrityReceipt(projectRoot, binding, { env: { NULLIUS_INTEGRITY_VERIFY: 'on' } });
+  const timestamp = Date.parse(receipt.timestamp_utc);
+  if (!(timestamp > 0 && timestamp >= Date.parse(requestedAt) && timestamp <= Date.now())
+    || !distinctIntegrityModes(receipt.modes_checked, receipt.modes_skipped ?? [])) {
+    throw new McpError('INTEGRITY_RECEIPT_REQUIRED',
+      'A5 requires a current integrity receipt with distinct checked modes and reasons for any skips.', {
+        reason: 'RECEIPT_INVALID', approval_id: binding.approval_id,
+      });
+  }
+  return receipt;
+}
 
 // Caught failures of a guarded completion restore only this writer's bytes.
 // This is not crash recovery or a transaction over arbitrary project files.
 function captureControlFile(file: string) {
-  const info = fs.existsSync(file) ? fs.statSync(file) : null;
+  const info = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (info && !info.isFile()) throw new Error(`Invalid guarded control file: ${file}`);
   return { file, bytes: info ? fs.readFileSync(file) : null,
     mode: info ? info.mode & 0o777 : undefined, times: info ? { atime: info.atime, mtime: info.mtime } : null };
 }
-function restoreControlFile(saved: ReturnType<typeof captureControlFile>, published: string, append = false): void {
-  const current = fs.existsSync(saved.file) ? fs.readFileSync(saved.file) : null;
-  if ((current === null && saved.bytes === null) || (saved.bytes !== null && current?.equals(saved.bytes))) return;
-  const owned = current !== null && (append
-    ? current.subarray(0,saved.bytes?.length ?? 0).equals(saved.bytes ?? Buffer.alloc(0))
-      && Buffer.from(published).subarray(0,current.length).equals(current)
-    : current.equals(Buffer.from(published)));
-  if (!owned) throw new Error(`guarded completion changed concurrently; manual reconciliation required: ${saved.file}`);
-  if (saved.bytes === null) fs.unlinkSync(saved.file);
+
+function assertControlBytes(file: string, expected: Buffer | null): void {
+  const { bytes } = captureControlFile(file);
+  if (expected === null ? bytes !== null : !bytes?.equals(expected)) {
+    throw new Error(`Control file changed concurrently: ${file}`);
+  }
+}
+
+function restoreControlFile(saved: ReturnType<typeof captureControlFile>, published: Buffer, append = false): void {
+  const current = captureControlFile(saved.file).bytes;
+  if (saved.bytes === null ? current === null : current?.equals(saved.bytes)) return;
+  let restore = saved.bytes;
+  const prefix = saved.bytes ?? Buffer.alloc(0);
+  if (append && current && current.length > published.length && current.subarray(0, prefix.length).equals(prefix)) {
+    // A peer can append before or after our write. Remove only a unique,
+    // intact sequence of this writer's lines beyond the original prefix.
+    const added = published.subarray(prefix.length);
+    const at = current.indexOf(added, prefix.length);
+    if (at < 0 || (at > 0 && current[at - 1] !== 10 && added[0] !== 10) || current.indexOf(added, at + 1) !== -1) {
+      throw new Error(`ambiguous ledger append; manual reconciliation required: ${saved.file}`);
+    }
+    restore = Buffer.concat([current.subarray(0, at), current.subarray(at + added.length)]);
+  } else if (!current || (append
+    ? current.length < (saved.bytes?.length ?? 0) || !published.subarray(0, current.length).equals(current)
+    : !current.equals(published))) {
+    throw new Error(`guarded completion changed concurrently; manual reconciliation required: ${saved.file}`);
+  }
+  if (restore === null) fs.unlinkSync(saved.file);
   else {
-    writeBytesAtomicDurable(saved.file,saved.bytes,saved.mode);
-    if(saved.times) fs.utimesSync(saved.file,saved.times.atime,saved.times.mtime);
+    writeBytesAtomicDurable(saved.file, restore, saved.mode, () => assertControlBytes(saved.file, current));
+    if (restore === saved.bytes && saved.times) fs.utimesSync(saved.file, saved.times.atime, saved.times.mtime);
   }
 }
 
@@ -662,10 +782,15 @@ export class StateManager {
 
   /** Read current state. Returns default state if file doesn't exist. */
   readState(): RunState {
+    return this.readStateSnapshot().state;
+  }
+
+  /** Bind first-creation defaults to the same snapshot the writer checks. */
+  readStateSnapshot(): { state: RunState; exists: boolean } {
     const raw = this.readStateBytes();
     const state = raw === null ? defaultState() : JSON.parse(raw) as RunState;
     stateReadIdentities.set(state, { path: this.statePath, raw });
-    return state;
+    return { state, exists: raw !== null };
   }
 
   /** Read approval policy. Returns empty policy if file doesn't exist. */
@@ -744,23 +869,28 @@ export class StateManager {
     catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null; throw error; }
   }
 
-  private withCurrentState(state: RunState, action: () => void): void {
+  withCurrentState<T>(state: RunState, action: (assertCurrent: () => void) => T): T {
     fs.mkdirSync(this.dir, { recursive: true });
-    withLedgerLock(this.statePath,
+    return withLedgerLock(this.statePath,
       'Stop all project writers, inspect the lock holder, and repair a stale lock manually only while quiescent.', () => {
-        const expected = stateReadIdentities.get(state);
-        const fresh = this.readStateBytes();
-        if ((expected && (expected.path !== this.statePath || expected.raw !== fresh)) || (!expected && fresh !== null)) {
-          throw new Error('stale state snapshot: re-read canonical state before retrying; no state event was appended');
-        }
-        action();
+        const assertCurrent = () => {
+          const expected = stateReadIdentities.get(state);
+          const fresh = this.readStateBytes();
+          if ((expected && (expected.path !== this.statePath || expected.raw !== fresh)) || (!expected && fresh !== null)) {
+            throw new Error('stale state snapshot: re-read canonical state before retrying; no state event was appended');
+          }
+        };
+        assertCurrent();
+        const result = action(assertCurrent);
         stateReadIdentities.set(state, { path: this.statePath, raw: this.readStateBytes() });
+        return result;
       });
   }
 
   /** Persist a fresh state snapshot, then derive its readable plan. */
   saveState(state: RunState): void {
     this.withCurrentState(state, () => {
+      this.assertPendingConclusionUnchanged(state);
       const plan = state.plan;
       if (isDict(plan)) {
         this.validatePlan(plan);
@@ -779,6 +909,8 @@ export class StateManager {
     fs.mkdirSync(this.dir, { recursive: true });
     withLedgerLock(this.statePath,
       'Stop all project writers and repair a stale lock manually only while quiescent.', () => {
+        assertGenericEvent(eventType, opts?.details,
+          eventType === 'approval_approved' && this.readState().pending_approval?.category === 'A5');
         appendLedgerLine(this.ledgerPath, {
           ts: utcNowIso(), event_type: eventType, run_id: opts?.run_id ?? null,
           workflow_id: opts?.workflow_id ?? null, step_id: opts?.step_id ?? null, details: opts?.details ?? {},
@@ -789,9 +921,17 @@ export class StateManager {
   /** Compare under lock before staging state or appending any combined event.
    * The ledger remains history; this is not a crash-atomic database transaction. */
   saveStateWithLedger(state: RunState, eventType: string, opts?: StateEventOptions): void {
+    this.assertPendingConclusionUnchanged(state);
+    const pending = state.pending_approval?.category === 'A5';
+    assertGenericEvent(eventType, opts?.details, pending);
+    for (const event of opts?.additional_events ?? []) assertGenericEvent(event.event_type, event.details, pending);
+    this.#saveStateWithLedger(state, eventType, opts);
+  }
+
+  #saveStateWithLedger(state: RunState, eventType: string, opts?: StateEventOptions, dedicatedDecision = false): void {
     assertLedgerEventType(eventType);
     for (const event of opts?.additional_events ?? []) assertLedgerEventType(event.event_type);
-    this.withCurrentState(state, () => {
+    this.withCurrentState(state, assertCurrent => {
       const plan = state.plan;
       let renderedPlanMd: string | null = null;
       if (isDict(plan)) {
@@ -801,45 +941,113 @@ export class StateManager {
       }
       const staged = uniqueSiblingPath(this.statePath, 'next');
       const guarded = opts?.commit_guard;
-      if (guarded && opts?.pause_sentinel) throw new Error('guarded completion cannot change the pause sentinel');
+      const guardedPause = typeof opts?.pause_sentinel === 'object' ? opts.pause_sentinel : null;
+      if (guarded && opts?.pause_sentinel && !guardedPause) throw new Error('guarded completion cannot change the pause sentinel');
+      if (guardedPause && !guarded) throw new Error('sentinel update requires a guarded state change');
       const savedState = guarded ? captureControlFile(this.statePath) : null;
       const savedLedger = guarded ? captureControlFile(this.ledgerPath) : null;
       const savedPlan = guarded && isDict(plan) ? captureControlFile(this.planMdPath) : null;
-      const stateBytes = JSON.stringify(sortKeysRecursive(state),null,2)+'\n';
-      let ledgerBytes = savedLedger?.bytes?.toString('utf8') ?? '';
+      const stateBytes = JSON.stringify(sortKeysRecursive(state), null, 2) + '\n';
+      const finalDecision = state.pending_approval?.category === 'A5' || opts?.details?.category === 'A5';
+      let ledgerBytes = savedLedger?.bytes ?? null;
+      let pauseWrite: ReturnType<typeof captureControlFile> | null = null;
+      let attemptedState = false;
+      let attemptedPlan = false;
+      let attemptedLedger = false;
       try {
+        if (dedicatedDecision) assertOpenFinalDecision(ledgerBytes, state.run_id, eventType, opts?.details);
+        if (opts?.before_commit) {
+          guarded?.();
+          opts.before_commit();
+        }
         guarded?.();
-        opts?.before_commit?.();
-        guarded?.();
-        writeJsonAtomic(staged, state as unknown as Record<string, unknown>);
-        guarded?.();
+        if (!dedicatedDecision && (guarded || opts?.before_commit)) this.assertPendingConclusionUnchanged(state);
+        if (finalDecision) writeBytesAtomicDurable(staged, stateBytes);
+        else writeJsonAtomic(staged, state as unknown as Record<string, unknown>);
+        if (guarded) assertCurrent();
         for (const event of [...(opts?.additional_events ?? []), { event_type: eventType, details: opts?.details }]) {
           guarded?.();
+          // A generic callback can change details after the initial preflight.
+          if (!dedicatedDecision) assertGenericEvent(event.event_type, event.details, state.pending_approval?.category === 'A5');
           const entry = {
             ts: utcNowIso(), event_type: event.event_type, run_id: state.run_id,
             workflow_id: state.workflow_id, step_id: opts?.step_id ?? null, details: event.details ?? {},
           };
-          ledgerBytes += JSON.stringify(sortKeysRecursive(entry))+'\n';
-          appendLedgerLine(this.ledgerPath, entry);
-          guarded?.();
+          let append: Buffer | undefined;
+          if (savedLedger) {
+            if (finalDecision) assertControlBytes(this.ledgerPath, ledgerBytes);
+            // Preserve a historical final line which lacks its separator.
+            const separator = finalDecision && ledgerBytes?.length && ledgerBytes.at(-1) !== 10 ? '\n' : '';
+            append = Buffer.from(separator + JSON.stringify(sortKeysRecursive(entry)) + '\n');
+            ledgerBytes = Buffer.concat([ledgerBytes ?? Buffer.alloc(0), append]);
+          }
+          attemptedLedger = true;
+          if (append) appendBytesDurable(this.ledgerPath, append);
+          else appendLedgerLine(this.ledgerPath, entry);
         }
-        guarded?.();
+        if (guarded) {
+          guarded();
+          if (finalDecision) assertControlBytes(this.ledgerPath, ledgerBytes);
+          assertCurrent();
+        }
+        attemptedState = true;
         commitStagedFileWithRetry({ stagedPath: staged, finalPath: this.statePath, label: 'state', requireDurability: Boolean(guarded) });
-        guarded?.();
         if (opts?.pause_sentinel === 'write') this.writePauseSentinel();
         if (opts?.pause_sentinel === 'remove') this.removePauseSentinel();
-        if (isDict(plan)) this.writePlanMd(plan, renderedPlanMd ?? undefined);
-        guarded?.();
+        if (isDict(plan)) {
+          guarded?.();
+          if (finalDecision && savedPlan && renderedPlanMd !== null) {
+            writeBytesAtomicDurable(this.planMdPath, renderedPlanMd, undefined, () => {
+              assertControlBytes(this.planMdPath, savedPlan.bytes);
+              attemptedPlan = true;
+            });
+          } else {
+            attemptedPlan = true;
+            this.writePlanMd(plan, renderedPlanMd ?? undefined);
+          }
+        }
+        if (guarded) {
+          guarded();
+          if (this.readStateBytes() !== stateBytes) throw new Error('stale state after guarded publication');
+          if (finalDecision) {
+            assertControlBytes(this.ledgerPath, ledgerBytes);
+            if (savedPlan) assertControlBytes(this.planMdPath, Buffer.from(renderedPlanMd!));
+          }
+        }
+        // Last operation under the same lock. A mismatched or failed removal
+        // rolls back the state and ledger without disturbing the other pause.
+        if (guardedPause) {
+          const file = path.join(this.repoRoot, '.pause');
+          if (guardedPause.action === 'write') {
+            if (fs.lstatSync(file, { throwIfNoEntry: false })) throw new Error('A different pause sentinel exists');
+            writeBytesAtomicDurable(file, guardedPause.content, undefined, () => {
+              const snapshot = captureControlFile(file);
+              if (snapshot.bytes !== null) throw new Error('A different pause sentinel exists');
+              pauseWrite = snapshot;
+            });
+          } else {
+            this.assertPauseSentinel(guardedPause.content);
+            fs.unlinkSync(file);
+          }
+        }
       } catch (error) {
         try { fs.unlinkSync(staged); } catch { /* best-effort cleanup */ }
         if (guarded) {
-          try {
-            if(savedPlan) restoreControlFile(savedPlan,renderedPlanMd ?? '');
-            if(savedState) restoreControlFile(savedState,stateBytes);
-            if(savedLedger) restoreControlFile(savedLedger,ledgerBytes,true);
-            opts?.on_commit_failure?.();
-          } catch (restoreError) {
-            throw new Error('guarded completion rollback failed; manual reconciliation required', {cause:restoreError});
+          // A foreign state must not prevent the independent rollback of
+          // this writer's ledger entries or its guarded artifact publication.
+          const failures: unknown[] = [];
+          const restore = (action: () => void) => {
+            try { action(); } catch (failure) { failures.push(failure); }
+          };
+          if (pauseWrite) restore(() => restoreControlFile(pauseWrite!, Buffer.from(guardedPause!.content)));
+          if (savedPlan && attemptedPlan) restore(() => restoreControlFile(savedPlan, Buffer.from(renderedPlanMd ?? '')));
+          if (savedState && attemptedState) restore(() => restoreControlFile(savedState, Buffer.from(stateBytes)));
+          if (savedLedger && attemptedLedger) restore(() => restoreControlFile(savedLedger, ledgerBytes!, true));
+          if (opts?.on_commit_failure) restore(opts.on_commit_failure);
+          if (failures.length) {
+            throw new Error('guarded completion rollback failed; manual reconciliation required', {
+              cause: new AggregateError([error, ...failures]),
+            });
           }
         }
         throw error;
@@ -852,7 +1060,7 @@ export class StateManager {
   transitionStatus(
     state: RunState,
     newStatus: RunStatus,
-    opts?: { notes?: string; details?: Record<string, unknown>; eventType?: string; pause_sentinel?: 'write' | 'remove'; before_commit?: () => void; commit_guard?: () => void; on_commit_failure?: () => void },
+    opts?: { notes?: string; details?: Record<string, unknown>; eventType?: string; pause_sentinel?: StateEventOptions['pause_sentinel']; before_commit?: () => void; commit_guard?: () => void; on_commit_failure?: () => void },
   ): void {
     const current = state.run_status;
     const allowed = VALID_TRANSITIONS[current] ?? [];
@@ -913,9 +1121,14 @@ export class StateManager {
     state: RunState,
     runId: string,
     workflowId: string,
+    opts?: { commit_guard?: () => void },
   ): void {
     if (state.run_status !== 'idle') {
       throw new Error(`cannot create run: current status is '${state.run_status}', expected 'idle'`);
+    }
+    if (state.pending_approval) throw new Error('cannot start a run with pending approval');
+    if ((state.run_id && state.run_id !== runId) || (state.workflow_id && state.workflow_id !== workflowId)) {
+      throw new Error('cannot start a run with a different identity than the prepared state');
     }
     assertWritableRunId(this.repoRoot, runId);
     state.run_id = runId;
@@ -924,75 +1137,210 @@ export class StateManager {
       notes: `run created: ${runId}`,
       details: { note: '' },
       eventType: 'run_started',
+      commit_guard: opts?.commit_guard,
     });
   }
 
-  /** orch_run_approve: Approve a pending approval and resume the run. */
+  private assertPendingSnapshot(state: RunState): void {
+    const raw = stateReadIdentities.get(state)?.raw;
+    const original = raw ? JSON.parse(raw) as RunState : null;
+    if (!original || original.run_id !== state.run_id || original.workflow_id !== state.workflow_id
+      || original.run_status !== state.run_status || original.paused_from_status !== state.paused_from_status
+      || !isDeepStrictEqual(original.pending_approval, state.pending_approval)) {
+      throw new Error('Approval requires an unmodified pending request from the current state snapshot');
+    }
+  }
+
+  /** Generic writes may carry an outstanding A5, never consume or rebind it. */
+  private assertPendingConclusionUnchanged(state: RunState): void {
+    const raw = stateReadIdentities.get(state)?.raw;
+    const original = raw ? JSON.parse(raw) as RunState : null;
+    const decisions = (snapshot: RunState) => snapshot.approval_history?.filter(
+      entry => entry.category === 'A5' && entry.decision === 'approved',
+    ) ?? [];
+    if (!isDeepStrictEqual(decisions(state), original && original.run_id === state.run_id ? decisions(original) : [])) {
+      throw new Error('A5 approval history may only be recorded by approveFinalConclusions');
+    }
+    if (original?.pending_approval?.category !== 'A5') return;
+    if (original.run_id !== state.run_id || original.workflow_id !== state.workflow_id
+      || !isDeepStrictEqual(original.pending_approval, state.pending_approval)
+      || original.gate_satisfied?.A5 !== state.gate_satisfied?.A5
+      || !isDeepStrictEqual(original.approval_history, state.approval_history)
+      || original.artifacts?.final_conclusions_v1 !== state.artifacts?.final_conclusions_v1
+      || original.artifacts?.native_execution_status !== state.artifacts?.native_execution_status) {
+      throw new Error('An A5 decision requires the dedicated final conclusions operation');
+    }
+  }
+
+  /** Check the durable request before any approval-specific processing. */
+  requireOpenApproval(state: RunState, approvalId: string) {
+    if (state.run_status !== 'awaiting_approval') {
+      throw new Error(`cannot approve: current status is '${state.run_status}', expected 'awaiting_approval'`);
+    }
+    const pending = state.pending_approval;
+    if (!pending || pending.approval_id !== approvalId) {
+      throw new Error(`approval_id mismatch: expected '${pending?.approval_id}', got '${approvalId}'`);
+    }
+    this.assertPendingSnapshot(state);
+    if (pending.timeout_at !== null && !Number.isFinite(Date.parse(pending.timeout_at))) {
+      throw new Error('cannot approve: invalid pending approval timeout_at');
+    }
+    if (this.enforceApprovalTimeout(state)) throw new ApprovalExpired(state.notes);
+    return pending;
+  }
+
+  recordIntegrityReceipt(
+    state: RunState,
+    approvalId: string,
+    checked: readonly IntegrityMode[],
+    notes: string,
+    skipped: ReadonlyArray<{ mode: IntegrityMode; reason: string }>,
+  ) {
+    const pending = this.requireOpenApproval(state, approvalId);
+    if (pending.category === 'A5' && !distinctIntegrityModes(checked, skipped)) {
+      throw invalidParams('An A5 integrity receipt needs a checked mode, distinct modes and reasons for any skips.');
+    }
+    return this.withCurrentState(state, assertCurrent => {
+      const { binding } = readApprovalPacket(this.repoRoot, state, approvalId);
+      assertCurrent();
+      if (this.isApprovalTimedOut(state)) throw new ApprovalExpired(`approval ${approvalId} timed out`);
+      return writeIntegrityReceipt(this.repoRoot, binding, checked, notes, skipped);
+    });
+  }
+
+  /** On a late expiry the guarded commit has already restored durable bytes.
+   * Restore the caller's original snapshot before applying the timeout policy.
+   * The state-version check still prevents a stale writer winning the retry. */
+  private commitBeforeExpiry(state: RunState, commit: (guard: () => void) => void): void {
+    const original = { ...state };
+    const pending = original.pending_approval!;
+    const guard = () => {
+      readApprovalPacket(this.repoRoot, original, pending.approval_id);
+      if (this.isApprovalTimedOut(original)) throw new ApprovalExpired(`approval ${pending.approval_id} timed out`);
+    };
+    try {
+      commit(guard);
+    } catch (error) {
+      Object.assign(state, original);
+      if (error instanceof ApprovalExpired) this.enforceApprovalTimeout(state);
+      throw error;
+    }
+  }
+
+  /** A validated packet and its approval must describe the same pending request. */
   approveRun(
     state: RunState,
     approvalId: string,
     note?: string,
-    opts?: {
-      final_status?: RunStatus;
-      state_note?: string;
-      details?: Record<string, unknown>;
-      artifact_updates?: Record<string, string>;
-      packet_sha256?: string;
-    },
+    opts?: ApprovalCommitOptions,
   ): void {
-    if (state.run_status !== 'awaiting_approval') {
-      throw new Error(
-        `cannot approve: current status is '${state.run_status}', expected 'awaiting_approval'`,
-      );
+    const pending = this.requireOpenApproval(state, approvalId);
+    if (pending.category === 'A5') {
+      throw new Error('A5 requires approveFinalConclusions and cannot use a caller-supplied publication');
     }
-    const pending = state.pending_approval;
-    if (!pending || pending.approval_id !== approvalId) {
-      throw new Error(
-        `approval_id mismatch: expected '${pending?.approval_id}', got '${approvalId}'`,
-      );
+    if (opts?.packet_sha256 !== undefined && opts.packet_sha256 !== pending.packet_sha256) {
+      throw new Error('approval_packet_sha256 mismatch');
     }
+    const { binding } = readApprovalPacket(this.repoRoot, state, approvalId);
+    this.#commitApproval(state, binding, note, opts);
+  }
 
-    const entry: ApprovalHistoryEntry = {
-      ts: utcNowIso(),
-      approval_id: approvalId,
-      category: pending.category,
-      decision: 'approved',
-      note: note ?? '',
-      ...((opts?.packet_sha256 ?? pending.packet_sha256) ? { packet_sha256: opts?.packet_sha256 ?? pending.packet_sha256 } : {}),
+  /** Only the conclusion consumer may select A5 artifacts and commit guards.
+   * Load it on demand to keep ordinary state operations independent of it. */
+  async approveFinalConclusions(state: RunState, approvalId: string, packetSha256: string, note?: string) {
+    const { prepareFinalConclusionsApproval } = await import('./orch-tools/final-conclusions.js');
+    const pending = this.requireOpenApproval(state, approvalId);
+    if (pending.category !== 'A5') throw invalidParams('Expected a pending A5 request.');
+    this.assertNoPriorFinalApproval(state);
+    this.assertPendingConclusionUnchanged(state);
+    const { binding, packetBytes } = readApprovalPacket(this.repoRoot, state, approvalId);
+    if (packetSha256 !== binding.packet_sha256) throw invalidParams('approval_packet_sha256 mismatch');
+    const receipt = finalIntegrityReceipt(this.repoRoot, binding, pending.requested_at);
+    const original = { ...state };
+    const check = () => {
+      if (this.checkStopPause()) throw new Error('Cannot approve A5 while the project is stopped or paused');
+      if (this.isApprovalBudgetExhausted(original)) throw new Error('A5 approval budget exhausted');
+      if (!isDeepStrictEqual(receipt, finalIntegrityReceipt(this.repoRoot, binding, pending.requested_at))) {
+        throw new McpError('INTEGRITY_RECEIPT_REQUIRED', 'The A5 integrity receipt changed during approval.');
+      }
     };
-    state.approval_history.push(entry);
-    // Python uses category as key: st["gate_satisfied"][str(category)] = approval_id
-    state.gate_satisfied[pending.category] = approvalId;
-    state.pending_approval = null;
-    // Checkpoint heartbeat on approve (matching Python cmd_approve)
-    state.checkpoints.last_checkpoint_at = utcNowIso();
-    if (opts?.artifact_updates) {
-      state.artifacts = {
-        ...state.artifacts,
-        ...opts.artifact_updates,
-      };
-    }
-
-    this.transitionStatus(state, opts?.final_status ?? 'running', {
-      notes: opts?.state_note ?? `approval ${approvalId} granted`,
+    check();
+    const { publication, final_conclusions_path, final_conclusions_uri, final_conclusions_sha256 } = prepareFinalConclusionsApproval({
+      projectRoot: this.repoRoot, state, approvalId, packetBytes, note,
+    });
+    this.#commitApproval(state, binding, note, {
+      state_note: `final conclusions ${approvalId} granted`,
       details: {
+        final_conclusions_path, final_conclusions_uri, final_conclusions_sha256,
+        integrity_receipt_sha256: createHash('sha256').update(JSON.stringify(sortKeysRecursive(receipt))).digest('hex'),
+        integrity_receipt_timestamp_utc: receipt.timestamp_utc,
+      },
+      artifact_updates: { final_conclusions_v1: final_conclusions_path },
+      publication,
+    }, check);
+    return { final_conclusions_path, final_conclusions_uri };
+  }
+
+  #commitApproval(
+    state: RunState, binding: ReturnType<typeof readApprovalPacket>['binding'], note?: string,
+    opts?: ApprovalCommitOptions, checkFinal?: () => void,
+  ): void {
+    const pending = state.pending_approval!;
+    const approvalId = binding.approval_id;
+    this.commitBeforeExpiry(state, guard => {
+      const entry: ApprovalHistoryEntry = {
+        ts: utcNowIso(),
         approval_id: approvalId,
         category: pending.category,
+        decision: 'approved',
         note: note ?? '',
-        ...(opts?.details ?? {}),
-      },
-      eventType: 'approval_approved',
+        packet_sha256: binding.packet_sha256,
+      };
+      state.approval_history = [...state.approval_history, entry];
+      state.gate_satisfied = { ...state.gate_satisfied, [pending.category]: approvalId };
+      state.pending_approval = null;
+      state.checkpoints = { ...state.checkpoints, last_checkpoint_at: utcNowIso() };
+      if (opts?.artifact_updates) state.artifacts = { ...state.artifacts, ...opts.artifact_updates };
+      const event = {
+        details: {
+          approval_id: approvalId,
+          category: pending.category,
+          packet_sha256: binding.packet_sha256,
+          note: note ?? '',
+          ...(opts?.details ?? {}),
+        },
+        commit_guard: () => {
+          opts?.publication?.check();
+          checkFinal?.();
+          guard();
+        },
+        before_commit: () => {
+          if (!checkFinal) verifyIntegrityReceipt(this.repoRoot, binding);
+          opts?.publication?.publish(() => { checkFinal?.(); guard(); });
+        },
+        on_commit_failure: opts?.publication?.cleanup,
+      };
+      const notes = opts?.state_note ?? `approval ${approvalId} granted`;
+      if (checkFinal) {
+        state.run_status = 'completed';
+        state.notes = notes;
+        this.#saveStateWithLedger(state, 'approval_approved', { ...event, step_id: state.current_step?.step_id ?? null }, true);
+      } else {
+        this.transitionStatus(state, opts?.final_status ?? 'running', { ...event, notes, eventType: 'approval_approved' });
+      }
     });
   }
 
-  /** orch_run_reject: Reject a pending approval. Transitions to paused (matching Python cmd_reject).
-   *  Also writes .pause sentinel (matching Python cmd_reject L1649).
-   *  Note: 'rejected' terminal status is reserved for auto-rejection on timeout (Python check_approval_timeout). */
+  /** Reject a pending request. A native retry refusal ends the attempt. */
   rejectRun(
     state: RunState,
     approvalId: string,
     note?: string,
   ): void {
+    if (state.pending_approval?.category === 'A5') {
+      this.#endFinalRequest(state, approvalId, note);
+      return;
+    }
     if (state.run_status !== 'awaiting_approval') {
       throw new Error(
         `cannot reject: current status is '${state.run_status}', expected 'awaiting_approval'`,
@@ -1016,26 +1364,111 @@ export class StateManager {
     state.approval_history.push(entry);
     state.pending_approval = null;
 
-    this.transitionStatus(state, 'paused', {
+    // A refusal after a previous attempt cannot be resumed as if that
+    // attempt were a paused child. Release the project for a different id.
+    const terminal = pending.category === 'A3' && !!state.artifacts?.native_execution_status;
+    this.transitionStatus(state, terminal ? 'rejected' : 'paused', {
       notes: `rejected ${approvalId}${note ? ': ' + note : ''}`,
-      details: { approval_id: approvalId, category: pending.category, note: note ?? '' },
+      details: { approval_id: approvalId, category: pending.category, note: note ?? '', ...(terminal ? { terminal } : {}) },
       eventType: 'approval_rejected',
-      pause_sentinel: 'write',
+      ...(terminal ? {} : { pause_sentinel: 'write' as const }),
     });
   }
 
-  /** orch_run_pause: Pause a run from any status.
-   *  Writes .pause sentinel and saves paused_from_status (matching Python cmd_pause L728-749).
-   *  Python allows pausing from ANY status — no transition validation. */
+  /** An A5 refusal ends the request, never the completed computation.
+   * A stale packet can be retired. Only the pause owned by this exact
+   * request may be lifted. Block and escalate retain the expired request. */
+  #endFinalRequest(
+    state: RunState, approvalId: string, note = '', timeout?: 'block' | 'escalate' | 'reject',
+  ): void {
+    this.assertPendingSnapshot(state);
+    this.assertPendingConclusionUnchanged(state);
+    const pending = state.pending_approval!;
+    if (approvalId !== pending.approval_id) throw new Error('approval_id mismatch for pending A5');
+    this.assertNoPriorFinalApproval(state);
+    if (state.approval_history?.some(entry => entry.category === 'A5' && entry.approval_id === approvalId)) {
+      throw new Error('This A5 request already has a decision. Reconcile state and ledger before retrying.');
+    }
+    const paused = state.run_status === 'paused' && state.paused_from_status === 'awaiting_approval';
+    if (!paused && !['awaiting_approval', 'blocked', 'needs_recovery'].includes(state.run_status)) {
+      throw new Error(`Cannot end an A5 request from ${state.run_status}`);
+    }
+    const content = paused ? approvalPauseContent(state, this.repoRoot) : null;
+    const original = { ...state };
+    const status = timeout === 'block' ? 'blocked' : timeout === 'escalate' ? 'needs_recovery' : 'completed';
+    try {
+      if (status === 'completed') {
+        state.approval_history = [...(state.approval_history ?? []), {
+          ts: utcNowIso(), approval_id: approvalId, category: 'A5', packet_sha256: pending.packet_sha256,
+          decision: timeout ? 'timeout_rejected' : 'rejected',
+          note: timeout ? `auto-rejected: timed out at ${pending.timeout_at}` : note,
+        }];
+        state.pending_approval = null;
+      }
+      delete state.paused_from_status;
+      state.run_status = status;
+      state.notes = timeout ? `approval ${approvalId} timed out (${timeout})`
+        : `rejected ${approvalId}${note ? ': ' + note : ''}`;
+      this.#saveStateWithLedger(state, timeout ? 'approval_timeout' : 'approval_rejected', {
+        step_id: state.current_step?.step_id ?? null,
+        details: {
+          approval_id: approvalId, category: 'A5', packet_sha256: pending.packet_sha256, to: status,
+          ...(timeout ? { policy_action: timeout, timeout_at: pending.timeout_at } : { note }),
+        },
+        ...(content ? { pause_sentinel: { action: 'remove', content } } : {}),
+        commit_guard: () => { if (content) this.assertPauseSentinel(content); },
+      }, true);
+    } catch (error) {
+      Object.assign(state, original);
+      throw error;
+    }
+  }
+
+  private assertPauseSentinel(content: string): void {
+    const file = path.join(this.repoRoot, '.pause');
+    if (!fs.lstatSync(file, { throwIfNoEntry: false })?.isFile() || fs.readFileSync(file, 'utf8') !== content) {
+      throw new Error('Request identity does not match the pause sentinel');
+    }
+  }
+
   pauseRun(state: RunState, note?: string): void {
     if (state.run_id) assertWritableRunId(this.repoRoot, state.run_id);
-    // Save original status for resume (matching Python cmd_pause L735-736)
-    if (state.run_status !== 'paused') {
-      state.paused_from_status = state.run_status;
+    if (state.run_status === 'rejected') throw new Error('Cannot pause a rejected run');
+    if (isTerminalComputation(state)) {
+      throw new Error('Cannot pause a terminal native computation. Start a fresh run.');
     }
+    if (state.pending_approval) {
+      this.assertPendingSnapshot(state);
+      const content = approvalPauseContent(state, this.repoRoot);
+      const check = () => readApprovalPacket(this.repoRoot, state, state.pending_approval!.approval_id);
+      if (state.run_status === 'paused' && state.paused_from_status === 'awaiting_approval') {
+        check();
+        this.assertPauseSentinel(content);
+        return;
+      }
+      if (state.run_status !== 'awaiting_approval') throw new Error('Cannot pause a blocked pending_approval');
+      check();
+      const original = { ...state };
+      state.paused_from_status = 'awaiting_approval';
+      state.run_status = 'paused';
+      state.notes = note ?? 'paused while awaiting approval';
+      try {
+        this.saveStateWithLedger(state, 'paused', {
+          step_id: state.current_step?.step_id ?? null,
+          details: { note: note ?? '', approval_id: state.pending_approval.approval_id },
+          pause_sentinel: { action: 'write', content },
+          commit_guard: check,
+        });
+      } catch (error) {
+        delete state.paused_from_status;
+        Object.assign(state, original);
+        throw error;
+      }
+      return;
+    }
+    if (state.run_status !== 'paused') state.paused_from_status = state.run_status;
     state.run_status = 'paused';
     state.notes = note ?? 'paused by user';
-    // Persist directly (bypass transitionStatus — Python sets run_status verbatim)
     this.saveStateWithLedger(state, 'paused', {
       step_id: state.current_step?.step_id ?? null,
       details: { note: note ?? '' },
@@ -1043,22 +1476,54 @@ export class StateManager {
     });
   }
 
-  /** orch_run_resume: Resume a paused or blocked run.
-   *  Removes .pause sentinel and restores paused_from_status (matching Python cmd_resume L752-780).
-   *  Bypasses transitionStatus to faithfully restore any saved status (Python sets run_status verbatim).
-   *  Refuses resume while pending_approval exists (matching Python cmd_resume guard). */
+  /** A paused approval is a return to waiting, never an execution grant.
+   * True native step pauses are not continuations, even with --force. */
   resumeRun(state: RunState, opts?: { note?: string; force?: boolean }): void {
     if (state.run_id) assertWritableRunId(this.repoRoot, state.run_id);
-    if (state.pending_approval) {
-      throw new Error(
-        `cannot resume: pending_approval exists (${state.pending_approval.approval_id}); approve or reject first`,
-      );
-    }
+    if (state.run_status === 'rejected') throw new Error('cannot resume a rejected run, including --force');
     const nativeStatusRef = state.artifacts?.native_execution_status;
-    const nativeStatus = nativeStatusRef && fs.existsSync(path.resolve(this.repoRoot, nativeStatusRef))
-      ? JSON.parse(fs.readFileSync(path.resolve(this.repoRoot, nativeStatusRef), 'utf-8')) : null;
-    if (nativeStatusRef && (state.run_status === 'paused' || nativeStatus?.status === 'paused')) {
-      throw new Error('paused native computation: continuation in place is unsupported, including --force; create a separately approved fresh run');
+    const nativePath = nativeStatusRef ? resolveEvidencePath(this.repoRoot, nativeStatusRef) : null;
+    const nativeStatus = nativePath ? JSON.parse(fs.readFileSync(nativePath, 'utf-8')) : null;
+    const pausedApproval = state.run_status === 'paused' && state.paused_from_status === 'awaiting_approval';
+    // A project paused by an earlier client after completion may return
+    // to its terminal status only. It must never become an active run.
+    const restoreTerminal = state.run_status === 'paused' && !state.pending_approval
+      && ['completed', 'failed'].includes(state.paused_from_status ?? '')
+      && nativeStatus?.status === state.paused_from_status && nativeStatus?.run_id === state.run_id
+      && nativeStatus.active_child === null;
+    if (isTerminalComputation(state)) {
+      throw new Error('Cannot resume a terminal native computation, including --force.');
+    }
+    if (nativeStatusRef && !restoreTerminal && (nativeStatus?.status === 'paused' || (state.run_status === 'paused'
+      && (!pausedApproval || nativeStatus?.run_id !== state.run_id || nativeStatus.active_child || !['awaiting_approval', 'completed', 'failed'].includes(nativeStatus.status))))) {
+      throw new Error('paused native computation: continuation in place is unsupported, including --force; use nullius abandon --run-id <run_id> before starting a new computation');
+    }
+    if (state.pending_approval || pausedApproval) {
+      if (!pausedApproval || !state.pending_approval || opts?.force) {
+        throw new Error('cannot resume: pending_approval requires its original pause and does not allow --force');
+      }
+      this.assertPendingSnapshot(state);
+      const pending = state.pending_approval;
+      const content = approvalPauseContent(state, this.repoRoot);
+      this.assertPauseSentinel(content);
+      readApprovalPacket(this.repoRoot, state, pending.approval_id);
+      if (pending.timeout_at !== null && !Number.isFinite(Date.parse(pending.timeout_at))) {
+        throw new Error('cannot resume: invalid pending approval timeout_at');
+      }
+      if (this.enforceApprovalTimeout(state)) throw new ApprovalExpired(state.notes);
+      this.commitBeforeExpiry(state, guard => {
+        delete state.paused_from_status;
+        state.run_status = 'awaiting_approval';
+        state.notes = opts?.note ?? `awaiting approval ${pending.approval_id}`;
+        state.checkpoints = { ...state.checkpoints, last_checkpoint_at: utcNowIso() };
+        this.saveStateWithLedger(state, 'resumed', {
+          step_id: state.current_step?.step_id ?? null,
+          details: { note: opts?.note ?? '', approval_id: pending.approval_id, to: 'awaiting_approval' },
+          pause_sentinel: { action: 'remove', content },
+          commit_guard: guard,
+        });
+      });
+      return;
     }
     // Guard against resume from terminal/idle without force (matching Python cmd_resume L763-764)
     if (['idle', 'completed', 'failed'].includes(state.run_status) && !opts?.force) {
@@ -1076,7 +1541,7 @@ export class StateManager {
     // Persist directly (bypass transitionStatus — Python does not validate transitions on resume)
     this.saveStateWithLedger(state, 'resumed', {
       step_id: state.current_step?.step_id ?? null,
-      details: { note: opts?.note ?? '' },
+      details: { note: opts?.note ?? '', to: state.run_status },
       pause_sentinel: 'remove',
     });
   }
@@ -1113,6 +1578,13 @@ export class StateManager {
     return `${category}-${String(seq).padStart(4, '0')}`;
   }
 
+  private assertNoPriorFinalApproval(state: RunState): void {
+    if (state.gate_satisfied?.A5 || state.artifacts?.final_conclusions_v1
+      || state.approval_history?.some(entry => entry.category === 'A5' && entry.decision === 'approved')) {
+      throw new Error('This run already has a final decision. Use a new run for another claim.');
+    }
+  }
+
   /** orch_run_request_approval: Create a pending approval gate.
    *  Matches Python _request_approval state-mutation logic.
    *  Packet rendering is caller responsibility; only packet_path is recorded. */
@@ -1128,14 +1600,21 @@ export class StateManager {
       replace_pending?: boolean;
       packet_sha256?: string;
       before_commit?: () => void;
+      commit_guard?: () => void;
+      on_commit_failure?: () => void;
     },
   ): string {
-    if (state.pending_approval && !opts.force && !opts.replace_pending) {
+    if (state.pending_approval && (state.pending_approval.category === 'A5' || category === 'A5'
+      || (!opts.force && !opts.replace_pending))) {
       throw new Error(
         `already awaiting approval: ${state.pending_approval.approval_id}`,
       );
     }
     const allowCompleted = opts.allow_completed === true && state.run_status === 'completed';
+    if (category === 'A5') this.assertNoPriorFinalApproval(state);
+    if (category === 'A5' && (!allowCompleted || this.checkStopPause() || this.isApprovalBudgetExhausted(state))) {
+      throw new Error('A5 requires a completed computation without a pause, stop or exhausted approval budget');
+    }
     const replacePending = opts.replace_pending === true && state.run_status === 'awaiting_approval' && state.pending_approval?.category === category;
     if (state.run_status !== 'running' && !allowCompleted && !replacePending) {
       throw new Error(
@@ -1143,7 +1622,7 @@ export class StateManager {
       );
     }
 
-    const approvalId = this.nextApprovalId(state, category);
+    const original = category === 'A5' ? { ...state, approval_seq: { ...state.approval_seq } } : null;
     const policy = this.readPolicy();
     const policyKey = getApprovalPolicyKey(category) ?? category;
     const timeoutCfg = policy.timeouts?.[policyKey] ?? { timeout_seconds: 86400, on_timeout: 'block' };
@@ -1162,6 +1641,7 @@ export class StateManager {
       stepIds.push(state.current_step.step_id);
     }
 
+    const approvalId = this.nextApprovalId(state, category);
     state.pending_approval = {
       approval_id: approvalId,
       category,
@@ -1174,15 +1654,36 @@ export class StateManager {
     };
     state.notes = opts.note ?? `awaiting approval ${approvalId}`;
 
-    if (replacePending) {
+    if (original) {
+      let published = false;
+      try {
+        this.transitionStatus(state, 'awaiting_approval', {
+          eventType: 'approval_requested',
+          details: { approval_id: approvalId, category, packet_path: opts.packet_path, packet_sha256: opts.packet_sha256,
+            ...(opts.note ? { note: opts.note } : {}) },
+          before_commit: () => { opts.before_commit?.(); published = true; },
+          commit_guard: () => {
+            opts.commit_guard?.();
+            if (this.checkStopPause()) throw new Error('Cannot request A5 while the project is stopped or paused');
+            if (published) readApprovalPacket(this.repoRoot, state, approvalId);
+          },
+          on_commit_failure: opts.on_commit_failure,
+        });
+      } catch (error) {
+        Object.assign(state, original);
+        throw error;
+      }
+    } else if (replacePending) {
       this.saveStateWithLedger(state, 'approval_requested', {
         details: { approval_id: approvalId, category, packet_path: opts.packet_path, replaced_pending: true },
         before_commit: opts.before_commit,
+        commit_guard: opts.commit_guard, on_commit_failure: opts.on_commit_failure,
       });
     } else {
       this.transitionStatus(state, 'awaiting_approval', {
         details: { approval_id: approvalId, category, packet_path: opts.packet_path },
         eventType: 'approval_requested', before_commit: opts.before_commit,
+        commit_guard: opts.commit_guard, on_commit_failure: opts.on_commit_failure,
       });
     }
 
@@ -1196,19 +1697,25 @@ export class StateManager {
    *  Matches Python check_approval_timeout (orchestrator_state.py L702-766). */
   enforceApprovalTimeout(state: RunState): string | null {
     const pending = state.pending_approval;
-    if (!pending?.timeout_at) return null;
-
-    let deadline: number;
-    try {
-      deadline = new Date(pending.timeout_at).getTime();
-      if (isNaN(deadline)) return null;
-    } catch {
-      return null;
-    }
-    if (Date.now() <= deadline) return null;
-
-    const onTimeout = pending.on_timeout || 'block';
+    if (!pending || !this.isApprovalTimedOut(state)) return null;
+    const onTimeout = pending.on_timeout === 'reject' || pending.on_timeout === 'escalate' ? pending.on_timeout : 'block';
     const approvalId = pending.approval_id;
+    if ((onTimeout === 'block' && state.run_status === 'blocked')
+      || (onTimeout === 'escalate' && state.run_status === 'needs_recovery')) return onTimeout;
+
+    if (pending.category === 'A5') {
+      this.#endFinalRequest(state, approvalId, '', onTimeout);
+      return onTimeout;
+    }
+
+    const paused = state.run_status === 'paused' && state.paused_from_status === 'awaiting_approval';
+    const content = paused ? approvalPauseContent(state, this.repoRoot) : null;
+    const original = { ...state };
+    if (content) {
+      this.assertPauseSentinel(content);
+      readApprovalPacket(this.repoRoot, original, approvalId);
+      delete state.paused_from_status;
+    }
 
     if (onTimeout === 'reject') {
       state.pending_approval = null;
@@ -1231,6 +1738,13 @@ export class StateManager {
     }
 
     this.saveStateWithLedger(state, 'approval_timeout', {
+      ...(content ? {
+        pause_sentinel: { action: 'remove' as const, content },
+        commit_guard: () => {
+          this.assertPauseSentinel(content);
+          readApprovalPacket(this.repoRoot, original, approvalId);
+        },
+      } : {}),
       step_id: state.current_step?.step_id ?? null,
       details: {
         approval_id: approvalId,
@@ -1254,6 +1768,10 @@ export class StateManager {
       (h) => h.decision === 'approved',
     ).length;
     if (granted < maxApprovals) return false;
+
+    // Keep the pending identity (including any owned pause) available for
+    // explicit refusal. The approval path checks the live budget under lock.
+    if (state.pending_approval?.category === 'A5') return true;
 
     state.run_status = 'blocked';
     state.notes = `approval budget exhausted (${granted}/${maxApprovals})`;

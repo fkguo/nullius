@@ -143,7 +143,8 @@ required and built-in symbols cannot be redefined. Custom dimensions, scales,
 offsets and translated unit labels must be checked by a person; hashes cannot
 prove they are scientifically valid.
 If a visible unit label is itself a known symbol, its canonical mapping must
-agree with the intended unit; translation cannot relabel seconds as milliseconds.
+agree with the intended unit. This includes equivalent full-width forms, outer whitespace
+and invisible formatting characters. Translation cannot relabel seconds as milliseconds.
 
 A cell transform has `kind` and a non-empty `definition`. `identity` converts
 units directly. `affine` additionally requires decimal `scale` (nonzero) and
@@ -155,8 +156,21 @@ definitions that explain the changed meaning; the script does not infer it.
 A surface has `path`, `sha256`, `language` and `review`; in the full form also
 `format` (`html` or `extracted`), `labels` (all cell IDs to final identity
 labels), `unit_labels` (all used unit symbols to distinct final visible strings)
-and optional `status_labels`, which maps status tokens to distinct translated
-labels. `review` is
+and optional `status_labels`. A partial translation such as
+`{"missing": "缺测"}` leaves `failed` and `not_applicable` unchanged.
+All three labels must remain distinct. A label cannot use another status
+token, including `available`. Each unavailable cell must show its exact label.
+
+The gate checks both the complete label map and the final HTML or extracted
+cell text for decimal and scientific notation, including signed zero. For
+this check it recognizes typographic minus signs, Unicode decimal digits,
+decimal commas and powers written with a multiplication sign. It ignores
+spacing and invisible formatting controls when detecting numbers. These
+checks leave measured values and their rounding intervals unchanged.
+Inspect the rendered meaning of each translation, especially symbols and
+local notation the gate cannot interpret.
+
+`review` is
 `{sha256: <same final digest>, readability: true, semantics: true}`: a record
 of **actual final-render inspection**, never default booleans set by the generator.
 It records a person's or visual agent's judgment, not independent proof.

@@ -14,9 +14,12 @@ It is deterministic and relies on the enforced section headings in the reviewer 
 from __future__ import annotations
 
 import argparse
-import re
+import sys
 from dataclasses import dataclass
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
+from md_utils import VERDICT_HEADINGS, reviewer_text, report_sections
 
 
 @dataclass(frozen=True)
@@ -28,45 +31,17 @@ class Extracted:
     novelty: str
 
 
-def _extract_section(text: str, heading: str) -> str:
-    pat = re.compile(rf"^##\s+{re.escape(heading)}\s*$", re.MULTILINE)
-    m = pat.search(text)
-    if not m:
-        return ""
-    start = m.end()
-    m2 = re.compile(r"^##\s+", re.MULTILINE).search(text, start)
-    end = m2.start() if m2 else len(text)
-    return text[start:end].strip()
-
-
-def _extract_verdict(text: str) -> str:
-    sec = _extract_section(text, "Verdict")
-    if not sec:
-        return ""
-    # Keep it compact: first 10 lines max.
-    lines = [ln.rstrip() for ln in sec.splitlines() if ln.strip()]
-    return "\n".join(lines[:10]).strip()
-
-
-def _extract_list(text: str, heading: str) -> str:
-    sec = _extract_section(text, heading)
-    if not sec:
-        return ""
-    # Keep only bullet/list-like lines for brevity.
-    lines: list[str] = []
-    for ln in sec.splitlines():
-        if ln.strip().startswith(("-", "1.", "2.", "3.", "4.", "5.")):
-            lines.append(ln.rstrip())
-    return "\n".join(lines).strip() if lines else sec.strip()
+def _extract_section(text: str, *headings: str) -> str:
+    return "\n".join(report_sections(reviewer_text(text), *headings)).strip()
 
 
 def _parse(path: Path) -> Extracted:
     text = path.read_text(encoding="utf-8", errors="replace")
     return Extracted(
         path=path,
-        verdict=_extract_verdict(text),
-        major_gaps=_extract_list(text, "Major Gaps"),
-        minimal_fix_list=_extract_list(text, "Minimal Fix List"),
+        verdict=_extract_section(text, *VERDICT_HEADINGS),
+        major_gaps=_extract_section(text, "Major Gaps"),
+        minimal_fix_list=_extract_section(text, "Minimal Fix List"),
         novelty=_extract_section(text, "Novelty & Breakthrough Leads"),
     )
 

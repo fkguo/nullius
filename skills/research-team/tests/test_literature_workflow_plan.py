@@ -17,8 +17,8 @@ def _write_nullius_workspace(root):
     (root / "package.json").write_text(json.dumps({"name": "nullius"}))
     package = root / "packages/orchestrator/package.json"
     package.parent.mkdir(parents=True, exist_ok=True)
-    package.write_text(json.dumps({"name": "@nullius/orchestrator", "bin": {"nullius": "dist/cli.js"}}))
-    for relative in ("packages/orchestrator/src/cli.ts", "packages/literature-workflows/src/index.ts",
+    package.write_text(json.dumps({"name": "@nullius/orchestrator", "bin": {"nullius": "bin/nullius.js"}}))
+    for relative in ("packages/orchestrator/bin/nullius.js", "packages/orchestrator/src/cli.ts", "packages/literature-workflows/src/index.ts",
                      "packages/project-contracts/src/project_contracts/research_contract.py"):
         target = root / relative
         target.parent.mkdir(parents=True, exist_ok=True)

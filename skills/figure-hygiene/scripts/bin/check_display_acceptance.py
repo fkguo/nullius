@@ -197,6 +197,8 @@ def _protected_input_paths(manifest_path: Path) -> tuple[list[Path], bool]:
     protected = [manifest_path]
     try:
         manifest = _read_json_document(manifest_path)
+        if not isinstance(manifest, dict):
+            raise ValueError("manifest is not a JSON object")
     except (OSError, ValueError):
         return protected, False
     if not isinstance(manifest, dict):
@@ -578,14 +580,11 @@ def check_manifest(manifest_path: Path) -> dict[str, Any]:
 
     try:
         manifest = _read_json_document(manifest_path)
+        if not isinstance(manifest, dict):
+            raise ValueError("manifest is not a JSON object")
     except (OSError, ValueError) as exc:
         findings.append(
             _finding("manifest-unreadable", RESULT_INVALID_MANIFEST, f"cannot read manifest as JSON: {exc}")
-        )
-        manifest = None
-    if manifest is not None and not isinstance(manifest, dict):
-        findings.append(
-            _finding("manifest-unreadable", RESULT_INVALID_MANIFEST, "manifest is not a JSON object")
         )
         manifest = None
 

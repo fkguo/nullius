@@ -1,13 +1,16 @@
 import { createHash } from 'crypto';
 import {
-  extractRecidFromUrl,
-  normalizeArxivID,
+  type PaperIdentifiers,
   invalidParams,
   McpError,
   type IdentifierType,
 } from '@nullius/shared';
 
 import * as api from '../../api/client.js';
+import { normalizeArxivRevision } from '@nullius/arxiv-mcp/tooling';
+import {
+  literatureDoi, matchesLiteratureIdentity, normalizeLiteratureRecid, type LiteratureIdentity,
+} from '../../api/literatureIdentity.js';
 import { cachedExternalApiJsonCall, describeExternalApiRequest, invalidProviderAnswer, isInvalidProviderAnswer } from '../cache/externalApiCache.js';
 import {
   OutputBatch,
@@ -53,19 +56,6 @@ function sha256Hex(input: string): string {
   return createHash('sha256').update(input).digest('hex');
 }
 
-function stripUrlSuffix(input: string): string {
-  return input.replace(/[?#].*$/, '');
-}
-
-function isLikelyArxivId(input: string): boolean {
-  const trimmed = input.trim();
-  if (!trimmed) return false;
-  return (
-    /^\d{4}\.\d{4,5}(v\d+)?$/i.test(trimmed)
-    || /^[a-z-]+\/\d{7}(v\d+)?$/i.test(trimmed)
-  );
-}
-
 function makeArtifactNames(params: {
   identifiers: string[];
   artifact_name?: string;
@@ -89,28 +79,12 @@ function classifyIdentifier(raw: string): { kind: IdentifierType; normalized: st
   const trimmed = raw.trim();
   if (!trimmed) return { kind: 'unknown', normalized: '' };
 
-  const recidFromUrl = extractRecidFromUrl(trimmed);
-  if (recidFromUrl) return { kind: 'recid', normalized: recidFromUrl, recid: recidFromUrl };
-
-  if (/^\d+$/.test(trimmed)) return { kind: 'recid', normalized: trimmed, recid: trimmed };
-
-  const doi = (() => {
-    const m = trimmed.match(/^https?:\/\/doi\.org\/(10\..+)$/i);
-    if (m?.[1]) return stripUrlSuffix(m[1].trim());
-    const direct = trimmed.replace(/^doi:/i, '').trim();
-    if (direct.startsWith('10.')) return stripUrlSuffix(direct);
-    return undefined;
-  })();
+  const recidLink = /^https?:\/\/(?:www\.)?inspirehep\.net\/(?:api\/)?(?:literature|record)\/(\d+)\/?(?:[?#]\S*)?$/i.exec(trimmed);
+  const recid = normalizeLiteratureRecid(recidLink?.[1] ?? trimmed);
+  if (recid) return { kind: 'recid', normalized: recid, recid };
+  const doi = literatureDoi(trimmed);
   if (doi) return { kind: 'doi', normalized: doi, doi };
-
-  const arxiv = (() => {
-    const m = trimmed.match(/^https?:\/\/arxiv\.org\/abs\/(.+)$/i);
-    const candidate = m?.[1] ? stripUrlSuffix(m[1].trim()) : trimmed;
-    const norm = normalizeArxivID(candidate);
-    if (!norm) return undefined;
-    const cleaned = stripUrlSuffix(norm.trim());
-    return isLikelyArxivId(cleaned) ? cleaned : undefined;
-  })();
+  const arxiv = normalizeArxivRevision(trimmed.replace(/^arxiv\s*:\s*/i, ''));
   if (arxiv) return { kind: 'arxiv', normalized: arxiv, arxiv_id: arxiv };
 
   return { kind: 'unknown', normalized: trimmed };
@@ -136,16 +110,18 @@ function isProviderFailure(err: unknown): boolean {
  * is not a record aborts the call (fail-fast), a record without a recid
  * resolves to nothing.
  */
-export function paperRecid(response: unknown, operation: string): string | undefined {
+export function paperRecid(response: unknown, operation: string, expected: PaperIdentifiers): string | undefined {
   if (!response || typeof response !== 'object' || Array.isArray(response)) {
     throw invalidProviderAnswer(`INSPIRE ${operation} returned a non-object response (fail-fast)`, { operation });
   }
   const recid = (response as { recid?: unknown }).recid;
   if (recid === undefined || recid === null) return undefined;
-  // INSPIRE recids are non-negative integers, given as a number or a digit string.
-  if (typeof recid === 'number' && Number.isSafeInteger(recid) && recid >= 0) return String(recid);
-  if (typeof recid === 'string' && /^\d+$/.test(recid)) return recid;
-  throw invalidProviderAnswer(`INSPIRE ${operation} returned a malformed recid (fail-fast)`, { operation });
+  const normalized = normalizeLiteratureRecid(recid);
+  if (!normalized) throw invalidProviderAnswer(`INSPIRE ${operation} returned a malformed recid (fail-fast)`, { operation });
+  if (!matchesLiteratureIdentity({ ...response as LiteratureIdentity, recid: normalized }, expected)) {
+    throw invalidProviderAnswer(`INSPIRE ${operation} returned missing or conflicting identifiers`, { operation, expected, recid });
+  }
+  return normalized;
 }
 
 function resolveStatusFromError(err: McpError): { status: ResolveStatusV1; message: string } {
@@ -240,7 +216,7 @@ export async function hepInspireResolveIdentifiers(params: {
   // aborts the call.
   const lookup = async (
     operation: 'getPaper' | 'getByDoi' | 'getByArxiv',
-    request: Record<string, unknown>,
+    request: PaperIdentifiers,
     fetch: () => Promise<unknown>,
   ): Promise<{ recid?: string } | { failure: McpError }> => {
     const described = describeExternalApiRequest({ namespace: 'inspire', operation, request });
@@ -251,13 +227,14 @@ export async function hepInspireResolveIdentifiers(params: {
         operation,
         request,
         fetch,
-        validate: response => ({ recid: paperRecid(response, operation) }),
+        validate: response => ({ recid: paperRecid(response, operation, request) }),
       });
       const [requestRef, responseRef] = cached.artifacts;
       indexCall({
         version: 1,
         namespace: 'inspire',
         operation,
+        ...cached.receipt,
         request_hash: cached.request_hash,
         outcome: 'response',
         cache_hit: cached.cache_hit,

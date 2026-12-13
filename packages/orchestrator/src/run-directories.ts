@@ -46,7 +46,9 @@ function readRunRoot(root: string): fs.Dirent[] | null {
   }
 }
 
-export function readRunDirectoryInventory(projectRoot: string): { runs: RunDirEntry[]; issues: RunDirectoryIssue[] } {
+/** Supply ids for a targeted write check. An unrelated unreadable or
+ *  symlinked run must not prevent a ruling on an unambiguous identity. */
+export function readRunDirectoryInventory(projectRoot: string, onlyIds?: ReadonlySet<string>): { runs: RunDirEntry[]; issues: RunDirectoryIssue[] } {
   const runs: RunDirEntry[] = [];
   const issues: RunDirectoryIssue[] = [];
   for (const root of RUN_ROOTS) {
@@ -63,6 +65,7 @@ export function readRunDirectoryInventory(projectRoot: string): { runs: RunDirEn
       continue;
     }
     for (const entry of entries) {
+      if (onlyIds && !onlyIds.has(entry.name)) continue;
       if (entry.isSymbolicLink()) {
         if (!historical) throw new RunDirectoryError('RUN_DIRECTORY_SYMLINK', `${root}/${entry.name} is a symlink; run directories must be real directories.`);
         issues.push({ code: 'HISTORICAL_RUN_DIRECTORY_UNREADABLE', path: `${root}/${entry.name}`,
@@ -101,6 +104,16 @@ export function readRunDirectoryInventory(projectRoot: string): { runs: RunDirEn
   return { runs, issues };
 }
 
+/** The ledger is keyed by bare id, including when an explicit path was
+ *  supplied. Historical evidence can reserve an id even when unreadable. */
+export function runIdentityIssue(
+  inventory: ReturnType<typeof readRunDirectoryInventory>,
+  runId: string,
+): RunDirectoryIssue | undefined {
+  const matching = inventory.issues.filter(issue => RUN_ROOTS.some(root => issue.path === path.join(root, runId)));
+  return matching.find(issue => issue.code === 'RUN_ID_AMBIGUOUS') ?? matching[0];
+}
+
 export function listRunDirectories(projectRoot: string): RunDirEntry[] {
   return readRunDirectoryInventory(projectRoot).runs;
 }
@@ -126,15 +139,32 @@ export function readRunDirFor(projectRoot: string, runId: string, root?: string)
   return path.join(projectRoot, root ?? RUNS_ROOT_RELATIVE, runId);
 }
 
-/** Slug stem family (first two hyphen-separated words of the slug, after
- *  stripping the date/milestone/round prefixes): a DISPLAY grouping of an
- *  exploratory chain's many one-off slugs into concept families.
- *  Heuristic, for orientation only; feeds no gate and no validity
- *  decision. */
-const SLUG_STEM_FROM_ID = /^(?:\d{8}(?:T\d{6}Z)?)[-_.](?:m\d+-)?(?:r\d+-)?(.+?)(?:-r\d+)?$/;
+/** Notebook review ids are generated from toISOString() without its final
+ *  Z. Do not infer UTC for arbitrary local-time names. Names are hints for
+ *  navigation and heuristic alignment, never write-admission rules. */
+export function parseRunDate(runId: string) {
+  const match = /^(\d{4})(\d{2})(\d{2})(?:T(\d{2})(\d{2})(\d{2})(?:Z|(?=-notebook-review-[a-f\d]{8}$)))?[-_.](.+)$/.exec(runId);
+  if (!match) return null;
+  const [, year, month, day, hour, minute, second, label] = match;
+  const iso = `${year}-${month}-${day}T${hour ?? '00'}:${minute ?? '00'}:${second ?? '00'}.000Z`;
+  const ms = Date.parse(iso);
+  // Date.parse silently rolls some invalid dates and 24:00 into the next day.
+  if (!Number.isFinite(ms) || new Date(ms).toISOString() !== iso) return null;
+  return { label, epoch: ms / 1000, dayOnly: !hour, nominal: !hour || (minute === '00' && second === '00') };
+}
 
+/** Only the trailing number is a round. Keep any experiment ordinal in the base. */
+export function splitRunRound(label: string) {
+  const match = /^(.+)-r(\d+)$/.exec(label);
+  return match ? { base: match[1], round: BigInt(match[2]) } : { base: label, round: null };
+}
+
+/** A display family can span several distinct experiments. Never use this
+ *  lossy grouping for a supersession proposal. */
 export function slugFamilyOf(runId: string): string {
-  const slug = SLUG_STEM_FROM_ID.exec(runId)?.[1] ?? runId;
+  const dated = parseRunDate(runId);
+  const { base } = splitRunRound(dated?.label ?? runId);
+  const slug = dated ? base.replace(/^(?:[mM]\d+[a-zA-Z]?-)?(?:r\d+-)?(?=.)/, '') : base;
   return slug.split('-').slice(0, 2).join('-');
 }
 

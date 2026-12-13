@@ -2,7 +2,7 @@ import type { IdeaEngineContractCatalog } from '../contracts/catalog.js';
 import { budgetSnapshot } from './budget-snapshot.js';
 import type { CampaignRecord } from './campaign-state.js';
 import { responseIdempotency } from './idempotency.js';
-import { nodeLifecycleReason, type NodeLifecycleState } from './node-shared.js';
+import { invalidateCardAssessments, nodeLifecycleReason, type NodeLifecycleState } from './node-shared.js';
 
 export interface IdeaCardRevisionPlan {
   mutationEvent: Record<string, unknown>;
@@ -32,11 +32,7 @@ export function planIdeaCardRevision(options: {
 }): IdeaCardRevisionPlan {
   const updatedNode = structuredClone(options.node);
   updatedNode.idea_card = options.replacementCard;
-  updatedNode.grounding_audit = null;
-  updatedNode.posterior = null;
-  updatedNode.literature_coverage = null;
-  updatedNode.reduction_report = null;
-  updatedNode.reduction_audit = null;
+  invalidateCardAssessments(updatedNode);
   updatedNode.lifecycle_state = 'candidate';
   updatedNode.lifecycle_reason = 'idea_card_revised';
   updatedNode.activation_condition = null;

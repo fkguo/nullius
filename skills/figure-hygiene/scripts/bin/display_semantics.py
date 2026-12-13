@@ -12,6 +12,7 @@ from html.parser import HTMLParser
 from pathlib import Path
 import json
 import re
+import unicodedata
 from typing import Any
 
 
@@ -31,6 +32,8 @@ def _text(value: Any) -> bool:
 
 
 _NUMBER = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?\Z")
+_UNAVAILABLE = ("failed", "missing", "not_applicable")
+_STATUSES = ("available", *_UNAVAILABLE)
 
 
 def _decimal(value: Any) -> Decimal:
@@ -43,6 +46,47 @@ def _decimal(value: Any) -> Decimal:
     _require(len(number.as_tuple().digits) <= 1000 and abs(number.as_tuple().exponent) <= 1000,
              "number-invalid", "excessive numeric precision")
     return number
+
+
+def _visible_key(text: str) -> str:
+    # For recognizing collisions only. Keep the original text for comparison
+    # to the final display, including numeric precision and unit symbols.
+    normalized = unicodedata.normalize("NFKC", text)
+    return "".join(c for c in normalized if unicodedata.category(c) != "Cf"
+                   and c not in "\u034f\u2800" and not "\ufe00" <= c <= "\ufe0f"
+                   and not "\U000e0100" <= c <= "\U000e01ef").strip()
+
+
+def _status_key(text: str, where: str) -> str:
+    # Detect numeric typography without parsing, rounding or changing the actual
+    # cell text. Even an exponent outside the arithmetic limits denotes a number.
+    key = _visible_key(text)
+    token = "".join(str(unicodedata.decimal(c, c)) for c in key if not c.isspace())
+    token = token.replace("−", "-").replace(",", ".").replace("٫", ".")
+    token = re.sub(r"[×⋅·]10\^?", "e", token)
+    token = re.sub(r"e\(([+-]?[0-9]+)\)$", r"e\1", token)
+    _require(bool(token) and not _NUMBER.fullmatch(token), "status-mismatch",
+             f"{where} must show a visible, nonnumeric status")
+    return key
+
+
+def _status_labels(surface: dict) -> dict[str, str]:
+    translations = surface.get("status_labels", {})
+    where = f"{surface['path']}: status_labels"
+    _require(isinstance(translations, dict) and set(translations).issubset(_UNAVAILABLE),
+             "status-mismatch", f"{where} may only translate unavailable statuses")
+    effective = {status: translations.get(status, status) for status in _UNAVAILABLE}
+    seen: dict[str, str] = {}
+    for status, label in effective.items():
+        field = f"{where}.{status}"
+        _require(_text(label), "status-mismatch", f"{field} needs a nonempty label")
+        key = _status_key(label, field)
+        reserved = key.casefold()
+        _require(reserved not in _STATUSES or reserved == status, "status-mismatch",
+                 f"{field} cannot use another status token {label!r}")
+        _require(key not in seen, "status-mismatch", f"{field} duplicates status_labels.{seen.get(key)}")
+        seen[key] = status
+    return effective
 
 
 def _closed(obj: Any, required: set[str], optional: set[str], label: str) -> None:
@@ -170,12 +214,14 @@ def _units(custom: Any) -> dict[str, tuple[str, Decimal, Decimal]]:
     _require(isinstance(custom, dict), "unit-invalid", "units must be an object")
     units = {name: (dim, _decimal(scale), _decimal(offset))
              for name, (dim, scale, offset) in _UNITS.items()}
+    names = set(units)
     for name, record in custom.items():
         _closed(record, {"dimension", "scale", "offset"}, set(), f"unit {name}")
-        _require(_text(name) and name not in units and _text(record["dimension"]),
+        _require(_text(name) and _visible_key(name) and _visible_key(name) not in names and _text(record["dimension"]),
                  "unit-invalid", "custom unit must name a dimension and not redefine a built-in")
         scale, offset = _decimal(record["scale"]), _decimal(record["offset"])
         _require(scale > 0, "unit-invalid", "unit scale must be positive")
+        names.add(_visible_key(name))
         units[name] = (record["dimension"], scale, offset)
     return units
 
@@ -277,6 +323,7 @@ def _check(block: Any, plotted: list[str], base_dir: Path, read_json, sha256) ->
     source = read_json(pinned(block["source"], "source"))
     _closed(source, {"quantities"}, {"units"}, "source data")
     units = _units(source.get("units", {}))
+    visible_units = {_visible_key(name): spec for name, spec in units.items()}
     quantities: dict[str, dict] = {}
     leaves: dict[tuple[str, str | None], dict] = {}
     _require(isinstance(source["quantities"], list) and bool(source["quantities"]),
@@ -312,16 +359,16 @@ def _check(block: Any, plotted: list[str], base_dir: Path, read_json, sha256) ->
         # Otherwise the quantity is drawn as marks and never printed: it has
         # no leaf, so no cell may name it, and the full form must list it in
         # drawn_quantities.
-    for raw in leaves.values():
+    for (qid, cid), raw in leaves.items():
         _closed(raw, {"value", "unit"}, {"status"}, "raw value")
         _require(_text(raw["unit"]) and raw["unit"] in units, "unit-invalid", "unknown source unit")
         status = raw.get("status", "available")
-        _require(status in {"available", "failed", "missing", "not_applicable"},
-                 "source-invalid", "unknown source status")
+        _require(status in _STATUSES, "source-invalid", f"{qid}: unknown source status")
         if status == "available":
             _decimal(raw["value"])
         else:
-            _require(raw["value"] is None, "source-invalid", "unavailable source must not carry a number")
+            leaf = qid if cid is None else f"{qid}/{cid}"
+            _require(raw["value"] is None, "source-invalid", f"{leaf}: {status} requires a null source value")
 
     selection = _unique(block["selection"], "selection")
     _require(set(selection) == set(plotted) and set(selection) <= set(quantities),
@@ -438,30 +485,22 @@ def _check(block: Any, plotted: list[str], base_dir: Path, read_json, sha256) ->
                  and all(_text(v) for v in labels.values()), "cell-identity-missing", "every final cell needs an identity label")
         used_units = {v[1] for v in expected.values()}
         _require(isinstance(unit_labels, dict) and set(unit_labels) == used_units
-                 and all(_text(v) for v in unit_labels.values())
-                 and len(set(unit_labels.values())) == len(unit_labels),
+                 and all(_text(v) and _visible_key(v) for v in unit_labels.values())
+                 and len({_visible_key(v) for v in unit_labels.values()}) == len(unit_labels),
                  "unit-invalid", "visible unit labels must map unambiguously to the used units")
         for symbol, label in unit_labels.items():
-            _require(label not in units or units[label] == units[symbol], "value-unit-mismatch",
+            _require(visible_units.get(_visible_key(label), units[symbol]) == units[symbol], "value-unit-mismatch",
                      "a visible known unit symbol cannot label a different unit mapping")
-        statuses = surface.get("status_labels", {})
-        _require(isinstance(statuses, dict) and set(statuses) <= {"failed", "missing", "not_applicable"}
-                 and all(_text(v) for v in statuses.values())
-                 and len(set(statuses.values())) == len(statuses),
-                 "status-mismatch", "keep failure, absence and non-applicability distinguishable")
-        effective_statuses = {status: statuses.get(status, status)
-                              for status in {"failed", "missing", "not_applicable"}}
-        _require(len(set(effective_statuses.values())) == len(effective_statuses),
-                 "status-mismatch", "translated and default status labels must remain distinct")
-        for status, label in effective_statuses.items():
-            _require(label not in effective_statuses or label == status, "status-mismatch",
-                     "a known status token cannot label a different source status")
+        effective_statuses = _status_labels(surface)
         for record in observed:
             number, unit, status = expected[record["id"]]
             _require(record["label"] == labels[record["id"]], "cell-label-mismatch", "final quantity/component label differs")
             _require(record["unit"] == unit_labels[unit], "value-unit-mismatch", "final value carries the wrong unit")
             if number is None:
-                _require(record["value"] == effective_statuses[status], "status-mismatch", "final status differs from source")
+                where = f"{surface['path']}: cell {record['id']!r} ({status})"
+                _status_key(record["value"], where)
+                _require(record["value"] == effective_statuses[status], "status-mismatch",
+                         f"{where} differs from its declared status label")
             else:
                 printed = _decimal(record["value"])
                 half_step = Decimal(10) ** printed.as_tuple().exponent / 2

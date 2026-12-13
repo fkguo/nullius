@@ -127,6 +127,10 @@ python3 scripts/install_skill.py \
 ```
 
 `install_skill.py` behavior:
+- Preview a copy or symlink with `--dry-run`. Copy targets must be separate from the selected sources. Use `--force` only for a recognized installation whose contents can be replaced. A successful replacement discards the old folder, including local edits.
+- Copy and plugin replacement prepare and verify each target separately. If interrupted, rerun the same non-preview command to recover, inspect the reported locations and retry as directed. Keep `.<name>.replacing` in place during recovery. Resolve a conflicting target manually. A later failure does not roll back other completed installations.
+- The copied Python environment is created at its final location. Verification checks `python -m pip`, the `pip` entry and POSIX activation. A failed check restores the old installation and reports retained candidate files.
+- For an external idea comparison, check optional sibling runners with `run_panel.py --check-runners` and the intended roster. Native replies can use the skill on its own. Preflight cannot confirm credentials or service availability.
 - No implicit full install unless you pass `--all`
 - Skill-pack dependencies are auto-installed by default (disable with `--no-deps`)
 - Non-skill dependencies (`tool-pack/workflow-pack/engine-pack/contract-pack`) are surfaced as preflight warnings, or hard-failed with `--strict-deps`
@@ -139,6 +143,7 @@ python3 scripts/install_skill.py \
   - rejects `--all` and `--no-deps`
   - requires `install_policy.auto_safe.human_pre_approved: true`
   - requires `source.ref` to be an immutable 40-character git SHA
+  - checks the actual checkout, selected Git files and copied bytes against the approved source before activation
   - fails closed if any dependency in the requested closure is not an eligible `skill-pack`
 - `--auto-safe` writes install traceability into `.market_install.json` and a deterministic target-root audit file at `.auto_safe_install_audit.json`
 - **No package is currently onboarded to `--auto-safe`.** The authority and its

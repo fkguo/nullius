@@ -103,6 +103,9 @@ export interface ReproducibilityProjection {
   subject_id: string;
   subject_kind: VerificationSubjectKind;
   subject_title: string;
+  /** Digest of the full subject source set, independent of reference order. */
+  source_artifacts_sha256: string | null;
+  linked_outcome_id?: string;
   verdict_status: VerificationSubjectVerdictStatus;
   reproducibility_status: ReproducibilityProjectionStatus;
   summary: string;

@@ -52,6 +52,9 @@ export interface CurrentStep {
 }
 
 export interface WorkflowOutputView {
+  /** Historical entries may predate explicit workflow ownership. */
+  run_id?: string;
+  workflow_id?: string;
   step_id: string;
   tool: string;
   runtime_status: 'completed' | 'partial' | 'skipped' | 'failed';
@@ -65,6 +68,13 @@ export interface WorkflowOutputView {
 }
 
 export interface RunState {
+  idempotency_key?: string;
+  previous_run_creations?: Array<{
+    idempotency_key: string;
+    run_id: string;
+    workflow_id: string | null;
+    run_status: RunStatus;
+  }>;
   schema_version: 1;
   run_id: string | null;
   workflow_id: string | null;

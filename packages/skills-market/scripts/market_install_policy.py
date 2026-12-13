@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import pathlib
 import re
+import tempfile
 from typing import Any
 
 AUTO_SAFE_REF_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -140,23 +141,25 @@ def format_auto_safe_rejection(evaluation: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def write_auto_safe_audit(
-    target_root: pathlib.Path,
-    evaluation: dict[str, Any],
-    *,
-    result: str,
-    error: str | None = None,
-) -> pathlib.Path:
-    target_root.mkdir(parents=True, exist_ok=True)
-    payload = {
-        **evaluation,
-        "result": result,
-    }
-    if error is not None:
-        payload["error"] = error
+def check_audit_target(target_root: pathlib.Path) -> pathlib.Path:
     audit_path = target_root / ".auto_safe_install_audit.json"
-    audit_path.write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
+    if audit_path.is_symlink() or (audit_path.exists() and not audit_path.is_file()):
+        raise RuntimeError(f"auto-safe audit target must be a regular file: {audit_path}")
+    return audit_path
+
+
+def write_auto_safe_audit(target_root: pathlib.Path, evaluation: dict[str, Any]) -> pathlib.Path:
+    """Record successful verified installs only. Rejections leave the target untouched."""
+    if not evaluation["eligible"] or not all(
+        record.get("source_files_sha256") for record in evaluation["evaluated_packages"]
+    ):
+        raise RuntimeError("no verified auto-safe installation to record")
+    audit_path = check_audit_target(target_root)
+    with tempfile.TemporaryDirectory(prefix=".market-audit-", dir=target_root) as directory:
+        receipt = pathlib.Path(directory) / audit_path.name
+        receipt.write_text(
+            json.dumps({**evaluation, "result": "installed"}, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+        receipt.replace(audit_path)
     return audit_path

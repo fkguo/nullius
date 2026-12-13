@@ -1,3 +1,4 @@
+import { stageIdeaArtifactsIntoRun } from '../src/computation/staged-idea-artifacts.js';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -18,7 +19,8 @@ import {
   markA3Satisfied,
 } from './executeManifestTestUtils.js';
 import { createBridgeRun } from './computeLoopWritingReviewBridgeTestSupport.js';
-import { withExplicitSurfaceMethod } from './explicitArtifactWriterMethod.js';
+import { explicitHandoffMethod } from './explicitArtifactWriterMethod.js';
+import { assumptionClaim, writeReviewedMethod } from './reviewedMethodFixture.js';
 import {
   assignmentNeedsApprovalAttention,
   summarizeRuntimeProjectionForOperator,
@@ -934,17 +936,13 @@ describe('team unified runtime control paths', () => {
       // The planning tool works only in the run's own directory.
       const runDir = ensureRunDir(projectRoot, path.join('artifacts', 'runs', 'run-approval'));
       const sourceHandoffUri = 'provider://records/source-run/artifact/idea_handoff_c2_v1.json';
-      // Planning refuses to materialize executable computation without an
-      // explicit method, so the staged hints carry one.
-      const surface = withExplicitSurfaceMethod({
-        outline_seed_path: 'artifacts/outline_seed_v1.json',
-        outline: {
-          thesis: 'Exercise the canonical delegated approval boundary.',
-          claims: [{ claim_text: 'The producer must observe root approval before continuing.' }],
-          hypotheses: ['Canonical approval and delegated replay remain coupled.'],
-          source_handoff_uri: sourceHandoffUri,
-        },
-        hints: {
+      const handoff = {
+        campaign_id: 'cccccc01', node_id: 'nnnnnn02', idea_id: 'dddddd03', promoted_at: '2026-03-13T00:00:00Z',
+        grounding_audit: { status: 'pass', folklore_risk_score: 0.1, failures: [], timestamp: '2026-03-13T00:00:00Z' },
+        idea_card: {
+          thesis_statement: 'Exercise the canonical delegated approval boundary.',
+          claims: [assumptionClaim('The producer must observe root approval before continuing.')],
+          testable_hypotheses: ['Canonical approval and delegated replay remain coupled.'],
           required_observables: ['approval_boundary'],
           minimal_compute_plan: [{
             step: 'Produce a deterministic approval-bound plan',
@@ -952,13 +950,8 @@ describe('team unified runtime control paths', () => {
             estimated_difficulty: 'moderate',
           }],
         },
-      });
-      fs.writeFileSync(path.join(runDir, 'artifacts', 'outline_seed_v1.json'), JSON.stringify(surface.outline, null, 2) + '\n');
-      fs.writeFileSync(path.join(runDir, 'artifacts', 'idea_handoff_hints_v1.json'), JSON.stringify({
-        version: 1,
-        source_handoff_uri: sourceHandoffUri,
-        hints: surface.hints,
-      }, null, 2) + '\n');
+      };
+      stageIdeaArtifactsIntoRun({ runDir, handoffRecord: handoff, handoffUri: sourceHandoffUri });
       const rootStateManager = initRunState(projectRoot, 'run-approval');
       fs.writeFileSync(
         rootStateManager.policyPath,
@@ -976,6 +969,7 @@ describe('team unified runtime control paths', () => {
         };
       });
       const planToolInput = {
+        ...writeReviewedMethod(projectRoot, handoff, explicitHandoffMethod(handoff)),
         task_id: 'task-approval',
         run_id: 'run-approval',
         project_root: projectRoot,

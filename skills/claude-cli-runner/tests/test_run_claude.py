@@ -77,6 +77,10 @@ case "${mode}" in
     echo "error: unknown option '--safe-mode'" >&2
     exit 1
     ;;
+  only_stderr)
+    echo 'CLI warning only' >&2
+    exit 0
+    ;;
   connection_reset_once_then_success)
     if [[ -n "${state_file}" && ! -f "${state_file}" ]]; then
       printf 'failed\\n' >"${state_file}"
@@ -295,3 +299,10 @@ def test_unrecognized_live_stream_reports_version(tmp_path: Path) -> None:
     assert proc.returncode == 65
     assert not out.exists() and _log_text(log).count("args=") == 1
     assert "stream-json" in proc.stderr and "version 2.1.303" in proc.stderr and "Nullius" in proc.stderr
+
+
+def test_stderr_only_does_not_count_as_assistant_output(tmp_path):
+    proc, out, log = _run_runner(tmp_path, args=["--max-retries", "1"], fake_mode="only_stderr")
+    assert proc.returncode != 0
+    assert not out.exists()
+    assert _log_text(log).count("args=") == 1

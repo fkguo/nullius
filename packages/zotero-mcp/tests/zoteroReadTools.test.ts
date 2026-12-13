@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 
+import { extractZoteroItemIdentifiers, normalizeZoteroArxivId, normalizeZoteroDoi, normalizeZoteroInspireRecid } from '../src/shared/zotero/identifiers.js';
 import { handleToolCall } from '../src/tools/index.js';
 
 describe('zotero-mcp: read tools (tags/export)', () => {
@@ -284,5 +285,82 @@ describe('zotero-mcp: read tools (tags/export)', () => {
     expect(payload.query?.include_children).toBe(true);
     expect(payload.items?.map(m => m.item_key)).toEqual(['HIT1']);
     expect(payload.summary?.matched).toBe(1);
+  });
+});
+
+describe('Zotero INSPIRE numbers', () => {
+  const extract = (archiveLocation: string, extra: string) =>
+    extractZoteroItemIdentifiers({ key: '123ABCDE', data: { archive: 'INSPIRE', archiveLocation, extra } });
+  it('rejects conflicting archive/extra and never truncates a malformed identifier', () => {
+    expect(extract('001', 'INSPIRE: 2').inspire_recid).toBeUndefined();
+    for (const id of ['00', '0', '1.4', '-2', '2e4', '123broken']) {
+      expect(extract(id, 'INSPIRE: ' + id).inspire_recid).toBeUndefined();
+    }
+    expect(extract('00', 'INSPIRE: 0009007199254740993;').inspire_recid).toBe('9007199254740993');
+    expect(normalizeZoteroInspireRecid(Number.MAX_SAFE_INTEGER + 1)).toBeUndefined();
+  });
+});
+
+describe('Complete Zotero identifiers', () => {
+  const ids = (data: Record<string, unknown>) => extractZoteroItemIdentifiers({ key: 'ITEM1234', data });
+
+  it.each([
+    '10.8100/one(72)', '10.8100/one(72', '10.8100/one+', '10.8100/one-', '10.8100/one;',
+    '10.8100/one&two', '10.8100/one?two#3', '10.8100.1/(SICI)1234<44::AID>A;2-X',
+  ])('preserves the full DOI %s', doi => {
+    expect(normalizeZoteroDoi(doi)).toBe(doi);
+    expect(normalizeZoteroDoi('doi: ' + doi)).toBe(doi);
+    const url = 'https://dx.doi.org/' + encodeURIComponent(doi) + '?view=full#section';
+    expect(normalizeZoteroDoi(url)).toBe(doi);
+    expect(ids({ DOI: doi, url, extra: 'DOI: ' + doi.toLowerCase() })).toMatchObject({ doi, warnings: [] });
+  });
+
+  it('distinguishes a labeled field from an incidental citation', () => {
+    const text = 'See 10.8100/other and arXiv:2301.00001';
+    expect(normalizeZoteroDoi(text)).toBeUndefined();
+    expect(normalizeZoteroDoi('https://doi.org/10.8100/invalid%')).toBeUndefined();
+    expect(ids({ extra: text, publicationTitle: 'Volume 2201.33333' })).toEqual({ zotero_item_key: 'ITEM1234', warnings: [] });
+    expect(ids({ extra: 'DOI: 10.8100/direct\n' + text })).toMatchObject({ doi: '10.8100/direct', warnings: [] });
+    expect(ids({ DOI: '10.8100/ok', archive: 'INSPIRE', archiveLocation: '000' })).toMatchObject({ doi: '10.8100/ok' });
+    expect(ids({ DOI: '10.8100/ok', archive: 'INSPIRE', archiveLocation: '000' }).conflicts).toBeUndefined();
+  });
+
+  it('checks complete arXiv IDs and only strips URL syntax in recognized links', () => {
+    expect(normalizeZoteroArxivId('https://arxiv.org/pdf/math.GT/0306083v2.pdf#p3')).toBe('math.GT/0306083v2');
+    expect(normalizeZoteroArxivId('arXiv: hep-ph/9701234V2')).toBe('hep-ph/9701234v2');
+    for (const malformed of ['2401.00001v0', '2401.00001-copy', '2401.00001v1.5', 'path/2401.00001',
+      'https://arxiv.org/abs/../2401.00001', 'https://notarxiv.org/abs/2401.00001', 'hep-th/9701234-no']) {
+      expect(normalizeZoteroArxivId(malformed)).toBeUndefined();
+    }
+    expect(ids({ extra: 'arXiv:2401.00001v2 [hep-ph]', url: 'https://arxiv.org/abs/2401.00001' }))
+      .toMatchObject({ arxiv_id: '2401.00001v2', warnings: [] });
+  });
+
+  it.each([
+    ['doi', { DOI: '10.8100/a', doi: '10.8100/a+' }],
+    ['doi', { DOI: '10.8100/a', url: 'https://doi.org/10.8100/b' }],
+    ['doi', { extra: 'DOI: 10.8100/a\nDOI: 10.8100/b\nDOI: 10.8100/a' }],
+    ['arxiv_id', { archive: 'arXiv', archiveLocation: '2401.00001', extra: 'arXiv:2401.00002' }],
+    ['arxiv_id', { extra: 'arXiv:2401.00001v1; _eprint:2401.00001v2' }],
+    ['inspire_recid', { archive: 'INSPIRE', archiveLocation: '72', extra: 'INSPIRE:71' }],
+    ['inspire_recid', { extra: 'INSPIRE:72; INSPIRE:71' }],
+  ] as const)('reports %s conflicts without selecting the first field', (field, fields) => {
+    const parsed = ids(fields);
+    expect(parsed.conflicts).toEqual([field]);
+    expect(parsed[field]).toBeUndefined();
+    expect(parsed.warnings.join(' ')).toMatch(/conflicting/i);
+  });
+
+  it('returns unresolved conflicts for inspection and excludes them from exact matches', async () => {
+    const row = { key: 'ITEM1234', data: { DOI: '10.1234/x', extra: 'INSPIRE: 1\nINSPIRE: 2' } };
+    vi.stubGlobal('fetch', async () => Response.json([row]));
+    try {
+      const search = await handleToolCall('zotero_search_items', { q: 'x' });
+      expect(JSON.parse(search.content[0].text).items[0].conflicts).toEqual(['inspire_recid']);
+      const exact = await handleToolCall('zotero_find_items', { identifiers: { doi: row.data.DOI } });
+      expect(JSON.parse(exact.content[0].text).items).toEqual([]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

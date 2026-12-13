@@ -1003,6 +1003,7 @@ TXT
             for e in start_events:
                 # cmd is ["bash", <runner_path>, ...]; dispatch must resolve the kimi runner.
                 self.assertEqual(e["cmd"][1], resolved_kimi_runner)
+                self.assertEqual(e["cmd"][e["cmd"].index("--tool-mode") + 1], "none")
 
             cmd_by_model = {e["model"]: e["cmd"] for e in start_events}
             self.assertNotIn("--model", cmd_by_model["kimi/default"])

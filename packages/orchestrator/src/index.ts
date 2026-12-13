@@ -1,5 +1,5 @@
 // @nullius/orchestrator — public package exports
-export const VERSION = '0.6.1';
+export const VERSION = '0.7.0';
 export { runCli, type CliIo } from './cli.js';
 
 export * from './types.js';
@@ -65,7 +65,7 @@ export {
   selectDelegatedFeedbackFollowupTask,
   selectDelegatedComputationFollowupTask,
   stageContentInRunDir,
-  stageIdeaArtifactsIntoRun,
+  stageIdeaArtifactsIntoRunFromPath,
   executeComputationManifest,
   followupRuntimeToolsForTaskKind,
   type ComputeBridgeInput,
@@ -103,4 +103,5 @@ export * from './team-execution-view.js';
 export * from './team-unified-runtime.js';
 
 export { assertWritableRunId } from './run-paths.js';
+export { assertComputationStaging } from './computation/staging.js';
 export { resolveUnderRoot } from './computation/path-safety.js';

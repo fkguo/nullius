@@ -27,8 +27,9 @@ function createSchemaRegistry(): SchemaRegistry {
   return registry;
 }
 
-export function getSchemaValidator(schemaName: SchemaName): ValidateFunction {
-  const validator = ajv.getSchema(getSchemaId(schemaName));
+export function getSchemaValidator(schemaName: SchemaName, definition?: string): ValidateFunction {
+  const id = getSchemaId(schemaName);
+  const validator = ajv.getSchema(definition ? `${id}#/$defs/${definition}` : id);
   if (!validator) {
     throw new Error(`Missing REP schema validator for ${schemaName}.`);
   }

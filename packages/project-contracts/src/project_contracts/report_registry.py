@@ -6,18 +6,14 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .markdown_visibility import visible_markdown, without_inline_code
+from .report_links import local_link_path, markdown_link_targets
 
 
 REGISTRY_START = "<!-- MAIN_RESEARCH_REPORT_REGISTRY_START -->"
 REGISTRY_END = "<!-- MAIN_RESEARCH_REPORT_REGISTRY_END -->"
 SAFE_REPORT_ID = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
-# Keep optional Markdown titles out of the destination. In particular, a
-# navigation declaration must not become part of a filesystem path or fragment.
-MARKDOWN_LINK = re.compile(r"""\[[^\]\n]+\]\(\s*([^)\n]+?)(?:\s+(?:"[^"\n]*"|'[^'\n]*'))?\s*\)""")
-
-
-def markdown_link_targets(text: str) -> list[str]:
-    return MARKDOWN_LINK.findall(without_inline_code(text))
+REGISTRY_FRAGMENT = "main-research-report"
+REGISTRY_COLUMNS = ["Report ID", "Report", "SHA-256", "Supersedes", "Superseded by"]
 
 
 @dataclass(frozen=True)
@@ -57,35 +53,109 @@ def _values(block: str, label: str) -> list[str]:
     ]
 
 
-def _parse_rows(block: str, errors: list[dict[str, str]]) -> dict[str, RegistryRow]:
+def _registry_addressed(text: str) -> bool:
+    """The unsuffixed fragment selects the first matching heading only."""
+    owner = 0
+    previous = ""
+    for line in text.splitlines():
+        if line in {REGISTRY_START, REGISTRY_END}:
+            if not owner:
+                return False
+            if line == REGISTRY_END:
+                return True
+        if not owner and re.search(rf"""<[A-Za-z][^>]*\s(?:id|name)\s*=\s*['"]?{REGISTRY_FRAGMENT}['"\s>]""",
+                                   without_inline_code(line), re.IGNORECASE):
+            return False
+        heading = re.match(r"^ {0,3}(#{1,6})(?:[ \t]+(.*))?$", line)
+        if heading:
+            level = len(heading[1])
+            title = re.sub(r"[ \t]+#+[ \t]*$", "", heading[2] or "").strip()
+        elif previous and re.fullmatch(r" {0,3}(?:=+|-+)[ \t]*", line):
+            level = 1 if "=" in line else 2
+            title = previous
+        else:
+            previous = line.strip() if not line.startswith(("    ", "\t")) else ""
+            continue
+        previous = ""
+        if owner and level <= owner:
+            return False
+        # Account for common inline formatting when checking anchor collisions.
+        title = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", title)
+        title = re.sub(r"\b_+(.+?)_+\b", r"\1", title)
+        fragment = re.sub(r"[^\w -]", "", " ".join(title.lower().split())).replace(" ", "-")
+        if fragment == REGISTRY_FRAGMENT:
+            if owner:
+                return False
+            owner = level
+    return False
+
+
+def _cells(line: str) -> list[str]:
+    # GFM splits at unescaped pipes, including pipes inside code spans. Only
+    # one optional border on each side is syntax. Empty cells still count.
+    cells = re.split(r"(?<!\\)\|", line.strip())
+    if cells and not cells[0]:
+        cells.pop(0)
+    if cells and not cells[-1]:
+        cells.pop()
+    return [cell.strip().replace(r"\|", "|") for cell in cells]
+
+
+def _parse_rows(block: str, first_line: int, errors: list[dict[str, str]]) -> dict[str, RegistryRow]:
     rows: dict[str, RegistryRow] = {}
-    for line in block.splitlines():
-        if not line.strip().startswith("|"):
+    lines = block.splitlines()
+    header = next((i for i, line in enumerate(lines) if _cells(line) == REGISTRY_COLUMNS), None)
+    if header is None or header + 1 >= len(lines):
+        errors.append(_issue("invalid_registry_table", f"line {first_line}: missing five-column report table header or delimiter"))
+        return rows
+    if header and lines[header - 1].strip():
+        errors.append(_issue("invalid_registry_table", f"line {first_line + header}: separate the table from the preceding list with a blank line"))
+    delimiter = _cells(lines[header + 1])
+    if (len(delimiter) != 5 or not all(re.fullmatch(r":?-+:?", cell) for cell in delimiter)
+            or any(line.startswith(("    ", "\t")) for line in lines[header:header + 2])):
+        errors.append(_issue("invalid_registry_table", f"line {first_line + header + 1}: expected a five-column table delimiter"))
+    ended = False
+    for i, line in enumerate(lines):
+        where = f"line {first_line + i}"
+        if i in {header, header + 1}:
             continue
-        cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
-        if len(cells) != 5 or cells[0] in {"Report ID", "---"} or set(cells[0]) == {"-"}:
+        if i < header:
+            if "|" in line and not line.startswith(("- Current report ID:", "- Current report:")):
+                errors.append(_issue("invalid_registry_row", f"{where}: report row outside the registry table"))
             continue
+        if not line.strip():
+            ended = True
+            continue
+        if ended or line.startswith(("    ", "\t")):
+            errors.append(_issue("invalid_registry_row", f"{where}: report row outside the registry table"))
+        cells = _cells(line)
+        if len(cells) != 5:
+            errors.append(_issue("invalid_registry_row", f"{where}: expected five report columns, found {len(cells)}"))
+            # A renderer may truncate extra cells. Check the displayed report
+            # as well so the digest and chain diagnostics survive the error.
+            if len(cells) < 5:
+                continue
         report_id = cells[0].strip("`")
-        report_links = markdown_link_targets(cells[1])
+        report_links = markdown_link_targets(cells[1], require_unique=True)
         if len(report_links) != 1:
-            errors.append(_issue("registry_report_link_not_unique", f"registry Report cell for {report_id} must contain exactly one Markdown link"))
+            errors.append(_issue("registry_report_link_not_unique", f"{where}: Report cell for {report_id} needs exactly one visible [label](target) link"))
             continue
-        target = report_links[0].strip()
+        target = report_links[0]
         sha256 = cells[2].strip("`")
         supersedes = cells[3].strip("`")
         superseded_by = cells[4].strip("`")
         if report_id in rows:
-            errors.append(_issue("duplicate_report_id", f"duplicate registry row for {report_id}"))
+            errors.append(_issue("duplicate_report_id", f"{where}: duplicate registry row for {report_id}"))
             continue
         rows[report_id] = RegistryRow(report_id, target, sha256, supersedes, superseded_by)
     return rows
 
 
 def _resolve_target(project_root: Path, row: RegistryRow, errors: list[dict[str, str]]) -> Path | None:
-    if not row.target or row.target.startswith(("/", "file:", "http:", "https:")):
+    target = local_link_path(row.target)
+    if target is None:
         errors.append(_issue("invalid_report_target", f"{row.report_id} must use a project-relative Markdown link"))
         return None
-    target = Path(row.target.split("#", 1)[0])
     if ".." in target.parts:
         errors.append(_issue("invalid_report_target", f"{row.report_id} target cannot contain parent traversal"))
         return None
@@ -143,6 +213,8 @@ def load_report_registry(project_root: Path) -> RegistryState:
     root = project_root.expanduser().resolve()
     index = root / "project_index.md"
     errors: list[dict[str, str]] = []
+    if index.is_symlink():
+        return RegistryState("", "", {}, {}, [_issue("invalid_project_index", "the root project_index.md cannot be a symbolic link")])
     if not index.is_file():
         return RegistryState("", "", {}, {}, [_issue("missing_project_index", "project_index.md is required")])
     index_text = visible_markdown(
@@ -152,17 +224,20 @@ def load_report_registry(project_root: Path) -> RegistryState:
     block = _between(index_text)
     if block is None:
         return RegistryState("", "", {}, {}, [_issue("invalid_registry_markers", "the report registry markers must occur once and in order")])
+    if not _registry_addressed(index_text):
+        errors.append(_issue("invalid_registry_section", f"project_index.md#{REGISTRY_FRAGMENT} does not address the section containing the registry markers"))
     current_ids = _values(block, "Current report ID")
     current_reports = _values(block, "Current report")
     if len(current_ids) != 1 or len(current_reports) != 1:
         errors.append(_issue("current_report_pointer_not_unique", "the registry must declare exactly one current report ID and link"))
     current_id = current_ids[0] if current_ids else ""
     current_report_value = current_reports[0] if len(current_reports) == 1 else ""
-    current_links = markdown_link_targets(current_report_value)
-    if current_report_value and current_report_value != "(none yet)" and len(current_links) != 1:
-        errors.append(_issue("current_report_link_not_unique", "the current report pointer must contain exactly one Markdown link"))
-    current_target = current_links[0].strip() if len(current_links) == 1 else ""
-    rows = _parse_rows(block, errors)
+    current_links = markdown_link_targets(current_report_value, require_unique=True)
+    if current_report_value and current_report_value.strip("`") != "(none yet)" and len(current_links) != 1:
+        errors.append(_issue("current_report_link_not_unique", "the current report pointer needs exactly one visible [label](target) link"))
+    current_target = current_links[0] if len(current_links) == 1 else ""
+    first_line = index_text.count("\n", 0, index_text.index(REGISTRY_START)) + 1
+    rows = _parse_rows(block, first_line, errors)
     if not current_id or current_id == "(none yet)" or not current_target:
         errors.append(_issue("no_current_report", "no main research report is promoted"))
         return RegistryState(current_id, current_target, rows, {}, errors)

@@ -98,8 +98,8 @@ def evidence_family_ir(*, modeled_shared: bool) -> dict:
             ),
             "exported": True,
         },
-        {"id": criterion, "label": "criterion", "type": "claim", "exported": False},
-        {"id": other, "label": "other", "type": "claim", "exported": False},
+        {"id": criterion, "label": "generality", "type": "claim", "content": "The response sign also distinguishes a second pair of explanations.", "exported": False},
+        {"id": other, "label": "novelty", "type": "claim", "content": "The prior study leaves the sign of the response open.", "exported": False},
         observation(ev_one, "ev_one"),
         observation(ev_two, "ev_two"),
         {
@@ -110,13 +110,6 @@ def evidence_family_ir(*, modeled_shared: bool) -> dict:
             "exported": False,
         },
         {
-            "id": "p::downstream_reach",
-            "label": "downstream_reach",
-            "type": "claim",
-            "content": "The resulting discriminator can be reused in a subsequent comparison of the same response.",
-            "exported": False,
-        },
-        {
             "id": "p::mechanism_insight",
             "label": "mechanism_insight",
             "type": "claim",
@@ -124,17 +117,17 @@ def evidence_family_ir(*, modeled_shared: bool) -> dict:
             "exported": False,
         },
         {
-            "id": "p::testability_timing",
-            "label": "testability_timing",
+            "id": "p::testability",
+            "label": "testability",
             "type": "claim",
-            "content": "The required repeated-result records are available for the comparison now.",
+            "content": "The explanations predict opposite signs for the recorded response.",
             "exported": False,
         },
         {
-            "id": "p::verification_cost",
-            "label": "verification_cost",
+            "id": "p::new_applications",
+            "label": "new_applications",
             "type": "claim",
-            "content": "One bounded comparison decides whether the predicted response separation is present.",
+            "content": "The response sign would distinguish two interpretations of a second measurement.",
             "exported": False,
         },
     ]
@@ -384,8 +377,13 @@ def test_extract_posterior_end_shape(tmp_path, fixtures_dir) -> None:
     )
 
 
+@pytest.mark.parametrize("claim", [
+    "The idea merits sustained verification effort.",
+    "The idea would make a substantive\nscientific contribution.",
+    "The idea would make a\t substantive\u00a0scientific contribution.",
+])
 def test_extract_posterior_rejects_unchanged_scaffold_claim(
-    tmp_path, fixtures_dir
+    tmp_path, fixtures_dir, claim
 ) -> None:
     gaia_dir = tmp_path / "pkg" / ".gaia"
     gaia_dir.mkdir(parents=True)
@@ -393,11 +391,19 @@ def test_extract_posterior_rejects_unchanged_scaffold_claim(
     ir = json.loads((fixtures_dir / "ir_sample.json").read_text(encoding="utf-8"))
     next(item for item in ir["knowledges"] if item.get("label") == "worth")[
         "content"
-    ] = "The idea merits sustained verification effort."
+    ] = claim
     (gaia_dir / "ir.json").write_text(json.dumps(ir), encoding="utf-8")
 
     with pytest.raises(ValueError, match="generic axis text"):
         extract.extract_posterior(tmp_path / "pkg", "worth", tmp_path)
+
+
+def test_scaffold_check_preserves_a_qualified_proposition(ir) -> None:
+    worth = next(item for item in ir["knowledges"] if item.get("label") == "worth")
+    claim = "The idea would make a substantive\nscientific contribution by predicting a sign reversal."
+    worth["content"] = claim
+    extract.require_idea_specific_reasoning_claims(ir)
+    assert worth["content"] == claim
 
 
 def test_extract_posterior_requires_artifacts(tmp_path) -> None:
@@ -463,13 +469,15 @@ def test_find_project_root_walks_up_to_nullius_marker(tmp_path) -> None:
     assert extract.find_project_root(nested) == tmp_path
 
 
-def test_find_project_root_none_without_marker(tmp_path) -> None:
+def test_find_project_root_none_without_marker(project_without_marker) -> None:
+    tmp_path = project_without_marker
     nested = tmp_path / "argument-graphs" / "x-gaia"
     nested.mkdir(parents=True)
     assert extract.find_project_root(nested) is None
 
 
-def test_main_requires_a_project_root(tmp_path, capsys) -> None:
+def test_main_requires_a_project_root(project_without_marker, capsys) -> None:
+    tmp_path = project_without_marker
     # Checked before gaia is even resolved: without a portable base there
     # is nothing worth extracting into the store.
     package = tmp_path / "pkg"
@@ -496,6 +504,42 @@ register_prior(sub, value=0.7,
 
 def test_discipline_scan_passes_clean_module() -> None:
     assert extract.scan_discipline(CLEAN_MODULE) == ([], [])
+
+
+def test_rationale_markers_agree_across_source_compiled_graph_and_readers(ir):
+    import render_argument_graph as graph
+    import render_detailed_reasoning as details
+    from validate_close_prior_gate import validate_tension_resolution_consistency
+
+    source = CLEAN_MODULE.replace("anchor:", "Anchor ：").replace("reader_reasoning:", "Reader_reasoning :")
+    assert extract.scan_discipline(source) == ([], [])
+    observation = "Evidence_family ： result-2； Correlation_model : single； 依据见原文。Anchor ： artifact Trial²"
+    assert observation_rationale_parts(observation) == ("result-2", "single", "依据见原文。", "artifact Trial²")
+    note = "Reader_reasoning ： The signs differ. Resolution_evidence : mechanism. Anchor ： Trial²"
+    ir["strategies"][0]["steps"][0]["reasoning"] = note
+    extract.require_authored_infer_rationales(ir)
+    matrix = {"tension_resolution": {"grade": "substantial"}}
+    assert validate_tension_resolution_consistency(matrix, ir) == []
+    assert details._rationale_parts(note) == ("The signs differ.", "Trial²")
+    assert graph.split_anchors(note) == ("The signs differ.", ["Trial²"])
+
+
+@pytest.mark.parametrize("marker", ["nonanchor:", "anchor: different. Anchor ："])
+def test_rationale_rejects_ambiguous_or_accidental_anchors(ir, marker):
+    assert extract.scan_discipline(CLEAN_MODULE.replace("anchor:", marker))[0]
+    step = ir["strategies"][0]["steps"][0]
+    step["reasoning"] = step["reasoning"].replace("anchor:", marker)
+    with pytest.raises(ValueError):
+        extract.require_authored_infer_rationales(ir)
+
+
+def test_classification_alone_is_not_an_explanation(ir):
+    ir["strategies"][0]["steps"][0]["reasoning"] = "reader_reasoning: resolution_evidence: mechanism. anchor: source"
+    with pytest.raises(ValueError):
+        extract.require_authored_infer_rationales(ir)
+    for label in ("unrelated_resolution_evidence: mechanism", "resolution_evidence: mechanism-extra",
+                  "resolution_evidence: mechanism. Resolution_evidence ： discriminating_test"):
+        assert not extract.has_resolution_evidence_clause(f"{label}. anchor: reference")
 
 
 def test_discipline_scan_flags_off_grade_pair() -> None:
@@ -644,9 +688,9 @@ def test_discipline_scan_resolves_module_aliases() -> None:
 STRONG_REACH = (
     "from gaia.engine.lang import claim, infer, observe\n"
     "worth = claim('Worth.', title='worth')\n"
-    "downstream_reach = claim('Reach.', title='downstream_reach')\n"
+    "generality = claim('Reach.', title='generality')\n"
     "ev = observe('Chains recorded.', rationale='evidence_family: reach-chain; correlation_model: single; ctx. anchor: idea card')\n"
-    "infer(ev, hypothesis=downstream_reach, p_e_given_h=0.90,\n"
+    "infer(ev, hypothesis=generality, p_e_given_h=0.90,\n"
     "      p_e_given_not_h=0.03,\n"
     "      rationale='reader_reasoning: {clause}broad reach. anchor: idea card')\n"
 )
@@ -710,14 +754,14 @@ def test_scan_rejects_non_literal_prior_value() -> None:
 
 
 def test_strong_grade_on_other_claims_needs_no_domains() -> None:
-    source = STRONG_REACH.replace("downstream_reach", "mechanism_insight")
+    source = STRONG_REACH.replace("generality", "mechanism_insight")
     violations, _ = extract.scan_discipline(source.format(clause=""))
     assert violations == []
 
 
 def test_strong_raise_requires_plain_hypothesis_variable() -> None:
     source = STRONG_REACH.format(clause="").replace(
-        "hypothesis=downstream_reach", "hypothesis=claims['reach']"
+        "hypothesis=generality", "hypothesis=claims['reach']"
     )
     violations, _ = extract.scan_discipline(source)
     assert any("plain claim variable" in v for v in violations)
@@ -782,19 +826,19 @@ def test_scan_still_allows_direct_module_attribute_call() -> None:
 
 
 def test_strong_reach_identified_by_claim_title_needs_domains() -> None:
-    # Bypass 2: naming the claim variable anything but downstream_reach
-    # (`reach = claim(..., title="downstream_reach")`) skipped the >= 3-domain
+    # Bypass 2: naming the claim variable anything but generality
+    # (`reach = claim(..., title="generality")`) skipped the >= 3-domain
     # gate, which keyed only on the variable name. Identity is the title.
     source = (
         "from gaia.engine.lang import claim, infer, observe\n"
         "worth = claim('Worth.', title='worth')\n"
-        "reach = claim('Reach.', title='downstream_reach')\n"
+        "reach = claim('Reach.', title='generality')\n"
         "ev = observe('Chains.', rationale='evidence_family: titled-reach; correlation_model: single; ctx. anchor: idea card')\n"
         "infer(ev, hypothesis=reach, p_e_given_h=0.90, p_e_given_not_h=0.03,\n"
         "      rationale='broad reach. anchor: idea card')\n"
     )
     violations, _ = extract.scan_discipline(source)
-    assert any("downstream_reach update without" in v for v in violations)
+    assert any("generality update without" in v for v in violations)
 
 
 def test_strong_reach_by_title_with_domains_passes() -> None:
@@ -803,7 +847,7 @@ def test_strong_reach_by_title_with_domains_passes() -> None:
     source = (
         "from gaia.engine.lang import claim, infer, observe\n"
         "worth = claim('Worth.', title='worth')\n"
-        "reach = claim('Reach.', title='downstream_reach')\n"
+        "reach = claim('Reach.', title='generality')\n"
         "ev = observe('Chains.', rationale='evidence_family: titled-reach; correlation_model: single; ctx. anchor: idea card')\n"
         "infer(ev, hypothesis=reach, p_e_given_h=0.90, p_e_given_not_h=0.03,\n"
         "      rationale='reader_reasoning: domains: first; second; third. "
@@ -831,14 +875,14 @@ def test_strong_reach_with_domains_hidden_in_anchor_is_rejected() -> None:
     source = (
         "from gaia.engine.lang import claim, infer, observe\n"
         "worth = claim('Worth.', title='worth')\n"
-        "downstream_reach = claim('Reach.', title='downstream_reach')\n"
+        "generality = claim('Reach.', title='generality')\n"
         "ev = observe('Chains.', rationale='evidence_family: hidden-domain; correlation_model: single; ctx. anchor: idea card')\n"
-        "infer(ev, hypothesis=downstream_reach, p_e_given_h=0.90,\n"
+        "infer(ev, hypothesis=generality, p_e_given_h=0.90,\n"
         "      p_e_given_not_h=0.03,\n"
         "      rationale='reach. anchor: idea card; domains: a; b; c')\n"
     )
     violations, _ = extract.scan_discipline(source)
-    assert any("downstream_reach update without" in v for v in violations)
+    assert any("generality update without" in v for v in violations)
 
 
 def write_fake_gaia(tmp_path, fixtures_dir=None):
@@ -906,6 +950,7 @@ def test_main_explicit_exception_marks_exploration_only(
             "--project-root", str(tmp_path),
             "--gaia-bin", str(fake_gaia),
             "--allow-discipline-warnings",
+            "--campaign-id", "01234567", "--node-id", "01234568", "--revision", "2",
         ]
     )
     out = capsys.readouterr()
@@ -915,6 +960,7 @@ def test_main_explicit_exception_marks_exploration_only(
     # The exception is explicit and the product is quarantined: the
     # reference is marked so the writeback contract refuses it.
     assert posterior["gaia_package_ref"].startswith("exploration-only:")
+    assert "assessment_scope" not in posterior and "extraction" not in posterior
     assert posterior["value"] == pytest.approx(0.8499370175790979)
 
 
@@ -1383,3 +1429,86 @@ def test_transient_preread_failure_never_authorizes_the_survivor(
     assert not (docs / "detailed-reasoning.manifest.json").exists()
     page = (package / "argument-graph.html").read_text(encoding="utf-8")
     assert '"doc_href":' not in page
+
+
+def test_bound_cli_preserves_graph_and_beliefs_and_rejects_unchanged_inference(
+    tmp_path, fixtures_dir, capsys
+):
+    package = write_clean_package(tmp_path)
+    fake = write_fake_gaia(tmp_path, fixtures_dir)
+    args = [
+        "--package", str(package), "--project-root", str(tmp_path),
+        "--gaia-bin", str(fake), "--no-render",
+        "--campaign-id", "01234567", "--node-id", "01234568", "--revision", "2",
+    ]
+    assert extract.main(args) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["extraction"]["revision"] == 2
+    assert result["assessment_scope"] == "scientific_merit"
+    assert "assessment_scope" not in result["extraction"]
+    for key, name in [("ir_ref", "ir.json"), ("beliefs_ref", "beliefs.json")]:
+        rel, digest = result["extraction"][key].removeprefix("project://").split("#sha256:")
+        data = (tmp_path / rel).read_bytes()
+        assert data == (package / ".gaia" / name).read_bytes()
+        assert hashlib.sha256(data).hexdigest() == digest
+    assert extract.main(args) == 0
+    assert json.loads(capsys.readouterr().out) == result
+
+    fake.write_text(fake.read_text().replace('if [ "$1" = "run" ]; then', 'if false; then'))
+    assert extract.main(args) == 2
+    captured = capsys.readouterr()
+    assert not captured.out
+    assert "did not refresh" in captured.err
+
+
+def test_incomplete_write_target_rejected_before_inference(tmp_path):
+    with pytest.raises(SystemExit) as error:
+        extract.main(["--package", str(tmp_path), "--node-id", "01234567"])
+    assert error.value.code == 2
+
+
+def test_package_outside_project_rejected_before_compile(tmp_path, fixtures_dir, capsys):
+    project = tmp_path / "project"
+    project.mkdir()
+    package = write_clean_package(tmp_path)
+    fake = write_fake_gaia(tmp_path, fixtures_dir)
+    assert extract.main([
+        "--package", str(package), "--project-root", str(project),
+        "--gaia-bin", str(fake), "--no-render",
+    ]) == 2
+    assert not (package / ".gaia" / "ir.json").exists()
+    assert "project root" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("extra", ["detached", "detached_repeat", "neutral", "connected_repeat"])
+def test_count_only_unique_likelihood_paths(ir, beliefs, tmp_path, capsys, extra):
+    gaia_dir = tmp_path / "pkg" / ".gaia"
+    gaia_dir.mkdir(parents=True)
+    note = json.loads(json.dumps(ir["knowledges"][2]))
+    note.update(id="p::note", label="note")
+    if extra in {"detached", "neutral"}:
+        support = note["metadata"]["supported_by"][0]
+        support["rationale"] = support["rationale"].replace("executed-check", "other-note")
+    ir["knowledges"].append(note)
+    if extra in {"connected_repeat", "neutral"}:
+        edge = dict(ir["strategies"][0], conclusion=note["id"], strategy_id="infer_note")
+        if extra == "neutral":
+            edge["conditional_probabilities"] = [0.5, 0.5]
+        ir["strategies"].append(edge)
+    (gaia_dir / "ir.json").write_text(json.dumps(ir))
+    (gaia_dir / "beliefs.json").write_text(json.dumps(beliefs))
+    assert extract.count_observations(ir) == 3
+    if extra == "connected_repeat":
+        with pytest.raises(ValueError, match="is reused"):
+            extract.extract_posterior(gaia_dir.parent, "worth", tmp_path)
+    else:
+        posterior = extract.extract_posterior(gaia_dir.parent, "worth", tmp_path)
+        assert posterior["evidence_count"] == 2
+        assert "raw_observation_count=3, evidence_count=2" in capsys.readouterr().err
+
+
+def test_neutral_step_on_an_indirect_path_cannot_add_a_vote(ir):
+    ir["strategies"][1]["conditional_probabilities"] = [0.4, 0.4]
+    records = extract.audit_evidence_families(ir)
+    assert extract.count_root_evidence_families(records) == 1
+    assert len(records) == 2

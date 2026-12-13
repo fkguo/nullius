@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('../src/source/arxivSource.js', () => ({
-  normalizeArxivId: vi.fn((id: string) => (id.match(/^\d{4}\.\d{4,5}/) ? id : null)),
+  normalizeArxivRevision: vi.fn((id: string) => (id.match(/^\d{4}\.\d{4,5}/) ? id : null)),
   checkSourceAvailability: vi.fn(),
 }));
 
@@ -11,7 +11,7 @@ const { getDownloadUrls } = await import('../src/source/downloadUrls.js');
 describe('getDownloadUrls', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    vi.mocked(arxivSource.normalizeArxivId).mockImplementation(
+    vi.mocked(arxivSource.normalizeArxivRevision).mockImplementation(
       (id: string) => (id.match(/^\d{4}\.\d{4,5}/) ? id : null)
     );
   });

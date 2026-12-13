@@ -28,12 +28,13 @@ from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
 
+from md_utils import without_examples
 from team_config import load_team_config  # type: ignore
 
 
-SECTION_PATTERNS = (
-    r"^##\s+(?:\d+\.\s*)?References\b.*$",
-    r"^##\s+(?:\d+\.\s*)?参考文献\b.*$",
+_REFERENCES_HEADING = re.compile(
+    r"^ {0,3}##[ \t]+[*_`]*(?:\d+[.)][ \t]*)?[*_`]*(?:References|参考文献)"
+    r"[*_`:：]*(?:[ \t]*\([^()\n]*\))?[*_`:：]*(?:[ \t]+#+)?[ \t]*$", re.I | re.M,
 )
 
 _INLINE_CODE_2_RE = re.compile(r"``[^`]*``")
@@ -189,15 +190,13 @@ def _has_pub_time_signal(line: str) -> bool:
 
 
 def _find_section(text: str) -> tuple[str | None, int, int]:
-    for pat in SECTION_PATTERNS:
-        m = re.search(pat, text, flags=re.MULTILINE)
-        if not m:
-            continue
-        start = m.end()
-        m2 = re.search(r"^##\s+", text[start:], flags=re.MULTILINE)
-        end = start + (m2.start() if m2 else len(text) - start)
-        return text[start:end].strip(), m.start(), end
-    return None, -1, -1
+    matches = list(_REFERENCES_HEADING.finditer(text))
+    if len(matches) != 1:
+        return None, -1, -1
+    m = matches[0]
+    nxt = re.search(r"^ {0,3}#{1,2}[ \t]+", text[m.end():], re.MULTILINE)
+    end = m.end() + nxt.start() if nxt else len(text)
+    return text[m.end():end].removeprefix("\n"), m.start(), end
 
 
 def _line_number(text: str, offset: int) -> int:
@@ -237,26 +236,18 @@ def main() -> int:
     if stage not in ("exploration", "development", "publication"):
         stage = "development"
 
-    text = args.notes.read_text(encoding="utf-8", errors="replace")
+    text = without_examples(args.notes.read_text(encoding="utf-8", errors="replace"))
     section, start_offset, end_offset = _find_section(text)
     if section is None:
         print("[fail] references gate failed")
-        print("[error] Missing '## References' (or '## 参考文献') section in the main document.")
+        print("[error] Expected one '## References' (or '## 参考文献') section in the main document.")
         return 1
 
     errors: list[str] = []
     base_line = _line_number(text, start_offset)
     entries: list[tuple[int, str]] = []
 
-    # Ignore fenced blocks inside References (users sometimes show examples).
-    in_fence = False
     for i, ln in enumerate(section.splitlines(), start=1):
-        stripped = ln.strip()
-        if stripped.startswith("```") or stripped.startswith("~~~"):
-            in_fence = not in_fence
-            continue
-        if in_fence:
-            continue
         ln_no_code = _strip_inline_code_spans(ln)
         # Only treat a line as a reference entry if it defines an HTML anchor id/name for "ref-<Key>".
         # This prevents instruction/example lines like "Cite in text as [@Key](#ref-Key)" from being

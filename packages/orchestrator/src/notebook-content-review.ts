@@ -3,6 +3,7 @@ import * as path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import { TextDecoder } from 'node:util';
+import { locateQuotation, notebookReply } from './notebook-review-input.js';
 import { fromMarkdown } from 'mdast-util-from-markdown';
 import { mathFromMarkdown } from 'mdast-util-math';
 import { math } from 'micromark-extension-math';
@@ -359,22 +360,23 @@ function assertScope(scope: NotebookReviewScope, runDir: string, runId: string, 
 
 function assertAnchors(anchors: unknown, text: string, from: number, to: number, bodyStart?: number): void {
   const lines = text.split('\n');
-  if (Array.isArray(anchors) && anchors.length === 0 && lines.slice(from - 1, to).every(line => !line.trim())) return;
+  const hasBody = lines.slice((bodyStart ?? from) - 1, to).some(line => line.trim());
+  // A title-only section still needs its own review and reasoning. There
+  // is no body to quote, but any supplied quotation must match the source.
+  if (!hasBody && Array.isArray(anchors) && !anchors.length) return;
   if (!Array.isArray(anchors) || !anchors.length) throw new Error('review coverage lacks concrete source anchors');
-  let bodyAnchored = bodyStart === undefined;
+  let bodyAnchored = !hasBody || bodyStart === undefined;
   for (const anchor of anchors) {
-    if (!object(anchor) || !Number.isInteger(anchor.start_line) || !Number.isInteger(anchor.end_line)
-      || anchor.start_line < from || anchor.end_line > to || anchor.end_line < anchor.start_line
-      || typeof anchor.quote !== 'string' || !anchor.quote.trim()
-      || !lines.slice(anchor.start_line - 1, anchor.end_line).join('\n').includes(anchor.quote)) throw new Error('review source anchor does not match the reviewed bytes');
+    if (!object(anchor) || typeof anchor.quote !== 'string' || !anchor.quote.trim()) throw new Error('review needs a source quotation');
+    const implicit = anchor.start_line === undefined && anchor.end_line === undefined;
+    const lo = implicit ? from : anchor.start_line;
+    const hi = implicit ? to : anchor.end_line;
+    if (!Number.isInteger(lo) || !Number.isInteger(hi) || lo < from || hi > to || hi < lo) throw new Error('review anchor outside section');
+    const region = lines.slice(lo - 1, hi).join('\n');
+    const { start, original } = locateQuotation(region, anchor.quote, implicit);
     if (bodyStart !== undefined) {
-      const region = lines.slice(anchor.start_line - 1, anchor.end_line).join('\n');
-      let offset = region.indexOf(anchor.quote);
-      while (offset !== -1) {
-        const quoteStart = anchor.start_line + region.slice(0, offset).split('\n').length - 1;
-        if (anchor.quote.split('\n').some((line: string, index: number) => line.trim() && quoteStart + index >= bodyStart)) { bodyAnchored = true; break; }
-        offset = region.indexOf(anchor.quote, offset + 1);
-      }
+      const quoteStart = lo + region.slice(0, start).split('\n').length - 1;
+      if (original.split('\n').some((line, i) => line.trim() && quoteStart + i >= bodyStart)) bodyAnchored = true;
     }
   }
   if (!bodyAnchored) throw new Error('review cites only a heading instead of this section\'s body');
@@ -398,8 +400,7 @@ export function assessNotebookReviewReport(report: unknown, scope: NotebookRevie
     if (!section) throw new Error('reviewed section is outside the frozen whole-notebook scope');
     const notebookText = texts.get(scope.notebook.path)!;
     const bodyStart = section.heading === '(front matter)' ? section.start_line : section.start_line + section.heading.split('\n').length;
-    const hasBody = notebookText.split('\n').slice(bodyStart - 1, section.end_line).some(line => line.trim());
-    assertAnchors(item.anchors, notebookText, section.start_line, section.end_line, hasBody ? bodyStart : undefined);
+    assertAnchors(item.anchors, notebookText, section.start_line, section.end_line, bodyStart);
     ids.add(item.section_id); reviewed++;
     if (item.status !== 'complete') sectionsComplete = false;
     if (item.status === 'unavailable') coverageComplete = false;
@@ -508,9 +509,9 @@ function assessNotebookExecution(projectRoot: string, runDir: string, runId: str
       result.independence = { ...meta.independence, review_seats: 1, reviewer_identity: agents[0].family_evidence,
         method: 'single full-text semantic assessment; method independence not machine verified', input_framing: 'not_machine_verified',
         packet_structure: 'full notebook, scope inventory and declared dependencies; no separate expected-verdict input' };
-      const rawPath = resolveVerifiedRunArtifact(runDir, runId, execution.report_ref, 'reviewer report').filePath;
+      const { filePath: rawPath, bytes } = resolveVerifiedRunArtifact(runDir, runId, execution.report_ref, 'reviewer report');
       if (path.resolve(agents[0].out) !== path.join(executionRoot, path.relative(projectRoot, rawPath))) throw new Error('report is not the launcher-executed reviewer output');
-      const report = loadVerifiedRunJson<unknown>(runDir, runId, execution.report_ref, 'notebook semantic report');
+      const report = notebookReply(bytes);
       const assessed = assessNotebookReviewReport(report, scope, texts, execution.scope_ref.sha256);
       result.sections_reviewed = assessed.reviewed; result.findings = assessed.findings;
       if (execution.exit_status !== 0) return { ...result, status: 'unavailable', reason: 'Reviewer process did not finish successfully.' };

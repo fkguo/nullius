@@ -48,7 +48,11 @@ function normalizeArtifactPath(relPath) {
 }
 
 function inferDistDirName(pkgJson) {
-  const relativePaths = collectArtifactPaths(pkgJson)
+  // Handwritten launchers and exported metadata live outside the compiler
+  // output. They still participate in the separate entry existence check.
+  const entries = [pkgJson.main, pkgJson.module, pkgJson.types]
+    .filter(value => typeof value === 'string' && value.trim());
+  const relativePaths = (entries.length ? entries : collectArtifactPaths(pkgJson))
     .map(normalizeArtifactPath)
     .filter(relPath => relPath !== '');
   if (relativePaths.length === 0) {

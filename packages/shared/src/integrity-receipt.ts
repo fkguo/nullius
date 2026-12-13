@@ -21,13 +21,19 @@
  * syscalls. We never rewrite past lines; the file grows monotonically with
  * approval history.
  *
- * ## Schema (v1)
+ * ## Bound receipts (schema 2)
+ *
+ * Schema 1 entries remain readable history. They never authorize a request.
  *
  * ```jsonc
  * {
- *   "schema_version": 1,
+ *   "schema_version": 2,
  *   "kind": "nullius_integrity_receipt",
- *   "approval_id": "A3-20260522T080000Z-...",
+ *   "project_identity_sha256": "...",  // canonical root, device and inode
+ *   "run_id": "example",
+ *   "approval_id": "A3-0001",
+ *   "gate_id": "A3",
+ *   "packet_sha256": "...",
  *   "timestamp_utc": "2026-05-22T08:30:00Z",
  *   "modes_checked": ["M3", "M5", "M6"],          // at least one
  *   "modes_skipped": [                            // optional, per-mode reason
@@ -39,8 +45,7 @@
  *
  * `modes_checked` must be non-empty; an agent claiming to have approved
  * across an integrity boundary while checking zero modes is exactly the
- * failure mode this gate exists to catch. Empty checks must be expressed by
- * listing all 7 modes in `modes_skipped` with explicit reasons.
+ * failure mode this gate exists to catch. Explicit skips supplement the checks.
  *
  * ## Skip semantics
  *
@@ -63,8 +68,10 @@
  * mode walk happened, recorded in agent prose, and the next reader can
  * audit `modes_checked` + `notes` to judge whether it was substantive.
  */
+import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { isApprovalGateId } from './gate-registry.js';
 import { McpError, type ErrorCode } from './errors.js';
 import { appendJsonlDurable } from './atomic-write.js';
 
@@ -76,8 +83,14 @@ const INTEGRITY_RECEIPT_REQUIRED_CODE = 'INTEGRITY_RECEIPT_REQUIRED' satisfies E
 export const INTEGRITY_MODES = ['M1', 'M2', 'M3', 'M4', 'M5', 'M6', 'M7'] as const;
 export type IntegrityMode = (typeof INTEGRITY_MODES)[number];
 
-export type IntegrityReceipt = {
-  schema_version: 1;
+type ApprovalRequest = {
+  approval_id: string;
+  run_id: string;
+  gate_id: string;
+  packet_sha256: string;
+};
+
+type ReceiptBody = {
   kind: typeof INTEGRITY_RECEIPT_KIND;
   approval_id: string;
   timestamp_utc: string;
@@ -85,6 +98,9 @@ export type IntegrityReceipt = {
   modes_skipped?: Array<{ mode: IntegrityMode; reason: string }>;
   notes: string;
 };
+
+type BoundReceipt = ReceiptBody & ApprovalRequest & { schema_version: 2; project_identity_sha256: string };
+export type IntegrityReceipt = BoundReceipt | (ReceiptBody & { schema_version: 1 });
 
 export type IntegrityReceiptReason =
   | 'LOG_MISSING'
@@ -148,10 +164,38 @@ function isIntegrityMode(value: unknown): value is IntegrityMode {
     && (INTEGRITY_MODES as readonly string[]).includes(value);
 }
 
+function isDigest(value: unknown): value is string {
+  return typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+}
+
+function bindRequest(projectRoot: string, request: ApprovalRequest) {
+  if (typeof request?.approval_id !== 'string' || !request.approval_id.trim()) {
+    throw new McpError('INVALID_PARAMS', 'approval_id must be a non-empty string.');
+  }
+  if (typeof request.run_id !== 'string' || !request.run_id.trim()
+    || !isApprovalGateId(request.gate_id) || !isDigest(request.packet_sha256)) {
+    throw new McpError('INVALID_PARAMS', 'An integrity receipt requires run_id, gate_id and packet_sha256.');
+  }
+  const canonical = fs.realpathSync(projectRoot);
+  const { dev, ino } = fs.statSync(canonical, { bigint: true });
+  return {
+    project_identity_sha256: createHash('sha256').update(JSON.stringify([canonical, String(dev), String(ino)])).digest('hex'),
+    run_id: request.run_id,
+    approval_id: request.approval_id,
+    gate_id: request.gate_id,
+    packet_sha256: request.packet_sha256,
+  };
+}
+
 function isIntegrityReceipt(value: unknown): value is IntegrityReceipt {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
   const r = value as Record<string, unknown>;
-  if (r.schema_version !== 1) return false;
+  if (r.schema_version !== 1 && r.schema_version !== 2) return false;
+  if (r.schema_version === 2 && (
+    !isDigest(r.project_identity_sha256) || !isDigest(r.packet_sha256)
+    || typeof r.run_id !== 'string' || !r.run_id.trim()
+    || typeof r.gate_id !== 'string' || !isApprovalGateId(r.gate_id)
+  )) return false;
   if (r.kind !== INTEGRITY_RECEIPT_KIND) return false;
   if (typeof r.approval_id !== 'string' || r.approval_id.length === 0) return false;
   if (typeof r.timestamp_utc !== 'string' || r.timestamp_utc.length === 0) return false;
@@ -179,25 +223,17 @@ function isIntegrityReceipt(value: unknown): value is IntegrityReceipt {
  */
 export function writeIntegrityReceipt(
   projectRoot: string,
-  approvalId: string,
+  request: ApprovalRequest,
   modesChecked: readonly IntegrityMode[],
   notes: string,
   modesSkipped: ReadonlyArray<{ mode: IntegrityMode; reason: string }> = [],
   opts: IntegrityWriteOptions = {},
-): IntegrityReceipt {
-  // approvalId must be a non-empty string at the primitive layer too — the
-  // CLI parser already enforces this, but a programmatic caller writing an
-  // empty approval_id would persist a receipt that verifyIntegrityReceipt
-  // could never match (round-trip broken at the wrong layer).
-  if (typeof approvalId !== 'string' || approvalId.length === 0) {
-    throw new McpError('INVALID_PARAMS',
-      'approval_id must be a non-empty string.',
-      { approval_id: approvalId },
-    );
-  }
+): BoundReceipt {
+  const binding = bindRequest(projectRoot, request);
+  const approvalId = binding.approval_id;
   if (modesChecked.length === 0) {
     throw new McpError('INVALID_PARAMS',
-      'modes_checked must be non-empty — record explicit skips via modes_skipped if no mode applied.',
+      'modes_checked must be non-empty.',
       { approval_id: approvalId },
     );
   }
@@ -233,10 +269,10 @@ export function writeIntegrityReceipt(
     );
   }
   const now = opts.now ?? new Date();
-  const receipt: IntegrityReceipt = {
-    schema_version: 1,
+  const receipt: BoundReceipt = {
+    schema_version: 2,
     kind: INTEGRITY_RECEIPT_KIND,
-    approval_id: approvalId,
+    ...binding,
     timestamp_utc: now.toISOString(),
     modes_checked: [...modesChecked],
     ...(modesSkipped.length > 0 ? { modes_skipped: modesSkipped.map((s) => ({ ...s })) } : {}),
@@ -247,7 +283,7 @@ export function writeIntegrityReceipt(
 }
 
 /**
- * Verify that an integrity receipt exists for the given approval_id. Throws
+ * Verify a receipt for this project, run, gate, request and packet. Throws
  * `INTEGRITY_RECEIPT_REQUIRED` if the log is missing, the receipt is absent,
  * or the receipt is malformed.
  *
@@ -261,17 +297,19 @@ export function writeIntegrityReceipt(
  */
 export function verifyIntegrityReceipt(
   projectRoot: string,
-  approvalId: string,
+  request: ApprovalRequest,
   opts: IntegrityVerifyOptions = {},
-): IntegrityReceipt {
+): BoundReceipt {
+  const binding = bindRequest(projectRoot, request);
+  const approvalId = binding.approval_id;
   const env = opts.env ?? process.env;
   if (isIntegrityVerifySkipped(env)) {
     // Skip path: still return a synthetic receipt so callers that want to
     // log "skipped" can do so. This receipt is NOT persisted.
     return {
-      schema_version: 1,
+      schema_version: 2,
       kind: INTEGRITY_RECEIPT_KIND,
-      approval_id: approvalId,
+      ...binding,
       timestamp_utc: new Date(0).toISOString(),
       modes_checked: ['M1'],
       notes: 'skip-mode (verify disabled by env)',
@@ -289,7 +327,7 @@ export function verifyIntegrityReceipt(
   }
 
   const lines = raw.split('\n').filter((line) => line.trim().length > 0);
-  let lastMatching: IntegrityReceipt | null = null;
+  let lastMatching: BoundReceipt | null = null;
   let lastInvalidReason: string | null = null;
   for (const line of lines) {
     let parsed: unknown;
@@ -305,7 +343,12 @@ export function verifyIntegrityReceipt(
       lastInvalidReason = 'a log line does not match the receipt contract';
       continue;
     }
-    if (parsed.approval_id === approvalId) {
+    if (parsed.schema_version === 2
+      && parsed.approval_id === approvalId
+      && parsed.project_identity_sha256 === binding.project_identity_sha256
+      && parsed.run_id === binding.run_id
+      && parsed.gate_id === binding.gate_id
+      && parsed.packet_sha256 === binding.packet_sha256) {
       lastMatching = parsed;
     }
   }

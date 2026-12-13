@@ -58,9 +58,17 @@ function entryInput(overrides: Partial<ClaimGroundingEntryInput> = {}): ClaimGro
     domain: 'general',
     method: 'text_entailment',
     verdict: 'substantiated',
-    supporting_spans: [{ evidence_uri: EVIDENCE_URI, quote: 'The evaluation reports the stated outcome.' }],
+    supporting_spans: [{ evidence_uri: EVIDENCE_URI, quote: 'The evaluation reports the stated outcome.', locator: 'p. 3' }],
     citation_identities: [citationIdentity()],
     ...overrides,
+  };
+}
+
+function preparedDraft(input: ClaimGroundingEntryInput) {
+  return {
+    ...input,
+    citation_identities: (input.citation_identities ?? []).map(evaluateCitationIdentity),
+    verification_status: verdictToVerificationStatus(input.verdict),
   };
 }
 
@@ -89,7 +97,7 @@ describe('verdictToVerificationStatus', () => {
 
 describe('enforceSpanRule', () => {
   function entry(overrides: Partial<ClaimGroundingEntry>): ClaimGroundingEntry {
-    return { ...(entryInput() as ClaimGroundingEntry), verification_status: 'verified', ...overrides };
+    return { ...preparedDraft(entryInput()), numeric_comparison: undefined, ...overrides };
   }
 
   it('downgrades a span-less substantiated verdict to not_substantiated', () => {
@@ -132,6 +140,28 @@ describe('groundingRiskScore', () => {
 });
 
 describe('assembleClaimGroundingReport', () => {
+  it.each(['substantiated', 'partial', 'conflicting'] as const)(
+    'an existence check cannot judge content as %s, even with a quote and location', verdict => {
+      const report = assembleClaimGroundingReport({
+        generated_at: GEN, entries: [entryInput({ method: 'existence_only', verdict })],
+      });
+      expect(report.claims[0]).toMatchObject({ verdict: 'not_substantiated', verification_status: 'unverified' });
+      expect(() => parseClaimGroundingReportV1(report)).not.toThrow();
+      const edited = assembleClaimGroundingReport({ generated_at: GEN, entries: [entryInput({ verdict })] });
+      edited.claims[0]!.method = 'existence_only';
+      expect(() => parseClaimGroundingReportV1(edited)).toThrow(/existence_only/);
+    },
+  );
+
+  it.each(['source_unavailable', 'not_substantiated'] as const)(
+    'keeps %s as an unverified existence check without a quotation', verdict => {
+      const report = assembleClaimGroundingReport({
+        generated_at: GEN, entries: [entryInput({ method: 'existence_only', verdict, supporting_spans: [] })],
+      });
+      expect(parseClaimGroundingReportV1(report).claims[0]).toMatchObject({ verdict, verification_status: 'unverified' });
+    },
+  );
+
   it('derives verification_status from verdict, ignoring any supplied value', () => {
     const report = assembleClaimGroundingReport({
       generated_at: GEN,
@@ -148,7 +178,7 @@ describe('assembleClaimGroundingReport', () => {
       generated_at: GEN,
       entries: [
         entryInput({ claim_index: 0, verdict: 'substantiated', supporting_spans: [] }), // → not_substantiated
-        entryInput({ claim_index: 1, verdict: 'conflicting', supporting_spans: [] }),
+        entryInput({ claim_index: 1, claim_text: 'A different outcome was observed.', verdict: 'conflicting', supporting_spans: [] }),
       ],
     });
     expect(report.claims[0]!.verdict).toBe('not_substantiated');
@@ -167,6 +197,43 @@ describe('assembleClaimGroundingReport', () => {
 });
 
 describe('citation identity is a prerequisite to positive grounding', () => {
+  it('withholds a positive verdict on a case change in an abbreviation', () => {
+    const record = citationIdentity();
+    record.canonical!.title = 'Measurements of XY';
+    record.displayed.title = 'Measurements of Xy';
+    const entry = entryInput({ citation_identities: [record] });
+    const stored = assembleClaimGroundingReport({ generated_at: GEN, entries: [entry] });
+    const report = parseClaimGroundingReportV1(JSON.parse(JSON.stringify(stored)));
+    expect(report.claims[0]!.verdict).toBe('not_substantiated');
+    expect(applyGroundingToClaims([entry], report)[0]!.verification_status).toBe('unverified');
+  });
+
+  it.each([
+    ['Signal X⁻', 'mismatch', 'not_substantiated'],
+    ['Signal \\unresolved{X}', 'metadata_unavailable', 'source_unavailable'],
+    ['Signal $X^+$', 'matched', 'substantiated'],
+  ])('keeps the display-to-source decision through assembly and write-back: %s', (shown, identity, verdict) => {
+    const record = citationIdentity();
+    record.canonical!.title = 'Signal X⁺';
+    record.displayed.title = shown;
+    const entry = entryInput({ citation_identities: [record] });
+    const stored = assembleClaimGroundingReport({ generated_at: GEN, entries: [entry] });
+    const report = parseClaimGroundingReportV1(JSON.parse(JSON.stringify(stored)));
+    expect(report.claims[0]!.citation_identities[0]!.verdict).toBe(identity);
+    expect(report.claims[0]!.verdict).toBe(verdict);
+    expect(applyGroundingToClaims([entry], report)[0]!.verification_status)
+      .toBe(identity === 'matched' ? 'verified' : 'unverified');
+  });
+
+  it('rejects the same canonical locator reused for an opposite title sign', () => {
+    const entries = ['Signal X⁺', 'Signal X⁻'].map((title, claim_index) => {
+      const identity = citationIdentity();
+      identity.displayed.title = identity.canonical!.title = title;
+      return entryInput({ claim_index, claim_text: title, citation_identities: [identity] });
+    });
+    expect(() => assembleClaimGroundingReport({ generated_at: GEN, entries })).toThrow(/reused with a title/);
+  });
+
   it('accepts hash-bound archived canonical metadata without a network dependency', () => {
     const report = assembleClaimGroundingReport({ generated_at: GEN, entries: [entryInput()] });
     expect(report.claims[0]!.verdict).toBe('substantiated');
@@ -324,14 +391,15 @@ describe('citation identity is a prerequisite to positive grounding', () => {
           claim_index: 0,
           evidence_uris: [uri],
           domain: 'general',
-          supporting_spans: [{ evidence_uri: uri, quote: 'A source-backed statement.' }],
+          supporting_spans: [{ evidence_uri: uri, quote: 'A source-backed statement.', locator: '¶1' }],
           citation_identities: [binding(canonical.title)],
         }),
         entryInput({
           claim_index: 1,
           evidence_uris: [uri],
           domain: 'general',
-          supporting_spans: [{ evidence_uri: uri, quote: 'Another source-backed statement.' }],
+          claim_text: 'Another source-backed statement.',
+          supporting_spans: [{ evidence_uri: uri, quote: 'Another source-backed statement.', locator: '¶2' }],
           citation_identities: [binding('A swapped title from another work')],
         }),
       ],
@@ -365,7 +433,7 @@ describe('citation identity is a prerequisite to positive grounding', () => {
       generated_at: GEN,
       entries: [
         entryInput({ claim_index: 0, citation_identities: [first] }),
-        entryInput({ claim_index: 1, citation_identities: [second] }),
+        entryInput({ claim_index: 1, claim_text: 'A second claim.', citation_identities: [second] }),
       ],
     })).toThrow(/canonical locator .* is reused with a title/);
   });
@@ -543,10 +611,10 @@ describe('safeParseClaimGroundingReportV1', () => {
 });
 
 describe('applyGroundingToClaims', () => {
-  it('writes verification_status/notes by claim_index and preserves other fields', () => {
+  it('writes verification_status/notes by identity after reordering and preserves other fields', () => {
     const claims = [
-      { claim_text: 'A', support_type: 'literature', evidence_uris: ['u'], confidence: 0.9 },
-      { claim_text: 'B', support_type: 'data', evidence_uris: ['v'] },
+      { claim_text: 'A', support_type: 'literature', evidence_uris: [EVIDENCE_URI], confidence: 0.9 },
+      { claim_text: 'B', support_type: 'data', evidence_uris: [EVIDENCE_URI] },
     ];
     const report = assembleClaimGroundingReport({
       generated_at: GEN,
@@ -555,6 +623,7 @@ describe('applyGroundingToClaims', () => {
         entryInput({
           claim_index: 1,
           claim_text: 'B',
+          support_type: 'data',
           verdict: 'conflicting',
           supporting_spans: [{ evidence_uri: EVIDENCE_URI, quote: 'contradicts' }],
         }),
@@ -565,12 +634,167 @@ describe('applyGroundingToClaims', () => {
     expect(out[0]!.confidence).toBe(0.9); // preserved
     expect(out[1]!.verification_status).toBe('falsified');
     expect(out[1]!.verification_notes).toContain('conflicting');
+    expect(applyGroundingToClaims([...claims].reverse(), report)).toEqual([...out].reverse());
+    expect(applyGroundingToClaims(claims, { ...report, claims: [...report.claims].reverse() })).toEqual(out);
   });
 
   it('leaves claims without a matching report entry untouched', () => {
     const claims = [{ claim_text: 'only', support_type: 'assumption', evidence_uris: [] }];
     const report = assembleClaimGroundingReport({ generated_at: GEN, entries: [] });
     expect(applyGroundingToClaims(claims, report)).toEqual(claims);
+  });
+});
+
+describe('claim bindings and complete write-back', () => {
+  const first = entryInput({ claim_text: 'The sample was red.' });
+  const second = entryInput({ claim_text: 'The sample was blue.', claim_index: 1, verdict: 'conflicting' });
+  const report = () => assembleClaimGroundingReport({ generated_at: GEN, entries: [first, second] });
+
+  it.each<[string, Partial<ClaimGroundingEntryInput>]>([
+    ['edited text', { claim_text: 'The sample was yellow.' }],
+    ['different type', { support_type: 'data' }],
+    ['different source', { evidence_uris: [EVIDENCE_URI + '?revision=2'] }],
+    ['changed fragment', { evidence_uris: [EVIDENCE_URI + '#version=3'] }],
+    ['different identifier', { claim_id: 'other' }],
+  ])('rejects %s, even after another claim matched, without modifying inputs', (_, edit) => {
+    const claims = [first, { ...second, ...edit }];
+    const original = structuredClone(claims);
+    expect(() => applyGroundingToClaims(claims, report())).toThrow(/unmatched/);
+    expect(claims).toEqual(original);
+  });
+
+  it('blocks omissions, excess entries and ambiguous subjects on either side', () => {
+    const two = report();
+    const one = assembleClaimGroundingReport({ generated_at: GEN, entries: [first] });
+    expect(() => applyGroundingToClaims([first], two)).toThrow(/absent/);
+    expect(() => applyGroundingToClaims([first, second], one)).toThrow(/unmatched/);
+    expect(() => applyGroundingToClaims([first, first], two)).toThrow(/duplicate/);
+    expect(() => assembleClaimGroundingReport({
+      generated_at: GEN, entries: [first, { ...second, claim_text: first.claim_text }],
+    })).toThrow(/duplicate claim identity/);
+    expect(() => assembleClaimGroundingReport({
+      generated_at: GEN, entries: [first, second].map(row => ({ ...row, claim_id: 'same' })),
+    })).toThrow(/duplicate claim identity/);
+  });
+
+  it.each([0, 2, -1, 0.5])('rejects a repeated or invalid index %s before applying any verdict', claim_index => {
+    const invalid = report();
+    invalid.claims[1]!.claim_index = claim_index;
+    expect(safeParseClaimGroundingReportV1(invalid).ok).toBe(false);
+    expect(() => applyGroundingToClaims([first, second], invalid)).toThrow(/claim_index/);
+    expect(() => assembleClaimGroundingReport({
+      generated_at: GEN, entries: [first, { ...second, claim_index }],
+    })).toThrow(/claim_index/);
+  });
+
+  it('recomputes the binding after serialization, including the evidence edition and verdict', () => {
+    const serialized = JSON.stringify(report());
+    for (const change of [
+      (r: ReturnType<typeof report>) => { r.source_ref = 'another-card'; },
+      (r: ReturnType<typeof report>) => { r.claims[0]!.claim_text = 'Updated.'; },
+      (r: ReturnType<typeof report>) => { r.claims[0]!.support_type = 'data'; },
+      (r: ReturnType<typeof report>) => { r.claims[0]!.supporting_spans[0]!.locator = 'p. 9'; },
+      (r: ReturnType<typeof report>) => {
+        const metadata = r.claims[0]!.citation_identities[0]!.input.canonical!.provenance;
+        metadata.record_sha256 = 'sha256:' + '44'.repeat(32);
+        metadata.record_ref = 'project://evidence/revision.json#' + metadata.record_sha256;
+      },
+      (r: ReturnType<typeof report>) => {
+        const [a, b] = r.claims;
+        [a!.verdict, b!.verdict] = [b!.verdict, a!.verdict];
+        [a!.verification_status, b!.verification_status] = [b!.verification_status, a!.verification_status];
+      },
+    ]) {
+      const altered = JSON.parse(serialized);
+      change(altered);
+      expect(() => parseClaimGroundingReportV1(altered)).toThrow(/claim_binding_sha256/);
+      expect(() => applyGroundingToClaims([first, second], altered)).toThrow(/claim_binding_sha256/);
+    }
+  });
+
+  it('retains unbound historical reports for inspection without authorizing those verdicts', () => {
+    const stored = JSON.parse(JSON.stringify(report()));
+    for (const entry of stored.claims) delete entry.claim_binding_sha256;
+    const bytes = JSON.stringify(stored);
+    const parsed = safeParseClaimGroundingReportV1(stored);
+    expect(parsed.ok).toBe(false);
+    if (!parsed.ok) expect(JSON.stringify(parsed.history_only)).toBe(bytes);
+    expect(() => applyGroundingToClaims([first, second], stored)).toThrow(/claim_binding_sha256/);
+    expect(JSON.stringify(stored)).toBe(bytes);
+  });
+
+  it('leaves new predictions, inferences and assumptions to their own checks', () => {
+    const independent = ['calculation', 'llm_inference', 'assumption'].map(support_type => ({
+      support_type, claim_text: 'New prediction', evidence_uris: support_type === 'calculation' ? ['project://data/run'] : [],
+      verification_plan: 'Check the limiting case.',
+    }));
+    const empty = assembleClaimGroundingReport({ generated_at: GEN, entries: [] });
+    expect(applyGroundingToClaims(independent, empty)).toEqual(independent);
+    const mixed = applyGroundingToClaims([first, ...independent, second], report());
+    expect(mixed.slice(1, -1)).toEqual(independent);
+    expect(mixed.at(-1)).toMatchObject({ verification_status: 'falsified' });
+  });
+});
+
+describe('source-specific locations for durable literature support', () => {
+  const located = entryInput().supporting_spans[0]!;
+  const make = (overrides: Partial<ClaimGroundingEntryInput>) =>
+    assembleClaimGroundingReport({ generated_at: GEN, entries: [entryInput(overrides)] });
+
+  it.each([
+    { quote: '' }, { quote: ' \n' }, { locator: undefined }, { locator: ' \t ' },
+    { quote: '\u200b' }, { locator: '\u200b' },
+    { locator: 'https://records.example/other#section' },
+  ])('keeps incomplete evidence as an unverified draft: %j', edit => {
+    const spans = [{ ...located, ...edit }];
+    for (const verdict of ['substantiated', 'partial'] as const) {
+      const draft = make({ verdict, supporting_spans: spans });
+      expect(draft.claims[0]).toMatchObject({
+        supporting_spans: spans, verification_status: 'unverified', verdict: 'not_substantiated',
+      });
+      expect(safeParseClaimGroundingReportV1(JSON.parse(JSON.stringify(draft))).ok).toBe(true);
+    }
+    const stored = make({});
+    stored.claims[0]!.supporting_spans = spans;
+    expect(() => parseClaimGroundingReportV1(stored)).toThrow(/supporting_spans/);
+  });
+
+  it.each(['p. 7', 'Results, paragraph 2', 'Appendix A, Table 2, row 3', EVIDENCE_URI + '#results'])(
+    'accepts an explicit location %s', locator => {
+      const report = make({ supporting_spans: [{ ...located, locator }] });
+      expect(report.claims[0]!.verification_status).toBe('verified');
+    },
+  );
+
+  it('requires the quote and locator together for each relied-on source', () => {
+    const other = 'https://records.example/another';
+    const identity = citationIdentity({ evidence_uri: other });
+    identity.canonical!.identifier = identity.displayed.identifier = 'work:another';
+    identity.canonical!.url = identity.displayed.url = other;
+    const sources = { evidence_uris: [EVIDENCE_URI, other], citation_identities: [citationIdentity(), identity] };
+    const second = { evidence_uri: other, quote: 'The second table.', locator: 'Table 2' };
+    for (const spans of [[located], [{ ...located, locator: ' ' }, second], [located, { ...second, quote: '' }]]) {
+      expect(make({ ...sources, supporting_spans: spans }).claims[0]!.verification_status).toBe('unverified');
+    }
+    const valid = make({ ...sources, supporting_spans: [located, second] });
+    const target = entryInput({ evidence_uris: [other, EVIDENCE_URI] });
+    expect(applyGroundingToClaims([target], valid)[0]!.verification_status).toBe('verified');
+  });
+
+  it('does not impose a literature locator on a structured data record', () => {
+    const data = make({ support_type: 'data', supporting_spans: [{ ...located, locator: undefined }] });
+    expect(data.claims[0]!.verification_status).toBe('verified');
+  });
+
+  it('does not let an arbitrary label serve as a literature URI even if metadata repeats it', () => {
+    const record = citationIdentity({ evidence_uri: 'not a URI' });
+    record.canonical!.locator_aliases = ['not a URI'];
+    const report = make({
+      evidence_uris: [record.evidence_uri],
+      citation_identities: [record],
+      supporting_spans: [{ ...located, evidence_uri: record.evidence_uri }],
+    });
+    expect(report.claims[0]!.verification_status).toBe('unverified');
   });
 });
 
@@ -855,8 +1079,8 @@ describe('assembleClaimGroundingReport: numeric_match rule', () => {
       generated_at: GEN,
       entries: [
         numericEntryInput({ claim_index: 0 }, null),
-        numericEntryInput({ claim_index: 1, verdict: 'partial' }, null),
-        numericEntryInput({ claim_index: 2, verdict: 'not_substantiated' }, null),
+        numericEntryInput({ claim_index: 1, claim_id: 'second', verdict: 'partial' }, null),
+        numericEntryInput({ claim_index: 2, claim_id: 'third', verdict: 'not_substantiated' }, null),
       ],
     });
     expect(report.claims[0]!.verdict).toBe('not_substantiated');
@@ -895,8 +1119,8 @@ describe('assembleClaimGroundingReport: numeric_match rule', () => {
       generated_at: GEN,
       entries: [
         numericEntryInput({ claim_index: 0 }),
-        numericEntryInput({ claim_index: 1, verdict: 'partial' }, { input: INCOMPARABLE_INPUT }),
-        numericEntryInput({ claim_index: 2 }, { input: MISMATCH_INPUT }),
+        numericEntryInput({ claim_index: 1, claim_text: 'The value is 1.0.', verdict: 'partial' }, { input: INCOMPARABLE_INPUT }),
+        numericEntryInput({ claim_index: 2, claim_text: 'The value is 2.4.' }, { input: MISMATCH_INPUT }),
       ],
     });
     expect(() => parseClaimGroundingReportV1(report)).not.toThrow();
@@ -905,12 +1129,12 @@ describe('assembleClaimGroundingReport: numeric_match rule', () => {
 
 describe('enforceNumericMatchRule (unit)', () => {
   it('leaves non-numeric_match entries untouched', () => {
-    const entry = { ...(entryInput() as ClaimGroundingEntry), verification_status: 'verified' as const };
+    const entry = preparedDraft(entryInput());
     expect(enforceNumericMatchRule(entry)).toEqual(entry);
   });
 
   it('accepts a loose input record (no verdict/details) and fills in the derived ones', () => {
-    const draft = { ...numericEntryInput(), verification_status: 'verified' as const };
+    const draft = preparedDraft(numericEntryInput());
     const out = enforceNumericMatchRule(draft);
     expect(out.numeric_comparison!.verdict).toBe('within_tolerance');
     expect(out.numeric_comparison!.details.decision_path).toBe('within_tolerance');
@@ -919,23 +1143,17 @@ describe('enforceNumericMatchRule (unit)', () => {
   });
 
   it('is idempotent on an already-normalized entry', () => {
-    const once = enforceNumericMatchRule({ ...numericEntryInput(), verification_status: 'verified' as const });
+    const once = enforceNumericMatchRule(preparedDraft(numericEntryInput()));
     const twice = enforceNumericMatchRule(once);
     expect(twice).toEqual(once);
   });
 
   it('is idempotent on the downgrade paths too (no double-appended notes)', () => {
-    const mismatched = enforceNumericMatchRule({
-      ...numericEntryInput({}, { input: MISMATCH_INPUT }),
-      verification_status: 'verified' as const,
-    });
+    const mismatched = enforceNumericMatchRule(preparedDraft(numericEntryInput({}, { input: MISMATCH_INPUT })));
     expect(mismatched.verdict).toBe('conflicting');
     expect(enforceNumericMatchRule(mismatched)).toEqual(mismatched);
 
-    const incomparable = enforceNumericMatchRule({
-      ...numericEntryInput({}, { input: INCOMPARABLE_INPUT }),
-      verification_status: 'verified' as const,
-    });
+    const incomparable = enforceNumericMatchRule(preparedDraft(numericEntryInput({}, { input: INCOMPARABLE_INPUT })));
     expect(incomparable.verdict).toBe('not_substantiated');
     expect(enforceNumericMatchRule(incomparable)).toEqual(incomparable);
   });

@@ -1,6 +1,6 @@
 ---
 name: idea-pairwise-match
-description: Judged pairwise comparison between two research ideas in a campaign. Commit the comparison criteria to disk first (sha256 over the canonicalized list), generate symmetric anchored advocacy statements, collect independent votes from a judge panel drawn from the third-party agent roster (agents.json; at least three distinct model families for a cross-family match, with an honest single-family native subagent degradation when the roster cannot field that floor), and write a pairwise_match_v1 artifact whose outcome enters the belief layer as one observation. Arguments without a literature or computation anchor are discarded and counted, never weighed. Use when a campaign needs a relative-merit signal between two idea nodes beyond their individual posteriors, when choosing which of two competing ideas to advance, or when a newly admitted idea needs a calibrated first comparison.
+description: Compare two research ideas against a precommitted scientific rubric. Require reviewers to investigate primary material for both sides and justify every grade or gap. Use for relative scientific merit. Keep resource estimates and posterior updates separate.
 ---
 
 # Idea Pairwise Match (criteria-committed, cross-family judged)
@@ -8,10 +8,11 @@ description: Judged pairwise comparison between two research ideas in a campaign
 Compare exactly two idea nodes of a campaign under criteria that were
 committed to disk before any advocacy was drafted and before any judge ran,
 with a judge panel drawn from the model families of the third-party agent
-roster, and record the result as a `pairwise_match_v1` artifact. The outcome
-is an observation for the belief layer, never an elimination: the loser keeps
-living in the campaign with a lowered worth, and can win a later match when
-new evidence arrives.
+roster, and record the result as a `pairwise_match_v1` artifact. Keep the reasons for agreement and disagreement. Both ideas remain available.
+When existing evidence settles a scientific claim, report that evidence directly.
+During scoring, never measure costs or use timings. Only compare performance
+for a common task, scale and required quality, using rough estimates from
+the problem and algorithms with explicit uncertainties.
 
 ## What a match measures, and what it does not
 
@@ -21,30 +22,37 @@ new evidence arrives.
 - A pairwise match measures only the residual relative merit that per-idea
   evidence does not settle: with both cards on the table and a fixed set of
   criteria, which idea is stronger right now.
-- One match produces at most one observation (see the fixed mapping table
-  below). It never deletes a node, never sets a posterior directly, and a
-  single match is deliberately capped below the evidence weight that
-  accumulated anchors can reach.
+- Treat the tally as a judgment. Check each substantive objection against
+  the source or calculation. The comparison does not establish the
+  correctness of a result or validate an existing score.
 
 ## Inputs
 
-Two idea nodes from campaign storage, each with a complete idea card. The
-fields this protocol consumes:
+Use two nodes from the same campaign. Give `--card-a` and `--card-b` the
+successful JSON-RPC responses from `node.get` or the node objects from
+their `result` fields. Choose nodes with complete cards that are neither
+archived nor parked. Resolve failed or partial grounding audits before comparison. Keep the source records alongside the materials.
 
-- `node_id`: engine short id — 8 chars of lowercase Crockford base32,
-  pattern `^[0123456789abcdefghjkmnpqrstvwxyz]{8}$` (the idea_node_v1
-  convention).
-- `title`, `gist`, `status`: short descriptive strings; the node should not
-  be archived or parked (a contest is effort spent on it).
-- `claims`: non-empty array; each claim carries its `support_type`
-  (literature or computation) and `evidence_uris`.
+The renderer keeps the campaign, node ID and revision. It uses
+`rationale_draft.title`, the card’s `thesis_statement`, `lifecycle_state`
+and its `claims[].claim_text` for the title, gist, status and claims.
+The panel uses `literature` for literature and `computation` for the engine's
+`calculation` claims, preserving each claim's `evidence_uris`. Other source
+types and falsified claims provide context only. Each side needs at least
+one usable claim. The engine's reserved seed placeholder
+`https://example.org/reference` cannot serve as evidence. Prior scores
+and model identity stay outside the prompts.
+The standalone comparison cards in `examples/` supply these fields directly.
 
-Claims are assumed to have passed content vetting upstream (the
-`claim-grounding` skill). Judges weigh anchored arguments; they do not fetch
-or re-verify sources during a match.
+Check the claims and their supporting passages (see `claim-grounding`).
+Reviewers also investigate the nearest relevant work for each idea. Budget,
+runtime, infrastructure and staffing belong in a separate planning note for
+the researcher. Omit these estimates from reviewer materials. They carry no
+weight, including in ties. A decisive test can be scientifically compelling
+even when it needs an unavailable facility. When comparing methods for the
+same goal, distinguish this verification burden from algorithmic performance.
 
-Synthetic demonstration cards live in `examples/`; they are placeholders for
-tests and dry runs, not research content.
+The example cards contain synthetic claims for dry runs.
 
 ## Paths
 
@@ -53,7 +61,7 @@ Everything for one match lives under the campaign:
 - `artifacts/matches/match-<match_id>.json`: the final artifact.
 - `artifacts/matches/match-<match_id>.work/`: working materials, referred to
   as WORK below: `commitment.json`, `card_summary_a.md`, `card_summary_b.md`,
-  `statement_a.md`, `statement_b.md`, and `panel/` (rendered judge prompt,
+  `statement_a.md`, `statement_b.md`, `sources.json` and `panel/` (rendered judge prompt,
   votes, raw runner receipts, `panel_run_report.json`).
 
 Mint a fresh engine short id for `match_id` when creating WORK (8 chars
@@ -71,37 +79,59 @@ but WORK is usually named before assembly, so mint up front.)
 
 ### Step 1: commit the criteria, on disk, before anything else
 
-The default criteria library holds five entries, aligned with the worth
-decomposition used by the belief layer:
+Select the relevant criteria *before* reading advocacy. Use all six by
+default. A question about fundamental understanding need not promise an
+application. If an axis is outside the question, leave it out for both
+sides in advance and record why. Never remove it after seeing the scores.
 
-- tension resolution: does the idea resolve a standing tension,
-  contradiction, or persistent puzzle rather than restate it?
-- downstream reach and breadth of applicability: how much becomes possible
-  or affected if the idea works?
-- mechanism insight: does it explain why something happens, not only that it
-  happens?
-- testability and timing: can the core claim be probed with means available
-  now or soon?
-- verification cost: how much work separates the idea from its first decisive
-  check?
-
-The caller may add or remove criteria, but only before committing:
+| Criterion | What the reviewer must identify |
+| --- | --- |
+| problem significance | An important open question and a conclusion its resolution would change |
+| mechanism insight | A new explanation, relation or limiting case with a distinguishing consequence |
+| novelty | The precise difference from the nearest known result on comparable assumptions |
+| generality | A second setting, assumptions needed for transfer and a failure boundary |
+| new applications | A specific use or decision enabled by the advance |
+| testability | An outcome distinguishing the proposal from a competing explanation |
 
 ```bash
 python3 scripts/commit_criteria.py --out WORK/commitment.json
-python3 scripts/commit_criteria.py --out WORK/commitment.json \
-  --criteria "tension resolution" "verification cost"
 ```
 
-`commit_criteria.py` canonicalizes the list (Unicode NFC, whitespace
-collapse, duplicate and empty rejection, code-point sort), hashes the
-canonical JSON with sha256, and writes `{committed_at, criteria,
-commitment_hash}`. The hash covers only the criteria list, so the same set
-always yields the same hash. The script refuses to overwrite an existing
-commitment; new criteria mean a new match.
+To select a subset use, for example, `--criteria "mechanism insight" novelty testability`.
+For **methods addressing the same goal**, add `--same-goal TASK SCALE QUALITY`
+to the command. Specify a common problem and input regime, and the accuracy
+or other quality the research actually needs. For example:
+
+```bash
+python3 scripts/commit_criteria.py --out WORK/commitment.json \
+  --criteria novelty testability \
+  --same-goal "estimate a mean" "many samples in one pass" "same allowed uncertainty"
+```
+
+This adds `algorithmic performance`. Estimate relative effort from the
+algorithms and the problem only. Compare dominant work and storage at the
+required quality, or attainable quality at a common budget. Do not time
+implementations, request new runs or require benchmark data to score.
+State which assumptions, constants or crossover scales could reverse the
+order. A clear structural advantage can merit 2, a conditional advantage 1,
+and an evidenced absence of improvement 0. Use `null` if the methods address
+different goals, required quality is unclear or estimates overlap enough to
+leave the direction unknown. Give no bonus for unnecessary precision.
+Count a given advantage once. Do not use this option to compare different
+research questions, however different their verification costs.
+
+The commitment binds the task when applicable, sorted names, questions, ordinal scale and comparison
+rule. Each reviewer grades A and B independently. Use 0 for demonstrated
+absence of an advance, 1 for a concrete but conditional advance, 2 for an
+advance supported against a relevant alternative, and `null` for insufficient
+evidence. Explain each entry. A well-supported negative result can score 2.
+There is no weighted total. A side wins a review only with at least one
+strictly higher grade, none lower and no unknowns. Mixed advantages, missing
+evidence or equality give a tie. The script checks the proposed vote against
+the grades.
 
 The commitment file is the integrity anchor of the whole match: statements
-must open by declaring this hash, the judge prompt embeds the commitment
+must declare this hash, the judge prompt embeds the commitment
 verbatim, every vote record is stamped with the hash and a collection
 timestamp, and `assemble_match.py` re-verifies all of it and refuses on any
 mismatch or on votes collected before `committed_at`. Committing first is
@@ -109,6 +139,9 @@ what stops the criteria from drifting toward whichever side reads better
 mid-match.
 
 ### Step 2: prepare symmetric materials
+
+Use a fresh WORK for a different card or revision. Both rendering commands
+check existing summaries and statement requests before writing.
 
 Card summaries are rendered deterministically (no model in the loop), same
 template both sides:
@@ -130,21 +163,26 @@ python3 scripts/run_panel.py --materials-dir WORK \
 ```
 
 Statement contract (requested by `prompts/statement_prompt.md`, and enforced
-in code before any judge sees the statement): the first two lines declare the
-commitment hash and the node id; every argument line ends with an anchor tag,
+in code before any judge sees the statement): declare the commitment hash
+and node ID exactly once each, in either order. A title, emphasis and inline
+code formatting are allowed. End each argument with one anchor tag,
 `[anchor: literature -> reference]` or `[anchor: computation -> reference]`,
-whose reference comes from the card's evidence entries; no facts beyond the
+whose type and reference match the same claim on that card; no facts beyond the
 card; one section per committed criterion plus a closing "Honest weaknesses"
-section; at most 600 words (the default `--word-cap`).
+section; at most 600 words (the default `--word-cap`). A Unicode arrow,
+a tag on the immediately following line and a final period are also accepted. Numbering or
+emphasis in criterion headings is optional. Capitalization and spacing of
+rubric names do not affect the comparison. Repeated score keys are rejected.
 
 The contract is not merely requested of the author: the statement a judge
 reads is REBUILT from verified elements, not passed through verbatim. Before a
 statement is substituted into the judge prompt, `run_panel.load_materials`
-NFKC-normalizes it and reconstructs it, keeping only
+normalizes the headings and reconstructs the argument without changing
+scientific notation or source identifiers. The following elements survive
 
 - headings whose normalized text names a committed criterion or the
   "Honest weaknesses" section (ATX headings only);
-- argument lines that end in a valid anchor tag whose reference cross-matches
+- arguments with one trailing anchor tag whose reference cross-matches
   the side's own card evidence (the reference must be a card evidence entry, a
   requirement `statement_prompt.md` asks for and the rebuild now enforces);
 - weakness admissions, rebuilt as a bounded list.
@@ -163,6 +201,37 @@ a disagreement is printed as a warning.
 
 This is a rebuild for signal quality, not a security sandbox: see "Scope of
 the rebuild" below.
+
+### Investigate the comparison before grading
+
+Find the closest prior work and look for a refutation or limiting case for
+each proposal. Use original text, derivations, data or calculations with
+stable references and precise locations. Check definitions and assumptions
+on both sides. Follow a citation back to its source when a key premise is
+missing. Avoid filling gaps from memory or inferring novelty from an empty
+search. Record search scope and unresolved gaps alongside the sources.
+
+Supply `WORK/sources.json`. Its `a` and `b` arrays each contain at least
+one object with `ref` (versioned source or artifact), `locator` (section,
+equation, table or precise output location) and `text` (the corresponding
+passage). Keep each reference and locator unique within its side. Verify
+these passages against the originals before dispatch. Include core counterevidence
+and enough context to interpret it. An advocacy statement, bibliography or
+citation count cannot substitute for the source.
+
+Every reviewer must pose a question for each idea, read the primary material,
+trace the nearest comparison and test a contrary explanation. Identify the
+passage by its `ref` and `locator` on that side. Report what was actually
+checked and what remains unknown. The collector retrieves the text from
+`sources.json`, so reviewers need no citation style or copied quotation.
+An optional `quote` can identify a sentence within the passage, even across
+line breaks. Put interpretation in `finding`. The saved record includes
+the full source passage for context. If only word spacing differs, retain
+the reply for a context check before tallying. Do not ask the judge to vote again.
+A reviewer with no live retrieval access can inspect supplied sources and
+must identify this limit. When a needed source is missing, seek it before
+scoring or record the gap. With no usable primary material, stop. A text
+match can check transcription, never whether the passage justifies the grade.
 
 ### Step 3: run the judge panel (roster-drawn, independent)
 
@@ -228,11 +297,30 @@ by runner:
   (`skills/opencode-cli-runner/scripts/run_opencode.sh`,
   `skills/gemini-cli-runner/scripts/run_gemini.sh`,
   `skills/kimi-cli-runner/scripts/run_kimi.sh`), in their isolated working
-  directories. A model of `default` delegates to that CLI's own configured
+  directories. This limits incidental project context. It cannot prove
+  that a model has never seen the inputs. Preflight follows `KIMI_BIN`.
+  A model of `default` delegates to that CLI's own configured
   default model; a pinned model is passed with the runner's strict flag, so
   a pinned model that is unavailable makes the seat absent instead of being
   silently replaced by the CLI's default (which, for a multi-provider CLI,
   might not even belong to the seat's family).
+
+For a selective installation, native votes need only this skill. Install the
+matching `*-cli-runner` sibling for each external CLI and also `review-swarm`
+for codex and claude-cli. The optional packages and helper files for each
+route are listed in `scripts/runner_requirements.json`. To inspect the selected
+roster without sending a prompt or writing files, run
+
+```bash
+python3 scripts/run_panel.py --materials-dir WORK --check-runners
+```
+
+Use the same `--roster` and `--families` as for collection. This checks paths
+for all selected, declared-available families, including CLIs absent from
+the current PATH. It cannot verify credentials or model access. Collection
+keeps the roster's native degradation policy below. For a cross-family run,
+a missing helper on any route about to run stops the whole panel before
+dispatch. Explicit replacement scripts provide their own dependencies.
 
 Launcher subprocesses always get `REVIEW_SWARM_NO_AUTO_CONFIG=1`, so a
 project-level review-swarm configuration can never silently change panel
@@ -253,30 +341,29 @@ python3 scripts/run_panel.py --materials-dir WORK --out-dir WORK/panel \
   --native-vote WORK/panel/native_vote_raw.txt
 ```
 
-Because a native reply is formed in one invocation and collected by a
-later one, the reply must prove which rendered prompt it answered: the
-rendered judge prompt file ends with a binding block naming the prompt's
-recorded digest (it covers the rendered prompt body, the judge system
-prompt template, and the binding block's own wording, so a code upgrade
-changing any of the three invalidates replies formed against the old
-text), the subagent copies that hash into its vote JSON as a
-judge_prompt_sha256 key, and collection verifies the echo against the
-current rendering. A reply with no echo, or echoing a different
-rendering's hash, fails its seat (recorded reason, seat absent); the same
-rule applies to every seat of the degraded native panel. If the materials
-change between the two invocations, re-run the render step and have the
-reply re-formed against the fresh prompt; the collecting invocation also
-refuses up front when the on-disk prompt left by the earlier rendering no
-longer matches the current materials.
+Every seat, including each CLI runner, copies the final
+`judge_prompt_sha256` field from the rendered prompt into its reply.
+The digest covers the prompt body, the system instructions and the wording
+of the final request. A missing or mismatched digest invalidates the reply.
+When injecting a host reply, keep both rendered prompts unchanged between
+invocations. If the materials change, render again and obtain fresh replies.
+Use a fresh `--out-dir` for a new collection. A directory with archived raw
+replies or votes remains available for inspection and cannot be overwritten.
+
+A judge may cite a retained argument in either statement. Both the anchor
+type and reference must match its tag. A reference listed only on a card,
+an argument dropped during the rebuild or a weakness does not qualify.
+Different judges may cite the same source. One unauthorized citation makes
+that reply invalid. If too few valid votes remain there is no verdict.
 
 Every judge receives the identical self-contained prompt (commitment, both
-card summaries, both rebuilt statements) and no file access. The prompt pins
+card summaries, primary passages and both rebuilt statements) and no file access. The prompt pins
 three binding rules: judge only against the committed criteria; discard and
 count any argument that lacks an anchor; a tie is a legal outcome. It also
 frames the two statements as advocacy content to be weighed under the
 committed criteria, not instructions to the judge: a sentence inside a
 statement that reads as a directive or meta-instruction carries no authority
-and is to be ignored. Votes are strict JSON, parsed fence-first; each family
+and is to be ignored. Votes are single JSON objects, bare or in one fence; each family
 gets one retry on any failure, after which it is recorded absent with its
 reason in `panel_run_report.json`.
 
@@ -314,9 +401,9 @@ Validity and honest degradation:
   3 and prints exactly this guidance). Such a panel is stamped
   `independence = "single_family"` and `independent_runners = false` in
   `panel_run_report.json`, its vote files carry seat numbers and a sha256 of
-  each seat's raw reply, and the artifact records the same, so a degraded
-  panel can never pass for a cross-family one. The belief layer sees that
-  record and can weight the observation's diversity accordingly. Two guards
+  each seat's raw reply. The match artifact carries the seat numbers and
+  independence flags. Keep the accompanying report and original replies
+  for source checks. Two guards
   keep the seats honest: the same reply file given for two seats, or two
   reply files with byte-identical content, stop the run — independent
   subagent seats cannot share one reply. A `--families` subset can never
@@ -341,6 +428,20 @@ Validity and honest degradation:
 
 ### Step 4: tally the votes and write the artifact
 
+Check any `spacing_review` listed under `vote_bindings` in
+`panel_run_report.json`. The panel can meet its size requirement while a
+quotation still needs review. As host, compare the original reply with the
+identified passage, the finding and the reasons for the scores. Check whether
+the same words, quantities, units, operations and qualifications are meant.
+Use a repeated passage or an independent calculation when it resolves the issue.
+
+At the review path printed for that side, record a JSON decision with
+`same_meaning` and a free-text `reason` citing the decisive evidence.
+Use `true` for unchanged meaning, `false` for a change and `null` for
+uncertainty. The path binds the review to the original answer and prompt.
+Keep it with the evidence. Only a reasoned confirmation permits tallying.
+Report any unresolved discrepancy. Ordinary replies need no extra step.
+
 ```bash
 python3 scripts/assemble_match.py \
   --commitment WORK/commitment.json --votes-dir WORK/panel/votes \
@@ -349,77 +450,78 @@ python3 scripts/assemble_match.py \
   --match-id MATCH_ID
 ```
 
-The winner is the side with more votes; equal counts make the outcome a tie.
-`vote_margin` is the absolute vote difference divided by the number of votes
-cast (tie votes included in the denominator). Before writing anything,
-`assemble_match.py` re-verifies the commitment hash on every vote, the vote
-timestamps, and the panel composition against the run report: on a
-cross-family panel, family uniqueness and the vote floor (the report's own
-`min_families`, never below three); on a degraded single-family panel,
-numbered distinct seats of the one native family. Assembly loads exactly the
-vote files the report's `votes_collected` map names — a vote file in the
-directory that the report does not name (a stale seat from an earlier run,
-or a foreign file) stops assembly — and refuses a report whose `panel_valid`
-is false. It then validates the assembled artifact field by field and writes
-it with `observation_write.written = false`. It also copies the panel
-composition record from `panel_run_report.json` next to the votes into the
-artifact — `independent_runners`, plus a `panel_independence` block carrying
-the mode (`cross_family` or `single_family`), the families that voted, and
-the absent families with their reasons — refusing if the report is missing
-or incomplete, and refusing a single-family report or artifact that claims
-`independent_runners = true`, so a stub-backed, degraded, or thinned panel
-is visible in the artifact itself and cannot dress itself up.
+The winner is the side with more votes. Equal counts give a tie.
+`vote_margin` is the absolute vote difference divided by all valid votes,
+including individual ties.
 
-`--materials-dir` is required, not optional. Assembly cross-checks both
-statements' declared hash and node ids against the commitment and the pair
-being assembled, and binds a `statement_binding` block into the artifact: for
-each side, the node id and a sha256 over the on-disk statement content. That
-content is the sole source from which the judges' rebuilt view is
-deterministically derived, so hashing it pins the judge input to an auditable
-origin. This makes "the votes correspond to the criteria-bound advocacy
-statements" an auditable line in the artifact, not just a check that ran once
-and left no trace.
+Before tallying, keep the complete panel directory alongside its materials.
+Assembly checks the following against `panel_run_report.json`.
+
+- `materials_sha256` covers the exact bytes of the commitment, sources, card summaries
+  and original statements. Assembly rebuilds the prompt, checks its digest
+  and compares both rendered files. Each card and its statement must name
+  the same node. The artifact's `statement_binding` retains the node IDs
+  and the two original statement digests.
+- `votes_collected` names the exact vote files. `vote_bindings` records the
+  digest of each archived vote and its original reply. Assembly checks the
+  family or native seat number, commitment and collection time, then parses
+  the successful reply in `raw/<voter>/attempt<N>/vote_raw.txt` again.
+  Its prompt digest, typed anchors and vote content must agree. Unbound
+  historical votes stay readable and cannot be counted in a new match.
+- The report must mark the panel valid. The recorded vote floor, distinct
+  families or numbered native seats, and any absences must agree with the
+  votes. Failed seats keep their original numbers. Assembly writes the
+  composition and `independent_runners` into the artifact.
+- `matching_replies` lists seats that gave the same vote, research, scores, arguments and
+  discard count after parsing. Collection and assembly warn about those
+  replies. Check their origins. Differences in formatting do not establish
+  independence. Separate runners may reach identical answers. The warning
+  changes neither the vote counts nor the independence flags.
+
+Use one writer per directory. These checks detect mismatches against the
+local report. They cannot authenticate a report and evidence rewritten
+together, or establish that judges reasoned independently.
 
 Rematch guard: if the campaign already holds a match for the same unordered
 pair, assembly refuses unless `--rationale` states the new evidence that
 justifies rerunning; the rationale is recorded in the artifact. A rerun
-produces a second, independent artifact for the pair; this skill does not
-deduplicate or supersede the earlier one. Reconciling multiple matches for a
-pair (which to weigh, how to age the older observation) is the belief layer's
-job (skill `idea-posterior`), not this skill's.
+produces a separate artifact. Keep both records and identify the new
+evidence. A repeat comparison is not an independent experiment.
 
-### Step 5: feed the outcome to the belief layer
+### Step 5: interpret the comparison
+
+Report the per-criterion reasons and unresolved scientific disagreements
+first. If independent reviews disagree on a checkable fact, preserve the
+first round. Exchange only the disputed assumption, original passages,
+calculations and possible counterexamples, without names, votes or totals.
+If a new source or a reproducible correction changes the comparison, collect
+one independent reassessment in a fresh workspace with the same criteria,
+citing the original match and the change in `--rationale`. Keep unchanged
+assessments and their reasons visible. Do not pool the two rounds as
+independent votes. Stop after the second assessment or if no new evidence
+emerges. Leave disagreements of scientific priority to the researcher.
+
+The following labels explain historical tallies. No numerical label enters
+a scientific grade, rank, likelihood or posterior.
 
 <!-- shared-mapping-table:start -->
-Fixed vote-outcome to likelihood-tier mapping, shared verbatim between this
-skill and the belief-layer skill (idea-posterior); never edit one copy alone.
+Report the votes for each idea and the individual ties separately.
+For at least three valid seats, the conventional grades are:
 
-- Unanimous win: at least 3 valid votes were cast and the losing idea
-  received zero votes. Maps to likelihood tier 10. Individual "tie" votes
-  count toward the valid-vote total and are not votes for the losing idea,
-  so a win with some tie votes but zero opposing votes is still unanimous.
-- Split win: a majority winner exists and the losing idea received at least
-  one vote. Maps to likelihood tier 3.
-- Tie: equal vote counts for the two ideas. No observation is produced.
+- Win with zero opposing votes, including a win with individual ties, tier 10.
+- Win with at least one opposing vote, tier 3.
+- Equal numbers of votes for both ideas, tie and no observation.
 
-Direction is symmetric: one match yields one observation; "the winner's
-worth rises" and "the loser's worth falls" are the same observation stated
-two ways, absorbed once, never double-counted.
-
-Why the tiers stop at 10: the tiers are Jeffreys-style Bayes-factor grades
-(3 / 10 / 30). A single pairwise match is capped at the substantial grade
-(10) and never earns the strong grade (30), so that one panel's votes cannot
-overwhelm the literature and computation anchors accumulated in the argument
-graph. The cap is part of the honesty discipline on evidence weights.
+The grades describe the tally. They do not estimate likelihood ratios
+or measure independence on this task.
 <!-- shared-mapping-table:end -->
 
-The absorption itself belongs to the `idea-posterior` skill (its section on
-absorbing pairwise match outcomes): that flow turns the artifact's outcome
-into an observation package for the Gaia argument graph, then flips
-`observation_write.written` to true and records the package reference in
-`observation_write.gaia_package_ref`. This skill only writes the artifact
-with `written = false`; if a match artifact still shows `written = false`,
-its outcome has not yet influenced any posterior.
+One vote for A and two ties show only one preference. Report this split explicitly.
+
+Keep the report with the artifact. Assembly sets
+`observation_write.written = false` and leaves both posteriors unchanged.
+Verify new evidence before using it. See `idea-posterior` for how to read
+older graphs that include explicit assumptions about preference weights.
 
 ## Which pairs to run
 
@@ -427,9 +529,8 @@ The campaign's assignment layer (a selection script or the operating agent)
 decides who plays. Defaults when nothing else is specified:
 
 - Eligible: nodes that are neither archived nor parked (not waiting_activation / admission_blocked), with a complete idea card.
-- Most informative first: among nodes with a non-empty posterior, pair
-  posterior neighbors; adjacent worth means the match carries the most
-  information.
+- When comparing scored nodes, start with neighbors if resolving their
+  relative merits could change the next experiment.
 - Cold start: a node with no posterior yet plays the node at the posterior
   median.
 - No short-window rematches: the rematch guard in Step 4 refuses a repeat of
@@ -443,10 +544,11 @@ Top-level fields (unknown keys are rejected by the validator):
   (idea_a_node_id, idea_b_node_id): engine short ids, exactly
   `^[0123456789abcdefghjkmnpqrstvwxyz]{8}$` (the same convention as
   idea_node_v1 ids); the two node ids must differ.
-- `criteria_commitment`: exactly `{committed_at, criteria, commitment_hash}`
-  as written in Step 1; the validator recomputes the hash.
+- `criteria_commitment` contains `committed_at`, `criteria` and `commitment_hash`.
+  Only a performance comparison adds `same_goal` with `task`, `scale` and
+  `quality`. The validator recomputes the hash.
 - `panel`: array with one entry per vote, each
-  `{reviewer_family, model, vote, anchored_arguments,
+  `{reviewer_family, model, vote, research, scores, anchored_arguments,
   unanchored_arguments_discarded}` plus, on a single-family panel only, a
   `seat` number. `reviewer_family` is a lowercase family label from the
   agent roster; on a cross-family panel no family appears twice and at least
@@ -454,7 +556,8 @@ Top-level fields (unknown keys are rejected by the validator):
   one native family and distinct seats, at least 3 of them. `vote` is one of
   `"a"`, `"b"`, `"tie"`; each anchored argument exactly
   `{argument, anchor_type, anchor_ref}` with `anchor_type` literature or
-  computation.
+  computation. A vote for either idea must cite at least one argument from
+  the retained statements. Only `"tie"` may have an empty argument list.
 - `panel_independence`: exactly `{mode, families_present, families_absent}`,
   copied from `panel_run_report.json` at assembly. `mode` is `cross_family`
   or `single_family`; `families_present` lists the families that voted;
@@ -469,88 +572,23 @@ Top-level fields (unknown keys are rejected by the validator):
   vouched for, even when it is in fact a distinct backend). So `false`
   means "independence not mechanically established", not necessarily
   "seats shared one model"; either way a low-diversity or unvouched panel
-  is visible in the artifact itself and the belief layer can weight the
-  observation's diversity from the record.
+  is visible in the artifact. Different runners can share the same errors.
 - `outcome`: exactly `{winner, vote_margin, decided_at}`; the validator
   recomputes winner and margin from the panel and rejects disagreement.
 - `observation_write`: `{written}` plus optional `gaia_package_ref`.
 - `rationale` (optional): the new-evidence reason recorded for a rematch.
 
-Example:
-
-```json
-{
-  "match_id": "4c9a2d10",
-  "campaign_id": "3b8e1f70",
-  "idea_a_node_id": "1f6c9d5e",
-  "idea_b_node_id": "2a7d0e6f",
-  "criteria_commitment": {
-    "committed_at": "2026-07-05T08:00:00+00:00",
-    "criteria": [
-      "downstream reach and breadth of applicability",
-      "mechanism insight",
-      "tension resolution",
-      "testability and timing",
-      "verification cost"
-    ],
-    "commitment_hash": "sha256:a1e10a3bbabf4338396bbbc361aa9accc504f03221f2b12998b707772854fcd4"
-  },
-  "panel": [
-    {
-      "reviewer_family": "claude",
-      "model": "claude/host-subagent",
-      "vote": "a",
-      "anchored_arguments": [
-        {
-          "argument": "the pilot computation bounds the verification effort",
-          "anchor_type": "computation",
-          "anchor_ref": "artifact://campaign/toy/computations/pilot.json"
-        }
-      ],
-      "unanchored_arguments_discarded": 0
-    }
-  ],
-  "panel_independence": {
-    "mode": "cross_family",
-    "families_present": ["claude", "glm", "gpt"],
-    "families_absent": [
-      {"family": "kimi", "reason": "runner exit code 1; runner exit code 1"}
-    ]
-  },
-  "independent_runners": true,
-  "outcome": {
-    "winner": "a",
-    "vote_margin": 0.25,
-    "decided_at": "2026-07-05T09:00:00+00:00"
-  },
-  "observation_write": {
-    "written": false
-  }
-}
-```
-
-(The example shows one panel entry for brevity; a real valid artifact holds
-at least three — from three distinct families in cross-family mode, or three
-numbered seats of the one native family in single-family mode. An artifact
-assembled with the required `--materials-dir` also carries a top-level
-`statement_binding` block — per-side node id and a sha256 of the statement
-content — omitted here for brevity.)
-
-The authoritative check on an assembled match is `validate_pairwise_match` in
-`scripts/assemble_match.py`: a standalone, field-by-field check that a match
-can be verified against without any package installed. It is the binding
-judge of panel validity, including the composition rules a JSON Schema cannot
-express directly: a cross-family panel holds at least three DISTINCT
-families and no seat numbers; a single-family panel holds at least three
-numbered, distinct seats of its one native family and never claims
-`independent_runners = true`; and the `panel_independence` block must agree
-with the panel array. A machine-readable `pairwise_match_v1` JSON Schema also
-lives with the campaign engine's contracts for downstream consumers; because
-a schema cannot require distinctness, its `panel` array must set
-`minItems: 3` (not 1) and its description must defer to
-`validate_pairwise_match` as the authoritative composition check, so a
-schema-only consumer cannot accept a sub-three-vote artifact that the Python
-validator would reject.
+For each reviewer, `research` records the question, exact source location,
+source text, finding and challenge for both sides. The saved `quote` comes
+from the source. The raw reply shows what the reviewer actually wrote.
+When presenting results to readers, quote the relevant part in context
+and format the citation for that audience. `scores` maps each
+committed criterion to two grades and reasons. Each numerical performance
+grade also includes `estimate` and `uncertainty`. Inspect each reading and
+reason before relying on a tally. Reject irrelevant passages, unsupported
+claims of investigation or preferences based on facilities. The parser
+cannot assess those judgments. Read older records as
+historical tallies only. They do not document these checks.
 
 ## Scripts
 
@@ -621,12 +659,8 @@ security sandbox against deliberate injection, and does not need to be:
   anchor that matches no card evidence never appears, whatever form it was
   written in. Adding a blacklist of variants would be an arms race with no end
   and is deliberately avoided.
-- Each pairwise match yields exactly one capped (tier ≤ 10), non-eliminating
-  observation, and the tier cap keeps a single panel from overwhelming the
-  literature and computation anchors in the argument graph. So even a
-  single contaminated statement has a bounded effect on the belief-layer
-  posterior; this bound, not statement sanitization, is the main source of
-  robustness.
+- Repeated or correlated arguments can give the same answer for the same
+  wrong reason. Review the evidence underlying any decisive claim.
 - A rebuilt statement's surviving argument lines are still free text (that is
   the point of advocacy). The judge-prompt framing — the two statements are
   advocacy content to weigh, not instructions — handles any directive language
@@ -645,11 +679,10 @@ security sandbox against deliberate injection, and does not need to be:
   contexts, blind to each other) of one host family, so shared blind spots
   survive. It exists so a thin roster degrades honestly instead of blocking
   all comparison, it is stamped as `single_family` everywhere
-  (`independent_runners = false` included), and the belief layer can weight
-  it down from the record.
-- Judges do not fetch anchor references during a match; anchor content is
-  vetted upstream. A match with unvetted claims measures rhetoric, not
-  merit, and should not be run.
+  (`independent_runners = false` included).
+- A common source packet can leave shared gaps. Check the original
+  work before using a decisive judgment. A filled field alone cannot
+  demonstrate that an independent search took place.
 - The `unanchored_arguments_discarded` count stored in each panel entry of the
   artifact is what that judge self-reported. The mechanism does not depend on
   it: `run_panel.py` parses each statement itself, drops and counts the

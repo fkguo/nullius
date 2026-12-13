@@ -30,7 +30,7 @@ export interface GeneV1 {
    */
   mutation_type: "repair" | "optimize" | "innovate";
   /**
-   * Validation commands to run after applying gene. Only node/npm/npx allowed. At least one command required.
+   * Project checks or evidence locations for human review. Historical commands are records, never permission to execute.
    *
    * @minItems 1
    */
@@ -113,7 +113,7 @@ export interface GeneV1 {
         EpigeneticMark,
       ];
   /**
-   * Current confidence score (Laplace-smoothed success rate)
+   * Optional model estimate. With no recorded trials this can only be a prior. Never report it as observed success.
    */
   confidence?: number;
   total_uses?: number;

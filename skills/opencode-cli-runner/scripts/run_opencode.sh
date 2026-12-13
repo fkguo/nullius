@@ -717,12 +717,14 @@ fi
 # LAST step_finish event in the raw JSON stream has part.reason == "length" (prints nothing otherwise).
 # Reasoning-heavy models can burn the whole budget "thinking" before emitting text or writing files.
 detect_length_cut() {
-  python3 - "$1" "${2:-0}" <<'PY'
+  python3 - "$1" "${2:-0}" "${FINAL_RESPONSE_ONLY}" <<'PY'
 import json
 import sys
 
 sid = ""
 last_reason = ""
+strict = sys.argv[3] == "1"
+sessions = set()
 with open(sys.argv[1], "rb") as stream:
     stream.seek(int(sys.argv[2]))
     lines = stream.read().splitlines()
@@ -732,11 +734,24 @@ for line in lines:
         continue
     try:
         obj = json.loads(line)
-    except Exception:
-        continue
+    except (ValueError, UnicodeError):
+        obj = None
     if not isinstance(obj, dict):
+        if strict:
+            raise SystemExit("Invalid OpenCode response event.")
         continue
+    if (strict and last_reason in ("stop", "length")
+            and obj.get("type") in ("step_start", "step_finish", "text", "reasoning", "tool_use")):
+        print("Unexpected OpenCode activity after a terminal event.", file=sys.stderr)
+        raise SystemExit(11)
     part = obj.get("part")
+    if strict:
+        for source in (obj, part):
+            if isinstance(source, dict) and source.get("sessionID") is not None:
+                session = source["sessionID"]
+                if not isinstance(session, str) or not session or sessions - {session}:
+                    raise SystemExit("Inconsistent OpenCode session.")
+                sessions.add(session)
     if obj.get("type") == "step_finish" and isinstance(part, dict):
         reason = part.get("reason")
         if isinstance(reason, str):
@@ -811,7 +826,7 @@ run_once() {
   if [[ "${CONTINUE_ON_LENGTH}" -gt 0 && "${cmd_code}" -eq 0 && "${initial_parse}" -ne 10 && "${initial_parse}" -ne 11 ]]; then
     local cont=0 sid=""
     while (( cont < CONTINUE_ON_LENGTH )); do
-      sid="$(detect_length_cut "${raw_file}" "${response_offset}")"
+      sid="$(detect_length_cut "${raw_file}" "${response_offset}")" || return 11
       [[ -n "${sid}" ]] || break
       [[ "${sid}" != "__LENGTH_WITHOUT_SESSION__" ]] || break
       if [[ -n "${continued_session}" && "${continued_session}" != "${sid}" ]]; then
@@ -872,7 +887,7 @@ run_once() {
   fi
 
   local length_cut
-  length_cut="$(detect_length_cut "${raw_file}" "${response_offset}")"
+  length_cut="$(detect_length_cut "${raw_file}" "${response_offset}")" || return 11
   if [[ -n "${continued_session}" && -n "${length_cut}" && "${length_cut}" != "${continued_session}" ]]; then
     echo "OpenCode continuation length event does not identify the requested session." >>"${err_file}"
     return 14

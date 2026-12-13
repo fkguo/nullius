@@ -91,9 +91,9 @@ def write_package(tmp_path: Path, markdown: str) -> Path:
     worth_id = "github:generic_browser::worth"
     criterion_id = "github:generic_browser::mechanism_insight"
     tension_id = "github:generic_browser::tension_resolution"
-    reach_id = "github:generic_browser::downstream_reach"
-    timing_id = "github:generic_browser::testability_timing"
-    cost_id = "github:generic_browser::verification_cost"
+    application_id = "github:generic_browser::new_applications"
+    testability_id = "github:generic_browser::testability"
+    novelty_id = "github:generic_browser::novelty"
     support_id = "github:generic_browser::ev_documented_mechanism"
     lowering_id = "github:generic_browser::ev_scope_limit"
     (gaia / "beliefs.json").write_text(
@@ -161,8 +161,8 @@ def write_package(tmp_path: Path, markdown: str) -> Path:
                         "metadata": {"reader_role": "criterion"},
                     },
                     {
-                        "id": reach_id,
-                        "label": "downstream_reach",
+                        "id": application_id,
+                        "label": "new_applications",
                         "type": "claim",
                         "content": "The resulting discriminator can be reused in a subsequent comparison of the same response.",
                         "declaration_index": 3,
@@ -170,20 +170,29 @@ def write_package(tmp_path: Path, markdown: str) -> Path:
                         "metadata": {"reader_role": "criterion"},
                     },
                     {
-                        "id": timing_id,
-                        "label": "testability_timing",
+                        "id": testability_id,
+                        "label": "testability",
                         "type": "claim",
-                        "content": "The required response and comparison records are available for an immediate trial.",
+                        "content": "The compared explanations predict opposite signs for the recorded response.",
                         "declaration_index": 4,
                         "exported": False,
                         "metadata": {"reader_role": "criterion"},
                     },
                     {
-                        "id": cost_id,
-                        "label": "verification_cost",
+                        "id": novelty_id,
+                        "label": "novelty",
                         "type": "claim",
-                        "content": "One bounded comparison decides whether the predicted response separation is present.",
+                        "content": "The closest comparison does not address the response separation.",
                         "declaration_index": 5,
+                        "exported": False,
+                        "metadata": {"reader_role": "criterion"},
+                    },
+                    {
+                        "id": "github:generic_browser::generality",
+                        "label": "generality",
+                        "type": "claim",
+                        "content": "The prediction also applies under a different observation model.",
+                        "declaration_index": 8,
                         "exported": False,
                         "metadata": {"reader_role": "criterion"},
                     },
@@ -256,7 +265,7 @@ def write_package(tmp_path: Path, markdown: str) -> Path:
                     },
                     {
                         "type": "infer",
-                        "premises": [worth_id],
+                        "premises": [criterion_id],
                         "conclusion": lowering_id,
                         "conditional_probabilities": [0.75, 0.25],
                         "steps": [
@@ -264,7 +273,7 @@ def write_package(tmp_path: Path, markdown: str) -> Path:
                                 "reasoning": "reader_reasoning: Narrow coverage weakly lowers the case for sustained verification. anchor: trial fixture"
                             }
                         ],
-                        "strategy_id": "scope_worth",
+                        "strategy_id": "scope_criterion",
                     },
                 ],
             }

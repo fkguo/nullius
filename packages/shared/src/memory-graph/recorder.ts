@@ -59,7 +59,10 @@ export async function recordOutcome(
   const createdAt = new Date().toISOString();
   const payload = { type: 'outcome', gene_id: geneId, ...outcome };
   await store.insertEvent({ eventType: 'outcome', runId, traceId, payload, createdAt });
-  await store.upsertGenePrior({ geneId, success: outcome.success, eventTs: createdAt });
+  // Lifecycle observations are not trials of a repair or a research method.
+  if (!geneId.startsWith('boundary:')) {
+    await store.upsertGenePrior({ geneId, success: outcome.success, eventTs: createdAt });
+  }
 }
 
 export async function recordConfidenceEdge(

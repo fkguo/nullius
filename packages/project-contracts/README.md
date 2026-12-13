@@ -27,6 +27,29 @@ comments cannot satisfy the contract; standard standalone marker comments only
 delimit the authoritative regions. Every required report field occurs exactly
 once in its assigned section.
 
+Use single-line Markdown links of the form `[label](target)`, optionally with a
+title. Escaped brackets, images, code samples, and hidden text cannot supply
+links. Write literal unmatched backticks with a backslash. Keep reference-style
+links, raw HTML, and autolinks out of the link fields. Both the human evidence
+chain and each validation record need a readable target. Local evidence links
+resolve from the report directory to files inside the project. Encode spaces as
+`%20` or use `[label](<a file.md>)`. HTTP(S) addresses receive a structural
+check only. No network request is made.
+
+Keep the registry inside the section reached by
+`project_index.md#main-research-report`. An earlier heading with the same
+anchor can send readers to a different section. Each report, including every
+superseded one, links back to that section of the project root index. For a
+report directly under `reports/`, use
+`[Registry](../project_index.md#main-research-report)`. Adjust the relative
+path for deeper report directories.
+
+Separate the current pointer list from the registry table with a blank line.
+Use the five template columns in order and keep the rows contiguous. Outer
+pipes are optional. Write a literal pipe in a label as `\|`. Check the reported
+source line for extra or missing columns, even when a renderer hides the extra
+cells. Validation reads the index and reports without changing them.
+
 For an existing project created before the main-report contract, `nullius init
 --refresh` generates only missing support guidance and does not migrate the user-owned
 `project_index.md` or report template. Checkpoint the project, render a current

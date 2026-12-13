@@ -1,3 +1,4 @@
+import { executionHistoryReader } from '../computation/execution-history.js';
 import { readRunDirectoryInventory } from '../run-directories.js';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
@@ -11,12 +12,7 @@ import {
   createStateManager,
   requireState,
 } from './common.js';
-import { readFinalConclusionsView, readResearchOutcomeProjectionView } from './final-conclusions.js';
-import { readLearningSummaryView } from './learning-summary.js';
-import { readInnovateProposalView, readOptimizeProposalView, readRepairProposalView } from './repair-proposal.js';
-import { buildRunStatusView, readProjectRecentDigestView, readProjectSurfaceDriftView } from './run-read-model.js';
-import { readSkillProposalView } from './skill-proposal.js';
-import { readTeamSummaryView } from './team-summary.js';
+import { buildRunStatusView, readProjectRecentDigestView, readProjectSurfaceDriftView, workflowOutputInventory } from './run-read-model.js';
 import {
   OrchPolicyQuerySchema,
   OrchRunExportSchema,
@@ -46,6 +42,8 @@ function hasSubstantiveExportPayload(result: Record<string, unknown>): boolean {
     if (hasFiles) return true;
   }
   if (result.current_run_workflow_outputs && typeof result.current_run_workflow_outputs === 'object') return true;
+  if (result.historical_workflow_outputs && typeof result.historical_workflow_outputs === 'object'
+    && Object.keys(result.historical_workflow_outputs).length > 0) return true;
   for (const key of [
     'current_run_final_conclusions',
     'current_run_research_outcome_projection',
@@ -71,53 +69,57 @@ export async function handleOrchRunExport(
   result.project_surface_drift = projectSurfaceDrift.project_surface_drift;
   result.project_surface_drift_error = projectSurfaceDrift.project_surface_drift_error;
   if (params.include_state) {
-    result.state = state;
-    if (result.state === null) {
+    if (state) {
+      const { historical_workflow_outputs, ...current } = workflowOutputInventory(state);
+      result.state = { ...state, ...current };
+      result.historical_workflow_outputs = historical_workflow_outputs;
+    } else {
+      result.state = null;
       result.state_missing = true;
     }
   }
   if (params.include_artifacts) {
-    const projectRecentDigest = readProjectRecentDigestView(projectRoot);
+    const observations = executionHistoryReader(projectRoot);
+    const statusView = state?.run_id ? buildRunStatusView(projectRoot, state, {}, observations) : null;
+    const projectRecentDigest = statusView ?? readProjectRecentDigestView(projectRoot, undefined, observations);
     const inventory = readRunDirectoryInventory(projectRoot);
-    result.artifact_runs = inventory.runs.map(run => ({
-      run_id: run.run_id,
-      relative_path: run.relative_path,
-      historical_read_only: run.historical,
-      ambiguous: run.ambiguous,
-      files: fs.readdirSync(path.join(projectRoot, run.relative_path)).map(file => path.join(run.relative_path, file)).slice(0, 50),
-      uri: `orch://runs/${run.run_id}`,
-    }));
+    result.artifact_runs = inventory.runs.map(run => {
+      const entries = fs.readdirSync(path.join(projectRoot, run.relative_path)).sort();
+      return {
+        run_id: run.run_id,
+        relative_path: run.relative_path,
+        historical_read_only: run.historical,
+        ambiguous: run.ambiguous,
+        files: entries.slice(0, 50).map(file => path.join(run.relative_path, file)),
+        top_level_count: entries.length,
+        truncated: entries.length > 50,
+        recursive: false,
+        uri: `orch://runs/${run.run_id}`,
+      };
+    });
     result.artifact_run_errors = inventory.issues;
     result.project_recent_digest = projectRecentDigest.project_recent_digest;
     result.project_recent_digest_error = projectRecentDigest.project_recent_digest_error;
-    if (state && state.run_id) {
-      const statusView = buildRunStatusView(projectRoot, state);
-      const finalConclusions = readFinalConclusionsView(projectRoot, state);
-      const researchOutcomeProjection = readResearchOutcomeProjectionView(projectRoot, state);
-      const repairProposal = readRepairProposalView(projectRoot, state);
-      const optimizeProposal = readOptimizeProposalView(projectRoot, state);
-      const innovateProposal = readInnovateProposalView(projectRoot, state);
-      const skillProposal = readSkillProposalView(projectRoot, state);
-      const learningSummary = readLearningSummaryView(projectRoot, state);
-      const teamSummary = readTeamSummaryView(projectRoot, state);
-      result.current_run_final_conclusions = finalConclusions.final_conclusions;
-      result.current_run_final_conclusions_error = finalConclusions.final_conclusions_error;
-      result.current_run_research_outcome_projection = researchOutcomeProjection.research_outcome_projection;
-      result.current_run_research_outcome_projection_error = researchOutcomeProjection.research_outcome_projection_error;
-      result.current_run_repair_mutation_proposal = repairProposal.repair_mutation_proposal;
-      result.current_run_repair_mutation_proposal_error = repairProposal.repair_mutation_proposal_error;
-      result.current_run_optimize_mutation_proposal = optimizeProposal.optimize_mutation_proposal;
-      result.current_run_optimize_mutation_proposal_error = optimizeProposal.optimize_mutation_proposal_error;
-      result.current_run_innovate_mutation_proposal = innovateProposal.innovate_mutation_proposal;
-      result.current_run_innovate_mutation_proposal_error = innovateProposal.innovate_mutation_proposal_error;
-      result.current_run_skill_proposal = skillProposal.skill_proposal;
-      result.current_run_skill_proposal_error = skillProposal.skill_proposal_error;
-      result.current_run_learning_summary = learningSummary.learning_summary;
-      result.current_run_learning_summary_error = learningSummary.learning_summary_error;
-      result.current_run_team_summary = teamSummary.team_summary;
-      result.current_run_team_summary_error = teamSummary.team_summary_error;
+    if (statusView) {
+      result.current_run_final_conclusions = statusView.final_conclusions;
+      result.current_run_final_conclusions_error = statusView.final_conclusions_error;
+      result.current_run_research_outcome_projection = statusView.research_outcome_projection;
+      result.current_run_research_outcome_projection_error = statusView.research_outcome_projection_error;
+      result.current_run_repair_mutation_proposal = statusView.repair_mutation_proposal;
+      result.current_run_repair_mutation_proposal_error = statusView.repair_mutation_proposal_error;
+      result.current_run_optimize_mutation_proposal = statusView.optimize_mutation_proposal;
+      result.current_run_optimize_mutation_proposal_error = statusView.optimize_mutation_proposal_error;
+      result.current_run_innovate_mutation_proposal = statusView.innovate_mutation_proposal;
+      result.current_run_innovate_mutation_proposal_error = statusView.innovate_mutation_proposal_error;
+      result.current_run_skill_proposal = statusView.skill_proposal;
+      result.current_run_skill_proposal_error = statusView.skill_proposal_error;
+      result.current_run_learning_summary = statusView.learning_summary;
+      result.current_run_learning_summary_error = statusView.learning_summary_error;
+      result.current_run_team_summary = statusView.team_summary;
+      result.current_run_team_summary_error = statusView.team_summary_error;
       result.current_run_plan_view = statusView.plan_view ?? null;
       result.current_run_plan_view_warning = statusView.plan_view_warning ?? null;
+      result.historical_workflow_outputs = statusView.historical_workflow_outputs;
       result.current_run_workflow_outputs = statusView.current_run_workflow_outputs ?? null;
       result.current_run_workflow_outputs_error = statusView.current_run_workflow_outputs_error ?? null;
       result.current_run_workflow_outputs_source = statusView.current_run_workflow_outputs_source ?? null;
@@ -141,7 +143,7 @@ export async function handleOrchRunExport(
     exported: true,
     ...result,
     uri: 'orch://runs/export',
-    message: 'Export summary generated (no files copied; use artifacts/ directory for actual files).',
+    message: 'Export summary generated (no files copied). At most 50 top-level entries per run. Use nullius export to write an archive.',
   };
 }
 
@@ -166,12 +168,12 @@ export async function handleOrchRunResume(
   const { manager, projectRoot } = createStateManager(params.project_root);
   const state = requireState(projectRoot, manager);
   manager.resumeRun(state, { note: params.note, force: params.force });
-  const updated = manager.readState();
   return {
     resumed: true,
-    run_id: updated.run_id,
-    run_status: updated.run_status,
-    uri: `orch://runs/${updated.run_id}`,
+    run_id: state.run_id,
+    run_status: state.run_status,
+    ...(state.pending_approval ? { pending_approval: state.pending_approval } : {}),
+    uri: `orch://runs/${state.run_id}`,
   };
 }
 

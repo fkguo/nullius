@@ -10,6 +10,16 @@ Domain workflow pack. The strongest end-to-end example in the repo, but **not th
 
 Historical HEP run directories (`runs/<run_id>/` under a HEP data root) and paper/evidence project directories (`projects/<project_id>/`, including evidence catalogs) written by earlier versions are evidence: they stay readable in place and no tool creates or rewrites them. [docs/URI_REGISTRY.md](../../docs/URI_REGISTRY.md) gives the reading rules for historical `hep://runs/...` and `hep://projects/...` references.
 
+## Selecting a paper
+
+Use the same project, versioned identifier and `manifest_sha256` for repeated
+reads. [Source selection](../../docs/RESEARCH_TOOLS.md#reading-the-same-paper)
+describes the download, parse and bibliography arguments. The HEP server
+keeps earlier source snapshots on refresh and refuses automatic deletion.
+Atom parsing requires Python 3. Validating the first page of a PDF requires
+Poppler's `pdfinfo` and `pdftoppm`. Section text is a preview. Check the
+original formula, its surroundings and the relevant table or figure.
+
 ## Numerical comparisons
 
 The automated `inspire_detect_measurement_conflicts` operator has been retired.
@@ -96,6 +106,16 @@ Scientific priority remains `not_assessed`; establish it from explicit claims
 and original texts. Previously saved outputs retain their historical bytes and
 meaning, without acquiring current scientific acceptance.
 
+## Search and connection coverage
+
+INSPIRE `total` counts upstream rows. `review` describes local screening. A missing next link may still leave a gap, reported as `coverage_incomplete`. For an export, check unique record counts, missing identifiers and repeated IDs alongside the row count. `refresh` requests new observations. Preserve the returned replay parameters and choose a fresh output directory to read an earlier snapshot. Response digests cover parsed provider JSON.
+
+For `get_references`, inspect `papers`, `unresolved_count` and `truncated_by_limit`. A citation network reports reference and citation outcomes separately. Its API budget counts outbound requests, including retries and metadata lookups. PageRank counts each directed edge once and distributes dangling weight uniformly. These are diagnostics of the retrieved graph.
+
+`inspire_find_connections` reports `incomplete_connections` on missing adjacency data. With `project_root`, retry with the same inputs and the returned `resume_sha256`. The digest identifies observations under `artifacts/hep-mcp/connections/`. Missing lists can hide incoming edges as well as outgoing ones.
+
+An oversized JSON result returns `result_too_large`. Apply `retry_changes` to the original arguments when provided. Keep the starting position, then follow the smaller pages until the requested range is covered.
+
 ## Aggregated providers
 
 `hep-mcp` re-exposes the bounded provider MCP atoms (`arxiv-mcp`, `openalex-mcp`, `hepdata-mcp`, `pdg-mcp`, `zotero-mcp`) under their own tool names (`arxiv_*`, `openalex_*`, `hepdata_*`, `pdg_*`, `zotero_*`), with the same `standard`/`full` exposure as in the provider packages. Zotero aggregation is gated by `HEP_ENABLE_ZOTERO` (set to `0` to hide `hep_import_from_zotero` and friends); the other providers are always included when present.
@@ -118,6 +138,8 @@ project adapter's file restrictions do not sandbox HEP or expose HEP caches
 outside the bound project. Chat/Work/Claude-host connections are separate from
 the locally tested composition and remain unverified.
 
+A Zotero import checks a supplied record number against a DOI or arXiv lookup when present. A DOI match without the item's arXiv information lists `unverified_identifiers`. Conflicting identifiers and incomplete child lists require review before mapping.
+
 ## Data root
 
 Resolved per tool call, in this order:
@@ -125,6 +147,8 @@ Resolved per tool call, in this order:
 1. `project_root` argument (for an initialized nullius project) → `<project_root>/artifacts/hep-mcp/`
 2. `HEP_DATA_DIR` env when set
 3. `~/.nullius/hep-mcp/` (scratch fallback)
+
+With `project_root`, `hepdata_download` and OpenAlex bulk queries use `artifacts/hep-mcp/hepdata/` and `artifacts/hep-mcp/openalex/results/` inside the project. Keep the path and byte digest with the analysis. A single OpenAlex page needs no results file. Confirmed full-text downloads use `artifacts/hep-mcp/openalex/content/` by default. For a write to a project, refresh that project with `nullius status --json` first, even when the host starts elsewhere.
 
 `PDG_DATA_DIR` follows the resolved root by default at `<resolved root>/pdg`.
 

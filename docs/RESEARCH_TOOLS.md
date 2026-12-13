@@ -24,6 +24,7 @@ authentication must be checked in that actual host.
 | Read PDF pages | project_document_read | Local Poppler pdfinfo and pdftotext; optional pdftoppm page images for a vision-capable host |
 | Execute calculations | computation manifests and orch_run_execute_manifest | Installed Julia, Python, Mathematica or shell runtime; actual outputs, logs and execution status |
 | Check a result | nullius verify / orch_run_record_verification | Executed checker and existing evidence contract; a model's assertion is not a checker result |
+| Request [A5 review](RUN_STORAGE.md#requesting-a5-review) | nullius final-conclusions / orch_run_request_final_conclusions | A project-relative claim file for a completed run. The project server accepts requests and leaves the decision to a local operator. |
 | Delegate and coordinate | Native host agents, or orch_run_execute_agent with a sampling-capable MCP client | Structured task payloads, sequential/parallel/stage-gated execution, bounded concurrent agents and durable task status |
 | Author and review user research notes | project_file_write and project_cli notebook_review / notebook_check | Source-hash replacement; the configured server reviewer and existing full-text acceptance contract; durable review delivery, read-only check |
 | Preserve work | Project files, run artifacts, task briefs and project_delivery_read | Existing project filesystem and run journal; cross-machine persistence requires actual storage synchronization |
@@ -32,6 +33,44 @@ authentication must be checked in that actual host.
 The PDF tools inspect existing project files. Keep required provider downloads
 inside the external project, for example by using the provider's project_root;
 a cache outside the bound project is not made readable by passing its path.
+
+## Reading the same paper
+
+When using the combined HEP server, supply the same `project_root` on each call.
+Request `mode=content` with a revision, for example `hep-ph/9501234v1`. Use
+`arxiv_id` on `arxiv_paper_source` or `identifier` on `inspire_paper_source`.
+The standalone arXiv server has its own storage. The combined server defaults
+to `artifacts/hep-mcp/downloads/` inside the project.
+
+Use the returned `content.arxiv_id` as `identifier` and pass
+`content.manifest_sha256` as `manifest_sha256` on `inspire_parse_latex`
+and `inspire_validate_bibliography`. If the INSPIRE download specified
+`options.output_dir`, supply that value as `source_output_dir`. Choose a
+separate `output_dir` for the parse result. A missing or damaged snapshot
+stops a pinned read. With no pin the reader can select or fetch a source.
+To retrieve a later copy, use `refresh` on the arXiv download or
+`options.refresh` on the INSPIRE download and omit the pin. Older snapshots
+remain available. Automatic deletion of sources is disabled.
+
+A digest identifies bytes. When `content.resolved_arxiv_id` is null,
+the response did not independently identify a revision. Check any fallback
+to PDF and read the relevant page. A successful first-page render alone
+cannot establish that the required table is legible.
+
+LaTeX parsing is structural. Check `unresolved_includes`, then inspect the
+original span for any result you use. An occurrence has a source location
+and an occurrence number even when an author reuses a label. Offsets are
+UTF-16 code units with an exclusive end. A span across files may have no
+single source location. Sampling requires a client offering that capability.
+`counts.key_equations` counts candidates, including unresolved assessments.
+`counts.selected_key_equations` counts the selected subset. Check the full
+equation list when the candidate budget is exceeded.
+
+In `bibliography_sources`, `citations` describes citation commands,
+`printed` describes the identifiable inline or compiled list, and
+`database` covers the bundled BibTeX files. A null count is unknown.
+A matching compiled list may still be stale. Read the typeset reference
+when exact printed wording matters.
 
 ## Inspect capability before selecting an operation
 

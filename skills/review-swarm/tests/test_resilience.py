@@ -285,8 +285,63 @@ class DualReviewSummaryTests(unittest.TestCase):
             self.assertEqual(meta["route_diversity"], "ok")
             self.assertTrue(meta["convergence"]["quorum_satisfied"])
             self.assertTrue(meta["convergence"]["converged"])
+            self.assertTrue(meta["convergence"]["verdict_agreement"])
             self.assertIn("reviewer_a_output", meta["paths"])
             self.assertIn("reviewer_b_output", meta["paths"])
+
+
+    def test_only_effective_truncated_inputs_withhold_credit(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write_identity_roster(root / "agents")
+            full = root / "prompt"
+            full.write_text("Check the boundary conditions and source terms.")
+            override = root / "complete"
+            override.write_text("Check.")
+            runner = root / "runner.sh"
+            _write_valid_runner(runner)
+            code = _run_main_with_argv(self.mod, [
+                "run_multi_task.py", "--out-dir", str(root / "out"),
+                "--codex-runner", str(runner), "--gemini-runner", str(runner),
+                "--system", str(override), "--prompt", str(full),
+                "--models", "codex/named-one,gemini/named-two", "--agents-file", str(root / "agents"),
+                "--backend-prompt", f"gemini={override}", "--max-prompt-overflow", "truncate",
+                "--max-prompt-bytes", "7", "--check-review-contract", "--check-convergence", "--no-parallel"])
+            self.assertEqual(code, 0)
+            meta = json.loads((root / "out/meta.json").read_text())
+            self.assertEqual([a["input_truncated"] for a in meta["agents"]], [True, False])
+            self.assertEqual([a["completed_eligible"] for a in meta["agents"]], [False, True])
+            self.assertEqual(meta["independence"]["non_independent_lanes"][0]["reason"], "truncated_input")
+            self.assertFalse(meta["convergence"]["quorum_satisfied"])
+            self.assertFalse(meta["convergence"]["converged"])
+
+    def test_similarity_keeps_non_latin_content(self):
+        self.assertNotEqual(self.mod._word_set("summary: 证据完整"), self.mod._word_set("summary: 证据缺失"))
+
+    def test_opposite_explicit_verdicts_override_high_lexical_similarity(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write_identity_roster(root / "agents")
+            prompt = root / "prompt"
+            prompt.write_text("Review this change.")
+            codex, gemini = root / "codex.sh", root / "gemini.sh"
+            _write_valid_runner(codex)
+            _write_valid_runner(gemini)
+            common = "Boundary coverage input evidence definitions conventions source cases"
+            for runner, verdict in ((codex, "PASS"), (gemini, "FAIL")):
+                runner.write_text(runner.read_text().replace('"done"', json.dumps(common)).replace("PASS", verdict))
+            code = _run_main_with_argv(self.mod, [
+                "run_multi_task.py", "--out-dir", str(root / "out"),
+                "--codex-runner", str(codex), "--gemini-runner", str(gemini),
+                "--system", str(prompt), "--prompt", str(prompt),
+                "--models", "codex/named-one,gemini/named-two", "--agents-file", str(root / "agents"),
+                "--check-review-contract", "--check-convergence", "--no-parallel"])
+            self.assertEqual(code, 0)
+            convergence = json.loads((root / "out/meta.json").read_text())["convergence"]
+            self.assertGreater(convergence["similarity"]["similarity"], convergence["threshold"])
+            self.assertTrue(convergence["quorum_satisfied"])
+            self.assertFalse(convergence["verdict_agreement"])
+            self.assertFalse(convergence["converged"])
 
 
 class RetryEmptyOutputTests(unittest.TestCase):

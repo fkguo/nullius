@@ -107,6 +107,36 @@ const FS_PROMISES_WRITERS = ['writeFile', 'rename', 'appendFile'];
 // `line` is the exact source line, trimmed.
 const BOUND_CALL_EXCEPTIONS = [
   {
+    path: 'packages/orchestrator/src/computation/index.ts',
+    line: 'fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, run_id: input.runId, ts: new Date().toISOString() }));',
+    reason: "records the holder on the exclusive 'wx' lock descriptor, whose identity must survive until release",
+  },
+  {
+    path: 'packages/hepdata-mcp/src/data/submission.ts',
+    line: 'fs.writeFileSync(fd, bytes);',
+    reason: "fills an exclusive staging file before fsync and no-replace hard-link publication of pinned submission bytes",
+  },
+  {
+    path: 'packages/openalex-mcp/src/api/client.ts',
+    line: 'fs.writeFileSync(fd, bytes);',
+    reason: "streaming JSONL rows to a 'wx+' staging descriptor for readback, digest verification, fsync and no-replace publication",
+  },
+  {
+    path: 'packages/openalex-mcp/src/api/contentDownload.ts',
+    line: 'fs.writeFileSync(fd, value);',
+    reason: "streams bounded response chunks into a 'wx' staging file before fsync and conditional publication",
+  },
+  {
+    path: 'packages/pdg-mcp/src/artifacts.ts',
+    line: 'fs.writeFileSync(fd, bytes);',
+    reason: "exclusive staging descriptor, fsync and inode check before no-replace publication",
+  },
+  {
+    path: 'packages/pdg-mcp/src/db/pdgDb.ts',
+    line: "await pipeline(input, fs.createWriteStream(snapshot, { flags: 'wx', mode: 0o400 }));",
+    reason: "disposable read-only SQLite input copy under mkdtemp with exclusive creation, removed in finally, never a published artifact",
+  },
+  {
     path: 'packages/idea-engine/src/store/file-io.ts',
     line: "writeFileSync(fd, render(), 'utf8');",
     reason: "idea-engine's own staged write: the descriptor is a fresh staging file opened with 'wx'",
@@ -258,7 +288,10 @@ function scanFile(absPath) {
     }
     const namespaced = FORBIDDEN_PATTERNS.find(pattern => pattern.test(code));
     if (namespaced) {
-      hits.push({ line: lineIdx + 1, match: namespaced.source, text: line.trim(), bound: false });
+      // Also check descriptor writes through the exact, single-use exceptions
+      // below when the namespace is an actual fs import. Paths remain forbidden.
+      const bound = /^fs\.writeFileSync\(fd, /u.test(code.trim()) && boundPatterns.some(pattern => pattern.test(code));
+      hits.push({ line: lineIdx + 1, match: namespaced.source, text: line.trim(), bound });
       continue;
     }
     const bound = boundPatterns.find(pattern => pattern.test(code));

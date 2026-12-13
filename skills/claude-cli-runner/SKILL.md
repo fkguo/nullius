@@ -112,7 +112,8 @@ with capture health, last advancing event and provider/process status, followed 
 content can terminate after this grace. Silent reasoning before any advancing event and unknown/degraded
 capture cannot establish a stall. Activity establishes generation, not correctness or semantic quality.
 
-Without live capture, successful stdout+stderr output bytes are preserved and progress remains unknown.
+Without live capture, success requires nonblank stdout. Diagnostics alone cannot complete a call.
+Successful stdout+stderr output bytes are preserved and progress remains unknown.
 Buffered silence never enables an inactivity kill. Cancellation and hard-budget exhaustion stop local
 CLI process groups and preserve existing raw/partial evidence; they do not attest remote-job cancellation.
 Deterministic failure classification reads stderr and typed stream error messages, never answer or

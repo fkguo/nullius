@@ -36,8 +36,6 @@ def normalize_author(value: object) -> str:
 def normalize_doi(value: str) -> str:
     text = value.strip()
     lowered = text.casefold()
-    if PINNED_PROJECT_REF_RE.fullmatch(text):
-        return f"project:{text}"
     url_form = False
     for prefix in (
         "https://doi.org/",
@@ -83,6 +81,8 @@ def canonicalize_stable_locator(value: object) -> str | None:
     if not isinstance(value, str) or not value.strip():
         return None
     text = value.strip()
+    if PINNED_PROJECT_REF_RE.fullmatch(text):
+        return f"project:{text}"
     lowered = text.casefold()
     if DOI_RE.fullmatch(normalize_doi(text)) and (
         lowered.startswith(("10.", "doi:", "doi.org/", "dx.doi.org/"))

@@ -21,7 +21,10 @@ from pathlib import Path
 from typing import Callable, Iterable, Optional, Tuple
 from urllib.parse import unquote, urlparse
 
-LINK_RE = re.compile(r"(?<!!)\[([^\]\n]+)\]\(([^)\s]+)(\s+\"[^\"]*\")?\)")
+LINK_RE = re.compile(
+    r"(?<![!\\])\[([^\]\n]+)\]\([ \t]*((?:[^\s()]|\([^\s()]*\))+)"
+    r"""([ \t]+(?:"[^"\n]*"|'[^'\n]*'))?[ \t]*\)"""
+)
 INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
 FENCE_RE = re.compile(r"^\s*(```|~~~)")
 SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
@@ -30,8 +33,38 @@ BARE_LOCAL_PATH_RE = re.compile(
     r"(?<![\w./-])((?:artifacts|idea-store|ideas|argument-graphs|knowledge_base)/[^\s)\],;]+)"
 )
 ARXIV_RE = re.compile(r"(?<![\w/])arXiv:\s*(\d{4}\.\d{4,5})(v\d+)?", re.IGNORECASE)
-DOI_RE = re.compile(r"(?<![\w/])DOI:\s*(10\.\d{4,9}/[^\s)\],;]+)", re.IGNORECASE)
+DOI_RE = re.compile(
+    r"(?<![\w/])DOI:\s*(10\.\d{4,9}/(?:[^\s()\],;]|\([^\s()]*\)|;(?=[^\s)\],;]))+)",
+    re.IGNORECASE,
+)
 INSPIRE_RE = re.compile(r"(?<![\w/])INSPIRE\s+recid\s*:?\s*(\d+)", re.IGNORECASE)
+
+
+def _link_target(link: re.Match[str]) -> str:
+    target = link[2]
+    return target[1:-1] if target.startswith("<") and target.endswith(">") else target
+
+
+def report_targets(text: str) -> set[str]:
+    """Read inline destinations and web autolinks, excluding examples and comments."""
+    targets: set[str] = set()
+    fence = ""
+    for line in re.sub(r"<!--.*?(?:-->|\Z)", "", text, flags=re.S).splitlines():
+        if fence:
+            if re.fullmatch(rf"\s*{fence[0]}{{{len(fence)},}}\s*", line):
+                fence = ""
+            continue
+        if opening := re.match(r"^\s*(`{3,}|~{3,})", line):
+            fence = opening[1]
+            continue
+        if line.startswith(("    ", "\t")):
+            continue
+        line = INLINE_CODE_RE.sub("…", line)
+        for link in LINK_RE.finditer(line):
+            if link[1].strip():
+                targets.add(_link_target(link))
+        targets.update(re.findall(r"(?<![\\(])<(https?://[^\s<>]+)>", LINK_RE.sub("", line)))
+    return targets
 
 
 def _split_fragment(target: str) -> Tuple[str, str]:
@@ -214,7 +247,7 @@ def report_link_issues(path: Path, project_root: Path) -> list[str]:
         if in_fence:
             continue
         for match in LINK_RE.finditer(line):
-            target = match.group(2)
+            target = _link_target(match)
             if target.startswith("#"):
                 continue
             path_part, _fragment = _split_fragment(target)
@@ -246,9 +279,9 @@ def normalize_file(path: Path, project_root: Path, check: bool = False) -> bool:
     original = path.read_text(encoding="utf-8")
 
     def replace(match: re.Match[str]) -> str:
-        label, target, title = match.group(1), match.group(2), match.group(3) or ""
+        label, target, title = match.group(1), _link_target(match), match.group(3) or ""
         normalized = normalize_target(target, path, project_root)
-        return f"[{label}]({normalized}{title})"
+        return match[0] if normalized == target else f"[{label}]({normalized}{title})"
 
     updated = LINK_RE.sub(replace, original)
     updated = autolink_text(updated, path, project_root)

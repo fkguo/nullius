@@ -33,6 +33,11 @@ if inv['review_kind']=='notebook_batch':
         a={'path':u['path'],'quote':line}
         if case=='title-substring':a={'path':u['path'],'quote':'Title'}
         c={'path':u['path'],'quote':body if case=='cross-wide' else line}
+        for ref in (a,c):
+            phrase=ref['quote'].encode()
+            if phrase and case!='ambiguous' and data.find(phrase)!=data.rfind(phrase):
+                start=u['start_byte']+data.find(phrase,u['body_start_byte']-u['start_byte'])
+                ref.update(start_byte=start,end_byte=start+len(phrase))
         units.append({'unit_id':u['unit_id'],'status':'complete','reasoning':'Transport fixture coverage; no scientific claim.','anchors':[a] if text.strip().strip('\ufeff') else [],'cross_context':[c] if text.strip().strip('\ufeff') else []})
         if case=='late-rejected' and 'FINAL DEFECT' in text:base['verdict']='FAIL';base['blocking_issues']=['Controlled late defect.']
     base['units']=[] if case=='omit-unit' else units
@@ -86,7 +91,7 @@ if inv.get('evidence_policy')=='declared-evidence':
             start=offsets[s['start_line']-1];end=min(len(raw),offsets[s['end_line']]);data=raw[start:end]
             line=next((line for line in data.decode().splitlines() if line.strip() and not line.startswith('#')),'')
             at=start+data.find(line.encode());a={'path':'research_notebook.md','start_byte':at,'end_byte':at+len(line.encode()),'quote':line}
-            sections.append({'section_id':s['section_id'],'sha256':s['sha256'],'status':'complete','reasoning':'Full notebook section transport coverage.','anchors':[a]})
+            sections.append({'section_id':s['section_id'],'sha256':s['sha256'],'status':'complete','reasoning':'Full notebook section transport coverage.','anchors':[a] if line else []})
         base['section_reviews']=sections[:-1] if case=='omit-section' else sections
         if case=='section-heading':base['section_reviews'][0]['anchors']=[{'path':'research_notebook.md','quote':'Notebook'}]
         if case=='untransmitted-anchor':
@@ -126,6 +131,13 @@ describe('declared evidence hierarchy transport (no semantic model judgment)', (
     write('evidence.json', JSON.stringify({ schema_version: 1, sources: ['one.md'] }));
   }
   function declared(extra: string[] = []) { return review(['--evidence-manifest', 'evidence.json', ...extra]); }
+  it('accepts a covered title without a body quotation alongside substantive sections', async () => {
+    material();
+    write('research_notebook.md', '# Overview\n\n' + fs.readFileSync(path.join(root, 'research_notebook.md'), 'utf8'));
+    const result = await declared();
+    expect(result.code, result.stdout + result.stderr).toBe(0);
+    expect(checkNotebookContentReview(root).status).toBe('accepted');
+  });
   it('binds declared source run validity to both review stages and refuses stale resume', async () => {
     material();
     write('artifacts/runs/declared-premise/result.md', '# Original premise\n\nA declared original with explicit limitations.\n');

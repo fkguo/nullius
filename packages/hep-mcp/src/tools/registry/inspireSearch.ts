@@ -19,6 +19,29 @@ import {
   preprocessQuery,
 } from './inspireSchemas.js';
 
+/** The provider count belongs to the query. Filtering describes only the
+ * records actually inspected on this call, including a combined page. */
+async function applyReviewMode(result: api.SearchResult, mode: string) {
+  const papers = result.papers;
+  if (mode === 'mixed' || !papers.length) {
+    return { ...result, review: { mode, retained: papers.length, excluded: 0, classification: 'not_requested' } };
+  }
+  const classify = await getClassifyPapers();
+  const classified = classify(papers);
+  const reviews = classified.filter(p => p.review_classification?.decision === 'review');
+  const others = classified.filter(p => p.review_classification?.decision === 'not_review');
+  const uncertain = classified.filter(p => !['review', 'not_review'].includes(p.review_classification?.decision));
+  const retained = !reviews.length ? classified : [...others, ...uncertain, ...(mode === 'exclude' ? [] : reviews)];
+  return {
+    ...result,
+    papers: retained,
+    review: {
+      mode, retained: retained.length, excluded: papers.length - retained.length, uncertain: uncertain.length,
+      classification: uncertain.length === classified.length ? 'diagnostic' : 'explicit',
+    },
+  };
+}
+
 export const RAW_INSPIRE_SEARCH_TOOL_SPECS: Omit<ToolSpec, 'riskLevel'>[] = [
   {
     name: INSPIRE_SEARCH,
@@ -57,11 +80,11 @@ Common search operators:
 - tc: document type (p=published, c=conference, r=review, t=thesis)
 
 Review paper handling via \`review_mode\`:
-- mixed (default): keep result order
+- mixed (default): keep result order. The total is the upstream count. The review field reports local retained and excluded counts. Metadata is diagnostic only and cannot exclude a paper.
 - exclude: remove only explicitly classified review papers; uncertain cases stay visible
 - deprioritize/separate: move explicit review papers to the end and keep uncertain cases in the main set
 
-File export: with output_dir (requires project_root), up to max_results records (default 10000, at most 10000; pages of size, default 1000) are written into that directory inside the project (same as hep_inspire_search_export) and the call returns project-relative paths instead of the records. A call never replaces an existing file.
+File export: with output_dir (requires project_root), up to max_results records (default 10000, at most 10000; pages of size, default 1000) are written into that directory inside the project (same as hep_inspire_search_export) and the call returns project-relative paths instead of the records. A call never replaces an existing file. Pass refresh to bypass caches, or reuse the returned replay object with the same export parameters and a new output_dir to read a verified snapshot offline.
 
 Example combined query: "a:Feng.Kun.Guo.1 topcite:250+ authorcount:1->10"`,
     zodSchema: InspireSearchToolSchema,
@@ -72,9 +95,9 @@ Example combined query: "a:Feng.Kun.Guo.1 topcite:250+ authorcount:1->10"`,
       const effectivePageSize = maxResultsProvided ? Math.min(params.size, params.max_results) : params.size;
 
       if (params.output_dir === undefined) {
-        const exportOnly = ['output_format', 'artifact_name', 'meta_artifact_name'].filter(key => Object.prototype.hasOwnProperty.call(raw, key));
+        const exportOnly = ['output_format', 'artifact_name', 'meta_artifact_name', 'replay'].filter(key => Object.prototype.hasOwnProperty.call(raw, key));
         if (exportOnly.length > 0) {
-          throw invalidParams('output_format, artifact_name and meta_artifact_name apply only to a file export; pass output_dir (with project_root) or drop them', {
+          throw invalidParams('output_format, artifact_name, meta_artifact_name and replay apply only to a file export; pass output_dir (with project_root) or drop them', {
             export_only_params: exportOnly,
           });
         }
@@ -98,6 +121,8 @@ Example combined query: "a:Feng.Kun.Guo.1 topcite:250+ authorcount:1->10"`,
         const sizeProvided = Object.prototype.hasOwnProperty.call(raw, 'size');
         return hepInspireSearchExport({
           output_dir: params.output_dir,
+          refresh: params.refresh,
+          replay: params.replay,
           query: params.query,
           max_results: params.max_results,
           output_format: params.output_format,
@@ -117,29 +142,17 @@ Example combined query: "a:Feng.Kun.Guo.1 topcite:250+ authorcount:1->10"`,
         ? await api.searchAll(query, {
             sort: params.sort,
             size: effectivePageSize,
+            ...(params.refresh ? { refresh: true } : {}),
             max_results: params.max_results,
           })
         : await api.search(query, {
             sort: params.sort,
             size: effectivePageSize,
+            ...(params.refresh ? { refresh: true } : {}),
             page: params.page,
           });
 
-      const applyReviewMode = (r: typeof result) => {
-        if (params.review_mode === 'mixed' || r.papers.length === 0) return r;
-        return getClassifyPapers().then(classifyPapersFn => {
-          const classified = classifyPapersFn(r.papers) as Array<{ is_review?: boolean; review_classification?: { decision?: string } }>;
-          const definiteReviews = classified.filter(p => p.review_classification?.decision === 'review' || (p.review_classification?.decision === undefined && p.is_review));
-          const uncertain = classified.filter(p => p.review_classification?.decision === 'uncertain');
-          const nonReviews = classified.filter(p => p.review_classification?.decision === 'not_review' || (!p.is_review && p.review_classification?.decision === undefined));
-          if (params.review_mode === 'exclude') {
-            return { ...r, papers: [...nonReviews, ...uncertain] as typeof r.papers, total: nonReviews.length + uncertain.length };
-          }
-          return { ...r, papers: [...nonReviews, ...uncertain, ...definiteReviews] as typeof r.papers };
-        });
-      };
-
-      const final = await applyReviewMode(result);
+      const final = await applyReviewMode(result, params.review_mode);
       return withNextActions(final, discoveryNextActions(final.papers));
     },
   },
@@ -154,21 +167,7 @@ Example combined query: "a:Feng.Kun.Guo.1 topcite:250+ authorcount:1->10"`,
     handler: async params => {
       const result = await api.searchByUrl(params.next_url, { max_page_size: 1000 });
 
-      if (params.review_mode === 'mixed' || result.papers.length === 0) {
-        return result;
-      }
-
-      const classifyPapersFn = await getClassifyPapers();
-      const classified = classifyPapersFn(result.papers) as Array<{ is_review?: boolean; review_classification?: { decision?: string } }>;
-      const definiteReviews = classified.filter(p => p.review_classification?.decision === 'review' || (p.review_classification?.decision === undefined && p.is_review));
-      const uncertain = classified.filter(p => p.review_classification?.decision === 'uncertain');
-      const nonReviews = classified.filter(p => p.review_classification?.decision === 'not_review' || (!p.is_review && p.review_classification?.decision === undefined));
-
-      if (params.review_mode === 'exclude') {
-        return { ...result, papers: [...nonReviews, ...uncertain] as typeof result.papers, total: nonReviews.length + uncertain.length };
-      }
-
-      return { ...result, papers: [...nonReviews, ...uncertain, ...definiteReviews] as typeof result.papers };
+      return applyReviewMode(result, params.review_mode);
     },
   },
   {
@@ -180,7 +179,7 @@ Example combined query: "a:Feng.Kun.Guo.1 topcite:250+ authorcount:1->10"`,
 
 Modes + required args:
 - get_paper: { recid } only. Do not pass size, page, or options.
-- get_references: { recid, size? }
+- get_references: { recid, size? }. Returns papers, returned_count, unresolved_count (returned entries without a resolved record number) and truncated_by_limit.
 - lookup_by_id: { identifier } only. Do not pass size, sort, page, or options; accidental size is ignored. identifier can be a recid, DOI (10.x), or arXiv id; tool auto-routes
 - get_citations: { recid, size?, sort? } // IMPORTANT: use recid (not identifier); use size (not options.limit)
 - search_affiliation: { affiliation, size?, sort? }
@@ -201,12 +200,18 @@ Tip: For an author's publication list, use get_author then get_author_papers; th
       switch (params.mode) {
         case 'get_paper':
           return api.getPaperExplained(params.recid!);
-        case 'get_references':
-          return api.getReferences(params.recid!, params.size);
+        case 'get_references': {
+          const page = await api.getReferencePage(params.recid!, params.size);
+          return {
+            ...page,
+            returned_count: page.papers.length,
+            unresolved_count: page.papers.filter(p => !p.recid).length,
+          };
+        }
         case 'lookup_by_id': {
           const identifier = String(params.identifier!);
-          if (/^\d+$/.test(identifier)) return api.getPaperExplained(identifier);
-          if (identifier.startsWith('10.')) return api.getByDoi(identifier);
+          if (/^\d+$/.test(identifier)) return api.getPaperExplained(identifier.replace(/^0+/, ''));
+          if (/^(?:10\.|doi:|https?:\/\/(?:dx\.)?doi\.org\/)/i.test(identifier)) return api.getByDoi(identifier);
           return api.getByArxiv(identifier);
         }
         case 'get_citations':

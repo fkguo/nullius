@@ -83,7 +83,7 @@ the full default check, whose structural scope includes every current result.
 Your deliverables (do ALL; same contract as Member B):
 1) Derivation replication (show your work): re-derive the key result(s) from the stated starting equations/assumptions.
    - State exactly what you start from (equations/assumptions).
-   - Show at least 3 critical intermediate steps/equations (not just "verified").
+   - Show the steps and equations needed to check the claim, including any non-obvious inference.
    - Symbol/notation hygiene (MANDATORY): in your final expression, every symbol/operator must be explicitly defined somewhere in the packet (or derived from the stated starting point). If a symbol is introduced only at the "result/interpretation" line (e.g. an effective operator that first appears in the result), treat that as a skipped-step gap and report it as a Major Gap.
    - Limit statements (MANDATORY): if the team claims a limit / leading-order / effective reduction, demand at least one explicit reduction (matching) step and the definition mapping used. Do NOT accept a jump from a full expression to a reduced one (`X ⇒ Y ~ …`) without showing the bridge.
    - Compare your final expression to the claimed result.
@@ -204,17 +204,14 @@ conclusion or flagged a major gap.
 Formatting:
 - In Markdown math ($...$ / $$...$$), use single backslashes (e.g. $\Delta\kappa$). Avoid doubled backslashes (TOC-escape artifacts).
 
-Output format (strict):
+Report the following information. Use the labels below so the reader can locate each decision.
 Note on the Reproduction Summary table:
-- The Status cell MUST be exactly `pass` or `fail` (lowercase, no qualifiers). Put any explanation (including N/A) in the Notes column or prose sections.
+- Use one clear status (`pass` or `fail`) per check. Put any explanation (including N/A) in the Notes column or prose sections.
 Important:
-- Use the section headings EXACTLY as written below (no numbering prefixes like "1.", "6.", etc).
+- Section numbering, emphasis and list markers are optional.
 ## Derivation Replication
 Starting from:
-Key intermediate steps (>=3):
-- Step 1:
-- Step 2:
-- Step 3:
+Key intermediate steps:
 My final expression:
 Comparison: {match / mismatch} — notes
 

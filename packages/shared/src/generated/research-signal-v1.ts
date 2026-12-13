@@ -203,7 +203,18 @@ export interface CrossCheckOpportunityPayload {
  * via the `definition` "StagnationPayload".
  */
 export interface StagnationPayload {
+  /**
+   * Consecutive recorded strategy cycles without a non-low alert or a newly published outcome alongside a passed computation check. Absence of these records does not establish lack of scientific progress.
+   */
   consecutive_empty_cycles: number;
+  /**
+   * Number of publication events in these cycles, including repeated outcome IDs.
+   */
+  publication_count?: number;
+  /**
+   * Publications in these cycles whose outcome ID already occurred earlier in this run's input.
+   */
+  repeat_publication_count?: number;
   threshold: number;
   current_strategy?: string;
   last_productive_cycle?: string;

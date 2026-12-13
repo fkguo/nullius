@@ -1,5 +1,6 @@
 /** Query and sample accounting for bounded topic metadata views. */
 import * as api from '../../api/client.js';
+import { normalizeLiteratureRecid } from '../../api/literatureIdentity.js';
 
 export type { TopicMetadataQuery } from '@nullius/shared';
 import type { TopicMetadataQuery } from '@nullius/shared';
@@ -23,6 +24,7 @@ export async function queryTopicMetadata(
 ): Promise<{ result: api.SearchResult | null; observation: TopicMetadataQuery }> {
   try {
     const result = await api.search(query, options);
+    const observed = new Set(result.papers.map(paper => normalizeLiteratureRecid(paper.recid)).filter(Boolean));
     return {
       result,
       observation: {
@@ -31,7 +33,7 @@ export async function queryTopicMetadata(
         requested_page_size: options.size,
         sort: options.sort,
         returned_count: result.papers.length,
-        sample_complete: !result.has_more && !result.next_url && result.papers.length >= result.total,
+        sample_complete: !result.has_more && !result.next_url && observed.size === result.total && observed.size === result.papers.length,
         has_more: result.has_more,
         next_url: result.next_url,
         warning: result.warning,

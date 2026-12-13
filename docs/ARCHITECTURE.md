@@ -14,7 +14,9 @@ introduced. See [stage delivery](../skills/research-harness/references/closeout.
 ---
 
 
-Native computation binds an enabled A3 approval to the current manifest, scripts, declared input and dependency files, resolved executable bytes, production environment and approval policy. Missing packets, unbound historical approvals and changed inputs require fresh root approval before dispatch; a step-only A3 mismatch fails closed without creating a root request. A requested pause lets the current direct child return, preserves its step evidence and stops the run as paused, including after the last step. Native continuation in place is unsupported: same-run execution and `resume --force` refuse without changing the paused attempt; a new separately approved run is a distinct execution. `execution_status.json` persists one absolute deadline covering preflight, later direct children and local outcome publication; retries keep that deadline, and each child receives the smaller remaining or step limit. Hard CPU, memory and disk constraints are rejected during preparation. These limits do not supervise arbitrary descendants or remote jobs. Canonical state writes compare the caller's read snapshot under a short exclusive lock before appending combined events; stale snapshots refuse, and stale locks require quiescent manual repair. CLI and project transport share canonical external-root admission, including uncreated paths beneath existing symlink ancestors.
+Run creation checks the persisted project state and any pending approval. A workflow dispatch requires matching request, state and installed plan identities. Status and export separate `historical_workflow_outputs` from current outputs by producing run and workflow. A provider URI by itself does not establish that identity. A proposal belongs to its run directory, even when its evidence spans earlier runs.
+
+Native computation binds an enabled A3 approval to the current manifest, preflight executable and recognized file arguments, scripts, declared input and dependency files, resolved executable bytes, production environment and approval policy. Missing packets, unbound historical approvals and changed inputs require fresh root approval before dispatch; a step-only A3 mismatch fails closed without creating a root request. A requested pause lets the current direct child return, preserves its step evidence and stops the run as paused, including after the last step. Native continuation in place is unsupported: same-run execution and `resume --force` refuse without changing the paused attempt; once the child has returned, use the local command `nullius abandon --run-id <run_id>` to retain the paused evidence and free the project for a new ID. If the pause interrupted a pending approval, `nullius resume` returns to that request only. The original deadline still applies. `execution_status.json` persists one absolute deadline covering preflight, later direct children and local outcome publication; retries keep that deadline, and each child receives the smaller remaining or step limit. Hard CPU, memory and disk constraints are rejected during preparation. These limits do not supervise arbitrary descendants or remote jobs. Canonical state writes compare the caller's read snapshot under a short exclusive lock before appending combined events; stale snapshots refuse, and stale locks require quiescent manual repair. CLI and project transport share canonical external-root admission, including uncreated paths beneath existing symlink ancestors.
 
 Moving or copying the runtime does not make a Nullius development checkout eligible as a real research project. This applies to the original checkout and other checkouts, including their descendants and filesystem aliases; explicit maintainer fixtures remain confined to `skills/research-team/.tmp`.
 
@@ -39,6 +41,8 @@ Computation completion records execution, not scientific acceptance. Follow-up r
 - The root architecture is domain-neutral. Provider-specific worldview and workflow bias stay in provider packages or workflow recipes.
 - Provider operators return sources, data and bounded metadata. Evidence grading, critical-review verdicts, theoretical-conflict judgments and emerging-topic predictions are not provider authority. Citation tracing reports observed source candidates and lookup status; scientific priority is `not_assessed`. Scientific interpretation remains with the host reading the original sources.
 - Shared gate-result contracts express the gate's real lifecycle: convergence gates use `convergence_gate_result_v1`, while the domain-neutral pre-dispatch delegation-budget quality gate uses `delegation_budget_gate_result_v1` with `pass | fail | input_error`; preflight validation is not modeled as convergence.
+- A scientific comparison binds the primary excerpts, both readings and criterion-level assessments. A preference is derived from those assessments. Scientific evidence and prior assumptions determine a separately supplied posterior. Planning estimates never supply a grade or tie-break.
+- Workspace CLI links resolve to a checked-in launcher. It calls the same compiled CLI as the external project launcher. A filtered provider build checks transitive runtime outputs, including the read-only idea handoff used by computation.
 - `nullius` remains the stateful CLI front door. `orch_*` remains the MCP/operator counterpart of that same control plane. Main-report structure is owned by `packages/project-contracts`; `nullius report-validate` is a thin CLI consumer.
 - `research-harness` guides the primary host agent's investigation, bounded delegation, result-specific verification, scoped answers and continuation. The host owns reasoning and synthesis; `nullius` owns lifecycle state. Domain tools supply their existing capabilities, and `research-team` executes the formal independent-member milestone and convergence workflow when the project adopts it. Native delegation alone neither selects that cycle nor provides its execution evidence.
 - `nullius init` writes `.nullius/HARNESS` as the machine-readable project handshake. Agents should treat its presence as a mandatory `nullius status --json` receipt trigger before new work, milestone execution, closeout, or handoff. `nullius init --refresh` creates missing support guidance but the scaffold preserves differing existing `AGENTS.md` instructions and user-owned seed content. The CLI may synchronize an existing machine-managed run index, without inserting a missing block. All ordinary lifecycle commands preserve the user notebook byte-for-byte. Template changes do not automatically update existing projects. Update guidance by rendering a scaffold in an anonymous temporary external root and manually merging desired changes, including notebook review instructions, into existing user-owned files.
@@ -56,8 +60,16 @@ Computation completion records execution, not scientific acceptance. Follow-up r
 - `research_plan.md#Current Status` is the human status entry for final target, current phase, completion state, blocker, next step, stop condition, and evidence pointers before the longer task board and log.
 - `research_notebook.md` is the user's scientific research notebook: connected reasoning, derivations, useful failed approaches, observations and uncertainty, with dated observations when useful; important literature notes require full-text/source-first reading, auditable section/page/equation/figure coverage, and LaTeX math notation, while raw dated run logs and tool-use traces belong in `research_plan.md` or `artifacts/runs/<run_id>/`.
 - `project_index.md#Main research report` is the single current report entry and supersession registry. Reports under `reports/` are immutable researcher-facing narratives; JSON, JSONL, hashes, and receipts bind provenance but never substitute for the report or its clickable human-readable evidence chain. `report-validate` checks structural promotion conditions and deliberately leaves scientific sufficiency to reviewer judgment.
-- Project-local `run_id` values are human-facing research identities: prefer safe, sortable names such as `20260502T023000Z-m3-branch-scan-r1`. All newly generated managed project runs use `artifacts/runs/<run_id>/`; team and draft executor packets, checkpoints, logs and workspaces live in its `research_team/` namespace. The parent run carries its origin stamp. Executor receipts and navigation pointers do not grant lifecycle approval or scientific acceptance.
+- Project-local `run_id` values are human-facing research identities: prefer safe, sortable names such as `20260502-m3-r001-branch-scan-r1`. All newly generated managed project runs use `artifacts/runs/<run_id>/`; team and draft executor packets, checkpoints, logs and workspaces live in its `research_team/` namespace. The parent run carries its origin stamp. Executor receipts and navigation pointers do not grant lifecycle approval or scientific acceptance.
 - Optional support surfaces such as `prompts/`, `team/`, `research_team_config.json`, `.mcp.template.json`, and root `specs/plan.schema.json` are created later by explicit project need or host-specific tooling rather than by the canonical generic scaffold.
+
+Execution and verification have distinct records. A committed execution binds
+its attempt and the immutable part of its result. Each published verification
+binds the active verification references in the same project ledger. Later
+writing tasks can update draft references without changing either fact.
+Suggestions bind their original content and contributing attempts. A local
+decision can suppress repeated suggestions. It cannot install a skill, change
+an idea posterior or establish that a method worked.
 
 ## 3. Current Public Surfaces
 
@@ -99,7 +111,15 @@ Important path helpers live in:
 - `packages/hep-mcp/src/data/dataDir.ts`
 - `packages/hep-mcp/src/core/outputDir.ts`
 
+With `project_root`, `hepdata_download` and OpenAlex bulk queries use `artifacts/hep-mcp/hepdata/` and `artifacts/hep-mcp/openalex/results/` inside the project. Keep the path and byte digest with the analysis. A single OpenAlex page needs no results file.
+
 Tools that produce files (`hep_inspire_search_export`, `hep_inspire_resolve_identifiers`, `hep_import_from_zotero`, `inspire_parse_latex`, and `inspire_search` when given `output_dir`) take a caller-chosen `output_dir`. It requires `project_root`; it is relative to the project root or absolute (any spelling of the root); it is created if missing; it may not traverse a symbolic link below the project root, lie under `.nullius/`, `team/runs/` or `artifacts/hep-mcp/`, or be the project root itself (reserved areas are compared ignoring letter case). Output names are one file name, distinct within a call even ignoring case and Unicode normalization. A call never replaces an existing file: a call whose output files already exist is refused, so an earlier result keeps its bytes. A call that fails removes the files it had already published, so when that cleanup succeeds it leaves all of its files or none. If cleanup fails, the error says what is left: published files that could not be removed make it UNSAFE_FS, stating that the outputs are incomplete and listing them in `files_left` (with any remaining staging files in `staging_left`); staging files alone that could not be removed keep the original error, extended with `staging_left`; a staging file that could not even be identified is named in `staging_path`; and if the removals cannot be flushed to disk, the error is UNSAFE_FS saying the cleanup may not survive a crash, with `unflushed_directories`. Only a crash of the server process during publication can leave part of a set without such a report. Either way, a later call naming those files is refused until they are removed or a new `output_dir` is used. INSPIRE lookups made through the response cache (by `hep_inspire_search_export`, `hep_inspire_resolve_identifiers`, `inspire_search` with `output_dir`, and the INSPIRE resolution step of `hep_import_from_zotero`) are recorded request by request under `<output_dir>/external_api/` (a request repeated within one call is made and recorded once); other provider calls (the Zotero local API, the source retrieval of `inspire_parse_latex`) are not recorded there. Historical `runs/<run_id>/` and `projects/<project_id>/` directories under a HEP data root (the latter holding paper/evidence projects and evidence catalogs), written by earlier versions, are read-only evidence: no tool creates or rewrites them, and `docs/URI_REGISTRY.md` gives the reading rules for historical `hep://runs/...` and `hep://projects/...` references.
+
+A native execution binds outputs to completed steps and their post-execution
+snapshots. Verification writes a distinct attempt and publishes the current
+references together through the computation result. Result selection reads
+the artifact's own run and the selected run, checking both origins for
+cross-run references. Existing records remain available for inspection.
 
 ### 5.2 `.nullius` external project roots
 
@@ -111,6 +131,7 @@ The generic lifecycle package writes to real external project roots:
     HARNESS
     state.json
     ledger.jsonl
+    integrity_log.jsonl
     decisions.jsonl
     plan.md
     approval_policy.json
@@ -120,6 +141,8 @@ The generic lifecycle package writes to real external project roots:
     runs/<run_id>/
       approvals/<approval_id>/
         approval_packet_v1.json
+        computation_result_v1.json   # computation as reviewed for A5
+        final_conclusions_v1.json    # approved A5 statement
     delegated-runs/
       direct/<run_id>/
         manifest.json                # direct agent-runtime tool-attempt journal v2
@@ -136,8 +159,20 @@ Key files:
 - `packages/orchestrator/src/state-manager.ts`
 - `packages/orchestrator/src/orch-tools/run-read-model.ts`
 - `packages/orchestrator/src/computation/approval.ts`
+- `packages/orchestrator/src/orch-tools/conclusion-evidence.ts`
+- `packages/orchestrator/src/orch-tools/final-conclusions.ts`
+
+An A5 request binds a sentence in the reviewed notebook to the registered
+results, verification index, reference files and control logs for one
+completed run. Local approval rechecks those bindings and records the
+packet, integrity receipt and decision digests in the ledger. The project
+MCP transport can request review and inspect decisions. Status rechecks
+support in the live project. The [offline archive](RUN_STORAGE.md#export-and-offline-checks)
+preserves the recorded events without conferring current acceptance.
 
 Persisted workflow-plan steps share `RunManifestManager` under `artifacts/runs/<run_id>/manifest.json`: dispatch intent precedes the tool call, raw response commit precedes state projection, and unknown outcomes require operator reconciliation. Pause and canonical approval are checked at dispatch boundaries; an approval envelope is not a completed research step. These boundaries do not provide a compare-and-swap guarantee against arbitrary concurrent external state writers.
+
+The workflow checks current project state immediately before a project-scoped MCP call. An explicit connection retry uses a new journal entry tied to the previous failed observation. Acceptance resolves that same chain. The provider verifies the project, request and saved observation digest before reusing any complete adjacency list.
 
 Workflow evidence acceptance is a separate post-execution boundary. `@nullius/shared` defines checker request/result transport types; `@nullius/literature-workflows` selects literature policy and the existing research-team validators. The orchestrator executes those bounded checks and retains immutable `artifacts/runs/<run_id>/workflow_acceptance/<attempt>/receipt.json` records, with a hash-bound pointer in canonical state. Identity covers semantic plan fields, selected committed journal results, checker sources and observed project inputs, excluding mutable lifecycle status/timestamps. Status only revalidates freshness; a completed-plan rerun creates another receipt without provider dispatch. Missing, failed, incomplete, unavailable or stale required evidence cannot pass. The boundary verifies mechanical coverage and provenance, not semantic reading, derivation correctness, independent review or A5 approval.
 
@@ -160,6 +195,7 @@ universally enforced gate.
 ### 5.3 Research material placement
 
 Paper originals, extracted text, arXiv source tarballs, and source trees are filesystem materials, not product-level protocol surfaces.
+The composite HEP provider passes a per-call data directory to the arXiv provider. A source manifest identifies the requested revision, the independently observed revision when available, the payload digest and the extracted files. Readers recheck the inventory and consume those verified bytes. An explicit refresh changes the default selection while retaining earlier snapshots.
 
 - If a source is only needed for the current check, keep it in a local temporary directory.
 - If future verification, review, or continuation needs it, write it under the external project root in a suitable project/run artifact subdirectory.
@@ -231,6 +267,8 @@ Users can invoke `nullius` directly or use the project-bound `project-mcp` leaf 
 - [`docs/TESTING_GUIDE.md`](./TESTING_GUIDE.md)
 - [`docs/PROJECT_STATUS.md`](./PROJECT_STATUS.md)
 - [`docs/TOOL_CATEGORIES.md`](./TOOL_CATEGORIES.md)
+
+A result row references its file digest and producing run. A direct origin event identifies an attempt without Git. Backfilled dates cannot establish that identity. A Git snapshot covers tracked files only. Native output checks use the manifest, step evidence and retained inputs independently of the Git tree. See [run storage and offline checks](RUN_STORAGE.md).
 
 All newly generated managed project runs use `artifacts/runs/<run_id>/`; team and draft executor payloads live in `research_team/` beneath that run. Origin stamps bind the parent run. Historical `team/runs/<run_id>/` remains read-only evidence: status, run listing, index links and export retain its original location, stamps, validity rulings and result references. Reads do not migrate or rewrite it, and `init --runtime-only` reconnects without moving evidence. Unreadable historical locations are reported as unavailable without blocking unrelated readable runs. Duplicate IDs are reported as ambiguous; bare-ID reads refuse ambiguity, and new execution cannot reuse any historical ID. Stamping, backfill, staging, execution and resume cannot write historical run payloads. Use a distinct ID under `artifacts/runs/` for new work. The `inventory_run_relocation.py --fixture-root <anonymous-fixture> --source-manifest <hash-manifest>` helper only inventories pinned fixture bytes, references, collisions and unresolved bindings; it has no apply mode. Independent reviewer snapshots omit every run's executor payload and all workspace trees, retain production artifacts, and allow only each member's own declared output prefix. Historical reports/adjudications remain coordinator evidence. `team/LATEST*.md` and `artifacts/LATEST.md` are navigation pointers.
 

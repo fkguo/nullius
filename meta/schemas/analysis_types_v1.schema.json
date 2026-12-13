@@ -367,7 +367,7 @@
     },
     "ConnectionsResult": {
       "type": "object",
-      "required": ["internal_edges", "bridge_papers", "isolated_papers"],
+      "required": ["internal_edges", "bridge_papers", "isolated_papers", "complete", "unknown_papers", "reference_lookups"],
       "properties": {
         "internal_edges": {
           "type": "array",
@@ -395,7 +395,38 @@
           }
         },
         "isolated_papers": { "type": "array", "items": { "type": "string" } },
-        "external_hubs": { "type": "array", "items": { "$ref": "#/$defs/PaperSummaryRef" } }
+        "complete": { "type": "boolean", "description": "All requested reference lookups returned fully resolved lists within the requested traversal, independently of metadata enrichment." },
+        "unknown_papers": { "type": "array", "items": { "type": "string" } },
+        "reference_lookups": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["recid", "status", "returned_count", "unresolved_count", "truncated_by_limit"],
+            "properties": {
+              "recid": { "type": "string" },
+              "status": { "type": "string", "enum": ["returned", "unavailable"] },
+              "returned_count": { "type": "integer", "minimum": 0 },
+              "unresolved_count": { "type": "integer", "minimum": 0 },
+              "truncated_by_limit": { "type": "boolean" },
+              "error": { "type": "string" },
+              "targets": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": ["recid", "title"],
+                  "properties": {
+                    "recid": { "type": "string" },
+                    "title": { "type": "string" }
+                  },
+                  "additionalProperties": false
+                }
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "external_hubs": { "type": "array", "items": { "$ref": "#/$defs/PaperSummaryRef" } },
+        "external_hubs_missing_metadata": { "type": "array", "items": { "type": "string" } }
       },
       "additionalProperties": false
     },

@@ -74,21 +74,21 @@ import subprocess
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
+from md_utils import field_parts, report_sections, reviewer_text
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from convergence_schema import validate_convergence_result  # type: ignore
 
 SECTION_HEADING = "Result registration"
 # Tolerates the builder's numbered form ("## 6) Result registration").
-_SECTION_RE = re.compile(r"^\s{0,3}##\s+(?:\d+\)\s+)?Result registration\s*$", re.MULTILINE | re.IGNORECASE)
-_NEXT_SECTION_RE = re.compile(r"^\s{0,3}##\s+", re.MULTILINE)
-
 _HEADLINE_NONE_RE = re.compile(r"^none\s*[—–-]\s*(?P<reason>\S.*)$", re.IGNORECASE)
 _HEADLINE_RE = re.compile(r"^(?P<result_id>\S+)\s+@\s+(?P<run_id>\S+)$")
 # The optional trailing note requires WHITESPACE around its dash: run ids
 # are full of hyphens, and a zero-width separator match would truncate
 # `...-r010-final` into `...` plus a phantom note.
-_SUPERSEDES_RE = re.compile(r"^(?P<old>\S+)\s*->\s*(?P<new>\S+)(?:\s+[—–-]\s+\S.*)?$")
+_SUPERSEDES_RE = re.compile(r"^(?P<old>\S+)\s*(?:->|→)\s*(?P<new>\S+)(?:\s+[—–-]\s+\S.*)?$")
 # A heading is wrapped in double quotes OR backticks — the alternative
 # exists because a heading may itself contain a double quote (headings are
 # literal text); a heading containing BOTH wrappers stays out of the
@@ -116,12 +116,8 @@ def _skip(reason: str) -> int:
 
 
 def extract_registration_section(adjudication_text: str) -> str | None:
-    match = _SECTION_RE.search(adjudication_text)
-    if not match:
-        return None
-    start = match.end()
-    nxt = _NEXT_SECTION_RE.search(adjudication_text, start)
-    return adjudication_text[start : nxt.start() if nxt else len(adjudication_text)]
+    sections = report_sections(reviewer_text(adjudication_text), SECTION_HEADING)
+    return sections[0] if len(sections) == 1 else None
 
 
 class Declaration:
@@ -141,14 +137,11 @@ class Declaration:
 def parse_declaration(section: str) -> Declaration:
     decl = Declaration()
     for raw_line in section.splitlines():
-        line = raw_line.strip()
-        if not line.startswith("-"):
-            continue
-        body = line.lstrip("-").strip()
-        lowered = body.lower()
-        if lowered.startswith("headline result:"):
+        if re.match(r"^\s*`[^`]+[:：]`\s+takes\s+", raw_line):
+            continue  # quoted field example in the instructions
+        label, value = field_parts(raw_line)
+        if label == "headline result":
             decl.headline_lines += 1
-            value = body.split(":", 1)[1].strip()
             none_match = _HEADLINE_NONE_RE.match(value)
             if none_match:
                 decl.headline_none_reason = none_match.group("reason").strip()
@@ -165,9 +158,8 @@ def parse_declaration(section: str) -> Declaration:
                 )
                 continue
             decl.headline = (pair.group("result_id"), pair.group("run_id"))
-        elif lowered.startswith("supersedes:"):
+        elif label == "supersedes":
             decl.supersedes_lines += 1
-            value = body.split(":", 1)[1].strip()
             if value.lower() == "none":
                 decl.supersedes_none = True
                 continue
@@ -178,9 +170,8 @@ def parse_declaration(section: str) -> Declaration:
                 )
                 continue
             decl.supersedes.append((pair.group("old"), pair.group("new")))
-        elif lowered.startswith("rewritten sections:"):
+        elif label == "rewritten sections":
             decl.rewritten_lines += 1
-            value = body.split(":", 1)[1].strip()
             if value.lower() == "none":
                 decl.rewritten_none = True
                 continue
@@ -394,7 +385,7 @@ def main() -> int:
     section = extract_registration_section(adjudication_text)
     if section is None:
         return _fail([
-            f"adjudication has no `## {SECTION_HEADING}` section; a converged cycle must declare its "
+            f"adjudication requires one unambiguous `## {SECTION_HEADING}` section; a converged cycle must declare its "
             "headline result (or none — with a reason), supersessions, and rewritten sections",
         ])
     decl = parse_declaration(section)

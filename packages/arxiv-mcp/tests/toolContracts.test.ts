@@ -176,12 +176,13 @@ describe('Zod default enforcement', () => {
     expect(parsed.check_availability).toBe(false);
   });
 
-  it('ArxivPaperSourceSchema strips legacy max_content_kb without error', () => {
-    const parsed = ArxivPaperSourceSchema.parse({
-      arxiv_id: '2301.01234',
-      max_content_kb: 256,
-    } as any);
-    expect('max_content_kb' in parsed).toBe(false);
+  it('rejects unknown fields and misplaced snapshot selectors', async () => {
+    const arxiv_id = '2301.01234';
+    expect(ArxivPaperSourceSchema.safeParse({ arxiv_id, max_content_kb: 256 }).success).toBe(false);
+    const result = await handleToolCall(ARXIV_PAPER_SOURCE, {
+      arxiv_id, mode: 'content', options: { manifest_sha256: '0'.repeat(64) },
+    });
+    expect(JSON.parse(result.content[0].text).error.code).toBe('INVALID_PARAMS');
   });
 });
 

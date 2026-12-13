@@ -146,12 +146,20 @@ describe('human notebook links to adopted artifacts', () => {
     ['docs/rate%.md', 'docs/rate%25.md'],
     ['docs/rate%25.md', 'docs/rate%2525.md'],
     ['docs/rate?1.md', 'docs/rate%3F1.md'],
+    ['docs/rate#1.md', 'docs/rate%231.md'],
   ])('matches literal artifact %s with its URI-encoded destination', (artifact, href) => {
     write(`## Estimate\n[evidence](${href}#limits)`);
     const report = checkNotebookResultLinks(root, [{ ...current[0]!, artifact_target: artifact }]);
     expect(report.status).toBe('linked');
     write(`## Estimate\n[evidence][ref]\n\n[ref]: ${href}`);
     expect(checkNotebookResultLinks(root, [{ ...current[0]!, artifact_target: artifact }]).status).toBe('linked');
+  });
+  it.each([
+    '[](docs/estimate.md)', '[\u200b](docs/estimate.md)',
+    '# Elsewhere\n[x](docs/estimate.md)', '### [heading](docs/estimate.md)',
+    '<div hidden>\n\n[hidden](docs/estimate.md)\n\n</div>',
+  ])('does not count an invisible or out-of-section link: %s', body => {
+    expect(check('## Result\n\n' + body).status).toBe('missing_links');
   });
   it('does not decode a literal registry filename into another artifact', () => {
     write('## Estimate\n[evidence](docs/rate%25.md)');

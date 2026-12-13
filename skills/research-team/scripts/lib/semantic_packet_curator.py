@@ -11,6 +11,8 @@ import hashlib
 import json
 from dataclasses import dataclass
 from pathlib import Path
+
+from agent_reply import read_answer
 from typing import Any
 
 
@@ -76,9 +78,7 @@ def _candidate_payload(candidate: CandidateRecord) -> dict[str, Any]:
 
 def _read_adjudication(path: Path, *, candidate_ids: set[str]) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
     raw = path.read_text(encoding="utf-8")
-    obj = json.loads(raw)
-    if not isinstance(obj, dict):
-        raise ValueError("adjudication JSON must be an object")
+    obj = read_answer(raw)
 
     status = str(obj.get("status") or "ok").strip().lower()
     if status not in ADJUDICATOR_STATUS_VALUES:
@@ -88,6 +88,10 @@ def _read_adjudication(path: Path, *, candidate_ids: set[str]) -> tuple[dict[str
     if not isinstance(decisions, list):
         raise ValueError("adjudication.decisions must be an array")
 
+    if status == "ok" and not decisions and candidate_ids:
+        raise ValueError("missing adjudication decisions")
+    if status != "ok" and decisions:
+        raise ValueError("an unavailable or abstaining adjudicator cannot select candidates")
     parsed: dict[str, dict[str, Any]] = {}
     for idx, item in enumerate(decisions):
         if not isinstance(item, dict):
@@ -102,7 +106,7 @@ def _read_adjudication(path: Path, *, candidate_ids: set[str]) -> tuple[dict[str
         decision_status = str(item.get("status") or "").strip().lower()
         if decision_status not in DECISION_STATUS_VALUES:
             raise ValueError(f"decision[{idx}] has unsupported status={decision_status!r}")
-        rationale = str(item.get("rationale") or "").strip()
+        rationale = item["rationale"].strip() if isinstance(item.get("rationale"), str) else ""
         if decision_status in {"selected", "uncertain"} and not rationale:
             raise ValueError(f"decision[{idx}] must include rationale for status={decision_status}")
         parsed[candidate_id] = {

@@ -127,16 +127,17 @@ class TestFixture1FullConvergence:
         text = _make_report()
         assert _parse_verdict(text, READY_TOKENS, NEEDS_TOKENS) == "ready"
 
-    def test_is_converged(self):
+    @pytest.mark.parametrize("count,expected", [(0, True), (1, False), (None, False)])
+    def test_is_converged(self, count, expected):
         s = ReportStatus(
             path=Path("a.md"), derivation="pass", computation="pass",
-            verdict="ready", sweep_semantics="pass",
+            verdict="ready", sweep_semantics="pass", blocking_count=count,
         )
-        assert _is_converged(s, require_sweep=True)
+        assert _is_converged(s, require_sweep=True) is expected
 
     def test_peer_both_pass(self):
-        a = ReportStatus(path=Path("a.md"), derivation="pass", computation="pass", verdict="ready", sweep_semantics="pass")
-        b = ReportStatus(path=Path("b.md"), derivation="pass", computation="pass", verdict="ready", sweep_semantics="pass")
+        a = ReportStatus(path=Path("a.md"), derivation="pass", computation="pass", verdict="ready", sweep_semantics="pass", blocking_count=0)
+        b = ReportStatus(path=Path("b.md"), derivation="pass", computation="pass", verdict="ready", sweep_semantics="pass", blocking_count=0)
         assert check_convergence(a, b, "peer", require_sweep=True) == 0
 
 
@@ -150,8 +151,8 @@ class TestFixture2TableFail:
         assert _parse_pass_fail_from_table(text, "Computation replication", PASS_TOKENS, FAIL_TOKENS) == "fail"
 
     def test_peer_a_pass_b_fail(self):
-        a = ReportStatus(path=Path("a.md"), derivation="pass", computation="pass", verdict="ready", sweep_semantics="pass")
-        b = ReportStatus(path=Path("b.md"), derivation="pass", computation="fail", verdict="needs_revision", sweep_semantics="pass")
+        a = ReportStatus(path=Path("a.md"), derivation="pass", computation="pass", verdict="ready", sweep_semantics="pass", blocking_count=0)
+        b = ReportStatus(path=Path("b.md"), derivation="pass", computation="fail", verdict="needs_revision", sweep_semantics="pass", blocking_count=0)
         assert check_convergence(a, b, "peer", require_sweep=True) == 1
 
 
@@ -317,7 +318,7 @@ class TestFixture9TheoryMilestoneSweepUnknown:
     def test_sweep_unknown_no_require(self):
         s = ReportStatus(
             path=Path("a.md"), derivation="pass", computation="pass",
-            verdict="ready", sweep_semantics="unknown",
+            verdict="ready", sweep_semantics="unknown", blocking_count=0,
         )
         assert _is_converged(s, require_sweep=False) is True
 
@@ -325,7 +326,7 @@ class TestFixture9TheoryMilestoneSweepUnknown:
         """Even without require_sweep, explicit fail blocks."""
         s = ReportStatus(
             path=Path("a.md"), derivation="pass", computation="pass",
-            verdict="ready", sweep_semantics="fail",
+            verdict="ready", sweep_semantics="fail", blocking_count=0,
         )
         assert _is_converged(s, require_sweep=False) is False
 
@@ -337,14 +338,14 @@ class TestFixture10StrictSweepRequired:
     def test_sweep_unknown_blocks(self):
         s = ReportStatus(
             path=Path("a.md"), derivation="pass", computation="pass",
-            verdict="ready", sweep_semantics="unknown",
+            verdict="ready", sweep_semantics="unknown", blocking_count=0,
         )
         assert _is_converged(s, require_sweep=True) is False
 
     def test_sweep_pass_ok(self):
         s = ReportStatus(
             path=Path("a.md"), derivation="pass", computation="pass",
-            verdict="ready", sweep_semantics="pass",
+            verdict="ready", sweep_semantics="pass", blocking_count=0,
         )
         assert _is_converged(s, require_sweep=True) is True
 
@@ -430,26 +431,26 @@ Step verdict: CHALLENGED
         assert len(challenged) == 2
 
     def test_leader_early_stop(self):
-        a = ReportStatus(path=Path("a.md"), derivation="pass", computation="pass", verdict="ready", sweep_semantics="pass")
+        a = ReportStatus(path=Path("a.md"), derivation="pass", computation="pass", verdict="ready", sweep_semantics="pass", blocking_count=0)
         b = ReportStatus(
-            path=Path("b.md"), derivation="pass", computation="pass", verdict="ready", sweep_semantics="pass",
+            path=Path("b.md"), derivation="pass", computation="pass", verdict="ready", sweep_semantics="pass", blocking_count=0,
             step_verdicts=[("Step 1: Setup", "CONFIRMED"), ("Step 2: Calc", "CHALLENGED"), ("Step 3: Result", "CHALLENGED")],
         )
         assert check_convergence(a, b, "leader", require_sweep=True) == 3
 
     def test_leader_one_challenged_not_early_stop(self):
-        a = ReportStatus(path=Path("a.md"), derivation="pass", computation="pass", verdict="ready", sweep_semantics="pass")
+        a = ReportStatus(path=Path("a.md"), derivation="pass", computation="pass", verdict="ready", sweep_semantics="pass", blocking_count=0)
         b = ReportStatus(
-            path=Path("b.md"), derivation="pass", computation="pass", verdict="ready", sweep_semantics="pass",
+            path=Path("b.md"), derivation="pass", computation="pass", verdict="ready", sweep_semantics="pass", blocking_count=0,
             step_verdicts=[("Step 1: Setup", "CONFIRMED"), ("Step 2: Calc", "CHALLENGED")],
         )
         # 1 CHALLENGED < 2 threshold → not early stop, but still converged if base criteria met
         assert check_convergence(a, b, "leader", require_sweep=True) == 0
 
     def test_leader_converged(self):
-        a = ReportStatus(path=Path("a.md"), derivation="pass", computation="pass", verdict="ready", sweep_semantics="pass")
+        a = ReportStatus(path=Path("a.md"), derivation="pass", computation="pass", verdict="ready", sweep_semantics="pass", blocking_count=0)
         b = ReportStatus(
-            path=Path("b.md"), derivation="pass", computation="pass", verdict="ready", sweep_semantics="pass",
+            path=Path("b.md"), derivation="pass", computation="pass", verdict="ready", sweep_semantics="pass", blocking_count=0,
             step_verdicts=[("Step 1: Setup", "CONFIRMED"), ("Step 2: Calc", "CONFIRMED")],
         )
         assert check_convergence(a, b, "leader", require_sweep=True) == 0
@@ -517,17 +518,17 @@ There is a gap. Step verdict: CHALLENGED
 # ===========================================================================
 class TestAsymmetricMode:
     def test_asymmetric_no_independent_derivation(self):
-        a = ReportStatus(path=Path("a.md"), derivation="pass", computation="pass", verdict="ready", sweep_semantics="pass")
+        a = ReportStatus(path=Path("a.md"), derivation="pass", computation="pass", verdict="ready", sweep_semantics="pass", blocking_count=0)
         b = ReportStatus(
-            path=Path("b.md"), derivation="pass", computation="pass", verdict="ready", sweep_semantics="pass",
+            path=Path("b.md"), derivation="pass", computation="pass", verdict="ready", sweep_semantics="pass", blocking_count=0,
             has_independent_derivation=False,
         )
         assert check_convergence(a, b, "asymmetric", require_sweep=True) == 1
 
     def test_asymmetric_with_independent_derivation(self):
-        a = ReportStatus(path=Path("a.md"), derivation="pass", computation="pass", verdict="ready", sweep_semantics="pass")
+        a = ReportStatus(path=Path("a.md"), derivation="pass", computation="pass", verdict="ready", sweep_semantics="pass", blocking_count=0)
         b = ReportStatus(
-            path=Path("b.md"), derivation="pass", computation="pass", verdict="ready", sweep_semantics="pass",
+            path=Path("b.md"), derivation="pass", computation="pass", verdict="ready", sweep_semantics="pass", blocking_count=0,
             has_independent_derivation=True,
         )
         assert check_convergence(a, b, "asymmetric", require_sweep=True) == 0
@@ -636,8 +637,8 @@ class TestNontrivialityValidation:
 # ===========================================================================
 class TestModeFallback:
     def test_unknown_mode_falls_back_to_peer(self):
-        a = ReportStatus(path=Path("a.md"), derivation="pass", computation="pass", verdict="ready", sweep_semantics="pass")
-        b = ReportStatus(path=Path("b.md"), derivation="pass", computation="pass", verdict="ready", sweep_semantics="pass")
+        a = ReportStatus(path=Path("a.md"), derivation="pass", computation="pass", verdict="ready", sweep_semantics="pass", blocking_count=0)
+        b = ReportStatus(path=Path("b.md"), derivation="pass", computation="pass", verdict="ready", sweep_semantics="pass", blocking_count=0)
         assert check_convergence(a, b, "nonexistent_mode", require_sweep=True) == 0
 
 

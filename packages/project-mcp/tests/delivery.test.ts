@@ -47,6 +47,62 @@ function runningGroup(pgid: number): number[] {
   });
 }
 describe('durable transport handoff', () => {
+  it('applies the file default only on first full init and preserves existing declarations', async () => {
+    const root = fixture();
+    const client = await connect(root);
+    try {
+      const status = async () => (await call(client, 'project_cli', { action: 'status' })).data.execution_mode;
+      const declarations = () => fs.readFileSync(path.join(root, '.nullius/ledger.jsonl'), 'utf8')
+        .split('\n').filter(line => line && JSON.parse(line).event_type === 'execution_mode_declared');
+      await deliver(client, 'project_cli', { action: 'init' }, 'bootstrap');
+      expect(await status()).toBe('file');
+      await deliver(client, 'project_cli', { action: 'init' }, 'repeat-file');
+      expect(await status()).toBe('file');
+      await deliver(client, 'project_cli', { action: 'init', mode: 'engine' }, 'explicit-engine');
+      expect(await status()).toBe('engine');
+      const before = declarations();
+      expect(before).toHaveLength(1);
+      await deliver(client, 'project_cli', { action: 'init' }, 'repeat-engine');
+      expect(await status()).toBe('engine');
+      await deliver(client, 'project_cli', { action: 'init', runtime_only: true }, 'reconnect');
+      expect(await status()).toBe('engine');
+      expect(declarations()).toEqual(before);
+      const launcher = path.join(root, '.nullius/bin/nullius');
+      expect(JSON.parse(execFileSync(launcher, ['status', '--json'], { cwd: root, encoding: 'utf8' })).execution_mode).toBe('engine');
+      await deliver(client, 'project_cli', { action: 'init', mode: 'file' }, 'explicit-file');
+      expect(await status()).toBe('file');
+      await deliver(client, 'project_cli', { action: 'init', mode: 'file' }, 'explicit-file');
+      expect(declarations()).toHaveLength(2);
+    } finally { await client.close(); fs.rmSync(root, { recursive: true, force: true }); }
+  }, 45_000);
+
+  it('keeps an undeclared project undeclared and distinguishes delivery from creation replay', async () => {
+    const root = fixture();
+    const client = await connect(root);
+    try {
+      const status = async () => (await call(client, 'project_cli', { action: 'status' })).data;
+      await deliver(client, 'project_cli', { action: 'init', runtime_only: true }, 'bootstrap');
+      expect((await status()).execution_mode).toBeNull();
+      await deliver(client, 'project_cli', { action: 'init' }, 'repeat');
+      expect((await status()).execution_mode).toBeNull();
+      const args = { run_id: 'original', workflow_id: 'computation', idempotency_key: 'reconnect' };
+      await deliver(client, 'orch_run_create', args, 'create');
+      const original = await settle(client, 'create');
+      await status();
+      const bytes = () => ['state.json', 'ledger.jsonl'].map(name => fs.readFileSync(path.join(root, '.nullius', name), 'utf8'));
+      const before = bytes();
+      const changed = { ...args, run_id: 'other', workflow_id: 'review_cycle' };
+      const conflict = await client.callTool({ name: 'orch_run_create', arguments: { ...changed, delivery_id: 'create' } });
+      expect(conflict.isError).toBe(true);
+      expect(await call(client, 'orch_run_create', { ...args, delivery_id: 'create' })).toEqual(original);
+      for (const [id, request] of [['same', args], ['changed', changed]] as const) {
+        const replay = await deliver(client, 'orch_run_create', request, id);
+        expect(replay).toMatchObject({ idempotency_replay: true, run_id: 'original', workflow_id: 'computation', run_status: 'idle' });
+        expect(bytes()).toEqual(before);
+      }
+    } finally { await client.close(); fs.rmSync(root, { recursive: true, force: true }); }
+  }, 45_000);
+
   it('finishes after the submitting MCP connection closes and replays across a fresh server', async () => {
     const root = fixture();
     let client = await connect(root);

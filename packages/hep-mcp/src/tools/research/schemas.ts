@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { optionalBudgetInt } from '@nullius/shared';
+import { strictBudgetInt } from '../registry/projectSchemas.js';
 import { InspireRecidSchema } from '../inspireRecid.js';
 
 export const TimeRangeSchema = z
@@ -23,19 +24,21 @@ export const TopicAnalysisToolSchema = z.object({
 export const NetworkAnalysisToolSchema = z.object({
   mode: z.enum(['citation', 'collaboration']),
   seed: z.string().min(1),
-  limit: optionalBudgetInt({ min: 1 }),
+  limit: strictBudgetInt({ min: 1 }),
   options: z
     .object({
-      depth: optionalBudgetInt({ min: 0 }),
+      depth: strictBudgetInt({ min: 0 }),
       direction: z.enum(['refs', 'citations', 'both']).optional(),
-      limit_per_layer: optionalBudgetInt({ min: 1 }),
-      max_api_calls: optionalBudgetInt({ min: 1 }),
+      limit_per_layer: strictBudgetInt({ min: 1 }),
+      max_api_calls: strictBudgetInt({ min: 1 }).describe(
+        'Citation mode only. Maximum outbound INSPIRE attempts including the center, retries and metadata (default 10). Cache hits do not count.'
+      ),
       network_mode: z.enum(['topic', 'author']).optional(),
       min_papers: z.number().int().optional(),
       max_authors_per_paper: optionalBudgetInt({ min: 1 }),
       fold_collaboration_author_count_threshold: optionalBudgetInt({ min: 1 }),
       max_seed_authors_for_expansion: optionalBudgetInt({ min: 1 }),
-    })
+    }).strict()
     .optional(),
 }).strict();
 

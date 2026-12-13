@@ -6,13 +6,13 @@ Shared review-output contract helpers for swarm runners and standalone checker.
 from __future__ import annotations
 
 import json
+import math
 import re
 from pathlib import Path
 from typing import Any, Optional
 
 
 # --- Markdown contract constants ---
-REQUIRED_FIRST_LINES = {"VERDICT: READY", "VERDICT: NOT_READY"}
 REQUIRED_HEADERS = [
     "## Blockers",
     "## High-severity",
@@ -58,91 +58,166 @@ _RE_GEMINI_STARTUP_LINES = [
     re.compile(r"^Executing MCP context refresh\.\.\.\s*$"),
     re.compile(r"^MCP context refresh complete\.\s*$"),
 ]
-_RE_VERDICT_LINE = re.compile(r"^VERDICT: (READY|NOT_READY)\s*$")
+_RE_VERDICT_LINE = re.compile(r"VERDICT\s*:\s*(READY|NOT_READY)[.。]?", re.IGNORECASE | re.ASCII)
+_RE_VERDICT_LABEL = re.compile(r"VERDICT\s*:", re.IGNORECASE | re.ASCII)
+_RE_FENCE = re.compile(r"^(`{3,}|~{3,})(.*)$")
+_REQUIRED_SECTION_NAMES = {h.casefold() for h in REQUIRED_HEADERS}
+_SECTION_NAMES = _REQUIRED_SECTION_NAMES | {h.casefold() for h in OPTIONAL_HEADERS}
+_RE_HEADING = re.compile(r"^ {0,3}#{1,6}[ \t]+(.+?)\s*$")
+_RE_NUMBER = re.compile(r"^(?:\d+[.)]|\(\d+\))\s+")
+_BLOCKER_CONFLICT = "READY requires no blocking issues"
+_BLOCKER_CONTEXT = "check the explanation following the no-blockers declaration before counting approval"
+_JSON_BLOCKER_CONFLICT = "PASS cannot carry blocking issues"
 
 
 def normalize_newlines(text: str) -> str:
     return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
-def _detect_format(text: str) -> str:
-    """Detect if output is markdown contract or JSON contract."""
-    stripped = text.strip()
-    if stripped.startswith("{") or stripped.startswith("```"):
-        return "json"
-    return "markdown"
-
-
 def strip_markdown_fences(text: str) -> str:
-    """Strip leading ```json/``` and trailing ``` if present."""
-    stripped = text.strip()
-    if stripped.startswith("```"):
-        first_nl = stripped.index("\n") if "\n" in stripped else len(stripped)
-        stripped = stripped[first_nl + 1:]
-    if stripped.rstrip().endswith("```"):
-        stripped = stripped.rstrip()[:-3]
-    return stripped.strip()
+    """Unwrap only a single complete report, never an excerpt or truncated fence."""
+    text = normalize_newlines(text).removeprefix("\ufeff").strip("\n").rstrip()
+    lines = text.split("\n")
+    opener = _RE_FENCE.match(lines[0].lstrip())
+    if not opener or opener[2].strip().lower() not in {"", "json", "markdown", "md", "text"}:
+        return text
+    run = opener[1]
+    for i, line in enumerate(lines[1:], 1):
+        mark = line.strip()
+        if mark.startswith(run) and not mark.strip(run[0]):
+            return "\n".join(lines[1:i]).strip("\n") if i == len(lines) - 1 else text
+    return text
 
 
-def check_json_review_contract_text(text: str) -> list[str]:
-    """Validate JSON review output contract."""
-    errs: list[str] = []
+def _load_json(text: str) -> Any:
+    def unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        fields = {}
+        for key, value in pairs:
+            if key in fields:
+                raise ValueError(f"duplicate JSON field {key!r}")
+            fields[key] = value
+        return fields
+
+    def invalid_constant(token: str) -> None:
+        raise ValueError(f"invalid JSON constant {token}")
+
+    def finite_float(token: str) -> float:
+        value = float(token)
+        if not math.isfinite(value) or (value == 0 and re.search("[1-9]", token.lower().split("e")[0])):
+            invalid_constant(token)
+        return value
+
+    return json.loads(text, object_pairs_hook=unique_fields, parse_constant=invalid_constant, parse_float=finite_float)
+
+
+def _json_report(text: str) -> tuple[Optional[str], list[str]]:
     try:
-        obj = json.loads(strip_markdown_fences(text))
-    except (json.JSONDecodeError, ValueError) as e:
-        return [f"invalid JSON: {e}"]
+        obj = _load_json(text)
+    except (ValueError, RecursionError) as exc:
+        return None, [f"invalid JSON: {exc}"]
     if not isinstance(obj, dict):
-        return ["JSON root must be an object"]
-    for field in sorted(JSON_REQUIRED_FIELDS):
-        if field not in obj:
-            errs.append(f"missing field: {field}")
-    verdict = obj.get("verdict")
-    if isinstance(verdict, str) and verdict not in JSON_VALID_VERDICTS:
-        errs.append(f"bad verdict: {verdict!r} (expected PASS or FAIL)")
-    if "blocking_issues" in obj and not isinstance(obj["blocking_issues"], list):
+        return None, ["JSON root must be an object"]
+    errs = [f"missing field: {field}" for field in sorted(JSON_REQUIRED_FIELDS - obj.keys())]
+    raw = obj.get("verdict")
+    verdict = raw.strip().upper() if isinstance(raw, str) and raw.strip().isascii() else None
+    if verdict not in JSON_VALID_VERDICTS:
+        errs.append(f"bad verdict: {raw!r} (expected PASS or FAIL)")
+    if not isinstance(obj.get("summary"), str) or not obj["summary"].strip():
+        errs.append("summary must be a non-empty string")
+    if not isinstance(obj.get("blocking_issues"), list):
         errs.append("blocking_issues must be an array")
-    if obj.get("review_kind") == "notebook":
+    elif verdict == "PASS" and obj["blocking_issues"]:
+        errs.append(_JSON_BLOCKER_CONFLICT)
+    kind = obj.get("review_kind")
+    notebook = kind in ("notebook", "notebook_batch", "notebook_cross_section")
+    if kind == "notebook":
         for field in ("scope_sha256", "cross_section_reasoning"):
             if not isinstance(obj.get(field), str) or not obj[field].strip():
                 errs.append(f"notebook review requires non-empty {field}")
-        for field in ("sections", "dependencies", "missing_dependencies"):
+        for field in ("sections", "dependencies"):
             if not isinstance(obj.get(field), list):
                 errs.append(f"notebook review requires {field} array")
-        for field in ("coverage_status", "dependency_closure"):
-            if obj.get(field) not in ("complete", "incomplete"):
-                errs.append(f"notebook review requires explicit {field}")
-        if obj.get("schema_version") != 1:
+    # Check the decision against declared coverage. The host verifies the
+    # inventory, source anchors and actual coverage of each notebook report.
+    if notebook:
+        if type(obj.get("schema_version")) is not int or obj["schema_version"] != 1:
             errs.append("notebook review schema_version must equal 1")
-        if verdict == "PASS" and obj.get("blocking_issues"):
-            errs.append("notebook PASS cannot carry blocking issues")
-    return errs
+        for field in ("sections", "units", "section_reviews"):
+            entries = obj.get(field)
+            if verdict == "PASS" and isinstance(entries, list) and any(
+                isinstance(e, dict) and "status" in e and e["status"] != "complete" for e in entries
+            ):
+                errs.append(f"notebook PASS contradicts {field} status")
+        opaque = obj.get("opaque_sources")
+        if verdict == "PASS" and isinstance(opaque, list) and any(
+            isinstance(e, dict) and e.get("required_for_reasoning") is True for e in opaque
+        ):
+            errs.append("notebook PASS requires readable evidence for every necessary source")
+    check_declared = notebook or verdict == "PASS"
+    for field in ("coverage_status", "dependency_closure"):
+        required = notebook and (field == "coverage_status" or kind != "notebook_batch")
+        if required or (check_declared and field in obj):
+            if obj.get(field) not in ("complete", "incomplete"):
+                errs.append(f"review requires explicit {field}")
+            elif verdict == "PASS" and obj[field] != "complete":
+                errs.append(f"PASS requires complete {field}")
+    for field in ("missing_dependencies", "additional_context_requests"):
+        if (notebook and field == "missing_dependencies") or (check_declared and field in obj):
+            if not isinstance(obj.get(field), list):
+                errs.append(f"review requires {field} array")
+            elif verdict == "PASS" and obj[field]:
+                errs.append(f"PASS cannot carry {field}")
+    return {"PASS": "VERDICT: READY", "FAIL": "VERDICT: NOT_READY"}.get(verdict), errs
+
+
+def check_json_review_contract_text(text: str) -> list[str]:
+    return _json_report(strip_markdown_fences(text))[1]
+
+
+def _unemphasize(label: str) -> str:
+    while label.startswith(("*", "_")):
+        marker = re.match(r"\*{1,3}|_{1,3}", label)[0]
+        inner = label[len(marker):-len(marker)]
+        if not label.endswith(marker) or inner.count(marker) >= 2:
+            break  # Separately emphasized label and value.
+        label = inner.strip()
+    return label
+
+
+def _heading_label(line: str) -> str:
+    heading = _RE_HEADING.match(line)
+    return re.sub(r"\s+#+$", "", heading[1]) if heading else line.strip()
+
+
+def _labeled_value(line: str) -> tuple[str, Optional[str]]:
+    """Recognize the label independently of its decoration and preserve the value."""
+    label = _unemphasize(re.sub(r"^[-*+]\s+", "", _heading_label(line)))
+    label = _unemphasize(_RE_NUMBER.sub("", label))
+    label = re.sub(r"^(\*{1,3}|_{1,3})([^:：]+[:：])\1", r"\2", label)
+    parts = re.split(r"[:：]", label, maxsplit=1)
+    return _unemphasize(parts[0].strip()), parts[1].strip() if len(parts) == 2 else None
+
+
+def _verdict_line(line: str) -> str:
+    # A final period may sit outside emphasis on the value or the entire declaration.
+    key, value = _labeled_value(re.sub(r"(?<=[*_])\s*[.。]\s*$", "", line))
+    if key.casefold() in {"overall verdict", "final verdict"}:
+        key = "VERDICT"
+    return key + ": " + _unemphasize(value) if value is not None else key
 
 
 def sanitize_contract_text(text: str) -> str:
-    raw = normalize_newlines(text)
-    lines = raw.splitlines()
-
-    # Strip leading blank lines
-    i = 0
-    while i < len(lines) and not lines[i].strip():
-        i += 1
-    cleaned = "\n".join(lines[i:]).rstrip() + "\n"
-
-    # Auto-detect format
-    fmt = _detect_format(cleaned)
-    if fmt == "json":
-        inner = strip_markdown_fences(cleaned)
-        return inner.rstrip() + "\n"
-
-    # Markdown: find VERDICT line and truncate preamble
-    cleaned_lines = cleaned.splitlines()
-    for j, ln in enumerate(cleaned_lines):
-        if _RE_VERDICT_LINE.match(ln.strip()):
-            if j > 0:
-                cleaned = "\n".join(cleaned_lines[j:]).rstrip() + "\n"
+    """Skip a transport preamble without skipping an earlier verdict or quoted report."""
+    cleaned = normalize_newlines(text).removeprefix("\ufeff").strip("\n")
+    lines = cleaned.split("\n")
+    for i, line in enumerate(lines):
+        stripped = line.strip()
+        if _RE_VERDICT_LABEL.match(_verdict_line(stripped)):
+            cleaned = "\n".join(lines[i:])
             break
-
-    return cleaned
+        if stripped.startswith(("#", "{", ">", "**", "<")) or _RE_FENCE.match(stripped) or _section_name(line) or _inline_section(line):
+            break
+    return cleaned.rstrip() + "\n"
 
 
 def sanitize_contract_output(path: Path) -> bool:
@@ -162,7 +237,7 @@ def sanitize_contract_output(path: Path) -> bool:
 def sanitize_gemini_text(text: str) -> str:
     """Derive a contract view without modifying original transport bytes."""
     raw = normalize_newlines(text)
-    cleaned = raw.lstrip()
+    cleaned = raw.lstrip("\n")
     while cleaned:
         changed = False
         for pattern in _RE_GEMINI_INLINE_PREFIXES:
@@ -174,7 +249,7 @@ def sanitize_gemini_text(text: str) -> str:
         if changed:
             continue
 
-        lines = cleaned.splitlines()
+        lines = cleaned.split("\n")
         if not lines:
             break
         line = lines[0].strip()
@@ -186,24 +261,12 @@ def sanitize_gemini_text(text: str) -> str:
             continue
         break
 
-    if cleaned and not cleaned.startswith("{") and not cleaned.startswith("```"):
-        lines = cleaned.splitlines()
-        for i, line in enumerate(lines):
-            if _RE_VERDICT_LINE.match(line.strip()):
-                cleaned = "\n".join(lines[i:]).lstrip()
-                break
-        else:
-            json_start = cleaned.find("{")
-            if json_start > 0:
-                candidate = cleaned[json_start:]
-                try:
-                    json.loads(strip_markdown_fences(candidate))
-                except (json.JSONDecodeError, ValueError):
-                    pass
-                else:
-                    cleaned = candidate
-
-    cleaned = cleaned.rstrip() + "\n"
+    # Gemini may prefix a JSON result with a thought line. Never scan ahead
+    # for a second verdict, or pull JSON out of a quoted example.
+    if cleaned.startswith("thought:") and "\n" in cleaned:
+        candidate = cleaned.split("\n", 1)[1].lstrip()
+        if strip_markdown_fences(candidate).lstrip().startswith("{"):
+            cleaned = candidate
     return sanitize_contract_text(cleaned)
 
 
@@ -222,32 +285,173 @@ def sanitize_gemini_output(path: Path) -> bool:
     return False
 
 
+def _report_lines(text: str, *, include_code: bool = False) -> list[str]:
+    """Quoted code and comments cannot supply report headings or verdicts."""
+    visible: list[str] = []
+    fence = ""
+    comment = False
+    for line in text.split("\n"):
+        stripped = line.strip()
+        if fence:
+            if stripped.startswith(fence) and not stripped.strip(fence[0]):
+                fence = ""
+            elif include_code and stripped:
+                # A code-only patch proposal is still content. Preserve it as a
+                # quotation so it cannot supply a heading or a second verdict.
+                visible.append("> " + line)
+            continue
+        # Drop only the commented spans, preserving visible text on either
+        # side, including a finding or a second verdict after the terminator.
+        parts = []
+        while comment or "<!--" in line:
+            if comment:
+                _, end, line = line.partition("-->")
+                if not end:
+                    break
+                comment = False
+            else:
+                # An inline code span may literally describe a comment marker.
+                token = re.search(r"(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)|<!--", line)
+                parts.append(line[:token.start()])
+                comment = token[0] == "<!--"
+                if not comment:
+                    parts.append(token[0])
+                line = line[token.end():]
+        line = "".join(parts) + line
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if line.expandtabs(4).startswith("    ") and (
+            _RE_VERDICT_LABEL.match(_verdict_line(line)) or _inline_section(line) or _section_name(line.lstrip())
+        ):
+            if include_code:
+                visible.append("> " + line)
+            continue
+        opener = _RE_FENCE.match(stripped)
+        if opener:
+            fence = opener[1]
+            continue
+        inline = _inline_section(line)
+        if inline:
+            name, content = inline
+            visible.append(name)
+            if content:
+                visible.append(content)
+        else:
+            visible.append(line)
+    return visible
+
+
+def _inline_section(line: str) -> Optional[tuple[str, str]]:
+    """A labeled value has the same scope as a heading and its first item."""
+    label, body = _labeled_value(line)
+    if body is None:
+        return None
+    name = _section_name("## " + label)
+    if name is None:
+        return None
+    if _RE_BLOCKING_CATEGORY_TAG.match(body):
+        body = "- " + body
+    return name, body
+
+
+def _section_name(line: str) -> Optional[str]:
+    # A decorative colon may sit inside or outside the emphasis markers.
+    label = re.sub(r"[：:]$", "", _heading_label(line)).rstrip()
+    if not _RE_HEADING.match(line) and not _RE_NUMBER.match(label) and label == _unemphasize(label):
+        return None
+    label = _RE_NUMBER.sub("", _unemphasize(label))
+    label = _unemphasize(re.sub(r"\s+\([^()]*\)$", "", label))
+    label = re.sub(r"[：:]$", "", label)
+    name = "## " + " ".join(label.split()).casefold()
+    if name in {"## blocking", "## blocking issues", "## blocking findings", "## blocker"}:
+        return "## blockers"
+    if name == "## non-blocking issues":
+        return "## non-blocking"
+    # A local subheading cannot silently end the Blockers section.
+    return name if name in _SECTION_NAMES else None
+
+
+def _markdown_report(text: str) -> tuple[Optional[str], list[str]]:
+    if not text:
+        return None, ["empty file"]
+    lines = _report_lines(text, include_code=True)
+    if lines and _RE_HEADING.match(lines[0]) and not _section_name(lines[0]):
+        if not _RE_VERDICT_LABEL.match(_verdict_line(lines[0])):
+            lines = lines[1:]  # A report title may precede the first declaration.
+    declarations = [label for label in map(_verdict_line, lines) if _RE_VERDICT_LABEL.match(label)]
+    match = _RE_VERDICT_LINE.fullmatch(declarations[0]) if len(declarations) == 1 else None
+    verdict = "VERDICT: " + match[1].upper() if match else None
+    errs = []
+    if not verdict:
+        errs.append("multiple verdict declarations" if len(declarations) > 1 else "missing or invalid verdict")
+    if lines and not _section_name(lines[0]) and not _RE_VERDICT_LABEL.match(_verdict_line(lines[0])):
+        errs.append("unattributed text before review")
+
+    sections: dict[str, list[str]] = {}
+    current = None
+    for line in lines:
+        if _RE_VERDICT_LABEL.match(_verdict_line(line)):
+            continue
+        name = _section_name(line)
+        if name:
+            current = name
+            if name in sections and name in _REQUIRED_SECTION_NAMES:
+                errs.append(f"duplicate header: {name}")
+            sections.setdefault(name, [])
+        elif current and line.strip():
+            sections[current].append(line.strip())
+    for header in REQUIRED_HEADERS:
+        if header.casefold() not in sections:
+            errs.append(f"missing header: {header}")
+        elif not sections[header.casefold()]:
+            errs.append(f"empty section: {header}")
+    if verdict == "VERDICT: READY":
+        for line in sections.get("## blockers", []):
+            bullet = _RE_MD_TOP_BULLET.match(line)
+            body = bullet["body"] if bullet else line
+            if not _is_placeholder_blocker_text(body):
+                parts = re.split(r"\s+[—–-]\s+|[：:]\s+", body, maxsplit=1)
+                if len(parts) == 2 and _is_placeholder_blocker_text(parts[0]):
+                    errs.append(_BLOCKER_CONTEXT)
+                    continue
+                errs.append(_BLOCKER_CONFLICT)
+                break
+    return verdict, errs
+
+
+def parse_review_report(text: str) -> tuple[Optional[str], list[str]]:
+    normalized = strip_markdown_fences(text)
+    if normalized.lstrip().startswith("{"):
+        return _json_report(normalized)
+    return _markdown_report(normalized)
+
+
+def review_approval_state(text: str) -> tuple[str, str]:
+    """Classify explicit reviewer approval only. Scientific acceptance is separate."""
+    verdict, errors = parse_review_report(text)
+    if errors:
+        if errors == [_BLOCKER_CONTEXT]:
+            return "needs_context", _BLOCKER_CONTEXT
+        if len(errors) == 1 and errors[0] in (_BLOCKER_CONFLICT, _JSON_BLOCKER_CONFLICT):
+            return "not_approved", errors[0]
+        return "unrecognized", "; ".join(errors)
+    if verdict == "VERDICT: READY":
+        return "approved", ""
+    return "not_approved", verdict or "no verdict"
+
+
 def check_review_contract_text(text: str) -> list[str]:
-    normalized = normalize_newlines(text)
-    fmt = _detect_format(normalized)
-    if fmt == "json":
-        return check_json_review_contract_text(normalized)
-
-    # Markdown contract
-    lines = normalized.splitlines()
-    if not lines:
-        return ["empty file"]
-
-    first = lines[0].strip()
-    errs: list[str] = []
-    if first not in REQUIRED_FIRST_LINES:
-        errs.append(f"bad first line: {first!r}")
-    for h in REQUIRED_HEADERS:
-        if h not in normalized:
-            errs.append(f"missing header: {h}")
-    return errs
+    return parse_review_report(text)[1]
 
 
 def check_review_contract_file(path: Path) -> list[str]:
     if not path.exists() or not path.is_file():
         return [f"missing file: {path}"]
-    text = path.read_text(encoding="utf-8", errors="replace")
-    return check_review_contract_text(text)
+    try:
+        return check_review_contract_text(path.read_text(encoding="utf-8"))
+    except UnicodeDecodeError:
+        return ["review is not valid UTF-8"]
 
 
 def review_contract_ok(path: Path) -> tuple[bool, list[str]]:
@@ -259,7 +463,7 @@ def first_verdict(path: Path) -> Optional[str]:
     if not path.exists() or not path.is_file():
         return None
     try:
-        text = normalize_newlines(path.read_text(encoding="utf-8", errors="replace"))
+        text = path.read_text(encoding="utf-8")
     except Exception:
         return None
 
@@ -267,26 +471,8 @@ def first_verdict(path: Path) -> Optional[str]:
 
 
 def first_verdict_text(text: str) -> Optional[str]:
-    """Read a verdict from an explicitly derived view, preserving the original."""
-    text = normalize_newlines(text)
-
-    # Try JSON format first
-    fmt = _detect_format(text)
-    if fmt == "json":
-        try:
-            obj = json.loads(strip_markdown_fences(text))
-            if isinstance(obj, dict) and isinstance(obj.get("verdict"), str):
-                v = obj["verdict"]
-                return f"VERDICT: {'READY' if v == 'PASS' else 'NOT_READY'}"
-        except (json.JSONDecodeError, ValueError):
-            pass
-
-    # Markdown fallback
-    for ln in text.splitlines():
-        s = ln.strip()
-        if s in REQUIRED_FIRST_LINES:
-            return s
-    return None
+    """Only a unique explicit verdict can be displayed, even on an incomplete delivery."""
+    return parse_review_report(text)[0]
 
 
 # --- Two-phase review protocol: declared-review-criteria contract ---
@@ -304,21 +490,18 @@ CRITERIA_BLOCK_CLOSE = "</review_criteria>"
 CRITERIA_REVISION_PREFIX = "CRITERIA_REVISION:"
 JSON_CRITERIA_REVISIONS_FIELD = "criteria_revisions"
 
-_RE_CRITERIA_REVISION_PREFIX = re.compile(r"^\s*(?:[-*]\s+)?CRITERIA_REVISION:")
+_RE_CRITERIA_REVISION_PREFIX = re.compile(r"^\s*(?:[-*+]\s+)?CRITERIA_REVISION:")
 _RE_CRITERIA_REVISION_LINE = re.compile(
-    r"^\s*(?:[-*]\s+)?CRITERIA_REVISION:\s*(?P<category>[^:]+?)\s*:\s*(?P<reason>\S.*)$"
+    r"^\s*(?:[-*+]\s+)?CRITERIA_REVISION:\s*(?P<category>[^:]+?)\s*:\s*(?P<reason>\S.*)$"
 )
 _RE_BLOCKING_CATEGORY_TAG = re.compile(r"^\s*\[(?P<category>[^\[\]]+)\]")
 # Top-level Markdown list bullets (column 0) are findings; indented bullets are
 # continuation detail UNLESS they carry a category tag themselves (a tagged
 # bullet at any indent is a finding — otherwise nesting would be an evasion
 # channel for out-of-scope BLOCKING findings).
-_RE_MD_TOP_BULLET = re.compile(r"^(?:[-*]|\d+[.)])\s+(?P<body>.*\S)\s*$")
-_RE_MD_INDENTED_BULLET = re.compile(r"^\s+(?:[-*]|\d+[.)])\s+(?P<body>.*\S)\s*$")
+_RE_MD_TOP_BULLET = re.compile(r"^(?:[-*+]|\d+[.)])\s+(?P<body>.*\S)\s*$")
+_RE_MD_INDENTED_BULLET = re.compile(r"^\s+(?:[-*+]|\d+[.)])\s+(?P<body>.*\S)\s*$")
 _MD_BLOCKERS_HEADER = "## Blockers"
-# Accept decorated variants like "## Blockers (critical)" — the single-phase
-# contract check is substring-based, so conformance must not be stricter here.
-_RE_MD_BLOCKERS_HEADER = re.compile(r"^## Blockers\b")
 # Placeholder text that states the absence of blockers, not a finding.
 # Exact-match set (case-insensitive, trailing period stripped): a real finding
 # can never collide with these, so they are not an evasion channel.
@@ -328,7 +511,11 @@ _MD_PLACEHOLDER_BLOCKERS = {
     "na",
     "no blockers",
     "no blockers found",
+    "no blockers were found",
+    "no blocking issues were found",
     "no blocking issues",
+    "no blocking issues found",
+    "no blockers identified",
     "no blocking findings",
     "none found",
     "none identified",
@@ -336,7 +523,11 @@ _MD_PLACEHOLDER_BLOCKERS = {
 
 
 def _is_placeholder_blocker_text(body: str) -> bool:
-    return body.rstrip(".").strip().casefold() in _MD_PLACEHOLDER_BLOCKERS
+    body = body.strip().removesuffix(".").strip()
+    body = _unemphasize(body)
+    if body.startswith("(") and body.endswith(")"):
+        body = body[1:-1].strip()
+    return " ".join(body.removesuffix(".").split()).casefold() in _MD_PLACEHOLDER_BLOCKERS
 
 
 def normalize_criteria_category(raw: str) -> str:
@@ -367,7 +558,7 @@ def _validate_criteria_schema(obj: Any) -> list[str]:
     scale = obj.get("severity_scale")
     if not isinstance(scale, str) or not scale.strip():
         errs.append("'severity_scale' must be a non-empty string")
-    elif not all(tok in scale for tok in ("BLOCKING", "HIGH", "LOW")):
+    elif not {"blocking", "high", "low"}.issubset(re.findall(r"\b[a-z]+\b", scale.lower())):
         errs.append(
             "'severity_scale' must bind to the canonical BLOCKING/HIGH/LOW ladder "
             "(name all three levels), not declare a private scale"
@@ -383,7 +574,7 @@ def extract_review_criteria_block(text: str) -> tuple[Optional[str], Optional[di
     text (when the sentinels were found) is still returned for malformed content
     so callers can quote it.
     """
-    lines = normalize_newlines(text).split("\n")
+    lines = normalize_newlines(text).removeprefix("\ufeff").split("\n")
     open_indexes = [i for i, ln in enumerate(lines) if ln.strip() == CRITERIA_BLOCK_OPEN]
     if not open_indexes:
         return None, None, [f"missing {CRITERIA_BLOCK_OPEN} sentinel line"]
@@ -402,8 +593,8 @@ def extract_review_criteria_block(text: str) -> tuple[Optional[str], Optional[di
     if not inner:
         return block, None, [f"empty {CRITERIA_BLOCK_OPEN} block"]
     try:
-        obj = json.loads(strip_markdown_fences(inner))
-    except (json.JSONDecodeError, ValueError) as exc:
+        obj = _load_json(strip_markdown_fences(inner))
+    except (ValueError, RecursionError) as exc:
         return block, None, [f"{CRITERIA_BLOCK_OPEN} block is not valid JSON: {exc}"]
     errs = _validate_criteria_schema(obj)
     if errs:
@@ -425,46 +616,29 @@ def declared_criteria_categories(criteria: dict[str, Any]) -> list[str]:
 
 def _blocking_findings_markdown(text: str) -> tuple[list[dict[str, Optional[str]]], list[str]]:
     lines = text.split("\n")
-    header_i = next((i for i, ln in enumerate(lines) if _RE_MD_BLOCKERS_HEADER.match(ln.strip())), None)
-    if header_i is None:
+    indexes = [i for i, line in enumerate(lines) if _section_name(line) == _MD_BLOCKERS_HEADER.casefold()]
+    if len(indexes) > 1:
+        return [], [f"duplicate '{_MD_BLOCKERS_HEADER}' section"]
+    if not indexes:
         return [], [f"missing '{_MD_BLOCKERS_HEADER}' section; cannot verify BLOCKING conformance"]
     findings: list[dict[str, Optional[str]]] = []
     errs: list[str] = []
-    for ln in lines[header_i + 1 :]:
-        if ln.startswith("## "):
+    for ln in lines[indexes[0] + 1 :]:
+        if _section_name(ln):
             break
+        stripped = ln.strip()
+        if not stripped or _RE_CRITERIA_REVISION_PREFIX.match(ln) or _RE_VERDICT_LINE.fullmatch(_verdict_line(ln)):
+            continue
         m = _RE_MD_TOP_BULLET.match(ln)
+        if not m and ln[:1].isspace():
+            m = _RE_MD_INDENTED_BULLET.match(ln)
+            # Only a preceding finding can own continuation lines. Tagged
+            # bullets at any depth always need their own category check.
+            if findings and (not m or not _RE_BLOCKING_CATEGORY_TAG.match(m["body"])):
+                continue
         if not m:
-            stripped = ln.strip()
-            if not stripped or _RE_CRITERIA_REVISION_PREFIX.match(ln):
-                continue
-            if ln[:1].isspace():
-                # Indented content is continuation detail of the finding above
-                # it — EXCEPT an indented bullet that carries a category tag,
-                # which is a finding in its own right (otherwise nesting would
-                # let an out-of-scope BLOCKING finding evade the check).
-                nested = _RE_MD_INDENTED_BULLET.match(ln)
-                if nested:
-                    nested_body = nested.group("body").strip()
-                    if _RE_BLOCKING_CATEGORY_TAG.match(nested_body):
-                        findings.append(
-                            {
-                                "category": _RE_BLOCKING_CATEGORY_TAG.match(nested_body)
-                                .group("category")
-                                .strip(),
-                                "text": nested_body,
-                            }
-                        )
-                continue
-            # Column-0 prose: a plain-text no-blocker placeholder is fine, but
-            # anything else must not silently evade the category conformance
-            # check by not being a bullet.
-            if _is_placeholder_blocker_text(stripped):
-                continue
-            errs.append(
-                f"unstructured content under '{_MD_BLOCKERS_HEADER}' (findings must be "
-                f"top-level bullets): {stripped[:80]!r}"
-            )
+            if not _is_placeholder_blocker_text(stripped):
+                errs.append(f"unstructured content under '{_MD_BLOCKERS_HEADER}': {stripped[:80]!r}")
             continue
         body = m.group("body").strip()
         if _is_placeholder_blocker_text(body):
@@ -564,18 +738,18 @@ def check_two_phase_conformance(phase1_text: str, phase2_text: str) -> list[str]
     declared = {normalize_criteria_category(name) for name in declared_criteria_categories(criteria)}
 
     errs: list[str] = []
-    normalized = normalize_newlines(phase2_text)
-    fmt = _detect_format(normalized)
-    if fmt == "json":
+    normalized = strip_markdown_fences(phase2_text)
+    if normalized.lstrip().startswith("{"):
         try:
-            obj = json.loads(strip_markdown_fences(normalized))
-        except (json.JSONDecodeError, ValueError) as exc:
+            obj = _load_json(normalized)
+        except (ValueError, RecursionError) as exc:
             return [f"phase2: output is not valid JSON, cannot verify conformance: {exc}"]
         if not isinstance(obj, dict):
             return ["phase2: JSON root must be an object, cannot verify conformance"]
         findings, finding_errors = _blocking_findings_json(obj)
         revisions, revision_errors = _criteria_revisions_json(obj)
     else:
+        normalized = "\n".join(_report_lines(normalized))
         findings, finding_errors = _blocking_findings_markdown(normalized)
         revisions, revision_errors = _criteria_revisions_markdown(normalized)
 

@@ -64,11 +64,13 @@ const GATE_LABELS = [
   'EXPORT_NOT_IN_SOURCE',
   'EXPORT_NOT_IN_LEDGER',
   'PORT_CLAIMED_INDEPENDENT',
+  'INVALID_INDEPENDENCE_FLAG',
   'INSUFFICIENT_INDEPENDENT_IMPLEMENTATIONS',
   'IMPLEMENTATION_COUPLING',
   'REFERENCE_CODE_COUPLING',
   'SPEC_REFERENCES_SOURCE_CODE',
   'REVIEW_NOT_APPROVED',
+  'REVIEW_CONTEXT_REQUIRED',
   'REVIEW_VERDICT_UNRECOGNIZED',
   'VALUE_MISMATCH',
   'NON_DIAGNOSTIC_TOLERANCE',
@@ -164,53 +166,26 @@ requireAll(TESTS_FILE, testsText, [
   'def test_composite_gates_row_verdicts_recomputed',
   'def test_composite_gates_unversioned_matrix_rejected',
   'def test_reimplementation_json_pass_with_blockers_not_approved',
+  'def test_reimplementation_requires_boolean_independence',
+  'def test_reimplementation_counts_distinct_files',
+  'def test_reimplementation_checks_every_review_path',
   'def test_reimplementation_bare_verdict_line_is_not_a_review',
   'def test_skeleton_comment_mention_cannot_fake_export_leg',
   'def test_wrong_schema_id_is_input_error',
   'def test_unwritable_out_json_keeps_single_stdout_verdict',
 ], 'load-bearing test assertion');
 
-// 5. Mirror sync: the review-verdict format this gate accepts is MIRRORED from
-// the review-swarm output contract. If review-swarm's required headers evolve,
-// this lock fails until the mirror in check_phase.py is updated too.
+// 5. Both the package gate and standalone reviewers use the installed parser.
+// The phase tests exercise acceptance and refusal through that shared entry point.
 const REVIEW_CONTRACT_FILE = 'skills/review-swarm/scripts/bin/review_contract.py';
-const reviewContractText = read(REVIEW_CONTRACT_FILE);
-if (reviewContractText !== null && gateText !== null) {
-  const headerBlock = reviewContractText.match(/REQUIRED_HEADERS\s*=\s*\[([\s\S]*?)\]/);
-  if (!headerBlock) {
-    errors.push(`${REVIEW_CONTRACT_FILE}: could not parse REQUIRED_HEADERS — update this lock's mirror-sync parser.`);
-  } else {
-    const headers = [...headerBlock[1].matchAll(/"([^"]+)"/g)].map((m) => m[1]);
-    if (headers.length === 0) {
-      errors.push(`${REVIEW_CONTRACT_FILE}: REQUIRED_HEADERS parsed empty — update this lock's mirror-sync parser.`);
-    }
-    for (const h of headers) {
-      if (!gateText.includes(`"${h}"`)) {
-        errors.push(
-          `${GATE_FILE}: review-contract mirror is missing required header ${JSON.stringify(h)} ` +
-          `(source of truth: ${REVIEW_CONTRACT_FILE}).`,
-        );
-      }
-    }
-  }
-  // Same for the JSON half of the contract (verdict/blocking_issues/summary).
-  const jsonBlock = reviewContractText.match(/JSON_REQUIRED_FIELDS\s*=\s*\{([\s\S]*?)\}/);
-  if (!jsonBlock) {
-    errors.push(`${REVIEW_CONTRACT_FILE}: could not parse JSON_REQUIRED_FIELDS — update this lock's mirror-sync parser.`);
-  } else {
-    const fields = [...jsonBlock[1].matchAll(/"([^"]+)"/g)].map((m) => m[1]);
-    if (fields.length === 0) {
-      errors.push(`${REVIEW_CONTRACT_FILE}: JSON_REQUIRED_FIELDS parsed empty — update this lock's mirror-sync parser.`);
-    }
-    for (const fld of fields) {
-      if (!gateText.includes(`"${fld}"`)) {
-        errors.push(
-          `${GATE_FILE}: review-contract mirror is missing required JSON field ${JSON.stringify(fld)} ` +
-          `(source of truth: ${REVIEW_CONTRACT_FILE}).`,
-        );
-      }
-    }
-  }
+requireAll(REVIEW_CONTRACT_FILE, read(REVIEW_CONTRACT_FILE), ['def review_approval_state('], 'review contract entry');
+requireAll(GATE_FILE, gateText, ['review-swarm/scripts/bin/review_contract.py', 'review_approval_state'], 'review dependency');
+requireAll(TESTS_FILE, testsText, ['def test_reimplementation_uses_shared_review_contract',
+  'def test_reimplementation_missing_review_contract_cannot_approve'], 'review acceptance regression');
+const packageFile = 'packages/skills-market/packages/literature-to-package.json';
+const packageText = read(packageFile);
+if (packageText && !JSON.parse(packageText).depends_on?.['review-swarm']) {
+  errors.push(`${packageFile}: missing review-swarm dependency`);
 }
 if (!existsSync(path.join(repoRoot, SMOKE_FILE))) {
   errors.push(`smoke script missing: ${SMOKE_FILE}`);

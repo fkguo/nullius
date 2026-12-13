@@ -253,7 +253,7 @@ describe('result registry — stage-2 r1 review locks', () => {
     }
   });
 
-  it('requires an exact code identity for current results (aligned/unbound refused)', () => {
+  it('rejects retrospective alignment as the origin of a current result', () => {
     setupRepo();
     fs.mkdirSync(path.join(projectRoot, 'artifacts', 'runs', 'aligned-run'), { recursive: true });
     const id = mintUlid();
@@ -404,14 +404,17 @@ describe('result registry — stage-2 r2 review locks', () => {
     expect(state.issues.some(entry => entry.code === 'result_row_commit_missing')).toBe(true);
   });
 
-  it('refuses link-breaking artifact paths and multi-link descriptions', () => {
+  it('encodes parentheses in artifact paths and refuses multi-link descriptions', () => {
     setupRepo();
     stampedRun('run-1');
     fs.mkdirSync(path.join(projectRoot, 'artifacts', 'runs', 'run-1', 'odd(dir)'), { recursive: true });
     fs.writeFileSync(path.join(projectRoot, 'artifacts', 'runs', 'run-1', 'v.json'), '{}');
-    expect(() => setCurrentResult(projectRoot, {
+    fs.writeFileSync(path.join(projectRoot, 'artifacts/runs/run-1/odd(dir)/v.json'), '{}');
+    const selected = setCurrentResult(projectRoot, {
       resultId: 'r', runId: 'run-1', artifactRelPath: 'artifacts/runs/run-1/odd(dir)/v.json',
-    })).toThrow(/markdown link round-trip/);
+    });
+    expect(selected.row.description).toContain('odd%28dir%29/v.json');
+    expect(validateResultRegistry(projectRoot).issues).toEqual([]);
     expect(() => setCurrentResult(projectRoot, {
       resultId: 'r', runId: 'run-1', artifactRelPath: 'artifacts/runs/run-1/v.json',
       description: 'see [one](artifacts/runs/run-1/v.json) and [two](other.md)',

@@ -284,6 +284,11 @@ describe('approved execution inputs named by step arguments', () => {
     };
     const manifestPath = path.join(workspace, 'manifest.json');
     fs.writeFileSync(manifestPath, JSON.stringify(manifest));
+    expect(() => prepareManifest({ projectRoot: root, runDir, runId: 'arg-binding', manifestPath }))
+      .toThrow(/entry_point must match/);
+    fs.writeFileSync(manifestPath, JSON.stringify({
+      ...manifest, entry_point: { ...manifest.entry_point, args: manifest.steps[0]!.args },
+    }));
     const prepared = prepareManifest({ projectRoot: root, runDir, runId: 'arg-binding', manifestPath });
 
     expect(() => assertStepPathArgumentsDeclared({ externalRefs: [], manifest: prepared.manifest, workspaceDir: workspace })).not.toThrow();
@@ -312,7 +317,10 @@ describe('review follow-up gate artifacts', () => {
       run_id: 'r1',
       verification_refs: { subject_refs: [ref('subject.json')], subject_verdict_refs: [ref('verdict.json')], coverage_refs: [ref('coverage.json')] },
     };
-    expect(evaluateReviewFollowupGate({ bridge: bridge as never, runDir })).toMatchObject({
+    expect(evaluateReviewFollowupGate({
+      bridge: bridge as never, runDir, projectRoot: root,
+      computationResult: { run_id: 'r1', verification_refs: bridge.verification_refs } as never,
+    })).toMatchObject({
       decision: 'unavailable', reason: expect.stringMatching(/symbolic link/),
     });
   });

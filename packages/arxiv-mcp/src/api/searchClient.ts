@@ -8,6 +8,9 @@
  */
 
 import { invalidParams, notFound, upstreamError } from '@nullius/shared';
+import { normalizeArxivId, normalizeArxivRevision } from '../source/arxivId.js';
+import { parseArxivFeed } from './atom.js';
+export { parseArxivAtomEntry } from './atom.js';
 import { ARXIV_SEARCH_FETCH_POLICY, ARXIV_SEARCH_TIMEOUT_MS, arxivFetch } from './rateLimiter.js';
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -151,52 +154,6 @@ function buildSearchUrl(params: SearchParams, options: BuildSearchUrlOptions = {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// XML Parsing (§7b)
-// ─────────────────────────────────────────────────────────────────────────────
-
-/**
- * Parse arXiv API Atom feed entry into ArxivMetadata.
- * Uses battle-tested regex patterns ported from hep-mcp.
- */
-export function parseArxivAtomEntry(xml: string): ArxivMetadata | null {
-  const getTag = (tag: string): string | undefined => {
-    const match = xml.match(new RegExp(`<${tag}[^>]*>([\\s\\S]*?)</${tag}>`, 'i'));
-    return match ? match[1].trim() : undefined;
-  };
-
-  const entryId = getTag('id');
-  if (!entryId) return null;
-
-  const arxivIdMatch = entryId.match(/arxiv\.org\/abs\/(.+)/);
-  if (!arxivIdMatch) return null;
-
-  const arxiv_id = arxivIdMatch[1];
-
-  const authorMatches = xml.matchAll(/<author>\s*<name>([^<]+)<\/name>/gi);
-  const authors = Array.from(authorMatches).map(m => m[1].trim());
-
-  const categoryMatches = xml.matchAll(/category[^>]*term="([^"]+)"/gi);
-  const categories = Array.from(categoryMatches).map(m => m[1]);
-
-  const primaryMatch = xml.match(/arxiv:primary_category[^>]*term="([^"]+)"/i);
-  const primary_category = primaryMatch ? primaryMatch[1] : categories[0];
-
-  return {
-    arxiv_id,
-    title: getTag('title')?.replace(/\s+/g, ' ') || 'Unknown',
-    authors,
-    abstract: getTag('summary')?.replace(/\s+/g, ' '),
-    primary_category,
-    categories,
-    published: getTag('published'),
-    updated: getTag('updated'),
-    comment: getTag('arxiv:comment'),
-    journal_ref: getTag('arxiv:journal_ref'),
-    doi: getTag('arxiv:doi'),
-  };
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
 // Search
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -255,25 +212,11 @@ export async function searchArxiv(params: SearchParams): Promise<ArxivSearchResu
     throw apiError(response);
   }
 
-  const xml = await response.text();
-
-  // Parse total results
-  const totalMatch = xml.match(/<opensearch:totalResults[^>]*>(\d+)<\/opensearch:totalResults>/);
-  const total_results = totalMatch ? parseInt(totalMatch[1], 10) : 0;
-
-  const startMatch = xml.match(/<opensearch:startIndex[^>]*>(\d+)<\/opensearch:startIndex>/);
-  const start = startMatch ? parseInt(startMatch[1], 10) : 0;
-
-  // Extract entries
-  const entries: ArxivMetadata[] = [];
-  const entryRegex = /<entry>([\s\S]*?)<\/entry>/g;
-  let match: RegExpExecArray | null;
-  while ((match = entryRegex.exec(xml)) !== null) {
-    const parsed = parseArxivAtomEntry(match[0]);
-    if (parsed) entries.push(parsed);
+  const feed = parseArxivFeed(await response.text());
+  if (feed.start !== (params.start ?? 0) || feed.entries.length > (params.max_results ?? 10)) {
+    throw upstreamError('arXiv returned a different page or exceeded the requested limit');
   }
-
-  return { total_results, start, entries };
+  return feed;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -285,7 +228,9 @@ export async function searchArxiv(params: SearchParams): Promise<ArxivSearchResu
  * has no such record; rate limits and transport failures are raised, so that
  * a throttled arXiv is not mistaken for a missing paper.
  */
-export async function fetchArxivMetadata(arxivId: string): Promise<ArxivMetadata | null> {
+export async function fetchArxivMetadata(identifier: string): Promise<ArxivMetadata | null> {
+  const arxivId = normalizeArxivRevision(identifier);
+  if (!arxivId) throw invalidParams('Invalid arXiv ID');
   const url = `${ARXIV_API_BASE}?id_list=${encodeURIComponent(arxivId)}`;
 
   const response = await arxivFetch(url, undefined, ARXIV_SEARCH_FETCH_POLICY);
@@ -293,16 +238,17 @@ export async function fetchArxivMetadata(arxivId: string): Promise<ArxivMetadata
     throw apiError(response);
   }
 
-  const xml = await response.text();
-
-  if (xml.includes('<opensearch:totalResults>0</opensearch:totalResults>')) {
-    return null;
+  const feed = parseArxivFeed(await response.text());
+  if (feed.start !== 0) throw upstreamError('Unexpected arXiv metadata page offset');
+  if (feed.total_results === 0) return null;
+  const [entry] = feed.entries;
+  if (feed.total_results !== 1 || !entry || normalizeArxivId(entry.arxiv_id) !== normalizeArxivId(arxivId)
+    || (/v\d+$/.test(arxivId) && entry.arxiv_id !== arxivId)) {
+    throw upstreamError('arXiv metadata does not identify the requested paper revision', {
+      requested: arxivId, received: entry?.arxiv_id,
+    });
   }
-
-  const entryMatch = xml.match(/<entry>([\s\S]*?)<\/entry>/);
-  if (!entryMatch) return null;
-
-  return parseArxivAtomEntry(entryMatch[0]);
+  return entry;
 }
 
 /**

@@ -17,6 +17,10 @@ CLAIM = {'id': 'neutral', 'statement': 'Compute the sum of raw integers 17 and 2
          'report_format': 'integer', 'method0': 'route label one', 'method1': 'different route label'}
 
 
+DECLARED_RISK = 'Transcription'
+RISK_CLAIM = {**CLAIM, 'requires_method_diversity': True, 'method_diversity_risk': DECLARED_RISK}
+
+
 def verdict(derivation=SUMMARY):
     return {'canonical_answer': '42', 'derivation': derivation, 'derivation_summary': 'Navigation only',
             'confidence': 'high', 'checkable_form': '42'}
@@ -28,12 +32,12 @@ def runner(*, missing_steps=False, risk=None, failed=False):
             run.invocations[tag] = {'exit_code': 9}
         if 'compare' in tag:
             payload = {'majority_answer': '42', 'majority_size': 2, 'majority_indices': [0, 1],
-                       'adjudicated_matches_majority': True}
+                       'correct_answer_adjudicated': '42', 'adjudication_reason': 'Direct integer addition.', 'adjudicated_matches_majority': True}
             parsed = assessed_comparison(payload, prompt)
             if risk is not None and 'FULL_DERIVATION_RECORDS_JSON:\n' in prompt:
                 ds, _ = json.JSONDecoder().raw_decode(prompt.split('FULL_DERIVATION_RECORDS_JSON:\n', 1)[1])
                 parsed['method_risk_assessments'] = [{'indices': [e.get('index', k) for k, e in enumerate(ds)], 'addresses_shared_failure': risk, 'methods_distinct': risk,
-                    'risk': 'Both use the same addition rule; a shared operand-transcription error must be independently diagnosed.',
+                    'risk': DECLARED_RISK,
                     'method_analysis': 'The frozen actual derivations show whether separate raw-operand checks address that failure; hint wording is irrelevant.',
                     'evidence': [{'index': i, 'source_span': d['derivation'],
                                  'reason': 'The actual lane steps, rather than its requested route name, determine what shared failure is addressed.'}
@@ -55,8 +59,7 @@ def verify(c=CLAIM, run=None):
 
 
 def test_different_hints_do_not_satisfy_explicit_shared_failure_risk():
-    c = {**CLAIM, 'requires_method_diversity': True,
-         'method_diversity_risk': 'Shared arithmetic rule with no independent operand-transcription diagnostic.'}
+    c = RISK_CLAIM
     for risk in (None, False, 'true'):
         row = verify(c, runner(risk=risk))
         assert not row['converged'] and row['independent_confirmations'] == 0
@@ -65,7 +68,7 @@ def test_different_hints_do_not_satisfy_explicit_shared_failure_risk():
 
 
 def test_actual_pair_risk_assessment_is_the_consumed_condition():
-    row = verify({**CLAIM, 'requires_method_diversity': True}, runner(risk=True))
+    row = verify(RISK_CLAIM, runner(risk=True))
     assert row['converged'] and row['method_risk_satisfied']
     assert row['independence_evidence']['method_diversity'] == ['exact arithmetic']
     assert row['independence_evidence']['method_hints'] == ['route label one', 'different route label']
@@ -94,7 +97,7 @@ def test_complete_original_material_and_observed_requests_are_not_truncated():
         if 'compare' in tag:
             seen.append(prompt)
             report = assessed_comparison({'majority_answer':'42', 'majority_size': 2, 'majority_indices': [0, 1],
-                'adjudicated_matches_majority': True}, prompt)
+                'correct_answer_adjudicated': '42', 'adjudication_reason': 'Direct integer addition.', 'adjudicated_matches_majority': True}, prompt)
             # Complete transport is tested in the request; exact evidence spans
             # need not repeat the whole long source in every output field.
             for a in report['independence_assessments']:
@@ -478,7 +481,7 @@ def test_complete_original_output_with_text_outside_json_is_not_truncated():
         if 'compare' in tag:
             seen.append(prompt)
             report = assessed_comparison({'majority_answer':'42', 'majority_size': 2, 'majority_indices': [0, 1],
-                'adjudicated_matches_majority': True}, prompt)
+                'correct_answer_adjudicated': '42', 'adjudication_reason': 'Direct integer addition.', 'adjudicated_matches_majority': True}, prompt)
             for a in report['independence_assessments']:
                 for e in a['evidence'].values(): e['source_span'] = early.strip()
             return json.dumps(report)
@@ -500,12 +503,12 @@ def prefixed_lane_runner(spans, *, risk=False, derivation=MULTILINE_STEPS, raw=N
     def run(model, system, prompt, tag):
         if 'compare' in tag:
             report = assessed_comparison({'majority_answer': '42', 'majority_size': 2, 'majority_indices': [0, 1],
-                'adjudicated_matches_majority': True}, prompt)
+                'correct_answer_adjudicated': '42', 'adjudication_reason': 'Direct integer addition.', 'adjudicated_matches_majority': True}, prompt)
             for a in report['independence_assessments']:
                 for axis, e in a['evidence'].items(): e['source_span'] = spans[axis]
             if risk:
                 report['method_risk_assessments'] = [{'indices': [0, 1], 'addresses_shared_failure': True, 'methods_distinct': True,
-                    'risk': 'A shared operand-transcription error must be independently diagnosed by each lane.',
+                    'risk': DECLARED_RISK,
                     'method_analysis': 'Each lane restates the raw operands before summing, so a transcription slip is visible.',
                     'evidence': [{'index': i, 'source_span': spans['construction'],
                                   'reason': 'The quoted steps show the operands restated from the raw input before the sum.'} for i in (0, 1)]}]
@@ -521,7 +524,7 @@ def test_multiline_quote_of_structured_derivation_counts_when_output_holds_text_
     assert span not in PREFIX + json.dumps(verdict(MULTILINE_STEPS))
     row = verify(CLAIM, prefixed_lane_runner({axis: span for axis in ('input', 'execution', 'construction', 'applicability', 'diagnostic')}))
     assert row['converged'] and row['independent_confirmations'] == 2
-    row = verify({**CLAIM, 'requires_method_diversity': True},
+    row = verify(RISK_CLAIM,
                  prefixed_lane_runner({axis: span for axis in ('input', 'execution', 'construction', 'applicability', 'diagnostic')}, risk=True))
     assert row['converged'] and row['method_risk_satisfied']
     prefix_only = {axis: PREFIX.strip() for axis in ('input', 'execution', 'construction', 'applicability', 'diagnostic')}
@@ -537,7 +540,7 @@ def test_quotes_outside_original_lane_material_still_refuse_when_output_holds_te
             row = verify(CLAIM, prefixed_lane_runner(spans))
             assert not row['converged'] and row['independent_confirmations'] == 0, (axis, bad)
     for bad in (CLAIM['statement'], span.replace('42', '43')):
-        row = verify({**CLAIM, 'requires_method_diversity': True}, _risk_with_span(span, bad))
+        row = verify(RISK_CLAIM, _risk_with_span(span, bad))
         assert not row['converged'] and not row['method_risk_satisfied'], bad
 
 
@@ -562,14 +565,14 @@ def test_selected_json_fields_other_than_derivation_cannot_supply_body_quotes():
                 spans[axis] = bad
                 row = verify(CLAIM, prefixed_lane_runner(spans, raw=raw))
                 assert not row['converged'] and row['independent_confirmations'] == 0, (name, bad, axis)
-        risk = verify({**CLAIM, 'requires_method_diversity': True}, _risk_with_span(step, 'Navigation only', raw=raw))
+        risk = verify(RISK_CLAIM, _risk_with_span(step, 'Navigation only', raw=raw))
         assert not risk['converged'] and not risk['method_risk_satisfied'], name
         # Steps outside the object and the structured derivation as read still count.
         outside = PREFIX.strip() if name != 'trailing' else closing
         for good in (outside, step):
             row = verify(CLAIM, prefixed_lane_runner({a: good for a in ALL_AXES}, raw=raw))
             assert row['converged'] and row['independent_confirmations'] == 2, (name, good)
-        risk = verify({**CLAIM, 'requires_method_diversity': True}, _risk_with_span(step, outside, raw=raw))
+        risk = verify(RISK_CLAIM, _risk_with_span(step, outside, raw=raw))
         assert risk['converged'] and risk['method_risk_satisfied'], name
     # Text on the two sides of the object is never joined into a quote that the output does not contain.
     raw = PREFIX + obj + '\n' + closing
@@ -604,7 +607,7 @@ def test_other_answer_shaped_json_objects_cannot_supply_body_quotes():
                 spans[axis] = bad
                 row = verify(CLAIM, prefixed_lane_runner(spans, raw=raw))
                 assert not row['converged'] and row['independent_confirmations'] == 0, (name, bad, axis)
-            risk = verify({**CLAIM, 'requires_method_diversity': True}, _risk_with_span(step, bad, raw=raw))
+            risk = verify(RISK_CLAIM, _risk_with_span(step, bad, raw=raw))
             assert not risk['converged'] and not risk['method_risk_satisfied'], (name, bad)
         # Text outside every answer-shaped object and the structured derivation still count,
         # also when the selected object sits inside an excluded wrapper.
@@ -636,11 +639,11 @@ def test_crlf_prose_outside_json_matches_a_quote_written_with_plain_newlines():
         def run(model, system, prompt, tag):
             if 'compare' in tag:
                 report = assessed_comparison({'majority_answer': '42', 'majority_size': 2, 'majority_indices': [0, 1],
-                    'adjudicated_matches_majority': True}, prompt)
+                    'correct_answer_adjudicated': '42', 'adjudication_reason': 'Direct integer addition.', 'adjudicated_matches_majority': True}, prompt)
                 for a in report['independence_assessments']:
                     for e in a['evidence'].values(): e['source_span'] = evidence_quote
                 report['method_risk_assessments'] = [{'indices': [0, 1], 'addresses_shared_failure': True, 'methods_distinct': True,
-                    'risk': 'A shared operand-transcription error must be independently diagnosed by each lane.',
+                    'risk': DECLARED_RISK,
                     'method_analysis': 'Each lane restates the raw operands before summing, so a transcription slip is visible.',
                     'evidence': [{'index': i, 'source_span': risk_quote,
                                   'reason': 'The quoted notes show the operands restated from the raw input before the sum.'} for i in (0, 1)]}]
@@ -649,9 +652,9 @@ def test_crlf_prose_outside_json_matches_a_quote_written_with_plain_newlines():
         return run
     assert quote not in raw
     assert verify(CLAIM, runner_with(quote, quote))['converged']
-    row = verify({**CLAIM, 'requires_method_diversity': True}, runner_with(quote, quote))
+    row = verify(RISK_CLAIM, runner_with(quote, quote))
     assert row['converged'] and row['method_risk_satisfied']
-    row = verify({**CLAIM, 'requires_method_diversity': True}, runner_with(quote, quote.replace('line two', 'line  two')))
+    row = verify(RISK_CLAIM, runner_with(quote, quote.replace('line two', 'line  two')))
     assert not row['converged'] and not row['method_risk_satisfied']
 
 
@@ -677,7 +680,7 @@ def test_navigation_summary_alone_cannot_supply_derivation_quotes():
             for e in record['method_risk_assessments'][0]['evidence']: e['source_span'] = summary_only
             return json.dumps(record)
         return text
-    row = verify({**CLAIM, 'requires_method_diversity': True}, summary_risk)
+    row = verify(RISK_CLAIM, summary_risk)
     assert not row['converged'] and not row['method_risk_satisfied']
 
 
@@ -760,7 +763,7 @@ def test_same_actual_method_remains_refused_under_explicit_distinct_method_risk(
             record['method_risk_assessments'][0]['methods_distinct'] = False
             return json.dumps(record)
         return result
-    row = verify({**CLAIM, 'requires_method_diversity': True}, same_method)
+    row = verify(RISK_CLAIM, same_method)
     assert not row['converged'] and not row['method_risk_satisfied']
 
 
@@ -790,7 +793,7 @@ def test_serialized_runtime_observation_cannot_be_replayed_as_actual_invocation(
     ds = [mb._execute_derivation(runner(), 'claude/opus', 'Observed actual host callback',
                                 'Neutral raw inputs, no answer.', f'live-{i}') for i in range(2)]
     aa = assessments(ds)
-    cmp = {'majority_answer': ds[0]['canonical_answer'], 'majority_indices': [0,1], 'majority_size': 2, 'adjudicated_matches_majority': True, 'independence_assessments': aa}
+    cmp = {'majority_answer': ds[0]['canonical_answer'], 'majority_indices': [0,1], 'majority_size': 2, 'correct_answer_adjudicated': '42', 'adjudication_reason': 'Direct integer addition.', 'adjudicated_matches_majority': True, 'independence_assessments': aa}
     cmp['assessment_input_sha256'] = mb.hashlib.sha256(json.dumps(ds, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
     assert mb.claim_status(cmp, ds, ['host','host'])[0]
     serialized = json.loads(json.dumps(ds))
@@ -799,11 +802,11 @@ def test_serialized_runtime_observation_cannot_be_replayed_as_actual_invocation(
 
 def test_self_reported_plain_transport_does_not_count_even_with_examiners_true_flags():
     ds = [{**verdict(), 'execution_id': f'author-{i}', 'transport': transport_for('42', SUMMARY, f'author-{i}')} for i in range(2)]
-    aa = [{'index': i, 'input_independent': True, 'execution_independent': True, 'construction_independent': True,
+    aa = [{'index': i, 'observed_method': 'addition', 'input_independent': True, 'execution_independent': True, 'construction_independent': True,
            'method_applicable': True, 'diagnostic': True, 'unresolved_defects': [],
            'evidence': {k: {'source_span': SUMMARY, 'reason': 'Examiner assertion alone cannot invent an actual original invocation.'}
                         for k in ('input','execution','construction','applicability','diagnostic')}} for i in range(2)]
-    cmp = {'majority_answer': ds[0]['canonical_answer'], 'majority_indices': [0,1], 'majority_size': 2, 'adjudicated_matches_majority': True, 'independence_assessments': aa}
+    cmp = {'majority_answer': ds[0]['canonical_answer'], 'majority_indices': [0,1], 'majority_size': 2, 'correct_answer_adjudicated': '42', 'adjudication_reason': 'Direct integer addition.', 'adjudicated_matches_majority': True, 'independence_assessments': aa}
     cmp['assessment_input_sha256'] = mb.hashlib.sha256(json.dumps(ds, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
     assert not mb.claim_status(cmp, ds, ['host','host'])[0]
 
@@ -843,7 +846,7 @@ def test_method_risk_evidence_must_anchor_actual_derivation_bodies():
                 e['source_span'] = CLAIM['statement']
             return json.dumps(record)
         return text
-    row = verify({**CLAIM, 'requires_method_diversity': True}, metadata_risk)
+    row = verify(RISK_CLAIM, metadata_risk)
     assert not row['converged'] and not row['method_risk_satisfied']
 
 
@@ -913,7 +916,33 @@ def test_two_eligible_confirmations_survive_third_uneligible_agreeing_candidate(
 
 
 def test_source_eligible_candidates_are_not_published_as_accepted_after_risk_veto():
-    row = verify({**CLAIM, 'requires_method_diversity': True}, runner(risk=False))
+    row = verify(RISK_CLAIM, runner(risk=False))
     assert not row['converged'] and row['independent_confirmations'] == 0
     assert row['independence_evidence']['accepted_evidence_indices'] == []
     assert row['source_eligible_indices'] == [0, 1]
+
+
+@pytest.mark.parametrize('fields', [{}, {'method_diversity_risk': '  '}])
+def test_explicit_risk_must_be_declared_before_dispatch(fields):
+    row = verify({**CLAIM, 'requires_method_diversity': True, **fields}, lambda *_: pytest.fail('dispatched'))
+    assert not row['converged'] and 'method_diversity_risk' in row['failure_reason']
+
+
+@pytest.mark.parametrize('defect', ['different', 'duplicate', 'conflict'])
+def test_method_risk_requires_unique_pair_for_declared_risk(defect):
+    base = runner(risk=True)
+    def run(model, system, prompt, tag):
+        text = base(model, system, prompt, tag)
+        if 'compare' not in tag:
+            return text
+        assert DECLARED_RISK in prompt
+        response = json.loads(text)
+        rows = response['method_risk_assessments']
+        if defect == 'different':
+            rows[0]['risk'] = 'A different plausible failure to investigate.'
+        else:
+            rows.append({**rows[0], 'indices': [1, 0], 'addresses_shared_failure': defect == 'duplicate'})
+        return json.dumps(response)
+    row = verify(RISK_CLAIM, run)
+    assert not row['converged'] and not row['method_risk_satisfied']
+    assert row['independent_confirmations'] == 0 and row['agreed_answer'] is None

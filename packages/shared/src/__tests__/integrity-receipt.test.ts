@@ -30,6 +30,10 @@ import { McpError } from '../errors.js';
 
 const FORCE_ON_ENV = { NULLIUS_INTEGRITY_VERIFY: 'on' } as NodeJS.ProcessEnv;
 
+function request(approval_id: string) {
+  return { approval_id, gate_id: approval_id?.slice(0, 2), run_id: 'receipt-test', packet_sha256: 'a'.repeat(64) };
+}
+
 function makeProject(): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'integrity-receipt-'));
 }
@@ -80,28 +84,28 @@ describe('writeIntegrityReceipt input validation', () => {
 
   it('rejects empty approval_id', () => {
     expect(() =>
-      writeIntegrityReceipt(project, '', ['M1'], 'notes', []),
+      writeIntegrityReceipt(project, request(''), ['M1'], 'notes', []),
     ).toThrow(/approval_id must be a non-empty string/);
   });
 
   it('rejects non-string approval_id', () => {
     expect(() =>
-      writeIntegrityReceipt(project, undefined as unknown as string, ['M1'], 'notes', []),
+      writeIntegrityReceipt(project, request(undefined as unknown as string), ['M1'], 'notes', []),
     ).toThrow(/approval_id must be a non-empty string/);
   });
 
   it('rejects empty modes_checked', () => {
     expect(() =>
-      writeIntegrityReceipt(project, 'A1-test', [], 'notes', []),
+      writeIntegrityReceipt(project, request('A1-test'), [], 'notes', []),
     ).toThrow(McpError);
     expect(() =>
-      writeIntegrityReceipt(project, 'A1-test', [], 'notes', []),
+      writeIntegrityReceipt(project, request('A1-test'), [], 'notes', []),
     ).toThrow(/modes_checked must be non-empty/);
   });
 
   it('rejects invalid mode names in modes_checked', () => {
     expect(() =>
-      writeIntegrityReceipt(project, 'A1-test', ['M8' as IntegrityMode], 'notes', []),
+      writeIntegrityReceipt(project, request('A1-test'), ['M8' as IntegrityMode], 'notes', []),
     ).toThrow(/invalid mode/);
   });
 
@@ -109,7 +113,7 @@ describe('writeIntegrityReceipt input validation', () => {
     expect(() =>
       writeIntegrityReceipt(
         project,
-        'A1-test',
+        request('A1-test'),
         ['M1'],
         'notes',
         [{ mode: 'M9' as IntegrityMode, reason: 'n/a' }],
@@ -121,7 +125,7 @@ describe('writeIntegrityReceipt input validation', () => {
     expect(() =>
       writeIntegrityReceipt(
         project,
-        'A1-test',
+        request('A1-test'),
         ['M1'],
         'notes',
         [{ mode: 'M2', reason: '' }],
@@ -131,27 +135,27 @@ describe('writeIntegrityReceipt input validation', () => {
 
   it('rejects non-string notes', () => {
     expect(() =>
-      writeIntegrityReceipt(project, 'A1-test', ['M1'], undefined as unknown as string, []),
+      writeIntegrityReceipt(project, request('A1-test'), ['M1'], undefined as unknown as string, []),
     ).toThrow(/notes must be a string/);
   });
 
   it('rejects notes longer than 500 chars', () => {
     const longNotes = 'x'.repeat(501);
     expect(() =>
-      writeIntegrityReceipt(project, 'A1-test', ['M1'], longNotes, []),
+      writeIntegrityReceipt(project, request('A1-test'), ['M1'], longNotes, []),
     ).toThrow(/max 500/);
   });
 
   it('accepts notes exactly 500 chars (boundary)', () => {
     const exactlyMax = 'y'.repeat(500);
     expect(() =>
-      writeIntegrityReceipt(project, 'A1-test', ['M1'], exactlyMax, []),
+      writeIntegrityReceipt(project, request('A1-test'), ['M1'], exactlyMax, []),
     ).not.toThrow();
   });
 
   it('accepts all 7 modes as a valid modes_checked value', () => {
     expect(() =>
-      writeIntegrityReceipt(project, 'A5-final', [...INTEGRITY_MODES], 'full pass', []),
+      writeIntegrityReceipt(project, request('A5-final'), [...INTEGRITY_MODES], 'full pass', []),
     ).not.toThrow();
   });
 });
@@ -164,31 +168,31 @@ describe('writeIntegrityReceipt happy path', () => {
   it('writes a receipt that round-trips through verifyIntegrityReceipt', () => {
     const written = writeIntegrityReceipt(
       project,
-      'A3-2026',
+      request('A3-2026'),
       ['M3', 'M5', 'M6'],
       'PDG mass verified; clean rerun; manifest pointers checked',
       [{ mode: 'M1', reason: 'no code change' }],
     );
     expect(written.approval_id).toBe('A3-2026');
     expect(written.kind).toBe('nullius_integrity_receipt');
-    expect(written.schema_version).toBe(1);
+    expect(written.schema_version).toBe(2);
     expect(written.modes_checked).toEqual(['M3', 'M5', 'M6']);
     expect(written.modes_skipped).toEqual([{ mode: 'M1', reason: 'no code change' }]);
 
-    const verified = verifyIntegrityReceipt(project, 'A3-2026', { env: FORCE_ON_ENV });
+    const verified = verifyIntegrityReceipt(project, request('A3-2026'), { env: FORCE_ON_ENV });
     expect(verified.approval_id).toBe('A3-2026');
     expect(verified.modes_checked).toEqual(['M3', 'M5', 'M6']);
   });
 
   it('omits modes_skipped from the file when none provided', () => {
-    writeIntegrityReceipt(project, 'A1-pool', ['M2', 'M4'], 'lit pool reviewed', []);
+    writeIntegrityReceipt(project, request('A1-pool'), ['M2', 'M4'], 'lit pool reviewed', []);
     const raw = fs.readFileSync(integrityLogPath(project), 'utf-8');
     expect(raw).not.toContain('modes_skipped');
   });
 
   it('appends to existing log without overwriting prior entries', () => {
-    writeIntegrityReceipt(project, 'A1-pool', ['M2', 'M4'], 'lit pool reviewed', []);
-    writeIntegrityReceipt(project, 'A3-comp', ['M3', 'M5'], 'compute approved', []);
+    writeIntegrityReceipt(project, request('A1-pool'), ['M2', 'M4'], 'lit pool reviewed', []);
+    writeIntegrityReceipt(project, request('A3-comp'), ['M3', 'M5'], 'compute approved', []);
     const all = readIntegrityReceipts(project);
     expect(all.map((r) => r.approval_id)).toEqual(['A1-pool', 'A3-comp']);
   });
@@ -199,9 +203,36 @@ describe('verifyIntegrityReceipt rejection paths', () => {
   beforeEach(() => { project = makeProject(); });
   afterEach(() => { fs.rmSync(project, { recursive: true, force: true }); });
 
+  it('binds a receipt to one project, run, gate, id and exact packet digest', () => {
+    const binding = request('A3-0001');
+    writeIntegrityReceipt(project, binding, ['M3'], 'checked');
+    for (const change of [{ run_id: 'another' }, { gate_id: 'A1' }, { approval_id: 'A3-0002' }, { packet_sha256: 'b'.repeat(64) }]) {
+      expect(() => verifyIntegrityReceipt(project, { ...binding, ...change }, { env: FORCE_ON_ENV })).toThrow(/integrity receipt/i);
+    }
+    const other = path.join(project, 'other');
+    fs.mkdirSync(path.dirname(integrityLogPath(other)), { recursive: true });
+    fs.copyFileSync(integrityLogPath(project), integrityLogPath(other));
+    expect(() => verifyIntegrityReceipt(other, binding, { env: FORCE_ON_ENV })).toThrow(/integrity receipt/i);
+    expect(verifyIntegrityReceipt(project, binding, { env: FORCE_ON_ENV })).toMatchObject(binding);
+  });
+
+  it('refuses unbound writes and never authorizes an old receipt with only a matching id', () => {
+    const binding = request('A1-0001');
+    expect(() => writeIntegrityReceipt(project, { ...binding, packet_sha256: '' }, ['M1'], '')).toThrow(/packet/);
+    fs.mkdirSync(path.dirname(integrityLogPath(project)), { recursive: true });
+    const history = JSON.stringify({ schema_version: 1, kind: 'nullius_integrity_receipt', approval_id: binding.approval_id,
+      timestamp_utc: '2025-01-01T00:00:00Z', modes_checked: ['M1'], notes: 'historical receipt' }) + '\n';
+    fs.writeFileSync(integrityLogPath(project), history);
+    expect(readIntegrityReceipts(project)).toHaveLength(1);
+    expect(() => verifyIntegrityReceipt(project, binding, { env: FORCE_ON_ENV })).toThrow(/integrity receipt/i);
+    writeIntegrityReceipt(project, binding, ['M1'], 'checked');
+    expect(fs.readFileSync(integrityLogPath(project), 'utf8').startsWith(history)).toBe(true);
+    expect(verifyIntegrityReceipt(project, binding, { env: FORCE_ON_ENV }).notes).toBe('checked');
+  });
+
   it('LOG_MISSING when integrity log does not exist', () => {
     try {
-      verifyIntegrityReceipt(project, 'A1-test', { env: FORCE_ON_ENV });
+      verifyIntegrityReceipt(project, request('A1-test'), { env: FORCE_ON_ENV });
       throw new Error('expected throw');
     } catch (err) {
       expect(err).toBeInstanceOf(McpError);
@@ -212,9 +243,9 @@ describe('verifyIntegrityReceipt rejection paths', () => {
   });
 
   it('RECEIPT_MISSING when log exists but has no receipt for this approval', () => {
-    writeIntegrityReceipt(project, 'A1-other', ['M2'], 'other gate', []);
+    writeIntegrityReceipt(project, request('A1-other'), ['M2'], 'other gate', []);
     try {
-      verifyIntegrityReceipt(project, 'A3-target', { env: FORCE_ON_ENV });
+      verifyIntegrityReceipt(project, request('A3-target'), { env: FORCE_ON_ENV });
       throw new Error('expected throw');
     } catch (err) {
       const m = err as McpError;
@@ -228,7 +259,7 @@ describe('verifyIntegrityReceipt rejection paths', () => {
     fs.mkdirSync(path.dirname(logPath), { recursive: true });
     fs.writeFileSync(logPath, 'not-valid-json\n{"schema_version": 2}\n');
     try {
-      verifyIntegrityReceipt(project, 'A3-target', { env: FORCE_ON_ENV });
+      verifyIntegrityReceipt(project, request('A3-target'), { env: FORCE_ON_ENV });
       throw new Error('expected throw');
     } catch (err) {
       const m = err as McpError;
@@ -238,12 +269,12 @@ describe('verifyIntegrityReceipt rejection paths', () => {
   });
 
   it('a single malformed line does not poison valid receipts for other approval_ids', () => {
-    writeIntegrityReceipt(project, 'A1-good', ['M2'], 'pool ok', []);
+    writeIntegrityReceipt(project, request('A1-good'), ['M2'], 'pool ok', []);
     fs.appendFileSync(integrityLogPath(project), 'corrupted-line\n');
-    writeIntegrityReceipt(project, 'A3-good', ['M3'], 'compute ok', []);
-    const verified = verifyIntegrityReceipt(project, 'A1-good', { env: FORCE_ON_ENV });
+    writeIntegrityReceipt(project, request('A3-good'), ['M3'], 'compute ok', []);
+    const verified = verifyIntegrityReceipt(project, request('A1-good'), { env: FORCE_ON_ENV });
     expect(verified.approval_id).toBe('A1-good');
-    const verified2 = verifyIntegrityReceipt(project, 'A3-good', { env: FORCE_ON_ENV });
+    const verified2 = verifyIntegrityReceipt(project, request('A3-good'), { env: FORCE_ON_ENV });
     expect(verified2.approval_id).toBe('A3-good');
   });
 });
@@ -254,9 +285,9 @@ describe('verifyIntegrityReceipt latest-wins semantics', () => {
   afterEach(() => { fs.rmSync(project, { recursive: true, force: true }); });
 
   it('returns the latest receipt when an approval_id appears multiple times', () => {
-    writeIntegrityReceipt(project, 'A4-paper', ['M2'], 'first pass; M3 caught issue', []);
-    writeIntegrityReceipt(project, 'A4-paper', ['M2', 'M3', 'M4'], 'second pass after fix', []);
-    const v = verifyIntegrityReceipt(project, 'A4-paper', { env: FORCE_ON_ENV });
+    writeIntegrityReceipt(project, request('A4-paper'), ['M2'], 'first pass; M3 caught issue', []);
+    writeIntegrityReceipt(project, request('A4-paper'), ['M2', 'M3', 'M4'], 'second pass after fix', []);
+    const v = verifyIntegrityReceipt(project, request('A4-paper'), { env: FORCE_ON_ENV });
     expect(v.modes_checked).toEqual(['M2', 'M3', 'M4']);
     expect(v.notes).toContain('second pass');
   });
@@ -268,7 +299,7 @@ describe('verifyIntegrityReceipt skip semantics', () => {
   afterEach(() => { fs.rmSync(project, { recursive: true, force: true }); });
 
   it('returns a synthetic receipt without touching disk when skipped', () => {
-    const v = verifyIntegrityReceipt(project, 'A1-noop', {
+    const v = verifyIntegrityReceipt(project, request('A1-noop'), {
       env: { NULLIUS_INTEGRITY_VERIFY: 'skip' } as NodeJS.ProcessEnv,
     });
     expect(v.approval_id).toBe('A1-noop');
@@ -277,7 +308,7 @@ describe('verifyIntegrityReceipt skip semantics', () => {
   });
 
   it('NODE_ENV=test default also returns synthetic receipt', () => {
-    const v = verifyIntegrityReceipt(project, 'A1-noop', {
+    const v = verifyIntegrityReceipt(project, request('A1-noop'), {
       env: { NODE_ENV: 'test' } as NodeJS.ProcessEnv,
     });
     expect(v.notes).toContain('skip-mode');
@@ -294,11 +325,11 @@ describe('readIntegrityReceipts', () => {
   });
 
   it('returns all receipts in order, skipping malformed lines silently', () => {
-    writeIntegrityReceipt(project, 'A1-a', ['M2'], 'a', []);
+    writeIntegrityReceipt(project, request('A1-a'), ['M2'], 'a', []);
     fs.appendFileSync(integrityLogPath(project), 'garbage\n');
-    writeIntegrityReceipt(project, 'A3-b', ['M3'], 'b', []);
+    writeIntegrityReceipt(project, request('A3-b'), ['M3'], 'b', []);
     fs.appendFileSync(integrityLogPath(project), '{"schema_version":99}\n');
-    writeIntegrityReceipt(project, 'A5-c', ['M1', 'M2', 'M3', 'M4', 'M5', 'M6', 'M7'], 'c', []);
+    writeIntegrityReceipt(project, request('A5-c'), ['M1', 'M2', 'M3', 'M4', 'M5', 'M6', 'M7'], 'c', []);
     const all = readIntegrityReceipts(project);
     expect(all.map((r) => r.approval_id)).toEqual(['A1-a', 'A3-b', 'A5-c']);
   });

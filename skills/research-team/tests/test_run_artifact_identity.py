@@ -46,6 +46,28 @@ class TestRunArtifactIdentity(unittest.TestCase):
         self.assertIn("20260502T023000Z-m0-topic", docs)
         self.assertIn("Do not use bare UUIDs or `run_<uuid>`", docs)
         self.assertNotIn("M0-r1", docs)
+        for rel in ("README.md", "RUNBOOK.md", "references/usage_guide.md", "references/usage_guide.zh.md"):
+            text = (SKILL_ROOT / rel).read_text(encoding="utf-8")
+            self.assertIn("--tag 20260502-m0-r001-topic-r1", text, msg=rel)
+            self.assertNotIn("--tag 20260502T023000Z-m0-topic", text, msg=rel)
+
+    def test_generated_preflight_and_review_reuse_the_same_explicit_example_id(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "project_brief.md").write_text("Check the input files.", encoding="utf-8")
+            for tool, target, flags in (
+                ("generate_project_start_prompt.py", "PROJECT_START_PROMPT.md", []),
+                ("auto_fill_research_plan.py", "research_plan.md", ["--deterministic"]),
+            ):
+                subprocess.run(
+                    [sys.executable, str(SKILL_ROOT / "scripts/bin" / tool), "--root", td, *flags],
+                    check=True, capture_output=True, text=True,
+                )
+                text = (root / target).read_text(encoding="utf-8")
+                self.assertEqual(text.count("--tag 20260502-m0-r001-topic-r1"), 2)
+                self.assertNotIn("--auto-tag", text)
+                if target == "PROJECT_START_PROMPT.md":
+                    self.assertIn("--root . --full", text)
 
     def test_agents_anchor_gate_requires_harness_precedence_when_runtime_sentinel_exists(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -176,6 +198,36 @@ class TestRunArtifactIdentity(unittest.TestCase):
 
         self.assertEqual(result.returncode, 0, msg=result.stdout)
         self.assertIn("- Gate: PASS", result.stdout)
+
+    def test_milestone_gate_uses_explicit_or_case_insensitive_segment(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            notes = root / "research_contract.md"
+            notes.write_text("# contract\n", encoding="utf-8")
+            (root / "research_team_config.json").write_text(
+                json.dumps({"features": {"milestone_dod_gate": True}}), encoding="utf-8"
+            )
+            (root / "research_plan.md").write_text(
+                "### m2A - Pending\n- Deliverables:\n  - output.txt\n- Acceptance:\n  - TODO\n"
+                "### M3 - Complete\n- Deliverables:\n  - output.txt\n- Acceptance:\n  - `check.py` passes\n",
+                encoding="utf-8",
+            )
+
+            def check(tag, *args):
+                return subprocess.run(
+                    [sys.executable, str(SKILL_ROOT / "scripts/gates/check_milestone_dod.py"),
+                     "--notes", str(notes), "--tag", tag, *args],
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=False,
+                )
+
+            for tag in ["M2a-check", "20260805-M2A-check-r1", "20260805-m2a-check-r1", "test_M2a.check"]:
+                result = check(tag)
+                self.assertEqual(result.returncode, 1, msg=result.stdout)
+                self.assertIn("- Milestone: M2A", result.stdout)
+            self.assertIn("[skip]", check("custom2a-check").stdout)
+            self.assertEqual(check("custom", "--milestone", "M2a").returncode, 1)
+            self.assertEqual(check("M2a-check", "--milestone", "m3").returncode, 0)
+            self.assertEqual(check("custom", "--milestone", "bogus").returncode, 2)
 
     def test_demo_milestone_enriches_canonical_scaffold_without_legacy_artifact_root(self) -> None:
         with tempfile.TemporaryDirectory() as td:

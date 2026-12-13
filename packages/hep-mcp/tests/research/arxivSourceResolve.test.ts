@@ -41,3 +41,25 @@ describe('arxivSource.resolveArxivId', () => {
     expect(resolved).toEqual({ arxivId: null, recid: '1821180', doi: undefined });
   });
 });
+
+it('keeps a requested revision and never treats a malformed arXiv URL as a search query', async () => {
+  expect(await resolveArxivId('https://arxiv.org/abs/hep-ph/9501234v1')).toBe('hep-ph/9501234v1');
+  expect(await resolveArxivIdRich('2401.01234v2')).toEqual({ arxivId: '2401.01234v2' });
+  expect(await resolveArxivId('https://arxiv.org/abs/2401.01234/extra')).toBeNull();
+  expect(api.search).not.toHaveBeenCalled();
+});
+
+it('never selects a paper by its rank in an ambiguous search', async () => {
+  for (const total of [2, 1]) {
+    vi.mocked(api.search).mockResolvedValueOnce({ total, has_more: total > 1, papers: [{ arxiv_id: '2301.12345' }] } as any);
+    expect(await resolveArxivId('Shared title')).toBe(total === 1 ? '2301.12345' : null);
+  }
+});
+
+it('normalizes surrounding whitespace before routing and never searches on a blank identifier', async () => {
+  vi.resetAllMocks();
+  vi.mocked(api.getPaper).mockResolvedValueOnce({ recid: '12345', arxiv_id: '2501.01234' } as any);
+  expect(await resolveArxivId(' 12345 ')).toBe('2501.01234');
+  expect(await resolveArxivId(' ')).toBeNull();
+  expect(api.search).not.toHaveBeenCalled();
+});

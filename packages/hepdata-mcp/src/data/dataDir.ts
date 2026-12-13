@@ -1,4 +1,3 @@
-import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 
@@ -28,19 +27,4 @@ export function getDataDir(): string {
   }
 
   return path.resolve(DEFAULT_DATA_DIR);
-}
-
-export function ensureDir(dirPath: string): void {
-  if (!fs.existsSync(dirPath)) {
-    fs.mkdirSync(dirPath, { recursive: true });
-    return;
-  }
-  const stat = fs.statSync(dirPath);
-  if (!stat.isDirectory()) {
-    throw new Error(`Not a directory: ${dirPath}`);
-  }
-}
-
-export function getArtifactsDir(): string {
-  return path.join(getDataDir(), 'artifacts');
 }

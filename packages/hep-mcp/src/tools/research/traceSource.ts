@@ -102,9 +102,9 @@ export async function traceOriginalSource(params: TraceOriginalSourceParams): Pr
     for (const currentRecid of currentLevel) {
       const current = visited.get(currentRecid)!;
       queries++;
-      let references: PaperSummary[];
+      let page: Awaited<ReturnType<typeof api.getReferencePage>>;
       try {
-        references = await api.getReferences(currentRecid);
+        page = await api.getReferencePage(currentRecid);
       } catch (error) {
         failures++;
         current.lookup = {
@@ -113,6 +113,7 @@ export async function traceOriginalSource(params: TraceOriginalSourceParams): Pr
         };
         continue;
       }
+      const references = page.papers;
       const selected = selectReferences(references, max_refs_per_level);
       const resolvableCount = new Set(references.filter(ref => ref.recid).map(ref => ref.recid)).size;
       current.lookup = {
@@ -120,7 +121,7 @@ export async function traceOriginalSource(params: TraceOriginalSourceParams): Pr
         returned_count: references.length,
         unresolved_count: references.filter(ref => !ref.recid).length,
         selected_count: selected.length,
-        truncated_by_limit: selected.length < resolvableCount,
+        truncated_by_limit: page.truncated_by_limit || selected.length < resolvableCount,
       };
       for (const reference of selected) {
         const referenceRecid = reference.recid!;

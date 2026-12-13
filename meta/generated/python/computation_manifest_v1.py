@@ -9,6 +9,23 @@ from typing import Annotated, Literal
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, RootModel
 
 
+class File(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    path: Annotated[str, Field(min_length=1)]
+    sha256: Annotated[str, Field(pattern="^[0-9a-f]{64}$")]
+
+
+class ReviewedMethod(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    handoff_sha256: Annotated[str, Field(pattern="^sha256:[0-9a-f]{64}$")]
+    method_sha256: Annotated[str, Field(pattern="^[0-9a-f]{64}$")]
+    files: Annotated[list[File], Field(min_length=1)]
+
+
 class Tool(StrEnum):
     mathematica = "mathematica"
     julia = "julia"
@@ -83,7 +100,7 @@ class Step(BaseModel):
         Field(description="Step IDs that must complete before this step runs."),
     ] = None
     timeout_minutes: Annotated[
-        int | None, Field(description="Per-step timeout in minutes.", ge=1)
+        float | None, Field(description="Per-step timeout in minutes.", gt=0.0)
     ] = None
     gates: Annotated[
         list[Gate] | None,
@@ -232,6 +249,12 @@ class ComputationmanifestV1(BaseModel):
         str | None,
         Field(description="Brief description of what this computation does."),
     ] = None
+    reviewed_method: Annotated[
+        ReviewedMethod | None,
+        Field(
+            description="For a plan compiled from an idea, bind the exact reviewed method file, the canonical handoff and the materialized code and inputs."
+        ),
+    ] = None
     entry_point: Annotated[
         EntryPoint, Field(description="Primary execution entry point.")
     ]
@@ -270,7 +293,7 @@ class ComputationmanifestV1(BaseModel):
     preflight: Annotated[
         list[PreflightItem] | None,
         Field(
-            description="Optional argv template executed BEFORE the launch stamp captures anything; the literal token {entry} is substituted with the resolved entry-point path. A non-zero exit aborts before any ledger event exists, so source that cannot even parse never enters the record. Generic by construction: the project supplies the interpreter/loader command.",
+            description="Optional argv template executed BEFORE the launch stamp captures anything; the literal token {entry} is substituted with the resolved entry-point path. A non-zero exit records a failed preflight without starting production or publishing a result. Stage file arguments in the workspace and declare additional inputs via dependencies.data_files or external_dependency_refs. The binding covers recognized file arguments and declared inputs, with no guarantee of complete dynamic dependency discovery.",
             min_length=1,
         ),
     ] = None

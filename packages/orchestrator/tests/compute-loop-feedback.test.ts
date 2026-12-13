@@ -1,15 +1,21 @@
+import { handleOrchRunExport } from '../src/orch-tools/control.js';
+import { handleOrchRunStatus } from '../src/orch-tools/create-status-list.js';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { assumptionClaim, promoteFixture, writeReviewedMethod } from './reviewedMethodFixture.js';
 import { explicitArtifactWriterMethod } from './explicitArtifactWriterMethod.js';
-import { pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 
+import { parseProviderBackedMethodBundle, readReviewedMethod } from '../src/computation/reviewed-method.js';
+import { maybeQueueIdeaEngineComputationFeedback, readIdeaEngineFeedbackView } from '../src/computation/idea-engine-feedback.js';
+import { prepareManifest } from '../src/computation/manifest.js';
+import { sha256File } from '../src/computation/io.js';
 import { executeComputationManifest } from '../src/computation/index.js';
 import { compileExecutionPlan } from '../src/computation/execution-plan.js';
 import { executionPlanArtifactPath, materializeExecutionPlan } from '../src/computation/materialize-execution-plan.js';
 import { deriveNextIdeaLoopState } from '../src/computation/loop-feedback.js';
 import { assertComputationResultValid } from '../src/computation/result-schema.js';
-import { stageIdeaArtifactsIntoRun } from '../src/computation/staged-idea-artifacts.js';
+import { stageIdeaArtifactsIntoRunFromPath } from '../src/computation/staged-idea-artifacts.js';
 import {
   cleanupRegisteredDirs,
   initRunState,
@@ -60,12 +66,12 @@ function createBridgeRun(runId: string, projectRoot: string) {
     outline_seed_path: 'artifacts/outline_seed_v1.json',
     outline: {
       thesis: 'Execution status and declared research feedback remain separate.',
-      claims: [{ claim_text: 'Claim A' }],
+      claims: [assumptionClaim('Claim A')],
       hypotheses: ['Hypothesis A'],
       source_handoff_uri: '/tmp/idea-handoff.json',
     },
     hints: {
-      minimal_compute_plan: [{ step: 'Execute the bridge task', method: 'generic execution', estimated_difficulty: 'low' }],
+      minimal_compute_plan: [{ step: 'Execute the bridge task', method: 'generic execution', estimated_difficulty: 'straightforward' }],
     },
   });
   writeJson(executionPlanArtifactPath(runDir), executionPlan);
@@ -73,48 +79,31 @@ function createBridgeRun(runId: string, projectRoot: string) {
   return { runDir, manifestPath };
 }
 
-function createIdeaOriginBridgeRun(runId: string, projectRoot: string) {
-  const runDir = path.join(projectRoot, runId);
-  const campaignId = 'cccccc01';
-  const nodeId = 'nnnnnn02';
-  const ideaId = 'dddddd03';
-  const handoffPath = path.join(projectRoot, 'idea-store', 'campaigns', campaignId, 'artifacts', 'handoff', `handoff-${nodeId}.json`);
-  fs.mkdirSync(path.dirname(handoffPath), { recursive: true });
-  const handoffRecord = {
-    campaign_id: campaignId,
-    node_id: nodeId,
-    idea_id: ideaId,
-    promoted_at: '2026-03-25T00:00:00Z',
-    idea_card: {
-      thesis_statement: 'Idea-originated execution queues only explicitly declared research feedback.',
-      claims: [{ claim_text: 'Claim A' }],
-      testable_hypotheses: ['Hypothesis A'],
-      candidate_formalisms: ['lagrangian'],
-      required_observables: ['sigma_total'],
-    },
-    grounding_audit: {
-      status: 'pass',
-      folklore_risk_score: 0.1,
-      failures: [],
-      timestamp: '2026-03-25T00:00:00Z',
-    },
-  };
-  writeJson(handoffPath, handoffRecord);
-
+function createIdeaOriginBridgeRun(
+  runId: string, projectRoot: string, mode: 'completed' | 'failed' | 'declared_negative',
+) {
+  const runDir = path.join(projectRoot, 'artifacts', 'runs', runId);
+  const { campaignId, nodeId, handoffPath, handoffUri } = promoteFixture(projectRoot);
   fs.mkdirSync(runDir, { recursive: true });
-  const staged = stageIdeaArtifactsIntoRun({
-    handoffRecord,
-    handoffUri: pathToFileURL(handoffPath).href,
-    runDir,
-  });
+  const staged = stageIdeaArtifactsIntoRunFromPath({ projectRoot, handoffPath, handoffUri, runDir });
   const executionPlan = compileExecutionPlan(runId, {
     outline_seed_path: 'artifacts/outline_seed_v1.json',
     outline: staged.outlineSeed,
     hints: staged.hintsSnapshot.hints,
   });
-  writeJson(executionPlanArtifactPath(runDir), executionPlan);
-  const { manifestPath } = materializeExecutionPlan(runDir, executionPlan, { methodSpec: explicitArtifactWriterMethod(executionPlan) });
-  return { campaignId, handoffPath, manifestPath, runDir };
+  const methodSpec = explicitArtifactWriterMethod(executionPlan, mode === 'declared_negative' ? 'failure' : undefined);
+  if (mode === 'failed') {
+    methodSpec.files = [{ path: 'scripts/execution_plan_runner.py', content: 'raise SystemExit(1)\n' }];
+  }
+  const actual = compileExecutionPlan(runId, {
+    outline_seed_path: 'artifacts/outline_seed_v1.json', outline: staged.outlineSeed, hints: staged.hintsSnapshot.hints,
+  }, parseProviderBackedMethodBundle(methodSpec));
+  writeJson(executionPlanArtifactPath(runDir), actual);
+  const handoff = staged.hintsSnapshot.hints!.handoff_sha256!;
+  const review = writeReviewedMethod(projectRoot, handoff, methodSpec);
+  const { manifestPath } = materializeExecutionPlan(runDir, actual,
+    readReviewedMethod(projectRoot, runDir, review.method_path, review.method_sha256, handoff));
+  return { campaignId, nodeId, handoffUri, handoffPath, manifestPath, runDir };
 }
 
 function writeFeedbackSignalRunner(runDir: string, feedbackSignal: 'success' | 'weak_signal' | 'failure'): void {
@@ -226,12 +215,7 @@ describe('compute-loop declared feedback boundary', () => {
     const runId = `run-loop-idea-origin-${mode}`;
     registerCleanup(projectRoot);
 
-    const { campaignId, manifestPath, runDir } = createIdeaOriginBridgeRun(runId, projectRoot);
-    if (mode === 'failed') {
-      fs.writeFileSync(path.join(runDir, 'computation', 'scripts', 'execution_plan_runner.py'), 'raise SystemExit(1)\n', 'utf-8');
-    } else if (mode === 'declared_negative') {
-      writeFeedbackSignalRunner(runDir, 'failure');
-    }
+    const { campaignId, nodeId, handoffUri, manifestPath, runDir } = createIdeaOriginBridgeRun(runId, projectRoot, mode);
     const manager = initRunState(projectRoot, runId);
     markA3Satisfied(manager, 'A3-0001');
 
@@ -256,7 +240,13 @@ describe('compute-loop declared feedback boundary', () => {
       `${runId}.json`,
     );
     expect(fs.existsSync(pendingPath)).toBe(mode === 'declared_negative');
+    const view = readIdeaEngineFeedbackView(projectRoot, runId, manager.readState().artifacts.native_execution_status);
+    const status = await handleOrchRunStatus({ project_root: projectRoot });
+    const exported = await handleOrchRunExport({ project_root: projectRoot, _confirm: true, include_state: false, include_artifacts: true });
+    expect(status).toMatchObject({ learning_summary: { idea_engine_feedback: view } });
+    expect(exported).toMatchObject({ current_run_learning_summary: { idea_engine_feedback: view } });
     if (mode !== 'declared_negative') {
+      expect(view).toMatchObject({ status: 'undeliverable', consumer: 'none', reason: expect.stringContaining('feedback signal') });
       expect(outcome.feedback_lowering).toBeNull();
       expect(result.next_actions).toEqual([]);
       expect(outcome.workspace_feedback.handoffs).toEqual([]);
@@ -285,11 +275,151 @@ describe('compute-loop declared feedback boundary', () => {
     expect(outcome.workspace_feedback.handoffs[0]?.payload).toMatchObject({ disposition: 'downgrade_idea', feedback_signal: 'failure', priority_change: 'lower', prune_candidate: true });
 
     const pending = JSON.parse(fs.readFileSync(pendingPath, 'utf-8')) as Record<string, unknown>;
+    expect(view).toMatchObject({
+      status: 'queued_local', consumer: 'none', event_id: pending.event_id, feedback_signal: 'failure',
+      source_handoff_uri: handoffUri, pending_path: path.relative(projectRoot, pendingPath),
+    });
     expect(pending.schema_version).toBe(1);
     expect(pending.campaign_id).toBe(campaignId);
+    expect(pending.node_id).toBe(nodeId);
+    expect(pending.source_handoff_uri).toBe(handoffUri);
+    expect(handoffUri).toMatch(/^project:\/\/.+#sha256:[0-9a-f]{64}$/);
     expect(pending.feedback_signal).toBe('failure');
     expect(pending.decision_kind).toBe('downgrade_idea');
     expect(pending.computation_result_uri).toBe(`rep://runs/${encodeURIComponent(runId)}/artifact/${encodeURIComponent('artifacts/computation_result_v1.json')}`);
+  });
+
+  it('keeps one event for equivalent native and local handoffs and binds only its manual disposition', async () => {
+    const projectRoot = makeTmpDir();
+    registerCleanup(projectRoot);
+    const runId = 'feedback-delivery';
+    const { handoffUri, handoffPath, runDir, manifestPath } = createIdeaOriginBridgeRun(runId, projectRoot, 'declared_negative');
+    const campaign = path.resolve(handoffPath, '../../..');
+    const originals = fs.readdirSync(campaign, { recursive: true, encoding: 'utf8' })
+      .map(file => path.join(campaign, file)).filter(file => fs.statSync(file).isFile());
+    const before = originals.map(sha256File);
+    // The same approved promotion, staged by its local file name.
+    const local = stageIdeaArtifactsIntoRunFromPath({ projectRoot, runDir, handoffPath });
+    expect(local.outlineSeed.source_handoff_uri).toBe(handoffUri);
+    const input = { projectRoot, runId, runDir, manifestPath };
+    const prepared = prepareManifest(input);
+    const manager = initRunState(projectRoot, runId);
+    markA3Satisfied(manager, 'A3-0001');
+    const result = await executeComputationManifest(input);
+    expect(result.status).toBe('completed');
+    const computationResult = assertComputationResultValid(JSON.parse(fs.readFileSync(result.artifact_paths.computation_result, 'utf8')));
+    const retry = () => maybeQueueIdeaEngineComputationFeedback({ projectRoot, prepared, computationResult });
+    const read = () => readIdeaEngineFeedbackView(projectRoot, runId)!;
+    const first = read();
+    expect(first).toMatchObject({ status: 'queued_local', consumer: 'none', source_handoff_uri: handoffUri });
+    const file = path.join(projectRoot, first.pending_path!);
+    const disposition = path.join(projectRoot, first.disposition_path!);
+    const original = fs.readFileSync(file);
+    const inode = fs.statSync(file).ino;
+    expect(retry()?.pendingPath).toBe(file);
+    expect(fs.readdirSync(path.dirname(file))).toEqual([`${runId}.json`]);
+    expect(fs.statSync(file).ino).toBe(inode);
+    expect(fs.existsSync(disposition)).toBe(false);
+    const receipt = {
+      event_id: first.event_id, disposition: 'dismissed', reviewer: 'maintainer',
+      note: 'Retain the negative result.', decided_at: new Date().toISOString(),
+    };
+    writeJson(disposition, { ...receipt, event_id: 'another-event' });
+    expect(read()).toMatchObject({ status: 'queued_local', reason: expect.stringContaining('mismatched') });
+    for (const decided_at of ['2020-01-01T00:00:00Z', '2099']) {
+      writeJson(disposition, { ...receipt, decided_at });
+      expect(read().status).toBe('queued_local');
+    }
+    writeJson(disposition, receipt);
+    retry();
+    expect(read()).toMatchObject({ status: 'manually_disposed', consumer: 'none', disposition: { disposition: 'dismissed' } });
+    expect(fs.readFileSync(file)).toEqual(original);
+    expect(fs.statSync(file).ino).toBe(inode);
+    expect(originals.map(sha256File)).toEqual(before);
+    expect(sha256File(manifestPath)).toBe(prepared.manifestSha256);
+
+    const previous = JSON.parse(original.toString('utf8'));
+    delete previous.event_id;
+    writeJson(file, previous);
+    const historical = sha256File(file);
+    expect(read()).toMatchObject({ status: 'historical_read_only', consumer: 'none', pending_path: first.pending_path });
+    expect(retry).toThrow(/Conflicting feedback/);
+    expect(sha256File(file)).toBe(historical);
+  });
+
+  it('locates original local pending feedback in historical runs without materializing new records', () => {
+    const projectRoot = makeTmpDir();
+    registerCleanup(projectRoot);
+    const runId = 'historical-feedback';
+    const artifacts = path.join(projectRoot, 'team/runs', runId, 'artifacts');
+    const campaign = path.join(projectRoot, 'store/campaigns/example/artifacts');
+    const source = path.join(campaign, 'handoff/original.json');
+    const pending = path.join(campaign, 'computation_feedback_pending', `${runId}.json`);
+    writeJson(path.join(artifacts, 'outline_seed_v1.json'), { source_handoff_uri: source });
+    writeJson(path.join(artifacts, 'idea_handoff_hints_v1.json'), { source_handoff_uri: source, hints: { campaign_id: 'example' } });
+    writeJson(pending, { schema_version: 1, source_handoff_uri: source, run_id: runId, campaign_id: 'example' });
+    const before = sha256File(pending);
+    expect(readIdeaEngineFeedbackView(projectRoot, runId)).toMatchObject({
+      status: 'historical_read_only', consumer: 'none', pending_path: path.relative(projectRoot, pending),
+    });
+    expect(sha256File(pending)).toBe(before);
+    expect(fs.readdirSync(campaign)).toEqual(['computation_feedback_pending']);
+    expect(fs.existsSync(path.join(projectRoot, 'artifacts'))).toBe(false);
+  });
+
+  it('refuses feedback with a missing or altered source and keeps the original pending evidence', async () => {
+    const projectRoot = makeTmpDir();
+    const otherProject = makeTmpDir();
+    registerCleanup(projectRoot);
+    registerCleanup(otherProject);
+    const runId = 'feedback-sources';
+    const { runDir, manifestPath, handoffPath } = createIdeaOriginBridgeRun(runId, projectRoot, 'declared_negative');
+    const input = { projectRoot, runId, runDir, manifestPath };
+    const prepared = prepareManifest(input);
+    markA3Satisfied(initRunState(projectRoot, runId), 'A3-0001');
+    const result = await executeComputationManifest(input);
+    expect(result.status).toBe('completed');
+    const computationResult = assertComputationResultValid(JSON.parse(fs.readFileSync(result.artifact_paths.computation_result, 'utf8')));
+    const retry = (root = projectRoot) => maybeQueueIdeaEngineComputationFeedback({ projectRoot: root, prepared, computationResult });
+    const read = () => readIdeaEngineFeedbackView(projectRoot, runId)!;
+    const first = read();
+    expect(first.status).toBe('queued_local');
+    const pending = path.join(projectRoot, first.pending_path!);
+    const original = sha256File(pending);
+    expect(() => retry(otherProject)).toThrow(/within/);
+    expect(fs.readdirSync(otherProject)).toEqual([]);
+    const hints = path.join(runDir, 'artifacts/idea_handoff_hints_v1.json');
+    const outline = path.join(runDir, 'artifacts/outline_seed_v1.json');
+    const declaration = path.join(runDir, 'computation/outputs/research_feedback.json');
+    function check(file: string, replacement: unknown, reason: RegExp) {
+      const bytes = fs.readFileSync(file);
+      if (replacement === null) fs.unlinkSync(file);
+      else writeJson(file, replacement);
+      expect(read()).toMatchObject({ status: 'undeliverable', consumer: 'none', reason: expect.stringMatching(reason) });
+      expect(() => retry()).toThrow();
+      expect(sha256File(pending)).toBe(original);
+      fs.writeFileSync(file, bytes);
+      expect(read()).toEqual(first);
+    }
+    check(hints, null, /idea_handoff_hints/);
+    check(outline, null, /outline_seed/);
+    const hintData = JSON.parse(fs.readFileSync(hints, 'utf8'));
+    delete hintData.hints.node_id;
+    check(hints, hintData, /node_id/);
+    check(handoffPath, {}, /handoff|promotion/);
+    check(manifestPath, {}, /digest mismatch/);
+    check(declaration, { feedback_signal: 'success' }, /bytes changed/);
+    const pendingBytes = fs.readFileSync(pending);
+    fs.unlinkSync(pending);
+    expect(read()).toMatchObject({ status: 'undeliverable', reason: expect.stringContaining('No pending') });
+    expect(fs.existsSync(pending)).toBe(false);
+    fs.symlinkSync(path.join(otherProject, 'pending.json'), pending);
+    expect(() => retry()).toThrow(/symbolic link/);
+    expect(read()).toMatchObject({ status: 'undeliverable', reason: expect.stringContaining('symbolic link') });
+    expect(fs.readdirSync(otherProject)).toEqual([]);
+    fs.unlinkSync(pending);
+    fs.writeFileSync(pending, pendingBytes);
+    expect(read()).toEqual(first);
   });
 
   it('re-ingests a completed weak-signal computation_result_v1 into the same provider-neutral idea-branch lowering', async () => {

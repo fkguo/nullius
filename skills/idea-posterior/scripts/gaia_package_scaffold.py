@@ -3,7 +3,7 @@
 
 Runs ``gaia build init <slug>-gaia`` in the destination directory and then
 replaces the generated module ``__init__.py`` with a domain-neutral skeleton:
-one top-level ``worth`` claim plus five sub-criterion claim placeholders, each
+one top-level ``worth`` claim plus six scientific criterion placeholders, each
 carrying comment guidance on evidence sources, likelihood grades, and anchor
 notes.
 
@@ -69,13 +69,15 @@ Authoring rules (see the idea-posterior skill for the full discipline):
   Write the grades as literal numbers at the statement (no variables, no
   helpers): the extraction script refuses statements whose grade or note
   it cannot read as a literal. A raising strong-grade update of
-  downstream_reach must list its domains in the rationale before the
-  anchor note, "domains: <one>; <two>; <three>" (three or more entries).
-- Every observe()/infer() rationale ends with an anchor note:
-    "anchor: <artifact reference or resolvable URI>"
-  Example anchors, deliberately generic: "anchor: literature_survey_v1
-  tensions section", "anchor: trial computation artifact runs/<tag>",
-  "anchor: a projected/variational method paper, DOI:...".
+  generality must list its domains in the rationale before the
+  anchor note, "domains: <one>; <two>; <three>" (three distinct names
+  or more). Review the evidence for independence separately.
+- Every observe()/infer() rationale ends with an anchor note. For a
+  literature observation use "anchor: claim_grounding <source_link>" and
+  the proposition from the matching gaia_anchors row, with its quote and
+  locator. For a measurement, calculation or derivation use
+  "anchor: artifact <reference>". For infer() give the exact record or
+  URI that justifies the likelihood.
   A number whose anchor does not survive review is deleted, and the claim
   falls back to MaxEnt. That fallback is the correct failure mode.
 - Every observe() rationale also declares one stable evidence family and its
@@ -96,13 +98,15 @@ Authoring rules (see the idea-posterior skill for the full discipline):
   idea-specific resolution evidence and classify it before the anchor as
   "resolution_evidence: mechanism", "resolution_evidence:
   discriminating_test", or "resolution_evidence:
-  demonstrated_partial_resolution". A plan alone belongs under
-  testability_timing or verification_cost; it does not establish resolution.
+  demonstrated_partial_resolution". A plan alone does not establish
+  resolution. For testability, specify the predictions that differ.
 - Do not copy one observed fact into several evidence nodes and count the
   resulting paths as independent support. If one source bears on several
   criteria, merge its consequence into one composite observation on one
   likelihood-bearing path; Gaia 0.5.0a4 does not encode their joint likelihood.
-- No claim gets register_prior unless a real external prior exists. A
+- Never observe worth, set its prior or use it as evidence. Its only role
+  in an infer() is hypothesis=worth with one scientific criterion as evidence.
+  Other claims may use register_prior only with a real external prior. A
   register_prior justification follows the same anchor discipline as every
   other number: it ends with "anchor: <artifact reference or URI>", and a
   prior whose anchor fails review is deleted (the claim reverts to MaxEnt).
@@ -110,9 +114,17 @@ Authoring rules (see the idea-posterior skill for the full discipline):
 - Mutual exclusivity among three or more rival hypotheses must be expanded
   into pairwise exclusive() calls: exclusive() takes exactly two claims in
   gaia-lang {gaia_pin}.
-- Utility and cost numbers never enter this graph. Only evidence about
-  feasibility beliefs does; budget decisions belong to the portfolio
-  scheduler outside.
+- Keep verification cost, effort, time, equipment, availability and
+  convenience in a separate note for the researcher. They cannot affect
+  evidence selection, priors, likelihoods, evidence counts or tie breaks.
+- For competing methods on the same task, estimate performance roughly
+  from problem size, scaling, dominant operations and memory at equal
+  accuracy and budget. State uncertainty. Do not require measurements
+  or run benchmarks for scoring. Use this argument at most once within
+  the scientific criteria and never as a measured speedup.
+- Record the scientific questions before selecting evidence. Where evidence
+  is missing, state what is unknown for this idea and leave that axis
+  unconnected. No equal weighting or automatic update from a panel vote.
 """
 
 from gaia.engine.lang import claim, infer, observe  # noqa: F401
@@ -126,22 +138,21 @@ __all__ = ["worth"]
 
 # --------------------------------------------------------------------------
 # Top-level hypothesis. Label must stay `worth`: the extraction script keys
-# on it. MaxEnt on purpose -- do not register a prior without a cited source.
+# on it. Leave this conclusion unobserved and without a registered prior.
 # Every claim sentence in this skeleton is generic axis text for authoring
-# guidance only. Replace all six with idea-specific research propositions;
+# guidance only. Replace all seven with idea-specific research propositions;
 # the extractor and renderers reject the unchanged sentences.
 # --------------------------------------------------------------------------
 worth = claim(
-    "The idea merits sustained verification effort.",
+    "The idea would make a substantive scientific contribution.",
     title="worth",
     reader_role="conclusion",
 )
 
 # --------------------------------------------------------------------------
 # Sub-criterion 1: tension_resolution
-# Does the idea resolve an anchored open tension? Conceptual and structural
-# tensions carry the same weight as numerical ones (incompatible frameworks,
-# an approximation used without justification, a missing mechanism).
+# Which significant question does the idea resolve? It may expose a faulty
+# premise or settle what was unclear even when earlier accounts agree.
 # Evidence source: the tensions section of a literature survey artifact.
 # That source establishes that the tension exists. Raising this criterion
 # additionally requires idea-specific evidence that resolves all or a stated
@@ -149,24 +160,21 @@ worth = claim(
 # rationale. A proposed future check is not resolution evidence.
 # --------------------------------------------------------------------------
 tension_resolution = claim(
-    "The idea resolves an anchored open tension.",
+    "The idea resolves a significant open question or exposes a faulty premise.",
     title="tension_resolution",
     reader_role="criterion",
 )
 
 # --------------------------------------------------------------------------
-# Sub-criterion 2: downstream_reach
-# Length of the downstream impact chain TIMES breadth of generality (how many
-# phenomenon domains the idea unifies or applies to). Breadth is a
-# first-class dimension: the strong grade (ratio 30) is reserved for reach
-# claims with anchored impact chains in at least three independent phenomenon
-# domains, each domain anchored separately. Single-domain reach uses the weak
-# or substantial grade.
+# Sub-criterion 2: generality
+# What survives a change of assumptions or setting? Specify limits and
+# counterexamples. A raising strong grade requires at least three
+# independent domains, each anchored separately.
 # Evidence source: idea card claims (support_type + evidence_uris).
 # --------------------------------------------------------------------------
-downstream_reach = claim(
-    "The idea's results feed an anchored chain of downstream problems.",
-    title="downstream_reach",
+generality = claim(
+    "The conclusion holds across distinct settings.",
+    title="generality",
     reader_role="criterion",
 )
 
@@ -183,28 +191,32 @@ mechanism_insight = claim(
 )
 
 # --------------------------------------------------------------------------
-# Sub-criterion 4: testability_timing
-# Can the idea be tested, and is the window open now (data, tools, and
-# comparison points available on a relevant horizon)?
-# Evidence source: idea card claims.
+# Sub-criterion 4: testability
+# Which observable or logical consequence distinguishes competing predictions?
+# Give the outcomes that would refute the idea, regardless of present access.
 # --------------------------------------------------------------------------
-testability_timing = claim(
-    "The idea is testable within an open verification window.",
-    title="testability_timing",
+testability = claim(
+    "The prediction distinguishes the idea from a competing explanation.",
+    title="testability",
     reader_role="criterion",
 )
 
 # --------------------------------------------------------------------------
-# Sub-criterion 5: verification_cost
-# Evidence that a bounded, decisive first check exists raises feasibility
-# belief.
-# Only that belief-relevant part enters the graph; the budget decision itself
-# stays outside.
-# Evidence source: idea_card.minimal_compute_plan.
+# Sub-criterion 5: novelty
+# Compare the same scope and assumptions with the closest retrieved result.
+# Identify the exact difference and what prior finding would erase it.
 # --------------------------------------------------------------------------
-verification_cost = claim(
-    "A bounded, decisive first check of the idea exists.",
-    title="verification_cost",
+novelty = claim(
+    "The idea yields a result absent from the closest prior work.",
+    title="novelty",
+    reader_role="criterion",
+)
+
+# Sub-criterion 6: new_applications
+# Name a concrete problem, the result it needs, and how the idea supplies it.
+new_applications = claim(
+    "The idea enables a specific new application.",
+    title="new_applications",
     reader_role="criterion",
 )
 
@@ -213,7 +225,7 @@ verification_cost = claim(
 #
 #   ev_x = observe(
 #       "<anchored fact, stated plainly>",
-#       rationale="evidence_family: <token>; correlation_model: single; anchor: <artifact or URI>",
+#       rationale="evidence_family: <token>; correlation_model: single; anchor: artifact <reference>",
 #   )
 #   infer(
 #       ev_x,
@@ -228,9 +240,9 @@ verification_cost = claim(
 #       rationale="reader_reasoning: <why this sub-criterion moves worth> anchor: <gate record>",
 #   )
 #
-# Tournament results (pairwise_match_v1 artifacts) also enter as observe():
-# unanimous verdicts use the substantial grade, split verdicts the weak
-# grade, ties do not update; see the skill's tournament section.
+# Keep panel preferences separate from measurements. If a comparison
+# uncovers evidence, verify and cite the source once. See the skill's
+# section on interpreting a pairwise comparison.
 # --------------------------------------------------------------------------
 '''
 

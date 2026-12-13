@@ -1,4 +1,6 @@
-import { describe, expect, it, beforeEach, afterEach } from 'vitest';
+import { describe, expect, it, beforeEach, afterEach, vi } from 'vitest';
+import { createHash } from 'node:crypto';
+import { makeProjectRoot } from '../support/projectFiles.js';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -29,6 +31,8 @@ describe('project-aware HEP data root resolution', () => {
   });
 
   afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
     if (originalHepDataDir !== undefined) process.env.HEP_DATA_DIR = originalHepDataDir;
     else delete process.env.HEP_DATA_DIR;
     if (originalPdgDataDir !== undefined) process.env.PDG_DATA_DIR = originalPdgDataDir;
@@ -61,6 +65,74 @@ describe('project-aware HEP data root resolution', () => {
     expect(payload.ok).toBe(true);
     expect(fs.existsSync(path.join(projectRoot, 'artifacts'))).toBe(false);
     expect(payload.config.hep_data_dir.path).not.toBe(envDataRoot);
+  });
+
+  it('isolates full-mode content revisions and accurately describes Zotero metadata requests', async () => {
+    const tools = getTools('full');
+    const add = tools.find(tool => tool.name === 'zotero_add')!;
+    expect(add.description).toMatch(/network/i);
+    expect(add.description).not.toMatch(/local-only/i);
+    const a = makeProjectRoot(tmpRoot, 'A');
+    const b = makeProjectRoot(tmpRoot, 'B');
+    let body = '%PDF-1.5 page A';
+    vi.stubGlobal('fetch', async () => new Response(body, { headers: { 'Content-Type': 'application/pdf' } }));
+    const load = async (project_root: string, out_dir?: string) => handleToolCall('openalex_content', {
+      work_id: 'W707', project_root, out_dir, _confirm: true,
+    }, 'full');
+    const first = parsePayload(await load(a));
+    expect(first.file_path).toContain(path.join(a, 'artifacts/hep-mcp/openalex/content'));
+    expect(parsePayload(await load(a)).file_path).toBe(first.file_path);
+    expect((await load(a, b)).isError).toBe(true);
+    body = '%PDF-1.5 page B';
+    const revision = parsePayload(await load(a));
+    const other = parsePayload(await load(b));
+    expect(revision.file_path).not.toBe(first.file_path);
+    expect(other.file_path).toContain(path.join(b, 'artifacts/hep-mcp/openalex/content'));
+    for (const file of [first, revision, other]) {
+      expect(createHash('sha256').update(fs.readFileSync(file.file_path)).digest('hex')).toBe(file.sha256);
+    }
+  });
+
+  it('scopes OpenAlex bulk exports to each project, preserving the digest and standalone configuration', async () => {
+    const a = makeProjectRoot(tmpRoot, 'A');
+    const b = makeProjectRoot(tmpRoot, 'B');
+    const standalone = path.join(tmpRoot, 'standalone');
+    vi.stubEnv('OPENALEX_DATA_DIR', standalone);
+    let sequence = 0;
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({
+      meta: { count: 1, next_cursor: null },
+      results: [{ id: 'https://openalex.org/W' + (++sequence), title: '新结果' }],
+    })));
+    const single = await handleToolCall('openalex_search', { project_root: a, query: 'x' });
+    expect(single.isError, single.content[0].text).not.toBe(true);
+    expect(parsePayload(single)).not.toHaveProperty('results_file');
+    expect(fs.existsSync(path.join(a, 'artifacts'))).toBe(false);
+    const saved = [];
+    for (const [project_root, name, args] of [
+      [a, 'openalex_search', { query: 'x' }],
+      [b, 'openalex_citations', { work_id: 'W707' }],
+      [a, 'openalex_filter', { entity: 'works', filter: 'is_oa:true' }],
+    ] as const) {
+      const result = await handleToolCall(name, { ...args, project_root, per_page: 1, max_results: 2 });
+      expect(result.isError, result.content[0].text).not.toBe(true);
+      const payload = parsePayload(result);
+      expect(path.dirname(payload.results_file)).toBe(path.join(project_root, 'artifacts/hep-mcp/openalex/results'));
+      saved.push({ ...payload, sequence });
+    }
+    expect(process.env.OPENALEX_DATA_DIR).toBe(standalone);
+    expect(fs.existsSync(standalone)).toBe(false);
+    for (const { results_file, results_sha256, sequence } of saved) {
+      const bytes = fs.readFileSync(results_file);
+      expect(JSON.parse(bytes.toString()).id).toBe('https://openalex.org/W' + sequence);
+      expect(createHash('sha256').update(bytes).digest('hex')).toBe(results_sha256);
+    }
+    const c = makeProjectRoot(tmpRoot, 'C');
+    fs.mkdirSync(path.join(c, 'artifacts/hep-mcp'), { recursive: true });
+    fs.mkdirSync(standalone);
+    fs.symlinkSync(standalone, path.join(c, 'artifacts/hep-mcp/openalex'));
+    const escape = await handleToolCall('openalex_search', { project_root: c, query: 'x', per_page: 1, max_results: 2 });
+    expect(escape.isError).toBe(true);
+    expect(fs.readdirSync(standalone)).toEqual([]);
   });
 
   it('reports an existing file in place of the downloads directory as unwritable', async () => {

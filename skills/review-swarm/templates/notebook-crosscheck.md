@@ -33,7 +33,7 @@ not supplied as a dependency, name it in `missing_dependencies` and return
 incomplete closure. A label cannot waive scientific evidence; request the actual
 source as a normal link or `--dependency`.
 
-Return one JSON object, without a fence:
+Return exactly one JSON object. A single code fence is optional.
 
 ```
 {
@@ -48,11 +48,11 @@ Return one JSON object, without a fence:
   "blocking_issues": [],
   "opaque_sources": [],
   "cross_section_reasoning": "Actual relations and multi-passage implications checked directly in the complete original sources",
-  "original_unit_coverage": [{"unit_id": "<exact inventory unit ID>", "reasoning": "This original interval's definitions, claims and relations to other original intervals were checked jointly", "anchors": [{"path": "<original source path>", "start_byte": 0, "end_byte": 0, "quote": "<exact substantive original text inside this interval>"}]}]
+  "original_unit_coverage": [{"unit_id": "<exact inventory unit ID>", "reasoning": "This original interval's definitions, claims and relations to other original intervals were checked jointly", "anchors": [{"path": "<original source path>", "quote": "<exact substantive original text inside this interval>"}]}]
 }
 ```
 
-Cover EVERY inventory.units entry exactly once in original_unit_coverage. Each entry must include exact original-byte anchors within its own interval, including substantive body text rather than only a heading. Byte offsets refer to the whole original UTF-8 file; if exact offsets cannot be calculated, omit start_byte/end_byte and supply an exact quote whose bytes can be located inside that interval. Quotations attest reading and do not reduce the complete-original input or joint reasoning scope. FAIL
+Cover EVERY inventory.units entry exactly once in original_unit_coverage. Quote original text within its own interval, including substantive body text where present. Use anchors:[] for empty or whitespace-only intervals. Keep wording, signs and units intact. Whitespace may reflow between words. For repeated passages provide both start_byte and end_byte if known, measured in the whole UTF-8 file. Quotations attest reading and do not reduce the complete-original input or joint reasoning scope. FAIL
 with complete reading is appropriate for a detected contradiction. Incomplete
 reading is never PASS. This is bounded semantic evidence, not a numerical
 reproduction or proof of all scientific claims.

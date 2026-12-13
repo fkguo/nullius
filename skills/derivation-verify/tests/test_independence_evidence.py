@@ -30,11 +30,35 @@ def lane(i, method="direct construction"):
 
 
 def assessment(i, d):
-    return {"index": i, "input_independent": True, "execution_independent": True,
+    return {"index": i, "observed_method": "direct addition", "input_independent": True, "execution_independent": True,
             "construction_independent": True, "method_applicable": True, "diagnostic": True,
             "unresolved_defects": [], "evidence": {
                 k: {"source_span": d["derivation_summary"], "reason": f"The observed lane steps support {k}; inspected the raw inputs, construction and exact arithmetic limits."}
                 for k in ("input", "execution", "construction", "applicability", "diagnostic")}}
+
+
+def test_concise_evidence_still_needs_a_reason_and_an_exact_source():
+    ds = [lane(0), lane(1)]
+    row = assessment(0, ds[0])
+    item = row["evidence"]["diagnostic"]
+    item["reason"] = "整数相加无舍入误差。"
+    row["answer_support"] = {"supports_canonical_answer": True, "source_span": ds[0]["derivation"], "reason": "原始两数相加得42。"}
+    risk = {"indices": [0, 1], "addresses_shared_failure": True, "methods_distinct": True,
+            "risk": "抄录错误", "method_analysis": "分别核对原始操作数。",
+            "evidence": [{"index": i, "source_span": d["derivation"], "reason": "原文列明两数。"} for i, d in enumerate(ds)]}
+    assert mb.assessed_indices(ds, [row]) == [0]
+    assert mb.answer_supported(ds[0], row)
+    assert mb.method_risk_passes(ds, [0, 1], [risk])
+    for bad in ({"source_span": "invented"}, {"reason": " "}, {"reason": None}):
+        original = [dict(e) for e in (item, row["answer_support"], risk["evidence"][0])]
+        item.update(bad)
+        row["answer_support"].update(bad)
+        risk["evidence"][0].update(bad)
+        assert mb.assessed_indices(ds, [row]) == []
+        assert not mb.answer_supported(ds[0], row)
+        assert not mb.method_risk_passes(ds, [0, 1], [risk])
+        for target, saved in zip((item, row["answer_support"], risk["evidence"][0]), original):
+            target.update(saved)
 
 
 def test_construction_quote_cannot_be_supplied_by_shared_source():
@@ -90,7 +114,8 @@ def test_acceptance_cases(case, expected):
     if case == "method_defect":
         aa[1]["unresolved_defects"] = ["The applicability precondition is violated in this input regime."]
     cmp = bound_comparison(ds, majority_answer=ds[0]["canonical_answer"], majority_indices=[0, 1], majority_size=2,
-                           adjudicated_matches_majority=True, independence_assessments=aa)
+                           adjudicated_matches_majority=True, independence_assessments=aa,
+                           correct_answer_adjudicated="42", adjudication_reason="Direct sum.")
     accepted, _, _ = mb.claim_status(cmp, ds, ["same-family", "same-family"])
     assert accepted is expected
 
@@ -132,7 +157,7 @@ def _panel_verdict(ds, judge, eligible=None):
         if eligible is not None and a["index"] not in eligible:
             a["input_independent"] = False
     return {**bound_comparison(ds), "majority_answer": "42", "majority_size": len(ds), "majority_indices": list(range(len(ds))),
-        "adjudicated_matches_majority": True, "correct_answer_adjudicated": "42", "outliers": "none",
+        "adjudicated_matches_majority": True, "correct_answer_adjudicated": "42", "adjudication_reason": f"Recomputed the sum {judge}.", "outliers": "none",
         "independence_assessments": aa, "method_risk_assessments": []}
 
 
@@ -192,6 +217,22 @@ def test_panel_votes_on_complete_source_validated_method_risk_records():
                 for i, d in enumerate(ds)]}]
     cmp, _ = mb._aggregate_judges(verdicts, 2, ds)
     assert mb.method_risk_passes(ds, [0, 1], cmp["method_risk_assessments"]) is True
+    risks = verdicts[1]["method_risk_assessments"]
+    declared = risks[0]["risk"]
+    def panel_passes():
+        cmp, _ = mb._aggregate_judges(verdicts, 2, ds, declared_risk=declared)
+        return mb.method_risk_passes(ds, [0, 1], cmp["method_risk_assessments"], declared_risk=declared)
+    assert panel_passes()
+    unqualified = _panel_verdict(ds, 9)
+    cmp, _ = mb._aggregate_judges([unqualified, *verdicts], 2, ds, declared_risk=declared)
+    assert cmp["adjudication_reason"] == verdicts[0]["adjudication_reason"]
+    assert cmp["method_risk_assessments"] == verdicts[0]["method_risk_assessments"]
+    risks.append({**risks[0], "indices": [1, 0], "addresses_shared_failure": False})
+    assert not panel_passes()
+    risks.pop()
+    risks[0]["risk"] = "Another failure requiring separate evidence."
+    assert not panel_passes()
+    risks[0]["risk"] = declared
     verdicts[1]["method_risk_assessments"][0]["evidence"][1]["source_span"] = "unobserved author claim"
     cmp, _ = mb._aggregate_judges(verdicts, 2, ds)
     assert mb.method_risk_passes(ds, [0, 1], cmp["method_risk_assessments"]) is False
@@ -211,7 +252,7 @@ def test_single_backend_runs_two_fresh_blind_lanes_and_consumes_assessment():
         if "compare" in tag:
             ds = [lane(0), lane(1)]
             return json.dumps({"majority_answer": "42", "majority_size": 2, "majority_indices": [0, 1],
-                "adjudicated_matches_majority": True, "independence_assessments": [assessment(i, d) for i, d in enumerate(ds)]})
+                "adjudicated_matches_majority": True, "correct_answer_adjudicated": "42", "adjudication_reason": "Direct sum.", "independence_assessments": [assessment(i, d) for i, d in enumerate(ds)]})
         i = 0 if "derive0" in tag else 1
         return json.dumps(lane(i))
     c = {"id": "neutral", "statement": "Compute the sum of 17 and 25.", "report_format": "integer", "method0": "add", "method1": "add"}
@@ -224,13 +265,13 @@ def test_single_backend_runs_two_fresh_blind_lanes_and_consumes_assessment():
 
 @pytest.mark.parametrize("key,value", [
     ("requires_method_diversity", v) for v in ("true", 1, None, [], {})
-] + [("method_diversity_risk", v) for v in (True, 1, None, [], {})])
+] + [("decimal_semantics", v) for v in ("", "unknown", 1, None, [], {})] + [("method_diversity_risk", v) for v in (True, 1, None, [], {})])
 def test_invalid_claim_controls_reject_before_direct_or_gate_dispatch(key, value):
     calls = []
     def run(*args):
         calls.append(args)
         raise AssertionError("Invalid claim must not dispatch")
-    claim = {"id": "invalid-control", "statement": "Derive from raw inputs", key: value}
+    claim = {"id": "invalid-control", "statement": "Derive from raw inputs", "report_format": "integer", key: value}
     direct = mb.verify_claim(claim, ctx="", pool=["claude/offline"], comparators=["claude/offline"], max_iter=0, run=run)
     gate = mb.run_gate({"claims": [claim], "max_iter": 0}, pool=["claude/offline"], comparators=["claude/offline"], run=run)
     for row in (direct, gate["matrix"][0]):
@@ -250,3 +291,38 @@ def test_literal_false_claim_control_keeps_dispatch():
                            "method_diversity_risk": ""}, ctx="", pool=["claude/offline"], comparators=["claude/offline"], max_iter=0, run=run)
     assert calls
     assert row["independent_confirmations"] == 0
+
+
+@pytest.mark.parametrize('field', ['correct_answer_adjudicated', 'adjudication_reason', 'majority_answer'])
+@pytest.mark.parametrize('value', [None, '', '  ', 42, False, [], {}, 'unadjudicated', '(unadjudicated — unavailable)', 'missing'])
+def test_invalid_adjudication_field_never_supplies_a_vote(field, value):
+    ds = [lane(0), lane(1)]
+    verdict = _panel_verdict(ds, 0)
+    if value == 'missing':
+        del verdict[field]
+    else:
+        verdict[field] = value
+    parsed = mb.parse_comparison(json.dumps(verdict), len(ds))
+    assert not mb.claim_status(bound_comparison(ds, **parsed), ds, ['a', 'b'])[0]
+    for panel in ([verdict], [verdict, _panel_verdict(ds, 1), None]):
+        cmp, _ = mb._aggregate_judges(panel, 2, ds)
+        assert not mb.claim_status(bound_comparison(ds, **cmp), ds, ['a', 'b'])[0]
+
+
+def test_panel_keeps_equivalent_complete_ballots_together_and_denominator_fixed():
+    ds = [lane(0), lane(1)]
+    valid, equivalent, conflict = [_panel_verdict(ds, i) for i in range(3)]
+    equivalent.update(correct_answer_adjudicated='84/2', adjudication_reason='Taking half of the doubled result.')
+    conflict.update(correct_answer_adjudicated='43')
+    for panel in ([valid, equivalent, conflict], [conflict, equivalent, valid], [valid, equivalent, None]):
+        cmp, _ = mb._aggregate_judges(panel, 2, ds)
+        assert mb.claim_status(bound_comparison(ds, **cmp), ds, ['a', 'b'])[0]
+        assert cmp['correct_answer_adjudicated'] in ('42', '84/2')
+        assert cmp['adjudication_reason'] != conflict['adjudication_reason']
+    missing_method = _panel_verdict(ds, 3)
+    del missing_method['independence_assessments'][1]['observed_method']
+    for bad in [conflict, None, missing_method, dict(valid, correct_answer_adjudicated='f(42)'),
+                dict(valid, majority_answer='43', correct_answer_adjudicated='43')]:
+        for panel in ([valid, bad], [bad, valid, None], [bad, bad, valid]):
+            cmp, _ = mb._aggregate_judges(panel, 2, ds)
+            assert not mb.claim_status(bound_comparison(ds, **cmp), ds, ['a', 'b'])[0]

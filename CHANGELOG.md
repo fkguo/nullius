@@ -10,6 +10,44 @@ the version to cite.
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-13
+
+Nullius 0.7.0 lets a researcher approve a specific conclusion against its
+supporting evidence and retain a verifiable record even in a project without Git.
+
+### Research and verification
+
+- Request final review with `nullius final-conclusions --run-id <id> --claim <path>`.
+  The review links the statement and scope to a registered result, decisive
+  checks, references, limitations and the reviewed notebook. A researcher
+  decides whether to accept the claim. Failed and superseded attempts remain
+  available for inspection.
+- Managed computations record the scripts, declared inputs and dependencies
+  used for execution. Changes to the approved inputs require a fresh decision.
+  Verification checks the evidence for the result being used.
+- Idea comparisons use criteria agreed before review. Reviewers examine primary
+  sources and explain their judgments. Verification cost stays separate from
+  scientific merit. For a common task, scale and quality target, reviewers can
+  compare rough performance estimates without running benchmarks.
+- Numerical research guidance separates checks of the input and representation
+  from convergence of the quantities being reported. Reproduction starts
+  with the original inputs and distinguishes later updates.
+- Agent responses can use equivalent layouts and citation formats. Missing
+  evidence, conflicting values and incomplete responses still require correction.
+
+### Upgrading and keeping records
+
+- Reinstall workspace dependencies with `pnpm install --frozen-lockfile` and
+  rebuild with `pnpm -r build`. Refresh copied skills. Reconnect existing
+  projects with `nullius init --runtime-only`.
+- Use `nullius export --run-id <id> --out <path>` to preserve a run and
+  `nullius export --check-snapshot` to check an extracted copy offline. Keep
+  the manifest digest separately. To resume work, retain the whole project,
+  including hidden files, the notebook and linked sources.
+- Historical records remain readable. A relocated project needs fresh review
+  before a new conclusion can be approved. Existing evidence does not grant
+  permission to rerun a computation.
+
 ### Changed
 - Pairwise idea reviews record the model declared by the host for the voting
   family. Undeclared host seats carry the family name and `host-subagent`.

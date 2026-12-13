@@ -41,19 +41,15 @@ function extractRecids(papers: unknown): number[] {
   if (!Array.isArray(papers)) return [];
   const recids: number[] = [];
   for (const paper of papers) {
-    if (recids.length >= 5 || !paper || typeof paper !== 'object') break;
-    const direct = (paper as Record<string, unknown>).recid ?? (paper as Record<string, unknown>).id;
-    if (typeof direct === 'number') {
-      recids.push(direct);
-      continue;
-    }
-    if (typeof direct === 'string' && /^\d+$/.test(direct)) {
-      recids.push(Number(direct));
-      continue;
-    }
-    const nested = (paper as Record<string, unknown>).identifiers;
-    const nestedRecid = nested && typeof nested === 'object' ? (nested as Record<string, unknown>).recid : undefined;
-    if (typeof nestedRecid === 'string' && /^\d+$/.test(nestedRecid)) recids.push(Number(nestedRecid));
+    if (recids.length >= 5) break;
+    if (!paper || typeof paper !== 'object') continue;
+    const item = paper as Record<string, unknown>;
+    const nested = item.identifiers as Record<string, unknown> | undefined;
+    const raw = item.recid ?? item.id ?? nested?.recid;
+    // HEPData takes a number. Never round a perfectly valid long string ID
+    // into a hint for a different record.
+    const id = typeof raw === 'string' && /^\d+$/.test(raw.trim()) ? Number(raw) : raw;
+    if (typeof id === 'number' && Number.isSafeInteger(id) && id > 0) recids.push(id);
   }
   return recids;
 }

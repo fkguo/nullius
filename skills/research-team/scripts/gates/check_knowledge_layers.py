@@ -41,6 +41,8 @@ from typing import Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
 
+from capsule_fields import extract_capsule as _extract_capsule, section as _extract_capsule_section
+from md_utils import field_parts, plain_label
 from team_config import load_team_config  # type: ignore
 from md_math_hygiene import validate_markdown_math_hygiene  # type: ignore
 
@@ -56,24 +58,6 @@ class KBRefs:
     priors: list[str]
 
 
-def _extract_capsule(text: str) -> str | None:
-    if CAPSULE_START not in text or CAPSULE_END not in text:
-        return None
-    a = text.index(CAPSULE_START) + len(CAPSULE_START)
-    b = text.index(CAPSULE_END)
-    return text[a:b]
-
-
-def _extract_capsule_section(capsule: str, heading_regex: str) -> str:
-    m = re.search(rf"^###\s+{heading_regex}.*?$", capsule, flags=re.MULTILINE)
-    if not m:
-        return ""
-    start = m.end()
-    m2 = re.search(r"^###\s+", capsule[start:], flags=re.MULTILINE)
-    end = start + (m2.start() if m2 else len(capsule[start:]))
-    return capsule[start:end].strip()
-
-
 def _parse_list_under(label: str, text: str) -> list[str]:
     """
     Parse a simple bullet list under a line like "Literature:".
@@ -82,16 +66,16 @@ def _parse_list_under(label: str, text: str) -> list[str]:
     lines = text.splitlines()
     start = None
     for i, ln in enumerate(lines):
-        if re.match(rf"^\s*{re.escape(label)}\s*$", ln.strip()):
+        if plain_label(ln) == plain_label(label):
             start = i + 1
             break
     if start is None:
         return []
     out: list[str] = []
     for ln in lines[start:]:
-        if re.match(r"^\s*[A-Za-z].*:\s*$", ln.strip()):
+        if field_parts(ln)[0] and not field_parts(ln)[1]:
             break
-        m = re.match(r"^\s*-\s+(.+?)\s*$", ln)
+        m = re.match(r"^\s*(?:[-+*]|\d+[.)])\s+(.+?)\s*$", ln)
         if not m:
             continue
         item = m.group(1).strip()
@@ -129,12 +113,12 @@ def _resolve_paths(items: list[str], notebook_dir: Path) -> tuple[list[Path], li
 
 
 def _extract_field(text: str, field: str) -> str:
-    m = re.search(rf"^\s*{re.escape(field)}\s*:\s*(.+?)\s*$", text, flags=re.MULTILINE)
+    m = re.search(rf"^[ \t]*{re.escape(field)}[ \t]*:[ \t]*(.+?)[ \t]*$", text, flags=re.MULTILINE)
     return m.group(1).strip() if m else ""
 
 
 def _extract_bullet_field(text: str, field: str) -> str:
-    m = re.search(rf"^\s*-\s*{re.escape(field)}\s*:\s*(.+?)\s*$", text, flags=re.MULTILINE)
+    m = re.search(rf"^[ \t]*-[ \t]*{re.escape(field)}[ \t]*:[ \t]*(.+?)[ \t]*$", text, flags=re.MULTILINE)
     return m.group(1).strip() if m else ""
 
 
@@ -290,6 +274,10 @@ def _validate_literature_note(
     if m_ref:
         rid = m_ref.group(1)
         inspire_rid = _extract_field(head, "INSPIRE recid")
+        paper_id = _extract_field(head, "Paper ID")
+        named = re.fullmatch(r"provider:inspire:(\d+)", paper_id, flags=re.IGNORECASE)
+        if named and named[1] != rid:
+            errors.append(f"{path}: Paper ID conflicts with the INSPIRE RefKey.")
         if not inspire_rid or not re.fullmatch(r"\d+", inspire_rid):
             errors.append(f"{path}: recid-based note must include 'INSPIRE recid: <integer>'.")
         elif inspire_rid != rid:

@@ -105,14 +105,8 @@ def _extract_arxiv_id(text: str) -> str:
     raw = raw.strip()
     if not raw:
         return ""
-    # If it's already a URL, parse it; else keep as is.
-    m = re.search(r"arxiv\.org/(abs|pdf)/(?P<id>[^?#\s]+)", raw, flags=re.IGNORECASE)
-    if m:
-        raw = m.group("id")
-    raw = raw.strip()
-    # Strip version suffix (v2) for stable identification.
-    raw = re.sub(r"v\d+\s*$", "", raw)
-    return raw
+    # This identifier selects the local source directory as well as the link.
+    return _extract_arxiv_id_from_urls([raw]) or re.sub(r"V(?=\d+$)", "v", raw)
 
 
 def _extract_doi(text: str) -> str:
@@ -128,12 +122,12 @@ def _extract_doi(text: str) -> str:
 
 def _extract_arxiv_id_from_urls(urls: list[str]) -> str:
     for u in urls:
-        m = re.search(r"arxiv\.org/(?:abs|pdf)/(?P<id>[^?#\s]+)", u, flags=re.IGNORECASE)
+        m = re.search(r"arxiv\.org/(?:abs|pdf|src|e-print)/(?P<id>[^?#\s]+)", u, flags=re.IGNORECASE)
         if not m:
             continue
         arxiv_id = m.group("id").strip()
         arxiv_id = re.sub(r"\.pdf\s*$", "", arxiv_id, flags=re.IGNORECASE)
-        arxiv_id = re.sub(r"v\d+\s*$", "", arxiv_id)
+        arxiv_id = re.sub(r"V(?=\d+$)", "v", arxiv_id)
         if arxiv_id:
             return arxiv_id
     return ""
@@ -308,15 +302,17 @@ def _parse_meta(path: Path, *, project_root: Path) -> _ParsedMeta:
     urls = _extract_urls_from_links_section(text)
     if not inspire_recid:
         inspire_recid = _extract_inspire_recid_from_urls(urls)
-    if not arxiv_id:
-        arxiv_id = _extract_arxiv_id_from_urls(urls)
+    linked_id = _extract_arxiv_id_from_urls(urls)
+    if not arxiv_id or re.fullmatch(re.escape(arxiv_id) + r"v[1-9]\d*", linked_id, flags=re.IGNORECASE):
+        arxiv_id = linked_id
     if not doi:
         doi = _extract_doi_from_urls(urls)
 
     evidence_paths = _extract_local_evidence_paths(text, project_root=project_root)
     if arxiv_id:
         cand = f"references/arxiv_src/{_arxiv_src_dir_from_id(arxiv_id)}"
-        if (project_root / cand).is_dir():
+        directory = project_root / cand
+        if directory.is_dir() and not directory.is_symlink() and directory.resolve().is_relative_to(project_root):
             evidence_paths.append(cand)
     evidence_paths = sorted(set(evidence_paths))
 

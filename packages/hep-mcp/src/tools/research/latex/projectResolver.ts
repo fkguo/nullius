@@ -6,7 +6,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { readFileWithEncoding } from './parser.js';
-import type { SourceMap, SourceSpan } from './locator.js';
+import type { SourceMap } from './locator.js';
 import { isPathInside } from '../../../data/pathGuard.js';
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -38,6 +38,11 @@ export interface ProjectStructure {
 export interface ResolveOptions {
   /** Maximum recursion depth (default: 10) */
   maxDepth?: number;
+  /** Aggregate number and UTF-16 size of visited inputs, counting repeats. */
+  maxExpansions?: number;
+  maxExpandedChars?: number;
+  /** When present, only these exact decoded source bytes may be used. */
+  sourceFiles?: ReadonlyMap<string, string>;
   /** Follow subfile includes (default: true) */
   resolveSubfiles?: boolean;
   /** Follow standalone includes (default: true) */
@@ -54,6 +59,7 @@ export interface ResolveOptions {
  * Detect used packages from LaTeX content
  */
 export function detectPackages(content: string): string[] {
+  content = maskInactiveTex(content);
   const packages: string[] = [];
   const regex = /\\usepackage(?:\[[^\]]*\])?\{([^}]+)\}/g;
   let match;
@@ -106,468 +112,352 @@ function inferFileRole(filePath: string, content: string): ProjectFile['role'] {
   return 'other';
 }
 
+export interface IncludeIssue {
+  file: string;
+  offset: number;
+  command: string;
+  reason: 'conditional' | 'dynamic' | 'disabled' | 'missing' | 'cycle' | 'depth_limit' | 'expansion_limit' | 'size_limit';
+}
+
+/** Blanking preserves UTF-16 offsets, line breaks and original-file locators. */
+export function blankTex(value: string): string {
+  return value.replace(/[^\r\n]/g, ' ');
+}
+
 /**
- * Resolve file path with .tex extension
+ * Recognize ordinary TeX control words and control symbols before interpreting
+ * percent signs or environment delimiters. No macro or catcode execution.
  */
-function resolveTexPath(basePath: string, includePath: string): string | null {
-  // Security: disallow absolute includes
-  if (path.isAbsolute(includePath)) return null;
-
-  // Try as-is first
-  let resolved = path.resolve(basePath, includePath);
-  if (fs.existsSync(resolved)) return resolved;
-
-  // Try with .tex extension
-  if (!resolved.endsWith('.tex')) {
-    resolved = resolved + '.tex';
-    if (fs.existsSync(resolved)) return resolved;
+export function maskInactiveTex(
+  source: string,
+  preserveVerb = false,
+  onDynamic?: (offset: number, command: string, reason?: 'conditional') => void,
+): string {
+  const tokens = /\\(?:[A-Za-z@]+|[\s\S])|%/g;
+  const parts: string[] = [];
+  let cursor = 0;
+  function blank(start: number, end: number) {
+    parts.push(source.slice(cursor, start), blankTex(source.slice(start, end)));
+    tokens.lastIndex = cursor = end;
   }
 
-  return null;
-}
-
-function isSafeProjectFile(projectRoot: string, candidatePath: string): boolean {
-  const root = path.resolve(projectRoot);
-  const candidate = path.resolve(candidatePath);
-  if (!isPathInside(root, candidate)) return false;
-  try {
-    const st = fs.lstatSync(candidate);
-    if (st.isSymbolicLink()) return false;
-    return st.isFile();
-  } catch {
-    return false;
+  const declaredConditions = new Set<string>();
+  const conditional: { value: boolean | undefined; parent: boolean }[] = [];
+  let active = true;
+  let inactiveStart = 0;
+  let match: RegExpExecArray | null;
+  while ((match = tokens.exec(source))) {
+    const token = match[0];
+    const start = match.index;
+    const next = tokens.lastIndex;
+    if (token === '%') {
+      const line = /[\r\n]/g;
+      line.lastIndex = next;
+      const end = line.exec(source)?.index ?? source.length;
+      if (active) blank(start, end);
+      else tokens.lastIndex = end;
+      continue;
+    }
+    if (token === '\\newif') {
+      const decl = /\s*\\if[A-Za-z@]+/y;
+      decl.lastIndex = next;
+      const control = decl.exec(source);
+      if (control) {
+        declaredConditions.add(control[0].trim());
+        tokens.lastIndex = decl.lastIndex;
+      }
+      continue;
+    }
+    // Only primitives or declared conditionals. Ordinary commands such as
+    // \iff must never consume the rest of the paper.
+    if (declaredConditions.has(token) ||
+        /^\\if(?:true|false|defined|csname|x|num|dim|case|cat|odd|eof|[hmv]mode|inner|void|hbox|vbox)?$/.test(token)) {
+      const value = token === '\\iftrue' ? true : token === '\\iffalse' ? false : undefined;
+      if (active && value === undefined) onDynamic?.(start, token, 'conditional');
+      conditional.push({ value, parent: active });
+      if (active) {
+        if (value === true) blank(start, next);
+        else inactiveStart = start;
+      }
+      active = active && value === true;
+      continue;
+    }
+    if ((token === '\\else' || token === '\\fi') && conditional.length) {
+      const top = conditional[conditional.length - 1];
+      if (token === '\\fi') conditional.pop();
+      const resume = top.parent && (token === '\\fi' || top.value === false);
+      if (active && !resume) inactiveStart = start;
+      if (resume) blank(active ? start : inactiveStart, next);
+      active = resume;
+      continue;
+    }
+    if (!active) {
+      if (conditional.at(-1)?.value === undefined && includeTypes.has(token)) onDynamic?.(start, token);
+      continue;
+    }
+    if (token === '\\verb' || token === '\\Verb' || token === '\\lstinline') {
+      let pos = next + (source[next] === '*' ? 1 : 0);
+      if (token !== '\\verb') {
+        const options = /\s*\[[^\]]*\]/y;
+        options.lastIndex = pos;
+        if (options.exec(source)) pos = options.lastIndex;
+      }
+      const delimiter = source[pos];
+      if (!delimiter) continue;
+      let end = pos + 1;
+      const closing = token === '\\lstinline' && delimiter === '{' ? '}' : delimiter;
+      while (end < source.length && !'\r\n'.includes(source[end]) && source[end] !== closing) end++;
+      if (source[end] === closing) end++;
+      if (preserveVerb && token === '\\verb') tokens.lastIndex = end;
+      else blank(start, end);
+      continue;
+    }
+    if (token === '\\begin') {
+      const opaque = /\s*\{(verbatim\*?|Verbatim\*?|BVerbatim|LVerbatim|lstlisting\*?|minted|comment|Comment|COMMENT|filecontents\*?)\}/y;
+      opaque.lastIndex = next;
+      const env = opaque.exec(source);
+      if (env) {
+        const close = '\\end{' + env[1] + '}';
+        const end = source.indexOf(close, opaque.lastIndex);
+        blank(start, end < 0 ? source.length : end + close.length);
+      }
+    }
+    if (token === '\\end') {
+      const docEnd = /\s*\{\s*document\s*\}/y;
+      docEnd.lastIndex = next;
+      if (docEnd.exec(source)) {
+        blank(docEnd.lastIndex, source.length);
+        break;
+      }
+    }
+    if (token === '\\endinput') {
+      blank(start, source.length);
+      break;
+    }
   }
+  if (!active) blank(inactiveStart, source.length);
+  parts.push(source.slice(cursor));
+  return parts.join('');
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Include Pattern Extractors
-// ─────────────────────────────────────────────────────────────────────────────
+type IncludeType = NonNullable<ProjectFile['includeType']>;
+const includeTypes = new Map<string, IncludeType>([
+  ['\\input', 'input'], ['\\include', 'include'], ['\\subfile', 'subfile'],
+  ['\\includestandalone', 'standalone'], ['\\import', 'import'], ['\\subimport', 'subimport'],
+]);
 
 interface IncludeMatch {
-  type: ProjectFile['includeType'];
-  path: string;
-  importDir?: string; // For \import{dir}{file}
+  start: number;
+  end: number;
+  type: IncludeType;
+  name: string;
+  directory: string;
 }
 
-/**
- * Extract all include commands from content
- */
-function extractIncludes(content: string): IncludeMatch[] {
-  const includes: IncludeMatch[] = [];
-
-  // \input{file} and \include{file}
-  const basicRegex = /\\(input|include)\{([^}]+)\}/g;
-  let match;
-  while ((match = basicRegex.exec(content)) !== null) {
-    includes.push({
-      type: match[1] as 'input' | 'include',
-      path: match[2],
-    });
-  }
-
-  // \subfile{file} (subfiles package)
-  const subfileRegex = /\\subfile\{([^}]+)\}/g;
-  while ((match = subfileRegex.exec(content)) !== null) {
-    includes.push({ type: 'subfile', path: match[1] });
-  }
-
-  // \includestandalone{file} (standalone package)
-  const standaloneRegex = /\\includestandalone(?:\[[^\]]*\])?\{([^}]+)\}/g;
-  while ((match = standaloneRegex.exec(content)) !== null) {
-    includes.push({ type: 'standalone', path: match[1] });
-  }
-
-  // \import{dir}{file} (import package)
-  const importRegex = /\\import\{([^}]*)\}\{([^}]+)\}/g;
-  while ((match = importRegex.exec(content)) !== null) {
-    includes.push({
-      type: 'import',
-      importDir: match[1],
-      path: match[2],
-    });
-  }
-
-  // \subimport{dir}{file} (import package)
-  const subimportRegex = /\\subimport\{([^}]*)\}\{([^}]+)\}/g;
-  while ((match = subimportRegex.exec(content)) !== null) {
-    includes.push({
-      type: 'subimport',
-      importDir: match[1],
-      path: match[2],
-    });
-  }
-
-  return includes;
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Main Functions
-// ─────────────────────────────────────────────────────────────────────────────
-
-/**
- * Analyze project structure starting from main file
- */
-export function analyzeProjectStructure(
-  mainFilePath: string,
-  options: ResolveOptions = {}
-): ProjectStructure {
-  const {
-    maxDepth = 10,
-    resolveSubfiles = true,
-    resolveStandalone = true,
-    resolveImport = true,
-  } = options;
-
-  // Check file exists
-  if (!fs.existsSync(mainFilePath)) {
-    throw new Error(`Main file not found: ${mainFilePath}`);
-  }
-
-  const baseDir = path.dirname(mainFilePath);
-  const visited = new Set<string>();
-  const files: ProjectFile[] = [];
-
-  // Read main file with error handling
-  let mainContent: string;
-  try {
-    mainContent = readFileWithEncoding(mainFilePath);
-  } catch (err) {
-    throw new Error(`Failed to read main file: ${mainFilePath}`);
-  }
-  const packages = detectPackages(mainContent);
-
-  // Add main file
-  files.push({
-    path: mainFilePath,
-    role: 'main',
-  });
-  visited.add(mainFilePath);
-
-  // Recursive function to process includes
-  function processFile(filePath: string, depth: number, parentPath?: string) {
-    if (depth <= 0) return;
-
-    let content: string;
-    try {
-      content = readFileWithEncoding(filePath);
-    } catch {
-      // Skip unreadable files
-      return;
+/** Use only literal filenames. A replacement text is not an invocation. */
+function* extractIncludes(
+  active: string, dynamic: (offset: number, command: string) => void,
+): Generator<IncludeMatch> {
+  const tokens = /\\(?:[A-Za-z@]+|[\s\S])|[{}]/g;
+  const argument = /\s*\{([^{}]*)\}/y;
+  let depth = 0;
+  let definitionDepth: number | undefined;
+  let definitionArgs = 0;
+  let includeOnly: Set<string> | 'dynamic' | undefined;
+  let match: RegExpExecArray | null;
+  while ((match = tokens.exec(active))) {
+    const token = match[0];
+    if (token === '{') {
+      depth++;
+      continue;
     }
-    const includes = extractIncludes(content);
-    const fileDir = path.dirname(filePath);
-
-    for (const inc of includes) {
-      // Skip based on options
-      if (inc.type === 'subfile' && !resolveSubfiles) continue;
-      if (inc.type === 'standalone' && !resolveStandalone) continue;
-      if ((inc.type === 'import' || inc.type === 'subimport') && !resolveImport) continue;
-
-      // Resolve path
-      let resolvedPath: string | null = null;
-
-      if (inc.type === 'import') {
-        // \import uses absolute path from baseDir
-        const importBase = path.resolve(baseDir, inc.importDir || '');
-        if (isPathInside(baseDir, importBase)) {
-          resolvedPath = resolveTexPath(importBase, inc.path);
-        }
-      } else if (inc.type === 'subimport') {
-        // \subimport uses relative path from current file
-        const importBase = path.resolve(fileDir, inc.importDir || '');
-        if (isPathInside(baseDir, importBase)) {
-          resolvedPath = resolveTexPath(importBase, inc.path);
-        }
-      } else {
-        // Standard includes relative to current file
-        resolvedPath = resolveTexPath(fileDir, inc.path);
-      }
-
-      if (resolvedPath && !visited.has(resolvedPath) && isSafeProjectFile(baseDir, resolvedPath)) {
-        visited.add(resolvedPath);
-
-        let incContent: string;
-        try {
-          incContent = readFileWithEncoding(resolvedPath);
-        } catch {
-          // Skip unreadable files
-          continue;
-        }
-        const role = inferFileRole(resolvedPath, incContent);
-
-        files.push({
-          path: resolvedPath,
-          role,
-          includeType: inc.type,
-          parent: parentPath,
-        });
-
-        // Recurse
-        processFile(resolvedPath, depth - 1, resolvedPath);
-      }
+    if (token === '}') {
+      depth--;
+      if (depth === definitionDepth && --definitionArgs <= 0) definitionDepth = undefined;
+      continue;
     }
+    if (definitionDepth === undefined && /^\\(?:[egx]?def|(?:new|renew|provide)command|DeclareRobustCommand|(?:new|renew)environment)$/.test(token)) {
+      definitionDepth = depth;
+      const nameBraced = /^\*?\s*\{/.test(active.slice(tokens.lastIndex, tokens.lastIndex + 64));
+      definitionArgs = (nameBraced ? 1 : 0) + (token.endsWith('environment') ? 2 : 1);
+      continue;
+    }
+    if (definitionDepth === undefined && /^\\(?:ifthenelse|IfFileExists|ifstrequal|ifblank|ifstrempty|ifboolexpr)$/.test(token)) {
+      definitionDepth = depth;
+      definitionArgs = token === '\\ifstrequal' ? 4 : 3;
+      continue;
+    }
+    if (definitionDepth === undefined && token === '\\includeonly') {
+      argument.lastIndex = tokens.lastIndex;
+      const list = argument.exec(active)?.[1];
+      includeOnly = list === undefined || /[\\#$~^]/.test(list)
+        ? 'dynamic'
+        : new Set(list.split(',').map(name => name.trim().replace(/\.tex$/, '')));
+      continue;
+    }
+    const type = includeTypes.get(token);
+    if (!type) continue;
+    let pos = tokens.lastIndex;
+    if (type === 'standalone') {
+      const options = /\s*\[[^\]]*\]/y;
+      options.lastIndex = pos;
+      if (options.exec(active)) pos = options.lastIndex;
+    }
+    argument.lastIndex = pos;
+    const dir = type === 'import' || type === 'subimport' ? argument.exec(active)?.[1] : '';
+    const name = dir !== undefined ? argument.exec(active)?.[1].trim() : undefined;
+    if (definitionDepth !== undefined || !name || dir === undefined || /[\\#$~^]/.test(dir + name)) {
+      dynamic(match.index, token);
+      continue;
+    }
+    tokens.lastIndex = argument.lastIndex;
+    if (type === 'include' && includeOnly) {
+      if (includeOnly === 'dynamic') { dynamic(match.index, token); continue; }
+      if (!includeOnly.has(name.replace(/\.tex$/, ''))) continue;
+    }
+    yield { start: match.index, end: tokens.lastIndex, type, name, directory: dir.trim() };
   }
-
-  // Start processing from main file
-  processFile(mainFilePath, maxDepth, mainFilePath);
-
-  return {
-    mainFile: mainFilePath,
-    files,
-    packages,
-    baseDir,
-  };
-}
-
-/**
- * Merge all project files into single content string
- * Handles subfile/standalone preamble stripping
- */
-export function mergeProjectContent(
-  mainFilePath: string,
-  options: ResolveOptions = {}
-): string {
-  return mergeProjectContentWithSourceMap(mainFilePath, options).merged;
 }
 
 export interface MergeProjectContentWithSourceMapResult {
   merged: string;
+  activeContent: string;
   sourceMap: SourceMap;
+  sourceFiles: ReadonlyMap<string, string>;
+  unresolvedIncludes: IncludeIssue[];
+  files: ProjectFile[];
+}
+
+export function analyzeProjectStructure(
+  mainFilePath: string,
+  options: ResolveOptions = {}
+): ProjectStructure {
+  const mainFile = path.resolve(mainFilePath);
+  const project = mergeProjectContentWithSourceMap(mainFile, options);
+  return {
+    mainFile,
+    files: project.files,
+    packages: detectPackages(project.sourceFiles.get(mainFile)!),
+    baseDir: path.dirname(mainFile),
+  };
+}
+
+export function mergeProjectContent(mainFilePath: string, options: ResolveOptions = {}): string {
+  return mergeProjectContentWithSourceMap(mainFilePath, options).merged;
 }
 
 /**
- * Merge all project files into single content string, with a SourceMap that can
- * map any offset in the merged content back to the original file + local offset.
+ * The active path detects cycles. The source cache is separate: reusing bytes
+ * must not suppress later occurrences, even under a different parent.
  */
 export function mergeProjectContentWithSourceMap(
   mainFilePath: string,
   options: ResolveOptions = {}
 ): MergeProjectContentWithSourceMapResult {
+  const main = path.resolve(mainFilePath);
+  const baseDir = path.dirname(main);
   const {
-    maxDepth = 10,
-    resolveSubfiles = true,
-    resolveStandalone = true,
-    resolveImport = true,
+    maxDepth = 10, maxExpansions = 4096, maxExpandedChars = 8 * 1024 * 1024,
+    resolveSubfiles = true, resolveStandalone = true, resolveImport = true,
   } = options;
+  const cache = new Map<string, string>();
+  const sourceFiles = options.sourceFiles ?? cache;
+  const files: ProjectFile[] = [];
+  const seen = new Set<string>();
+  const stack = new Set<string>();
+  const sourceMap: SourceMap = [];
+  const unresolvedIncludes: IncludeIssue[] = [];
+  const raw: string[] = [];
+  const active: string[] = [];
+  let cursor = 0;
+  let expansions = 0;
+  let remaining = maxExpandedChars;
 
-  const baseDir = path.dirname(mainFilePath);
-  const visited = new Set<string>();
-
-  function appendSpan(map: SourceMap, span: SourceSpan): void {
-    if (span.globalStart >= span.globalEnd) return;
-    const last = map[map.length - 1];
-    if (
-      last &&
-      last.file === span.file &&
-      last.globalEnd === span.globalStart &&
-      last.localStart + (last.globalEnd - last.globalStart) === span.localStart
-    ) {
-      last.globalEnd = span.globalEnd;
-      return;
-    }
-    map.push(span);
-  }
-
-  function stripSubfilePreambleWithOffset(content: string): { body: string; startOffset: number } {
-    const docMatch = content.match(/(\\begin\{document\})([\s\S]*?)\\end\{document\}/);
-    if (!docMatch || docMatch.index === undefined) {
-      return { body: content, startOffset: 0 };
-    }
-    return {
-      body: docMatch[2],
-      startOffset: docMatch.index + docMatch[1].length,
-    };
-  }
-
-  const includeRegex =
-    /\\(input|include)\{([^}]+)\}|\\subfile\{([^}]+)\}|\\includestandalone(?:\[[^\]]*\])?\{([^}]+)\}|\\import\{([^}]*)\}\{([^}]+)\}|\\subimport\{([^}]*)\}\{([^}]+)\}/g;
-
-  type IncludeWithRange = {
-    raw: string;
-    start: number;
-    end: number;
-    type: ProjectFile['includeType'];
-    path: string;
-    importDir?: string;
-  };
-
-  function extractIncludesWithRanges(content: string): IncludeWithRange[] {
-    const matches: IncludeWithRange[] = [];
-    let match: RegExpExecArray | null;
-    while ((match = includeRegex.exec(content)) !== null) {
-      const raw = match[0];
-      const start = match.index;
-      const end = match.index + raw.length;
-
-      // \input{file} or \include{file}
-      if (match[1] && match[2]) {
-        matches.push({
-          raw,
-          start,
-          end,
-          type: match[1] as 'input' | 'include',
-          path: match[2],
-        });
-        continue;
-      }
-
-      // \subfile{file}
-      if (match[3]) {
-        matches.push({
-          raw,
-          start,
-          end,
-          type: 'subfile',
-          path: match[3],
-        });
-        continue;
-      }
-
-      // \includestandalone{file}
-      if (match[4]) {
-        matches.push({
-          raw,
-          start,
-          end,
-          type: 'standalone',
-          path: match[4],
-        });
-        continue;
-      }
-
-      // \import{dir}{file}
-      if (match[6] !== undefined) {
-        matches.push({
-          raw,
-          start,
-          end,
-          type: 'import',
-          importDir: match[5] || '',
-          path: match[6],
-        });
-        continue;
-      }
-
-      // \subimport{dir}{file}
-      if (match[8] !== undefined) {
-        matches.push({
-          raw,
-          start,
-          end,
-          type: 'subimport',
-          importDir: match[7] || '',
-          path: match[8],
-        });
-      }
-    }
-    return matches;
-  }
-
-  function mergeFile(
-    filePath: string,
-    includeType?: ProjectFile['includeType'],
-    depth = maxDepth
-  ): MergeProjectContentWithSourceMapResult {
-    if (depth <= 0) return { merged: '', sourceMap: [] };
-    if (visited.has(filePath)) return { merged: '', sourceMap: [] };
-    visited.add(filePath);
-
-    let original: string;
+  function read(file: string): string | undefined {
+    if (options.sourceFiles || cache.has(file)) return sourceFiles.get(file);
     try {
-      original = readFileWithEncoding(filePath);
+      const st = fs.lstatSync(file);
+      if (!st.isFile() || !isPathInside(fs.realpathSync(baseDir), fs.realpathSync(file))) return undefined;
+      const value = readFileWithEncoding(file);
+      cache.set(file, value);
+      return value;
     } catch {
-      return { merged: '', sourceMap: [] };
+      return undefined;
     }
-
-    const fileDir = path.dirname(filePath);
-    let content = original;
-    let contentBaseOffset = 0;
-
-    if (includeType === 'subfile' || includeType === 'standalone') {
-      const stripped = stripSubfilePreambleWithOffset(original);
-      content = stripped.body;
-      contentBaseOffset = stripped.startOffset;
-    }
-
-    const includes = extractIncludesWithRanges(content);
-    const sourceMap: SourceMap = [];
-
-    let merged = '';
-    let globalCursor = 0;
-
-    const appendText = (text: string, localStartInContent: number) => {
-      if (text.length === 0) return;
-      const start = globalCursor;
-      merged += text;
-      globalCursor += text.length;
-      appendSpan(sourceMap, {
-        globalStart: start,
-        globalEnd: globalCursor,
-        file: filePath,
-        localStart: contentBaseOffset + localStartInContent,
-      });
-    };
-
-    const appendSourceMap = (child: SourceMap) => {
-      for (const span of child) {
-        appendSpan(sourceMap, {
-          globalStart: span.globalStart + globalCursor,
-          globalEnd: span.globalEnd + globalCursor,
-          file: span.file,
-          localStart: span.localStart,
-        });
-      }
-    };
-
-    let localCursor = 0;
-    for (const inc of includes) {
-      // Keep text before include
-      appendText(content.slice(localCursor, inc.start), localCursor);
-
-      const shouldResolve =
-        !(
-          (inc.type === 'subfile' && !resolveSubfiles) ||
-          (inc.type === 'standalone' && !resolveStandalone) ||
-          ((inc.type === 'import' || inc.type === 'subimport') && !resolveImport)
-        );
-
-      let resolvedPath: string | null = null;
-      if (shouldResolve) {
-        if (inc.type === 'import') {
-          const importBase = path.resolve(baseDir, inc.importDir || '');
-          if (isPathInside(baseDir, importBase)) {
-            resolvedPath = resolveTexPath(importBase, inc.path);
-          }
-        } else if (inc.type === 'subimport') {
-          const importBase = path.resolve(fileDir, inc.importDir || '');
-          if (isPathInside(baseDir, importBase)) {
-            resolvedPath = resolveTexPath(importBase, inc.path);
-          }
-        } else {
-          resolvedPath = resolveTexPath(fileDir, inc.path);
-        }
-      }
-
-      if (resolvedPath && !visited.has(resolvedPath) && isSafeProjectFile(baseDir, resolvedPath)) {
-        const child = mergeFile(resolvedPath, inc.type, depth - 1);
-        if (child.merged.length > 0) {
-          merged += child.merged;
-          appendSourceMap(child.sourceMap);
-          globalCursor += child.merged.length;
-        }
-      } else {
-        // Unresolved include: keep original command in merged output
-        appendText(inc.raw, inc.start);
-      }
-
-      localCursor = inc.end;
-    }
-
-    // Append remaining text
-    appendText(content.slice(localCursor), localCursor);
-
-    return { merged, sourceMap };
   }
 
-  return mergeFile(mainFilePath);
+  function visit(
+    file: string, source: string, inputDir: string, type?: IncludeType, parent?: string,
+  ): void {
+    stack.add(file);
+    remaining -= source.length;
+    if (!seen.has(file)) {
+      seen.add(file);
+      files.push({ path: file, role: type ? inferFileRole(file, source) : 'main', includeType: type, parent });
+    }
+    const issue = (offset: number, command: string, reason: IncludeIssue['reason'] = 'dynamic') => {
+      unresolvedIncludes.push({ file, offset, command, reason });
+    };
+    let masked = maskInactiveTex(source, false, issue);
+    let base = 0;
+    if (type === 'subfile' || type === 'standalone') {
+      const doc = /\\begin\s*\{document\}([\s\S]*?)\\end\s*\{document\}/.exec(masked);
+      if (doc) {
+        base = doc.index + doc[0].indexOf('{document}') + '{document}'.length;
+        masked = doc[1];
+      }
+    }
+    const append = (from: number, to: number) => {
+      if (to <= from) return;
+      raw.push(source.slice(base + from, base + to));
+      active.push(masked.slice(from, to));
+      sourceMap.push({ globalStart: cursor, globalEnd: cursor + to - from, file, localStart: base + from });
+      cursor += to - from;
+    };
+    let start = 0;
+    for (const inc of extractIncludes(masked, (at, cmd) => issue(base + at, cmd))) {
+      const report = (reason: IncludeIssue['reason']) => issue(base + inc.start, masked.slice(inc.start, inc.end), reason);
+      if (expansions >= maxExpansions) { report('expansion_limit'); break; }
+      if (stack.size > maxDepth) { report('depth_limit'); break; }
+      if ((inc.type === 'subfile' && !resolveSubfiles) ||
+          (inc.type === 'standalone' && !resolveStandalone) ||
+          ((inc.type === 'import' || inc.type === 'subimport') && !resolveImport)) {
+        report('disabled');
+        continue;
+      }
+      // Plain input/include do not change the job's search directory.
+      // An import establishes a new base for nested inputs and subimports.
+      const dir = path.resolve(inc.type === 'import' ? baseDir : inputDir, inc.directory);
+      const candidate = path.resolve(dir, inc.name);
+      if (path.isAbsolute(inc.name) || path.isAbsolute(inc.directory) || !isPathInside(baseDir, candidate)) {
+        report('missing');
+        continue;
+      }
+      let child = candidate;
+      let value = read(child);
+      if (value === undefined && !child.endsWith('.tex')) {
+        child += '.tex';
+        value = read(child);
+      }
+      if (value === undefined) { report('missing'); continue; }
+      if (stack.has(child)) { report('cycle'); continue; }
+      if (value.length > remaining) { report('size_limit'); break; }
+      expansions++;
+      append(start, inc.start);
+      const childDir = inc.type === 'subfile' || inc.type === 'standalone' ? path.dirname(child) : dir;
+      visit(child, value, childDir, inc.type, file);
+      start = inc.end;
+    }
+    append(start, masked.length);
+    stack.delete(file);
+  }
+
+  const first = read(main);
+  if (first === undefined) throw new Error('Main file unavailable: ' + main);
+  if (first.length > remaining) throw new Error('Main file exceeds the TeX expansion size limit');
+  visit(main, first, baseDir);
+  return {
+    merged: raw.join(''), activeContent: active.join(''), sourceMap, sourceFiles,
+    unresolvedIncludes, files,
+  };
 }

@@ -1,23 +1,29 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { writeHarnessInvocationMarker } from '@nullius/shared';
+import { isDeepStrictEqual } from 'node:util';
+import { readApprovalPacket } from './approval-packet.js';
 import { executeComputationManifest } from './computation/index.js';
-import { writeJsonAtomic } from './computation/io.js';
+import { sha256File, writeJsonAtomic } from './computation/io.js';
 import type { CliIo } from './cli-lifecycle.js';
 import { resolveLifecycleProjectRoot } from './cli-project-root.js';
 import { resolveUserPath } from './project-policy.js';
-import { resolveProjectContainedPath } from './computation/path-safety.js';
-import { assertWritableRunId, assertExecutionRunDirectory, runDirFor } from './run-paths.js';
-import { createToolAttemptIdentity, RunManifestManager } from './run-manifest.js';
+import { assertNoSymlinkComponents, resolveProjectContainedPath } from './computation/path-safety.js';
+import { assertWritableRunId, assertExecutionRunDirectory, runDirFor, writableRunName } from './run-paths.js';
+import type { ToolApprovalBoundary } from './run-manifest.js';
+import { workflowJournal, workflowStepArtifactPath } from './workflow-paths.js';
+import { prepareFreshRun } from './run-admission.js';
 import { StateManager } from './state-manager.js';
 import { parseRunGateApprovalRequest, type RunGateApprovalRequest } from './tool-approval-envelope.js';
 import { resolveToolExecutionPolicy } from './tool-execution-policy.js';
 import type { RunState, WorkflowOutputView } from './types.js';
 import { utcNowIso } from './util.js';
-import { evaluateWorkflowAcceptance, workflowAcceptanceExitCode, type WorkflowAcceptanceDeps } from './workflow-acceptance.js';
+import { evaluateWorkflowAcceptance, readWorkflowAcceptance, workflowAcceptanceExitCode, type WorkflowAcceptanceDeps } from './workflow-acceptance.js';
 import {
   compileWorkflowRuntimeRequest,
   executeWorkflowRuntimeRequest,
   normalizeWorkflowRuntimeResult,
+  resolveWorkflowAttempt,
   parsePersistedWorkflowExecution,
   type PersistedWorkflowPlanStep,
   type WorkflowRuntimeDeps,
@@ -31,6 +37,7 @@ export type RunCommandInput = {
   runDir: string | null;
   manifestPath: string | null;
   dryRun: boolean;
+  retryIncomplete?: boolean;
 };
 
 type ResolvedRunInput = {
@@ -49,6 +56,7 @@ type WorkflowResolvedRunInput = {
   workflowId: string;
   runId: string;
   dryRun: boolean;
+  retryIncomplete: boolean;
 };
 
 type AnyResolvedRunInput = ResolvedRunInput | WorkflowResolvedRunInput;
@@ -65,6 +73,8 @@ function classifyWorkflowCompileDiagnostic(message: string): 'malformed_executio
 }
 
 function buildWorkflowOutputView(params: {
+  runId: string;
+  workflowId: string;
   stepId: string;
   tool: string;
   runtimeStatus: 'completed' | 'partial' | 'skipped' | 'failed';
@@ -90,6 +100,8 @@ function buildWorkflowOutputView(params: {
     }
   }
   return {
+    run_id: params.runId,
+    workflow_id: params.workflowId,
     step_id: params.stepId,
     tool: params.tool,
     runtime_status: params.runtimeStatus,
@@ -131,7 +143,10 @@ function deriveWorkflowOutputRecoveryMetadata(params: {
   const reasonCode = candidates.find((candidate): candidate is string => Boolean(candidate && candidate.trim())) ?? null;
   return {
     reasonCode,
-    recoverable: params.runtimeStatus === 'skipped' && reasonCode === 'no_input_recids',
+    recoverable: (params.runtimeStatus === 'skipped' && reasonCode === 'no_input_recids')
+      || (params.runtimeStatus === 'failed' && reasonCode === 'incomplete_connections'
+        && !!params.diagnostics?.some(item => item.details?.complete === false
+          && typeof item.details.resume_sha256 === 'string' && /^[a-f0-9]{64}$/.test(item.details.resume_sha256))),
   };
 }
 
@@ -154,8 +169,7 @@ function materializeWorkflowStepPayloadArtifact(params: {
   }
   const runId = params.state.run_id;
   if (!runId) return null;
-  const relativeArtifactPath = ['artifacts', 'runs', runId, 'workflow_steps', `${params.step.step_id}.json`];
-  const artifactPath = path.join(params.projectRoot, ...relativeArtifactPath);
+  const artifactPath = workflowStepArtifactPath(params.projectRoot, runId, params.step.step_id);
   writeJsonAtomic(artifactPath, {
     schema_version: 1,
     workflow_id: params.state.workflow_id,
@@ -201,8 +215,12 @@ function projectWorkflowTerminalStep(params: {
   });
   if (artifactUri) {
     params.state.artifacts[params.artifactKey] = artifactUri;
+  } else {
+    delete params.state.artifacts[params.artifactKey];
   }
   params.state.workflow_outputs[params.artifactKey] = buildWorkflowOutputView({
+    runId: params.state.run_id!,
+    workflowId: params.state.workflow_id!,
     stepId: params.step.step_id,
     tool: params.tool,
     runtimeStatus: params.runtimeStatus,
@@ -222,7 +240,7 @@ function normalizeRunId(raw: string | null): string {
   if (!runId) {
     throw new Error('run requires --run-id <id> (or an existing state.run_id)');
   }
-  if (!/^[A-Za-z0-9._-]+$/.test(runId) || runId === '.' || runId.includes('..')) {
+  if (!writableRunName(runId)) {
     throw new Error(`run_id must be a simple identifier, got: ${runId}`);
   }
   return runId;
@@ -243,7 +261,7 @@ function resolveRunInput(input: RunCommandInput, io: CliIo): AnyResolvedRunInput
     }
     if (state.workflow_id && state.workflow_id !== workflowIdRaw) {
       throw new Error(
-        `run workflow_id mismatch: state.workflow_id=${state.workflow_id} but got ${workflowIdRaw}`,
+        `run workflow_id mismatch: state.workflow_id=${state.workflow_id} but got ${workflowIdRaw}; load the intended workflow-plan first`,
       );
     }
     return {
@@ -252,8 +270,10 @@ function resolveRunInput(input: RunCommandInput, io: CliIo): AnyResolvedRunInput
       workflowId: workflowIdRaw,
       runId,
       dryRun: input.dryRun,
+      retryIncomplete: input.retryIncomplete === true,
     };
   }
+  if (input.retryIncomplete) throw new Error('--retry-incomplete requires a persisted paper connection step');
   // Default run dir lives under artifacts/runs/ — the canonical stampable
   // run root — so a front-door run is visible to the traceability read model
   // and receives its automatic launch stamp without any flag. runDirFor is
@@ -274,45 +294,6 @@ function resolveRunInput(input: RunCommandInput, io: CliIo): AnyResolvedRunInput
     manifestPath,
     dryRun: input.dryRun,
   };
-}
-
-function resetForFreshComputationRun(state: RunState): void {
-  state.run_status = 'idle';
-  state.run_id = null;
-  state.workflow_id = null;
-  state.current_step = null;
-  state.plan = null;
-  state.plan_md_path = null;
-  state.pending_approval = null;
-  state.gate_satisfied = {};
-  state.approval_history = [];
-  state.artifacts = {};
-  state.notes = '';
-  state.checkpoints.last_checkpoint_at = null;
-  delete state.paused_from_status;
-}
-
-function ensureComputationRunStarted(manager: StateManager, runId: string): void {
-  const state = manager.readState();
-  if (state.run_status === 'running') {
-    if (state.run_id !== runId || state.workflow_id !== 'computation') {
-      throw new Error(
-        `cannot start computation run_id=${runId} while another run is active (${state.run_id ?? 'unknown'}:${state.workflow_id ?? 'unknown'})`,
-      );
-    }
-    return;
-  }
-  if (state.run_status === 'awaiting_approval') {
-    if (state.run_id === runId && state.workflow_id === 'computation') {
-      return;
-    }
-    throw new Error('cannot run while status is awaiting_approval; approve or reject the pending gate first');
-  }
-  if (state.run_status === 'paused' || state.run_status === 'blocked' || state.run_status === 'needs_recovery') {
-    throw new Error(`cannot run while status is ${state.run_status}; resume or recover the current run first`);
-  }
-  resetForFreshComputationRun(state);
-  manager.createRun(state, runId, 'computation');
 }
 
 function getWorkflowPlanSteps(state: RunState): PersistedWorkflowPlanStep[] {
@@ -385,37 +366,47 @@ function setPlanCurrentStepId(state: RunState, stepId: string | null): void {
   delete record.current_step_id;
 }
 
-function ensureWorkflowRunStarted(manager: StateManager, runId: string, workflowId: string): void {
+function readBoundWorkflowState(manager: StateManager, request: WorkflowResolvedRunInput): RunState {
   const state = manager.readState();
-  if (state.run_status === 'running') {
-    if (state.run_id !== runId || state.workflow_id !== workflowId) {
-      throw new Error(
-        `cannot start workflow run_id=${runId} while another run is active (${state.run_id ?? 'unknown'}:${state.workflow_id ?? 'unknown'})`,
-      );
-    }
-    return;
+  if (state.run_id !== request.runId && state.run_status !== 'idle' && !manager.isTerminal(state)) {
+    throw new Error(`cannot start workflow run_id=${request.runId} while another run is active (${state.run_id}:${state.workflow_id})`);
   }
-  if (state.run_status === 'awaiting_approval') {
-    if (state.run_id === runId && state.workflow_id === workflowId) {
-      return;
-    }
-    throw new Error('cannot run while status is awaiting_approval; approve or reject the pending gate first');
+  if (state.run_id !== request.runId || state.workflow_id !== request.workflowId
+    || state.plan?.run_id !== request.runId || state.plan.workflow_id !== request.workflowId) {
+    throw new Error(`no matching persisted plan for run_id=${request.runId} workflow_id=${request.workflowId}; load it with nullius workflow-plan first`);
   }
-  if (state.run_status === 'paused' || state.run_status === 'blocked' || state.run_status === 'needs_recovery') {
-    throw new Error(`cannot run while status is ${state.run_status}; resume or recover the current run first`);
-  }
+  return state;
+}
+
+function ensureWorkflowRunStarted(manager: StateManager, state: RunState, runId: string, workflowId: string): void {
+  if (state.run_status === 'running') return;
   if (state.run_status === 'idle') {
     manager.createRun(state, runId, workflowId);
     return;
   }
-  state.run_id = runId;
-  state.workflow_id = workflowId;
-  state.run_status = 'running';
-  state.notes = `workflow run resumed: ${runId}`;
-  state.checkpoints.last_checkpoint_at = utcNowIso();
-  manager.saveStateWithLedger(state, 'workflow_run_resumed', {
-    details: { run_id: runId, workflow_id: workflowId },
-  });
+  throw new Error(`cannot dispatch pending workflow steps from status=${state.run_status}; recover or load a fresh workflow-plan first`);
+}
+
+function assertWorkflowDispatchApproval(projectRoot: string, state: RunState, boundary: ToolApprovalBoundary): void {
+  const { gate_id: gateId, approval_id: id, run_id: runId, approval_packet_sha256: digest } = boundary;
+  const entries = state.approval_history.filter(entry => entry.approval_id === id);
+  const approved = entries[0];
+  if (state.run_id !== runId || state.gate_satisfied[gateId] !== id
+    || entries.length !== 1 || approved?.category !== gateId || approved.decision !== 'approved'
+    || approved.packet_sha256 !== digest || !id.startsWith(gateId + '-') || path.basename(id) !== id) {
+    throw new Error('workflow approval boundary requires canonical approval of the same packet before another dispatch');
+  }
+  // The pending request has been consumed. Its approved digest still pins the
+  // actual packet, even if the file was replaced after the operator's decision.
+  const directory = path.join(runDirFor(projectRoot, runId), 'approvals', id);
+  if (path.dirname(path.resolve(projectRoot, boundary.packet_path)) !== directory) {
+    throw new Error('workflow approval packet path does not match the approved request');
+  }
+  const file = path.join(directory, 'approval_packet_v1.json');
+  assertNoSymlinkComponents(projectRoot, file, 'workflow approval packet');
+  if (!fs.lstatSync(file, { throwIfNoEntry: false })?.isFile() || sha256File(file) !== digest) {
+    throw new Error('workflow approval packet missing or changed after approval');
+  }
 }
 
 function workflowControlStatus(manager: StateManager, state: RunState): string | null {
@@ -447,9 +438,8 @@ function emitWorkflowControlStatus(io: CliIo, state: RunState, status: string): 
 }
 
 function stopUnknownWorkflowOutcome(
-  manager: StateManager, io: CliIo, stepId: string, reason: string,
+  manager: StateManager, state: RunState, io: CliIo, stepId: string, reason: string,
 ): number {
-  const state = manager.readState();
   // Preserve an operator pause or approval, while keeping the dispatch journal
   // unknown. Neither resume nor a repeated run can make that attempt safe.
   if (state.run_status === 'running') state.run_status = 'needs_recovery';
@@ -470,34 +460,39 @@ async function runWorkflowCommand(
   io: CliIo,
 ): Promise<number> {
   const manager = new StateManager(resolved.projectRoot);
-  const initialState = manager.readState();
-  if (initialState.run_id !== resolved.runId
-    && ['running', 'paused', 'awaiting_approval', 'blocked', 'needs_recovery'].includes(initialState.run_status)) {
-    throw new Error(`cannot start workflow run_id=${resolved.runId} while another run is active (${initialState.run_id}:${initialState.workflow_id})`);
-  }
+  const readState = () => readBoundWorkflowState(manager, resolved);
+  const initialState = readState();
   if (!resolved.dryRun) {
     const controlStatus = workflowControlStatus(manager, initialState);
     if (controlStatus) return emitWorkflowControlStatus(io, initialState, controlStatus);
   }
-  const selection = selectNextWorkflowStep(initialState);
-
-  if (
-    !resolved.dryRun
-    && initialState.run_status === 'awaiting_approval'
-    && initialState.run_id === resolved.runId
-    && initialState.workflow_id === resolved.workflowId
-    && initialState.pending_approval
-  ) {
-    io.stdout(`${JSON.stringify({
-      status: 'requires_approval',
-      gate_id: initialState.pending_approval.category,
-      run_id: resolved.runId,
-      workflow_id: resolved.workflowId,
-      approval_id: initialState.pending_approval.approval_id,
-      packet_path: initialState.pending_approval.packet_path,
-    }, null, 2)}\n`);
-    return 0;
+  const openJournal = () => workflowJournal(resolved.projectRoot, resolved.runId);
+  if (resolved.retryIncomplete) {
+    const steps = getWorkflowPlanSteps(initialState);
+    const failed = steps.filter(item => item.status === 'failed');
+    const step = failed[0];
+    if (initialState.run_status !== 'failed' || failed.length !== 1 || step?.execution?.action !== 'analyze.paper_connections'
+        || !dependenciesSatisfied(step, new Map(steps.map(item => [item.step_id, item])))) {
+      throw new Error('--retry-incomplete requires a failed paper connection step with satisfied dependencies');
+    }
+    const journal = openJournal();
+    const request = compileWorkflowRuntimeRequest({ ...resolved, step });
+    const { attempt, classification } = resolveWorkflowAttempt(journal, request, true);
+    if (attempt.step_id === step.step_id || !['missing', 'not_started'].includes(classification.state)) {
+      throw new Error('No committed incomplete query is eligible for retry');
+    }
+    for (const item of steps) workflowStepArtifactPath(resolved.projectRoot, resolved.runId, item.step_id);
+    manager.syncPlanTerminal(initialState, step.step_id, step.description, 'pending');
+    if (selectNextWorkflowStep(initialState).step?.step_id !== step.step_id) throw new Error('Ambiguous incomplete workflow step');
+    if (!resolved.dryRun) {
+      journal.observeToolIntents(resolved.runId, [attempt]);
+      initialState.run_status = 'running';
+      delete initialState.workflow_acceptance;
+      setPlanCurrentStepId(initialState, step.step_id);
+      manager.saveStateWithLedger(initialState, 'workflow_connection_retry', { step_id: step.step_id, details: { attempt } });
+    }
   }
+  const selection = selectNextWorkflowStep(initialState);
 
   if (!selection.step && !selection.blockedReason) {
     const failedStep = failedWorkflowStep(getWorkflowPlanSteps(initialState));
@@ -515,6 +510,14 @@ async function runWorkflowCommand(
           blocked_reason: message,
         }, null, 2)}\n`);
         return 0;
+      }
+      if (initialState.run_status === 'failed' && initialState.workflow_acceptance) {
+        io.stdout(JSON.stringify({
+          status: 'failed', ok: false, run_id: resolved.runId, workflow_id: resolved.workflowId,
+          step_id: failedStep.step_id, error: message,
+          workflow_acceptance: readWorkflowAcceptance(resolved.projectRoot, initialState, deps.workflowAcceptance),
+        }, null, 2) + '\n');
+        return 1;
       }
       initialState.run_status = 'failed';
       initialState.current_step = null;
@@ -559,7 +562,8 @@ async function runWorkflowCommand(
         details: { run_id: resolved.runId, workflow_id: resolved.workflowId },
       });
     }
-    const acceptance = evaluateWorkflowAcceptance(manager, deps.workflowAcceptance);
+    const acceptance = evaluateWorkflowAcceptance(manager, deps.workflowAcceptance, initialState);
+    readState();
     const exitCode = workflowAcceptanceExitCode(acceptance);
     io.stdout(`${JSON.stringify({
       status: 'completed',
@@ -590,8 +594,11 @@ async function runWorkflowCommand(
     return 0;
   }
 
-  ensureWorkflowRunStarted(manager, resolved.runId, resolved.workflowId);
-  const journal = new RunManifestManager(path.dirname(runDirFor(resolved.projectRoot, resolved.runId)));
+  const checkOutput = (step: PersistedWorkflowPlanStep) =>
+    workflowStepArtifactPath(resolved.projectRoot, resolved.runId, step.step_id);
+  openJournal();
+  getWorkflowPlanSteps(initialState).forEach(checkOutput);
+  ensureWorkflowRunStarted(manager, initialState, resolved.runId, resolved.workflowId);
   const executedStepIds: string[] = [];
   let lastStepId: string | null = null;
   let lastTool: string | null = null;
@@ -603,7 +610,7 @@ async function runWorkflowCommand(
   let lastSkipReason: string | null = null;
 
   while (true) {
-    const state = manager.readState();
+    const state = readState();
     const controlStatus = workflowControlStatus(manager, state);
     if (controlStatus) return emitWorkflowControlStatus(io, state, controlStatus);
     const { step, blockedReason } = selectNextWorkflowStep(state);
@@ -630,8 +637,9 @@ async function runWorkflowCommand(
       if (executedStepIds.length === 0) {
         throw new Error('workflow step selection drifted after startup; retry the run command');
       }
-      const finalState = manager.readState();
-      const acceptance = evaluateWorkflowAcceptance(manager, deps.workflowAcceptance);
+      const finalState = readState();
+      const acceptance = evaluateWorkflowAcceptance(manager, deps.workflowAcceptance, finalState);
+      readState();
       const exitCode = workflowAcceptanceExitCode(acceptance);
       io.stdout(`${JSON.stringify({
         status: 'completed',
@@ -654,6 +662,7 @@ async function runWorkflowCommand(
       return exitCode;
     }
 
+    checkOutput(step);
     const startedAt = utcNowIso();
     manager.syncPlanCurrentStep(state, step.step_id, step.description);
     state.current_step = {
@@ -680,13 +689,12 @@ async function runWorkflowCommand(
         runId: resolved.runId,
         step,
       });
-      const attempt = createToolAttemptIdentity({
-        stepId: step.step_id, toolName: runtimeRequest.tool, input: runtimeRequest,
-      });
-      const classification = journal.classifyToolAttempt(resolved.runId, attempt);
+      const resolvedAttempt = resolveWorkflowAttempt(openJournal(), runtimeRequest);
+      const { attempt, classification } = resolvedAttempt;
+      runtimeRequest = resolvedAttempt.request;
       if (classification.state === 'outcome_unknown'
         || (classification.state === 'missing' && step.status === 'in_progress')) {
-        return stopUnknownWorkflowOutcome(manager, io, step.step_id,
+        return stopUnknownWorkflowOutcome(manager, readState(), io, step.step_id,
           classification.state === 'missing' ? 'missing_durable_intent' : 'dispatch_interrupted');
       }
       if (classification.state === 'committed') {
@@ -695,32 +703,42 @@ async function runWorkflowCommand(
         }
         runtimeResult = normalizeWorkflowRuntimeResult(runtimeRequest, classification.result);
       } else {
-        const pendingIntent = journal.loadManifest(resolved.runId)?.pending_tool_intents.find(intent => intent.step_id === step.step_id);
-        const boundary = pendingIntent?.last_approval_boundary;
-        if (boundary) {
-          const gateState = manager.readState();
-          if (gateState.gate_satisfied[boundary.gate_id] !== boundary.approval_id
-            || !gateState.approval_history.some(entry => entry.approval_id === boundary.approval_id
-              && entry.category === boundary.gate_id && entry.decision === 'approved')) {
-            throw new Error('workflow approval boundary requires canonical approval before another dispatch');
-          }
-        }
-        journal.observeToolIntents(resolved.runId, [attempt]);
+        const readBoundary = () => openJournal().loadManifest(resolved.runId)?.pending_tool_intents
+          .find(intent => intent.step_id === attempt.step_id)?.last_approval_boundary;
+        const boundary = readBoundary();
+        if (boundary) assertWorkflowDispatchApproval(resolved.projectRoot, readState(), boundary);
+        openJournal().observeToolIntents(resolved.runId, [attempt]);
         let haltedStatus: string | null = null;
         let returnedApproval: RunGateApprovalRequest | null = null;
         let rejectedApprovalError: Error | null = null;
         runtimeResult = await executeWorkflowRuntimeRequest(runtimeRequest, {
           ...deps,
           aroundDispatch: async (dispatch, request) => {
-            const boundaryState = manager.readState();
+            const boundaryState = readState();
             haltedStatus = workflowControlStatus(manager, boundaryState);
             if (haltedStatus) throw new Error(`workflow dispatch halted: ${haltedStatus}`);
-            journal.markToolIntentsDispatched(resolved.runId, [attempt]);
+            checkOutput(step);
+            // MCP startup can yield between admission and the actual dispatch.
+            // Do not let a retry policy downgrade an approval failure to a skip.
+            try {
+              if (!isDeepStrictEqual(readBoundary(), boundary)) throw new Error('workflow approval boundary changed before dispatch');
+              if (boundary) assertWorkflowDispatchApproval(resolved.projectRoot, boundaryState, boundary);
+            } catch (error) {
+              rejectedApprovalError = error instanceof Error ? error : new Error(String(error));
+              throw error;
+            }
+            // The workflow's own step-start event invalidates an earlier status
+            // anchor. Record this checked project read before a scoped MCP call.
+            if (request.params.project_root === resolved.projectRoot) {
+              if (!isDeepStrictEqual(state.plan, boundaryState.plan)) throw new Error('workflow plan changed before dispatch');
+              writeHarnessInvocationMarker(resolved.projectRoot);
+            }
+            openJournal().markToolIntentsDispatched(resolved.runId, [attempt]);
             const response = await dispatch();
             try {
               const approval = parseRunGateApprovalRequest(request.tool, response, resolveToolExecutionPolicy(request.tool));
               if (approval) {
-                const gateState = manager.readState();
+                const gateState = readState();
                 const pending = gateState.pending_approval;
                 if (approval.runId !== resolved.runId || gateState.run_id !== resolved.runId
                   || gateState.workflow_id !== resolved.workflowId || !pending
@@ -729,7 +747,11 @@ async function runWorkflowCommand(
                   || (gateState.run_status !== 'awaiting_approval' && gateState.run_status !== 'paused')) {
                   throw new Error('workflow approval response has no matching canonical pending approval');
                 }
-                journal.resetOutcomeUnknownAtApprovalBoundary(resolved.runId, attempt, {
+                const { binding } = readApprovalPacket(resolved.projectRoot, gateState, approval.approvalId);
+                if (binding.packet_sha256 !== approval.approvalPacketSha256) {
+                  throw new Error('workflow approval packet digest does not match the canonical pending approval');
+                }
+                openJournal().resetOutcomeUnknownAtApprovalBoundary(resolved.runId, attempt, {
                   authority: approval.authority, gate_id: approval.gateId, run_id: approval.runId,
                   approval_id: approval.approvalId, packet_path: approval.packetPath,
                   approval_packet_sha256: approval.approvalPacketSha256,
@@ -741,25 +763,29 @@ async function runWorkflowCommand(
               // Preserve the rejected envelope as committed evidence, then
               // fail closed. It must never be projected as completed work.
               rejectedApprovalError = error instanceof Error ? error : new Error(String(error));
-              journal.commitToolAttempt(resolved.runId, attempt, response);
+              openJournal().commitToolAttempt(resolved.runId, attempt, response);
               throw error;
             }
             // Commit before normalization, artifacts, and plan projection. A
             // response can replay after any crash in those later operations.
-            journal.commitToolAttempt(resolved.runId, attempt, response);
+            openJournal().commitToolAttempt(resolved.runId, attempt, response);
           },
         });
         if (rejectedApprovalError) throw rejectedApprovalError;
-        if (haltedStatus) return emitWorkflowControlStatus(io, manager.readState(), haltedStatus);
-        if (returnedApproval) return emitWorkflowControlStatus(io, manager.readState(), 'requires_approval');
-        if (journal.classifyToolAttempt(resolved.runId, attempt).state === 'outcome_unknown') {
-          return stopUnknownWorkflowOutcome(manager, io, step.step_id, 'dispatch_interrupted');
+        if (haltedStatus) return emitWorkflowControlStatus(io, readState(), haltedStatus);
+        if (returnedApproval) return emitWorkflowControlStatus(io, readState(), 'requires_approval');
+        if (openJournal().classifyToolAttempt(resolved.runId, attempt).state === 'outcome_unknown') {
+          return stopUnknownWorkflowOutcome(manager, readState(), io, step.step_id, 'dispatch_interrupted');
         }
       }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
+      // A redirected journal or output is unavailable, not a failed tool.
+      // Preserve the original intent so recovery can inspect it after repair.
+      openJournal();
+      checkOutput(step);
       const diagnosticCode = classifyWorkflowCompileDiagnostic(message);
-      const persisted = manager.readState();
+      const persisted = readState();
       const failureControl = workflowControlStatus(manager, persisted);
       const failureControlNotes = persisted.notes;
       manager.syncPlanTerminal(persisted, step.step_id, step.description, 'failed');
@@ -807,7 +833,7 @@ async function runWorkflowCommand(
       }, null, 2)}\n`);
       return 1;
     }
-    const persisted = manager.readState();
+    const persisted = readState();
     const persistedControl = workflowControlStatus(manager, persisted);
     const controlNotes = persisted.notes;
 
@@ -859,7 +885,7 @@ async function runWorkflowCommand(
       }
       if (persistedControl) return emitWorkflowControlStatus(io, persisted, persistedControl);
       if (nextSelection.blockedReason) {
-        const blockedState = manager.readState();
+        const blockedState = readState();
         blockedState.run_status = 'failed';
         blockedState.notes = nextSelection.blockedReason;
         setPlanCurrentStepId(blockedState, null);
@@ -945,7 +971,7 @@ async function runWorkflowCommand(
       lastSkipReason = message;
       aggregateDiagnostics.push(...runtimeResult.diagnostics);
       if (nextSelection.blockedReason) {
-        const blockedState = manager.readState();
+        const blockedState = readState();
         blockedState.run_status = 'failed';
         blockedState.notes = nextSelection.blockedReason;
         setPlanCurrentStepId(blockedState, null);
@@ -980,6 +1006,8 @@ async function runWorkflowCommand(
       step_id: step.step_id,
       ...(executedStepIds.length > 0 ? { executed_step_ids: executedStepIds } : {}),
       error: message,
+      ...(recovery.recoverable ? { retry: 'nullius run --retry-incomplete' } : {}),
+      workflow_acceptance: evaluateWorkflowAcceptance(manager, deps.workflowAcceptance, persisted),
       diagnostics: runtimeResult.diagnostics,
     }, null, 2)}\n`);
     return 1;
@@ -993,18 +1021,17 @@ export async function runCommand(input: RunCommandInput, io: CliIo, deps: RunCom
     return runWorkflowCommand(resolved, deps, io);
   }
   assertExecutionRunDirectory(resolved.runDir, resolved.projectRoot, resolved.runId);
-  const manager = new StateManager(resolved.projectRoot);
-  if (!resolved.dryRun) {
-    ensureComputationRunStarted(manager, resolved.runId);
+  const canonical = runDirFor(fs.realpathSync.native(resolved.projectRoot), resolved.runId);
+  if (resolved.runDir !== canonical) {
+    throw new Error(`--run-dir must name the canonical run root and ID, artifacts/runs/${resolved.runId} so the result, approvals and origin share one location. Use --manifest for a workspace within that run.`);
   }
-
   const result = await executeComputationManifest({
     runId: resolved.runId,
     runDir: resolved.runDir,
     projectRoot: resolved.projectRoot,
     manifestPath: resolved.manifestPath,
     dryRun: resolved.dryRun,
-  });
+  }, state => prepareFreshRun(state, resolved.runId, 'computation'));
   io.stdout(`${JSON.stringify(result, null, 2)}\n`);
   return result.status === 'failed' ? 1 : 0;
 }

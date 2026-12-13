@@ -249,6 +249,9 @@ importers:
       '@anthropic-ai/sdk':
         specifier: ^0.78.0
         version: 0.78.0(zod@4.3.6)
+      '@nullius/idea-engine':
+        specifier: workspace:^
+        version: link:../idea-engine
       '@nullius/literature-workflows':
         specifier: workspace:^
         version: link:../literature-workflows

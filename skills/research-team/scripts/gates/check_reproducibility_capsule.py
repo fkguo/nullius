@@ -11,6 +11,7 @@ Exit codes:
 from __future__ import annotations
 
 import argparse
+import math
 import os
 import re
 from dataclasses import dataclass
@@ -22,6 +23,9 @@ from urllib.parse import parse_qs, urlsplit
 import csv
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
+from md_utils import field_parts, without_examples
+from capsule_fields import commands, outputs as _parse_outputs_list, section as _extract_section, headline, headlines, field, reading
+from capsule_fields import extract_capsule as _extract_capsule, milestone_kind as _parse_milestone_kind
 from team_config import load_team_config  # type: ignore
 
 
@@ -97,119 +101,18 @@ def _get_nontrivial_tiers(notes: Path) -> list[str] | None:
     return out or None
 
 
-def _extract_capsule(text: str) -> str | None:
-    if START not in text or END not in text:
-        return None
-    a = text.index(START) + len(START)
-    b = text.index(END)
-    capsule = text[a:b].strip()
-    return capsule if capsule else ""
+def _minimums(capsule: str, key: str) -> list[int]:
+    values = []
+    for label, raw in map(field_parts, without_examples(capsule).splitlines()):
+        if label == key:
+            value = raw.split("#", 1)[0].strip(" *_`")
+            if not value.isdecimal():
+                raise ValueError(f"Invalid {key}: {raw}")
+            values.append(int(value))
+    if len(set(values)) > 1:
+        raise ValueError(f"Conflicting {key} declarations")
+    return values
 
-
-def _has_code_fence_command(capsule: str) -> bool:
-    # Look for a bash fenced block with something inside.
-    m = re.search(r"```bash\s+([\s\S]*?)```", capsule, flags=re.IGNORECASE)
-    if not m:
-        return False
-    content = m.group(1).strip()
-    # Require at least one non-comment, non-empty line.
-    for ln in content.splitlines():
-        s = ln.strip()
-        if not s or s.startswith("#"):
-            continue
-        return True
-    return False
-
-
-def _count_headlines(capsule: str) -> int:
-    # Accept "- H1:" style (preferred).
-    return len(re.findall(r"^\s*-\s*H\d+\s*:", capsule, flags=re.MULTILINE))
-
-def _headlines_have_sources(capsule: str, required_count: int) -> bool:
-    # Require each H-line to include a "(from ...)" pointer so we can verify against artifacts.
-    hs = [ln.strip() for ln in capsule.splitlines() if re.match(r"^\s*-\s*H\d+\s*:", ln)]
-    if required_count <= 0:
-        if not hs:
-            return True
-        required_count = 1
-    if len(hs) < required_count:
-        return False
-    for ln in hs[:required_count]:
-        if "(from" not in ln.lower():
-            return False
-    return True
-
-def _find_min_headlines_overrides(capsule: str) -> list[int]:
-    # Per-capsule override to allow milestone-specific headline requirements.
-    #
-    # Allow trailing comments so templates like:
-    #   - Min headline numbers: 0  # no meaningful numeric headlines
-    # still parse correctly.
-    pat = r"^\s*(?:-\s*)?Min headline numbers\s*:\s*(\d+)\s*(?:#.*)?$"
-    vals: list[int] = []
-    for s in re.findall(pat, capsule, flags=re.IGNORECASE | re.MULTILINE):
-        try:
-            v = int(s)
-        except ValueError:
-            continue
-        if v < 0:
-            continue
-        vals.append(v)
-    return vals
-
-def _find_min_nontrivial_headlines_overrides(capsule: str) -> list[int]:
-    # Per-capsule override to allow milestone-specific nontrivial headline requirements.
-    #
-    # Allow trailing comments so templates like:
-    #   - Min nontrivial headlines: 0  # no meaningful diagnostic headline this round
-    # still parse correctly.
-    pat = r"^\s*(?:-\s*)?Min\s+nontrivial\s+headlines\s*:\s*(\d+)\s*(?:#.*)?$"
-    vals: list[int] = []
-    for s in re.findall(pat, capsule, flags=re.IGNORECASE | re.MULTILINE):
-        try:
-            v = int(s)
-        except ValueError:
-            continue
-        if v < 0:
-            continue
-        vals.append(v)
-    return vals
-
-
-def _parse_outputs_list(capsule: str) -> list[str]:
-    sec = _extract_section(capsule, r"D\)\s+Expected outputs")
-    if not sec:
-        return []
-    outs: list[str] = []
-    for ln in sec.splitlines():
-        m = re.match(r"^\s*-\s*(\S+)\s*$", ln)
-        if not m:
-            continue
-        outs.append(m.group(1))
-    return outs
-
-def _parse_milestone_kind(capsule: str) -> str:
-    """
-    Optional: allow users to declare milestone kind to avoid over-constraining pure-theory milestones.
-      - Milestone kind: computational
-      - Milestone kind: theory
-      - Milestone kind: dataset
-    Accepted synonyms: compute, computation, numeric, numerics, theory-only, data_prep.
-    Default: computational (strict).
-    """
-    for ln in capsule.splitlines():
-        m = re.match(r"^\s*(?:-\s*)?Milestone kind\s*:\s*(.+?)\s*$", ln, flags=re.IGNORECASE)
-        if not m:
-            continue
-        v = m.group(1).strip().lower()
-        if v in ("theory", "theory-only", "analytic", "derivation"):
-            return "theory"
-        if v in ("dataset", "data_prep", "data-prep", "dataprep", "data", "generate-data"):
-            return "dataset"
-        if v in ("computational", "compute", "computation", "numeric", "numerics", "simulation", "dns"):
-            return "computational"
-        return v
-    return "computational"
 
 def _parse_headline_tier(rest: str) -> str | None:
     # Preferred: [T1] / [T2] / [T3]
@@ -221,6 +124,18 @@ def _parse_headline_tier(rest: str) -> str | None:
     if m:
         return m.group(1).upper()
     return None
+
+
+def _tolerance(text: str, key: str) -> float | None:
+    # An unreadable declaration must not silently select the default tolerance.
+    declared = re.findall(rf"\(\s*{key}\s*=\s*([^)]*)(\)|$)", text, re.I)
+    if not declared:
+        return None
+    try:
+        values = {float(raw.replace("−", "-")) for raw, close in declared if close}
+    except ValueError:
+        return math.nan
+    return values.pop() if len(values) == 1 and all(close for _, close in declared) else math.nan
 
 
 def _parse_headline_sources(
@@ -235,22 +150,12 @@ def _parse_headline_sources(
       - (exact)      require exact match (diff==0)
     """
     items: list[tuple[str, str | None, float | None, str | None, float | None, float | None, bool]] = []
-    for ln in capsule.splitlines():
-        m_label = re.match(r"^\s*-\s*(H\d+)\s*:\s*(.*)$", ln)
-        if not m_label:
-            continue
-        label = m_label.group(1)
-        rest = m_label.group(2)
+    for ln in headlines(capsule):
+        label, rest = headline(ln)
         tier = _parse_headline_tier(rest)
-        m_val = re.search(r"(?:=|≈|\\simeq)\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)", rest)
-        reported = float(m_val.group(1)) if m_val else None
-        m_from = re.search(r"\(from\s+([^)]+)\)", rest, flags=re.IGNORECASE)
-        source = m_from.group(1).strip() if m_from else None
-        m_tol = re.search(r"\(\s*tol\s*=\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)\s*\)", rest, flags=re.IGNORECASE)
-        m_rtol = re.search(r"\(\s*rtol\s*=\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)\s*\)", rest, flags=re.IGNORECASE)
+        reported, source = reading(rest)
+        tol_abs, tol_rel = _tolerance(rest, "tol"), _tolerance(rest, "rtol")
         exact = bool(re.search(r"\(\s*exact\s*\)", rest, flags=re.IGNORECASE))
-        tol_abs = float(m_tol.group(1)) if m_tol else None
-        tol_rel = float(m_rtol.group(1)) if m_rtol else None
         items.append((label, tier, reported, source, tol_abs, tol_rel, exact))
     return items
 
@@ -264,7 +169,7 @@ def _extract_numeric_from_json(obj: object, dot_path: str) -> float | None:
             cur = cur[tok]
         else:
             return None
-    if isinstance(cur, (int, float)):
+    if type(cur) in (int, float):
         return float(cur)
     return None
 
@@ -302,7 +207,7 @@ def _extract_headline_value_from_source(source_spec: str, cwd: Path) -> float | 
             return None
         obj = json.loads(path.read_text(encoding="utf-8"))
         val = _json_pointer_get(obj, pointer)
-        return float(val) if isinstance(val, (int, float)) else None
+        return float(val) if type(val) in (int, float) else None
     if ":" not in source_spec:
         return None
     path_s, dot = source_spec.rsplit(":", 1)
@@ -439,7 +344,7 @@ def _paths_exist(paths: list[str], cwd: Path) -> tuple[list[str], list[str]]:
         path = Path(p)
         if not path.is_absolute():
             path = cwd / path
-        if path.exists():
+        if path.is_file():
             exists.append(p)
         else:
             missing.append(p)
@@ -464,68 +369,34 @@ def _has_placeholder_tokens(capsule: str) -> bool:
     return False
 
 
-def _has_outputs(capsule: str) -> bool:
-    # Accept any list items that look like paths (contain / or .json/.csv/.png etc.).
-    # We require at least ONE path-like bullet under Expected outputs section.
-    sec = _extract_section(capsule, r"D\)\s+Expected outputs")
-    if not sec:
-        return False
-    # Accept any path-like bullet. Prefer: contains '/' or has an extension.
-    return bool(re.search(r"^\s*-\s*\S+(/|\.[A-Za-z0-9]{1,8})\b", sec, flags=re.MULTILINE))
-
-
-def _extract_section(capsule: str, heading_pattern: str) -> str:
-    # Capture from a matching heading line until the next "###" heading or end.
-    m = re.search(rf"^###\s+{heading_pattern}.*?$", capsule, flags=re.MULTILINE)
-    if not m:
-        return ""
-    start = m.end()
-    m2 = re.search(r"^###\s+", capsule[start:], flags=re.MULTILINE)
-    end = start + (m2.start() if m2 else len(capsule[start:]))
-    return capsule[start:end].strip()
-
-
 def _has_input_table(capsule: str) -> bool:
     sec = _extract_section(capsule, r"B\)\s+Exact inputs")
     if not sec:
         return False
-    # Heuristic: require at least one pipe-row and one separator row.
-    has_row = bool(re.search(r"^\s*\|.+\|\s*$", sec, flags=re.MULTILINE))
-    # Allow alignment colons like ---: or :---:.
-    has_sep = bool(re.search(r"^\s*\|(?:\s*:?-{3,}:?\s*\|)+\s*$", sec, flags=re.MULTILINE))
-    return has_row and has_sep
+    rows = [[cell.strip() for cell in ln.strip().strip("|").split("|")] for ln in sec.splitlines() if "|" in ln]
+    return any(len(row) > 1 and all(re.fullmatch(r":?-{3,}:?", cell) for cell in row)
+               and len(rows[i-1]) == len(row) == len(rows[i+1]) and all(rows[i+1])
+               for i, row in enumerate(rows) if 0 < i < len(rows)-1)
 
 
 def _has_truncation_info(capsule: str) -> bool:
     sec = _extract_section(capsule, r"A\)\s+Model")
     if not sec:
         return False
-    required_phrases = [
-        "Retained terms",
-        "Dropped terms",
-    ]
-    return all(phrase in sec for phrase in required_phrases)
+    fields = list(map(field_parts, sec.splitlines()))
+    return all(any(k.startswith(label) and v.strip(" *_`") for k, v in fields)
+               for label in ("retained terms", "dropped terms"))
 
 
 def _has_env_and_sources(capsule: str) -> bool:
     sec = _extract_section(capsule, r"F\)\s+Environment")
     if not sec:
         return False
-    has_julia = bool(re.search(r"julia\s*:\s*\S+", sec, flags=re.IGNORECASE))
-    has_python = bool(re.search(r"python\s*:\s*\S+", sec, flags=re.IGNORECASE))
-    has_numpy = bool(re.search(r"numpy\s*:\s*\S+", sec, flags=re.IGNORECASE))
-    # Julia reproducibility typically requires Project.toml + Manifest.toml (or at least Manifest.toml pinned).
-    has_julia_manifest = bool(re.search(r"\bManifest\.toml\b", sec))
-    # Require at least one real source pointer bullet (no "<path/to...>") and at least one hash/commit token.
-    has_source_bullet = bool(re.search(r"^\s*-\s+[^<].*\.(py|jl|m|c|cpp|h|ts|js)", sec, flags=re.MULTILINE | re.IGNORECASE))
-    has_hashish = bool(re.search(r"\b(sha256=|git=|commit=)\b", sec))
-    # Language policy:
-    # - Prefer Julia for numerics, but allow Python-only projects.
-    # - If Python is listed, require numpy (otherwise environment is underspecified for numeric work).
-    has_some_runtime = has_julia or has_python
-    python_ok = (not has_python) or has_numpy
-    julia_ok = (not has_julia) or has_julia_manifest
-    return has_some_runtime and python_ok and julia_ok and has_source_bullet and has_hashish
+    versions = {k: v for k, v in map(field_parts, sec.splitlines()) if v and not v.startswith("<")}
+    has_runtime = any(k in versions for k in ("julia", "python", "runtime"))
+    has_source = any(re.search(r"\.\w+\b", line) and re.search(
+        r"\b(?:sha256|git|commit)\s*=\s*[0-9a-f]+\b", line, re.I) for line in sec.splitlines())
+    return has_runtime and has_source and ("julia" not in versions or "Manifest.toml" in sec)
 
 
 def _figure_outputs(outs: list[str]) -> list[str]:
@@ -628,39 +499,23 @@ def _has_embedded_figures(notebook_text: str, outs: list[str]) -> bool:
     return False
 
 
-def _has_sweep_semantics(capsule: str) -> bool:
-    sec = _extract_section(capsule, r"G\)\s+Sweep semantics\s*/\s*parameter dependence")
-    if not sec:
-        return False
-    # Require the exact keywords and at least one non-whitespace character after ':'.
-    required = [
-        r"^\s*(?:-\s*)?Scanned variables:\s*\S",
-        r"^\s*(?:-\s*)?Dependent recomputations:\s*\S",
-        r"^\s*(?:-\s*)?Held-fixed constants:\s*\S",
-    ]
-    if not all(re.search(pat, sec, flags=re.MULTILINE) for pat in required):
-        return False
-    # Reject obvious "non-content" placeholders (keep conservative to avoid false positives).
-    placeholder_patterns = [
-        r"^\s*(?:-\s*)?Scanned variables:\s*(?:<[^>]+>|\(.*?略.*?\)|（.*?略.*?）|tbd|todo|fill)\s*$",
-        r"^\s*(?:-\s*)?Dependent recomputations:\s*(?:<[^>]+>|\(.*?略.*?\)|（.*?略.*?）|tbd|todo|fill)\s*$",
-        r"^\s*(?:-\s*)?Held-fixed constants:\s*(?:<[^>]+>|\(.*?略.*?\)|（.*?略.*?）|tbd|todo|fill)\s*$",
-    ]
-    for pat in placeholder_patterns:
-        if re.search(pat, sec, flags=re.IGNORECASE | re.MULTILINE):
+def _supplied(sec: str, *names: str) -> bool:
+    for name in names:
+        value = field(sec, name)
+        if not value or re.fullmatch(r"<[^>]+>|[（(].*?略.*?[）)]|tbd|todo|fill", value, re.I):
             return False
     return True
 
+
+def _has_sweep_semantics(capsule: str) -> bool:
+    sec = _extract_section(capsule, r"G\)\s+Sweep semantics\s*/\s*parameter dependence")
+    return _supplied(sec, "Scanned variables", "Dependent recomputations", "Held-fixed constants")
+
+
 def _has_branch_contract_stub(capsule: str) -> bool:
     sec = _extract_section(capsule, r"H\)\s+Branch Semantics\s*/\s*Multi-root Contract")
-    if not sec:
-        return False
-    # Require two fixed keyword lines so downstream branch gate can reason about applicability.
-    required = [
-        r"^\s*(?:-\s*)?Multi-root quantities:\s*\S",
-        r"^\s*(?:-\s*)?Bands shown:\s*\S",
-    ]
-    return all(re.search(pat, sec, flags=re.IGNORECASE | re.MULTILINE) for pat in required)
+    return _supplied(sec, "Multi-root quantities", "Bands shown")
+
 
 def _has_method_precondition(capsule: str):
     """Validate the optional capsule section 'J) Method-validity preconditions'.
@@ -678,8 +533,8 @@ def _has_method_precondition(capsule: str):
                  residual fields are filled with non-placeholder values;
         False -- present but malformed (neither opt-out nor filled).
     """
-    sec = _extract_section(capsule, r"J\)\s+Method-validity preconditions")
-    if not sec:
+    sec = _extract_section(capsule, r"J\)\s+Method-validity preconditions", absent=None)
+    if sec is None:
         return None
 
     def _stub(v: str) -> bool:
@@ -687,17 +542,18 @@ def _has_method_precondition(capsule: str):
         (TBD/TODO/N/A/...). A numeric upper bound like `<1e-14` or `<=0.01` is a LEGITIMATE residual
         value, not a placeholder — only an angle bracket followed by a *word* (`<value>`, `<reason>`,
         `<the exact …>`) is treated as a stub."""
-        v = (v or "").strip()
+        v = (v or "").strip(" *_`")
         if not v or re.match(r"<\s*[A-Za-z]", v):
             return True
         return bool(re.fullmatch(r"(?i)\s*(?:tbd|todo|fixme|fill[\s_-]?me|xxx|n/?a|none|\.{2,}|-+)\s*", v))
 
     # A conscious, explicit opt-out is acceptable — but it must carry a CONCRETE reason, not the
     # verbatim template placeholder ('<reason>') or a non-reason ('n/a', 'none', 'tbd', ...).
-    m_na = re.search(r"^\s*(?:-\s*)?not applicable\s*:[ \t]*(.+)$", sec, flags=re.IGNORECASE | re.MULTILINE)
-    if m_na is not None:
-        reason = m_na.group(1).strip()
-        return (not _stub(reason)) and len(reason) >= 12
+    fields = list(map(field_parts, without_examples(sec).splitlines()))
+    reasons = [value for label, value in fields if label == "not applicable"]
+    if reasons:
+        return (len(reasons) == 1 and not _stub(reasons[0]) and any(c.isalnum() for c in reasons[0])
+                and not any(k == "verdict" and not _stub(v) for k, v in fields))
 
     # Otherwise require the full load-bearing field set, each filled with non-stub content — so a
     # shallow/placeholder stub ('Property...: TBD', 'Residual...: <value>') cannot false-pass.
@@ -709,8 +565,8 @@ def _has_method_precondition(capsule: str):
         r"Verdict",
     ]
     for lab in labels:
-        m = re.search(rf"^\s*(?:-\s*)?{lab}:[ \t]*(.+)$", sec, flags=re.IGNORECASE | re.MULTILINE)
-        if m is None or _stub(m.group(1)):
+        answers = [value for key, value in fields if re.fullmatch(lab, key, re.I)]
+        if len(answers) != 1 or _stub(answers[0].strip("*_`")):
             return False
     return True
 
@@ -753,14 +609,13 @@ def check_capsule(
     exploration_minimal = (stage == "exploration") and bool(expl_cfg.get("enabled", True))
     if exploration_minimal:
         warnings.append("Project stage=exploration: using minimal Capsule validation (non-blocking for early research).")
-    overrides = _find_min_headlines_overrides(capsule)
+    try:
+        overrides = _minimums(capsule, "min headline numbers")
+        nontrivial_overrides = _minimums(capsule, "min nontrivial headlines")
+    except ValueError as exc:
+        return CapsuleCheck(ok=False, errors=[str(exc)], warnings=warnings)
     if overrides:
-        if len(overrides) > 1:
-            warnings.append(f"Multiple 'Min headline numbers' overrides found; using last: {overrides[-1]}")
-        min_headlines = overrides[-1]
-    nontrivial_overrides = _find_min_nontrivial_headlines_overrides(capsule)
-    if nontrivial_overrides and len(nontrivial_overrides) > 1:
-        warnings.append(f"Multiple 'Min nontrivial headlines' overrides found; using last: {nontrivial_overrides[-1]}")
+        min_headlines = overrides[0]
     notebook_dir = path.parent.resolve()
     # Resolve relative artifact paths relative to the notebook location by default.
     if root is not None:
@@ -777,18 +632,20 @@ def check_capsule(
     else:
         cwd = notebook_dir
 
+    if sum(field_parts(ln)[0] == "milestone kind" for ln in without_examples(capsule).splitlines()) > 1:
+        errors.append("Clarify the repeated milestone kind declaration.")
     milestone_kind = _parse_milestone_kind(capsule)
 
     if not _has_truncation_info(capsule):
         errors.append("Missing model/truncation details in section A (Retained terms / Dropped terms).")
     if not _has_input_table(capsule):
         errors.append("Missing inputs table in section B.")
-    if not _has_code_fence_command(capsule):
-        errors.append("Missing at least one non-empty fenced ```bash``` command in section C.")
-    if not _has_outputs(capsule):
+    if not commands(capsule):
+        errors.append("Supply a command in section C as a shell block or a Command field.")
+    outs = _parse_outputs_list(capsule)
+    if not outs:
         errors.append("Missing expected output paths in section D.")
     else:
-        outs = _parse_outputs_list(capsule)
         min_outputs = 2
         if exploration_minimal:
             try:
@@ -797,8 +654,9 @@ def check_capsule(
                 min_outputs = 1
             if min_outputs < 0:
                 min_outputs = 0
-        if len(outs) < min_outputs:
-            errors.append(f"Expected outputs list should include at least {min_outputs} path(s) (found {len(outs)}).")
+        distinct = {(cwd / output).resolve() for output in outs}
+        if len(distinct) < min_outputs:
+            errors.append(f"Expected outputs list should include at least {min_outputs} distinct file(s) (found {len(distinct)}).")
 
         figs = _figure_outputs(outs)
         data = _data_outputs(outs)
@@ -872,33 +730,22 @@ def check_capsule(
                 errors.append(msg)
             else:
                 warnings.append(msg)
-    hcount = _count_headlines(capsule)
+    items = _parse_headline_sources(capsule)
+    hcount = len(items)
+    if len({item[0] for item in items}) != hcount:
+        errors.append("Each headline requires its own identifier.")
     if hcount < min_headlines:
         hint = ""
         if min_headlines > 0:
             hint = " If this milestone has no meaningful numeric headlines, set 'Min headline numbers: 0' in the capsule and provide audit slices / logic checks."
         errors.append(f"Need at least {min_headlines} headline numbers in section E (found {hcount}).{hint}")
-    if not _headlines_have_sources(capsule, min_headlines):
-        if min_headlines <= 1:
-            required_label = "H1"
-        else:
-            required_label = f"H1-H{min_headlines}"
-        errors.append(
-            "Headline numbers must include artifact pointers like '(from path:field)' "
-            f"(at least for {required_label})."
-        )
-    else:
-        items = _parse_headline_sources(capsule)
-
-        # Enforce a tier taxonomy so cross-checks cannot collapse into trivial arithmetic.
-        # Deterministic contract:
-        # - Every headline line must be tagged with [T1]/[T2]/[T3]
-        # - Require at least N "nontrivial" headlines (default 1) tagged as T2/T3, unless explicitly overridden to 0.
+    min_nontrivial = _get_min_nontrivial_headlines(path)
+    if min_nontrivial is None:
+        min_nontrivial = 1 if min_headlines > 0 else 0
+    if nontrivial_overrides:
+        min_nontrivial = nontrivial_overrides[0]
+    if items or min_nontrivial:
         nontrivial_tiers = _get_nontrivial_tiers(path) or ["T2", "T3"]
-        min_nontrivial = _get_min_nontrivial_headlines(path) or (1 if min_headlines > 0 else 0)
-        if nontrivial_overrides:
-            min_nontrivial = nontrivial_overrides[-1]
-
         missing_tiers = [label for (label, tier, _reported, _source, _tol_abs, _tol_rel, _exact) in items if tier is None]
         if missing_tiers:
             errors.append(
@@ -920,23 +767,20 @@ def check_capsule(
         if min_nontrivial > 0 and min_nontrivial > len(items):
             errors.append(f"Min nontrivial headlines ({min_nontrivial}) cannot exceed total headline count ({len(items)}).")
 
-        # Validate the first N headlines can be extracted and match the reported value (within rounding tolerance).
-        checked = 0
-        check_limit = min_headlines if min_headlines > 0 else min(1, len(items))
+        # The minimum controls how many are required, not which claims may go unchecked.
         for label, _tier, reported, source, tol_abs, tol_rel, exact in items:
-            if not label.startswith("H"):
+            if not source or reported is None or not math.isfinite(reported):
+                errors.append(f"{label}: supply a finite reported value and an artifact pointer (from path:field)")
                 continue
-            if source is None or reported is None:
+            if any(t is not None and (not math.isfinite(t) or t < 0) for t in (tol_abs, tol_rel)):
+                errors.append(f"{label}: tolerances must be unambiguous, finite and nonnegative")
                 continue
-            if checked >= check_limit:
-                break
             if not _is_supported_headline_source_spec(source):
                 errors.append(
                     f"{label}: unsupported headline source spec '{source}'. "
                     "Use JSON pointers like '(from path/to/analysis.json:results.q1)' or '(from path/to/analysis.json#/results/q1)', "
                     "or CSV queries like '(from path/to/data.csv?where=m_pi_gev:0.14&field=sA_re)'."
                 )
-                checked += 1
                 continue
             # Extract referenced artifact path for existence checks.
             if "?" in source and ".csv" in source.lower():
@@ -947,25 +791,21 @@ def check_capsule(
                 _, missing_src = _paths_exist([src_path], cwd)
                 if missing_src:
                     errors.append(f"{label}: referenced artifact missing: {src_path}")
-                    checked += 1
                     continue
             try:
                 extracted = _extract_headline_value_from_source(source, cwd)
             except Exception as e:
                 errors.append(f"{label}: failed to extract from '{source}': {e}")
-                checked += 1
                 continue
-            if extracted is None:
-                errors.append(f"{label}: extracted value is not numeric (or unsupported artifact type) from '{source}'")
-                checked += 1
+            if extracted is None or not math.isfinite(extracted):
+                errors.append(f"{label}: extracted value is not a finite number in '{source}'")
                 continue
             diff = abs(extracted - reported)
-            tol_default = max(1e-6, 1e-6 * max(abs(extracted), abs(reported)))
-            tol = tol_default
-            if tol_abs is not None:
-                tol = max(tol, abs(tol_abs))
-            if tol_rel is not None:
-                tol = max(tol, abs(tol_rel) * max(abs(extracted), abs(reported)))
+            scale = max(abs(extracted), abs(reported))
+            if tol_abs is None and tol_rel is None:
+                tol = 1e-6 * max(1.0, scale)
+            else:
+                tol = max(tol_abs or 0, (tol_rel or 0) * scale)
             if exact:
                 tol = 0.0
             if diff > tol:
@@ -973,7 +813,6 @@ def check_capsule(
                 if tol_abs is not None or tol_rel is not None or exact:
                     why += f" (declared: tol={tol_abs}, rtol={tol_rel}, exact={exact})"
                 errors.append(f"{label}: reported={reported} but extracted={extracted} ({why})")
-            checked += 1
 
     if min_headlines == 0:
         warnings.append("Min headline numbers set to 0: computation replication may be N/A; ensure audit slices / logic checks exist in the team packet.")
@@ -1027,12 +866,6 @@ def check_capsule(
         )
     if _has_placeholder_tokens(capsule):
         errors.append("Capsule still contains template placeholders (e.g. <FULL COMMAND LINE>, <path/to/...>). Replace with real values.")
-
-    # Soft warnings: encourage more package versions.
-    if "scipy:" not in capsule.lower():
-        warnings.append("scipy version not listed (recommended).")
-    if "julia:" not in capsule.lower():
-        warnings.append("julia version not listed (recommended; preferred for numerics).")
 
     return CapsuleCheck(ok=(len(errors) == 0), errors=errors, warnings=warnings)
 

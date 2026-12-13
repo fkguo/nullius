@@ -168,6 +168,7 @@ describe('literature workflow resolver', () => {
 
     expect(plan.entry_tool).toBe('literature_workflows.resolve');
     expect(plan.resolved_steps).toHaveLength(3);
+    expect(plan.resolved_steps[0].depends_on).toEqual([]);
     expect(plan.resolved_steps).toMatchObject([
       {
         id: 'topic_scan',
@@ -368,4 +369,17 @@ describe('literature workflow resolver', () => {
       allowed_providers: ['openalex'],
     })).toThrow(/No provider satisfies workflow action analyze\.topic_evolution/);
   });
+});
+
+it('rejects empty required inputs before starting a full workflow', () => {
+  expect(() => resolveWorkflowRecipe({
+    recipe_id: 'literature_gap_analysis',
+    inputs: { topic: 'topic', query: 'q', analysis_seed: '  ', recids: [] },
+  })).toThrow(/analysis_seed/);
+});
+
+it('refuses an empty phase plan', () => {
+  expect(() => resolveWorkflowRecipe({
+    recipe_id: 'literature_gap_analysis', phase: 'no-such-phase', inputs: {},
+  })).toThrow(/phase/);
 });

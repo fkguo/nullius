@@ -16,6 +16,7 @@ export function executeAcceptanceCheck(context: AcceptanceContext, state: RunSta
   const envelope = {
     schema_version: 1 as const, project_root: context.project, run_id: state.run_id!, workflow_id: state.workflow_id!,
     ...context.identity!, check_id: spec.id, requirements: spec.request,
+    ...(context.observations.length ? { observations: context.observations } : {}),
   };
   const base = { schema_version: 1 as const, check_id: spec.id, run_id: state.run_id!, workflow_id: state.workflow_id!, ...context.identity!, inputs: [] };
   try {

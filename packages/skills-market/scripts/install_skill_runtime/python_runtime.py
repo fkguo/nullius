@@ -5,7 +5,7 @@ import pathlib
 import sys
 from typing import Any
 
-from .source_payload import run_checked, safe_remove
+from .source_payload import run_checked
 
 
 def python_bin_relative_path() -> pathlib.PurePosixPath:
@@ -47,28 +47,23 @@ def resolve_base_python() -> pathlib.Path:
 def create_isolated_venv(skill_root: pathlib.Path, packages: list[str]) -> dict[str, Any]:
     venv_dir = skill_root / ".venv"
     python_executable = resolve_base_python()
-    try:
-        run_checked([str(python_executable), "-m", "venv", str(venv_dir)])
-        venv_python = skill_root / python_bin_relative_path()
-        if not venv_python.is_file():
-            raise RuntimeError(f"created venv is missing interpreter: {venv_python}")
-        if packages:
-            run_checked(
-                [
-                    str(venv_python),
-                    "-m",
-                    "pip",
-                    "install",
-                    "--disable-pip-version-check",
-                    "--no-input",
-                    "--no-cache-dir",
-                    *packages,
-                ]
-            )
-    except RuntimeError:
-        if venv_dir.exists():
-            safe_remove(venv_dir)
-        raise
+    run_checked([str(python_executable), "-m", "venv", str(venv_dir)])
+    venv_python = skill_root / python_bin_relative_path()
+    if not venv_python.is_file():
+        raise RuntimeError(f"created venv is missing interpreter: {venv_python}")
+    if packages:
+        run_checked(
+            [
+                str(venv_python),
+                "-m",
+                "pip",
+                "install",
+                "--disable-pip-version-check",
+                "--no-input",
+                "--no-cache-dir",
+                *packages,
+            ]
+        )
 
     return {
         "mode": "isolated-venv",
@@ -78,3 +73,20 @@ def create_isolated_venv(skill_root: pathlib.Path, packages: list[str]) -> dict[
         # Keep those install-time values out of copied installation metadata.
         "requested_package_count": len(packages),
     }
+
+
+def verify_isolated_venv(skill_root: pathlib.Path) -> None:
+    """Check the interpreter, pip launcher and POSIX activation after installation."""
+    python = skill_root / python_bin_relative_path()
+    venv = python.parent.parent
+    pip = python.with_name("pip.exe" if os.name == "nt" else "pip")
+    module = run_checked([str(python), "-I", "-m", "pip", "--version"])
+    launcher = run_checked([str(pip), "--version"])
+    if str(venv) + os.sep not in module.stdout or launcher.stdout != module.stdout:
+        raise RuntimeError("pip does not resolve to the installed virtual environment")
+    if os.name == "posix":
+        run_checked([
+            "/bin/sh", "-c",
+            '. "$1" && [ "$VIRTUAL_ENV" = "$2" ] && [ "$(command -v python)" = "$2/bin/python" ]',
+            "verify-activation", str(python.with_name("activate")), str(venv),
+        ])

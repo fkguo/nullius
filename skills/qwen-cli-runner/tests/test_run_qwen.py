@@ -210,6 +210,18 @@ PY
     echo "Error: invalid api key" >&2
     exit 1
     ;;
+  quote_then_disconnect)
+    if [[ ! -f "${state_file}" ]]; then
+      touch "${state_file}"
+      printf '[{"type":"assistant","message":{"content":"Explain quota exceeded or unknown model."}}'
+      echo "connection reset by peer" >&2
+      exit 1
+    fi
+    emit_array "$(result_ok "RECOVERED")"
+    ;;
+  contradictory_results)
+    emit_array '{"type":"result","is_error":true,"subtype":"error_during_execution"}' "$(result_ok "DO_NOT_PUBLISH")"
+    ;;
   connection_reset_once_then_success)
     if [[ -n "${state_file}" && ! -f "${state_file}" ]]; then
       printf 'failed\\n' >"${state_file}"
@@ -826,3 +838,21 @@ def test_cancel_during_backoff_does_not_wait_or_start_retry(tmp_path: Path) -> N
 def test_client_diagnostics_include_actual_version(tmp_path, mode, diagnostic):
     proc, _, _ = _run_runner(tmp_path, args=[], fake_mode=mode)
     assert proc.returncode and diagnostic in proc.stderr and "version 0.10.0" in proc.stderr
+
+
+def test_conflicting_terminal_results_do_not_complete_a_call(tmp_path):
+    proc, out, log = _run_runner(tmp_path, args=["--max-attempts", "2"], fake_mode="contradictory_results")
+    assert proc.returncode != 0
+    assert not out.exists()
+    assert _log_text(log).count("args=") == 1
+
+
+def test_quoted_errors_in_transcript_cannot_stop_retry_or_change_model(tmp_path):
+    proc, out, log = _run_runner(
+        tmp_path, args=["--model", "selected", "--max-attempts", "2", "--sleep-secs", "1"],
+        fake_mode="quote_then_disconnect",
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert _out_text(out) == "RECOVERED\n"
+    calls = [line for line in _log_text(log).splitlines() if line.startswith("args=")]
+    assert len(calls) == 2 and all("selected" in call for call in calls)

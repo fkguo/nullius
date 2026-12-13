@@ -311,6 +311,7 @@ BUDGET_STATE="${TRACE_RUN_DIR}/budget.json"
 policy_args=(--timeout-secs "${TIMEOUT_SECS}" --expected-secs "${EXPECTED_SECS}"
              --inactivity-secs "${INACTIVITY_SECS}" --inactivity-grace-secs "${INACTIVITY_GRACE_SECS}")
 if [[ "${LIVE_CAPTURE}" -eq 1 ]]; then policy_args+=(--capture); fi
+if [[ -n "${SESSION_ID_FILE}" ]]; then policy_args+=(--session-id-file "${SESSION_ID_FILE}"); fi
 python3 "${PROCESS_BUDGET}" init --state "${BUDGET_STATE}" --max-attempts "${MAX_RETRIES}" \
   "${policy_args[@]}" --prompt-file "${PROMPT_FILE}" --system-file "${SYSTEM_PROMPT_FILE}" --out "${OUT}"
 # A rejected answer from an earlier run must not sit beside this run's result.
@@ -477,10 +478,8 @@ attempt=1
 while true; do
   tmp_stdout="${TRACE_RUN_DIR}/attempt_${attempt}.events.jsonl"
   tmp_stderr="${TRACE_RUN_DIR}/attempt_${attempt}.stderr.log"
-  session_capture_args=()
-  if [[ -n "${SESSION_ID_FILE}" ]]; then session_capture_args=(--session-id-file "${SESSION_ID_FILE}"); fi
   python3 "${PROCESS_BUDGET}" run --state "${BUDGET_STATE}" "${policy_args[@]}" \
-    "${session_capture_args[@]+"${session_capture_args[@]}"}" --out "${OUT}" --stdin "${PROMPT_FILE}" \
+    --out "${OUT}" --stdin "${PROMPT_FILE}" \
     --stdout "${tmp_stdout}" --stderr "${tmp_stderr}" -- \
     claude --print "${SESSION_ARGS[@]+"${SESSION_ARGS[@]}"}" "${FORMAT_ARGS[@]+"${FORMAT_ARGS[@]}"}" \
     "${STRICT_ARG[@]+"${STRICT_ARG[@]}"}" "${CONTEXT_ARGS[@]+"${CONTEXT_ARGS[@]}"}" \
@@ -519,13 +518,13 @@ while true; do
       exit "${code}"
     fi
     # Never print raw event payloads: they may contain private reasoning.
-    if [[ "${code}" -eq 65 || "${code}" -eq 69 || "${code}" -eq 124 || "${code}" -eq 125 || "${code}" -ge 128 ]]; then
+    if [[ "${code}" -eq 65 || "${code}" -eq 69 || "${code}" -eq 70 || "${code}" -eq 124 || "${code}" -eq 125 || "${code}" -ge 128 ]]; then
       echo "Claude did not deliver a successful complete result (exit ${code}); durable evidence retained." >&2
       exit "${code}"
     fi
-  elif [[ "${code}" -eq 124 || "${code}" -eq 125 || "${code}" -ge 128 ]]; then
+  elif [[ "${code}" -eq 70 || "${code}" -eq 124 || "${code}" -eq 125 || "${code}" -ge 128 ]]; then
     if [[ -s "${tmp_stdout}" ]]; then cp "${tmp_stdout}" "${OUT}.partial"; fi
-    echo "Claude invocation interrupted or budget exhausted (exit ${code}); durable evidence retained." >&2
+    echo "Claude invocation failed, was interrupted or exhausted its budget (exit ${code}); durable evidence retained." >&2
     exit "${code}"
   fi
 
@@ -566,7 +565,12 @@ PY
       exit "${parse_code}"
     fi
   else
-    cat "${tmp_stdout}" "${tmp_stderr}" >"${tmp_out}" || true
+    if [[ "${code}" -eq 0 ]] && ! LC_ALL=C grep -q '[^[:space:]]' "${tmp_stdout}"; then
+      write_attempt_logs "${attempt}" 1 0 "${tmp_stdout}" "${tmp_stderr}"
+      echo "Claude returned no assistant output. See the recorded diagnostics." >&2
+      exit 1
+    fi
+    cat "${tmp_stdout}" "${tmp_stderr}" >"${tmp_out}"
   fi
 
   sleep_for=0

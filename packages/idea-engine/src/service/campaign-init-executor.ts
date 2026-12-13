@@ -28,8 +28,20 @@ export function executeCampaignInit(options: {
       if (replay.kind === 'error') throw new RpcError(-32603, 'internal_error', replay.payload);
       return replay.payload;
     }
-    const now = options.now();
     const seedPack = options.params.seed_pack as { seeds: Array<Record<string, unknown>> };
+    const { max_nodes: maxNodes } = options.params.budget as { max_nodes?: number };
+    if (maxNodes !== undefined && seedPack.seeds.length > maxNodes) {
+      throw new RpcError(-32001, 'budget_exhausted', {
+        reason: 'dimension_exhausted',
+        details: {
+          exhausted_dimensions: ['nodes'],
+          max_nodes: maxNodes,
+          nodes_used: 0,
+          requested: seedPack.seeds.length,
+        },
+      });
+    }
+    const now = options.now();
     const campaignId = drawUniqueId(options.createId, (id) => options.store.loadCampaign(id) !== null);
     const userRegistry = typeof options.params.abstract_problem_registry === 'object' && options.params.abstract_problem_registry
       ? options.params.abstract_problem_registry as Record<string, unknown>

@@ -31,7 +31,7 @@
         },
         {
           "command": "final-conclusions",
-          "usage": "nullius final-conclusions --run-id <id> [--note \"...\"]"
+          "usage": "nullius final-conclusions --run-id <id> [--claim <path>] [--note \"...\"]"
         },
         {
           "command": "proposal-decision",
@@ -63,11 +63,15 @@
         },
         {
           "command": "result",
-          "usage": "nullius result set-current <result-id> --run <run_id> --artifact <path> [--description \"...\"] [--supersedes <result-id>]"
+          "usage": "nullius result set-current <result-id> --run <run_id> --artifact <path> [--description \"...\"] [--supersedes <result-id>] [--source <run-id>@<sha256>]"
         },
         {
           "command": "release",
           "usage": "nullius release <target-dir> [--commit <sha>] [--tag <name>] [--actor <who>] [--dry-run]"
+        },
+        {
+          "command": "reject",
+          "usage": "nullius reject <approval_id> [--note \"...\"]"
         },
         {
           "command": "approve",
@@ -84,6 +88,10 @@
         {
           "command": "pause",
           "usage": "nullius pause [--note \"...\"]"
+        },
+        {
+          "command": "abandon",
+          "usage": "nullius abandon --run-id <run_id>"
         },
         {
           "command": "resume",

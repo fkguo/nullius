@@ -19,6 +19,8 @@ export interface VerificationProjectionFixture {
 }
 
 export interface VerificationProjectionFixtureOptions {
+  sourceRefs?: ArtifactRef[];
+  linkedIdentifiers?: VerificationSubject['linked_identifiers'];
   checkRunRefs?: ArtifactRef[];
   missingDecisiveChecks?: MissingDecisiveCheck[];
   verdictSummary?: string;
@@ -52,27 +54,28 @@ export function createVerificationProjectionFixture(
   const subjectRef: ArtifactRef = {
     uri: 'rep://run-1/artifacts/verification_subject_result.json',
     kind: 'verification_subject',
-    sha256: sha256Hex('verification-subject'),
+    sha256: '',
   };
   const verdictRef: ArtifactRef = {
     uri: 'rep://run-1/artifacts/verification_subject_verdict_result.json',
     kind: 'verification_subject_verdict',
-    sha256: sha256Hex('verification-verdict'),
+    sha256: '',
   };
   const coverageRef: ArtifactRef = {
     uri: 'rep://run-1/artifacts/verification_coverage.json',
     kind: 'verification_coverage',
-    sha256: sha256Hex('verification-coverage'),
+    sha256: '',
   };
 
-  return {
+  const fixture: VerificationProjectionFixture = {
     subject: {
       schema_version: 1,
       subject_id: 'subject-result-1',
       subject_kind: 'result',
       run_id: 'run-1',
       title: 'Bounded contour result',
-      source_refs: [{ uri: 'rep://run-1/artifacts/manifest.json', kind: 'manifest', sha256: sha256Hex('manifest') }],
+      ...(options.linkedIdentifiers ? { linked_identifiers: options.linkedIdentifiers } : {}),
+      source_refs: options.sourceRefs ?? [{ uri: 'rep://run-1/artifacts/manifest.json', kind: 'manifest', sha256: sha256Hex('manifest') }],
     },
     subjectRef,
     verdict: {
@@ -107,4 +110,8 @@ export function createVerificationProjectionFixture(
     },
     coverageRef,
   };
+  subjectRef.sha256 = sha256Hex(JSON.stringify(fixture.subject));
+  verdictRef.sha256 = sha256Hex(JSON.stringify(fixture.verdict));
+  coverageRef.sha256 = sha256Hex(JSON.stringify(fixture.coverage));
+  return fixture;
 }

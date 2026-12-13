@@ -81,7 +81,7 @@ and MUST equal the filename's `_vN` (ART-02). Write atomically (ART-03).
       // G3 — invariant / topological validation (null if not applicable to this quantity).
       "invariant_check": null,
 
-      // G4 — regression anchor (null if this IS the reference, not a variation).
+      // G4 — regression anchor (null without a dependency on an existing benchmark).
       "regression_anchor": {
         "reference": "adopted 188 fit",
         "expected": "1.9",
@@ -322,6 +322,19 @@ is a **labeled candidate** kept for follow-up or discarded — never silently pr
   its defect propagates, carries that rationale, and keeps blocking. The rationale is machine-readable:
   a present (non-null) `invariant_check` or `method_precondition` value must be an object carrying a
   non-empty one-line `threshold_basis`.
+  In a full check a reliable row cannot declare failed convergence, disagreement or a failed
+  dependent baseline. Set `regression_anchor` to null if no such dependency exists. A new
+  prediction requires no literature match. The checker verifies reported outcomes and numerical
+  consistency. Declared convergence needs a refinement comparison. Declared agreement needs
+  a tolerance and at least two distinct check records with methods, values, provenance, independence,
+  applicability, known defects and diagnostic limits. Reusing a method name is permitted. Duplicating
+  its entire record contributes one check. Absence of an entire diagnostic from the matrix cannot
+  establish inapplicability. Review which checks apply, their diagnostic power and the underlying evidence
+  separately. Keep optional precision studies in notes. A failed required diagnostic remains blocking.
+  For a declared invariant or method precondition, supply `passed: true` for a reliable result.
+  Give scalar residuals with their own nonnegative limits in the same units, as `residual` and
+  `threshold` (or `integer_residual` and `integer_residual_threshold` for an integrality test).
+  The checker compares the magnitude exactly. A purely discrete invariant may omit both.
   Checker: `python3 $SKILL_DIR/scripts/check_reliability_matrix.py numerical_reliability_matrix_v1.json`
   (exit 0 pass, 1 findings, 2 unreadable or malformed input; `--json` prints the findings). Accepted
   G0 inputs are written in at most 400 characters (an error estimate or accuracy carrying more digits
@@ -330,6 +343,19 @@ is a **labeled candidate** kept for follow-up or discarded — never silently pr
   exact (exact rationals; a quadrature total is compared through squares). It also
   checks the matrix bookkeeping: `total`, `reliable` and `not_reliable` are required and must match the
   rows, and `recorded_value`/`recorded_setting` are present exactly on `reliable` rows.
+  The checker recomputes coverage from the rows. Its default scope is the matrix contract.
+  A zero exit status is compatible with every quantity being unresolved. In JSON, `coverage`
+  gives `total`, `declared_reliable`, `not_reliable` (IDs and verdicts) and `required_ids`.
+  Read findings even when all rows claim reliability.
+  For a conclusion, append `--require-reliable ID ...` with the quantity IDs it uses.
+  Any missing or unreliable selection, absent independent comparison or matrix error blocks
+  that claim. Valid candidate rows outside the selection remain visible. A budget-only
+  inspection cannot be combined with this request. The same quantity computed by several
+  routes can have separate row IDs. Preserve the common input and the reason for each
+  discrepancy. Compare the selected IDs against the intended coverage independently.
+  For scalar check values and a simple absolute rule such as `abs < 0.02`, the checker
+  compares their spread to the stated limit. Review other metrics, units, agreement with
+  the original equations, diagnostic resolution and actual independence from source evidence.
 - `refinement` MUST contain `>=2` settings spanning at least a 2–3× range of the applicable numerical knob (resolution
   **or** size/extent/parity, whichever the value or its precondition could depend on) for any
   `converged: true`. A single setting can never establish convergence. **Bit-identical** values alone
@@ -366,7 +392,8 @@ is a **labeled candidate** kept for follow-up or discarded — never silently pr
   verdict `heterogeneous_series`; the repair is a uniform recomputation or separately identified/faceted
   series, never graphical smoothing or selective point replacement. A scalar or a result produced wholly
   within one fingerprinted run may leave the field `null`, with that run fingerprint recorded in
-  `recorded_setting` or `notes`.
+  `recorded_setting` or `notes`. Use a 64-digit SHA-256 digest (optional `sha256:` prefix).
+  The checker reads this summary. Check the point records separately before connecting a series.
 - **G6 post-correction recomputation (when applicable)**: when a defect is found in anything upstream of
   rows already recorded here, every affected row MUST be **recomputed** — not relabelled, caveated, or
   annotated in place — and the matrix MUST state which rows were recomputed after the fix and which were
@@ -386,7 +413,10 @@ is a **labeled candidate** kept for follow-up or discarded — never silently pr
   **disconfirming residual evaluated at the production setting/config** — not only at the smallest/cheapest
   setting; for a projected/effective eigenvalue, record the true-operator residual `‖Oψ − λψ‖/‖Oψ‖` and the
   variance. A precondition verified only at a smaller/cheaper setting than the recorded value does NOT
-  satisfy G7 (verdict `precondition_violated`).
+  satisfy G7 (verdict `precondition_violated`). Use the same configuration identifier or configuration
+  object for `recorded_setting`, `production_setting` and `tested_setting`. A display `label` can
+  differ when a shared `fingerprint` and all other fields agree. Resolve ambiguous descriptions
+  against the consumed settings before relying on them.
 - `cross_method` retains its field name and MUST record at least two independently constructed/executed checks, their values, tolerance, raw-input provenance, method applicability, known-defect assessment and diagnostic limits. Independent confirmation requires at least two evidence lanes independently constructed or derived and executed from a neutral question and raw inputs. Record method diversity, model-family diversity, execution independence and input independence separately. Same or similar methods, the same algorithm name, matching hashes or shared legitimate libraries do not by themselves disqualify a lane. Agent names, seeds, reworded prompts, copied answers and simple reruns of the original implementation do not establish independence. Different methods with contaminated input framing still fail. A fresh assessor must substantively inspect the actual steps, method preconditions, known defects and diagnostic power with exact source spans and reasons; a self-filled no-defect checkbox is insufficient. Missing, rejected, stale or non-diagnostic evidence does not count. Keep an explicit project-specific different-method risk requirement when that requirement tests a known shared failure mode. A different scientific model or limit regime is labeled as such and does not establish an apples-to-apples check. A rigorous certificate may be an evidence anchor, but never silently erases the two-independent-evidence floor.
 - Independence must also hold **in the setting under suspicion** (mirrors G2): an entry that inherits
   the same suspect knob value, truncation order, or extraction window as the computation it checks
@@ -410,7 +440,8 @@ is a **labeled candidate** kept for follow-up or discarded — never silently pr
   When the match claim asserts the source's *own prescription* was solved (not an independent-model
   comparison), the row MUST also state in `notes`, alongside `reference_match`, whether the transcription
   axis was gated (the frame-map elementwise identity and the as-printed run of G2's shared-model-definition
-  clause); an ungated axis is a stated limitation there, never passed silently.
+  clause). Missing notes on `source_reproduction` trigger a review warning. Inspect the content
+  manually. An unchecked transcription remains a limitation even if the numbers agree.
   Every reliable row explicitly supplies `reference_match`, including `null` where inapplicable.
   A comparison object records `comparison_kind`. Use `observable_comparison` for a comparison of
   values alone. For claims about the published calculation, provide `prescription` and `fit`,
@@ -461,8 +492,9 @@ is a **labeled candidate** kept for follow-up or discarded — never silently pr
 - **G9 gate-validity (when applicable)**: for any `reliable` verdict whose trust rests on a purpose-built
   consistency gate / validation chain (rather than only on the G1–G8 evidence in the row itself), record a
   `gate_validity` object with the reference's provenance (and why it is independent of the assumption under
-  test), whether the comparison retains the disputed degree of freedom, at least one **negative control**
-  (a known-wrong variant the gate demonstrably rejects, with margin), whether the gate runs on/against the
+  test), whether the comparison retains the disputed degree of freedom, a nonempty list of **negative controls**
+  (each named known-wrong `variant` needs `rejected: true` and a positive numerical `margin` in units
+  established by the gate evidence), whether the gate runs on/against the
   production code path, and which quantity/layer the validation covers. A missing negative control, a
   co-derived reference, a stripped comparison mode, or a sibling-path-only validation is verdict
   `circular_validation`. The field is `null` when the row's trust rests only on the G1–G8 evidence itself.

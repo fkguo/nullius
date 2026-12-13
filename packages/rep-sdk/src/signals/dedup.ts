@@ -13,7 +13,7 @@ const PRIORITY_RANK: Record<ResearchSignalPriority, number> = {
 };
 
 export function dedupSignals(
-  signals: readonly ResearchSignal[],
+  signals: Iterable<ResearchSignal>,
   dedupWindowsMs: Partial<Record<ResearchSignalType, number>> = {},
 ): ResearchSignal[] {
   const merged: ResearchSignal[] = [];

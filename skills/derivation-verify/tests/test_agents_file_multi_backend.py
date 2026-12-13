@@ -381,7 +381,7 @@ def _mk_run(answer="42"):
             return json.dumps(assessed_comparison({
                 "majority_answer": answer, "majority_size": 2, "majority_indices": [0, 1],
                 "all_equivalent": True, "outliers": "none",
-                "correct_answer_adjudicated": answer, "adjudicated_matches_majority": True,
+                "correct_answer_adjudicated": answer, "adjudication_reason": "Recomputed the sum directly.", "adjudicated_matches_majority": True,
             }, prompt))
         return json.dumps({"canonical_answer": answer, "derivation_summary": SUMMARY, "derivation": SUMMARY, "confidence": "high"})
     return run

@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "pairwise_match_v1.schema.json",
   "title": "PairwiseMatch v1",
-  "description": "Record of one judged pairwise comparison between two idea nodes under pre-committed review criteria. The panel is drawn from the third-party agent roster (agents.json): normally one seat per distinct model family, or — when the roster cannot field the cross-family floor — numbered native subagent seats of the host family, declared in panel_independence. Each panel seat votes with anchored arguments only (literature or computation anchors); unanchored arguments are discarded and counted. The outcome is written back to the external belief graph as an observation.",
+  "description": "Comparison of two research ideas. New reviews include primary-source readings and grades for the precommitted scientific criteria. The collector and assembler validate evidence bindings and recompute preferences. Earlier ungraded records are for reading only. No preference updates a posterior.",
   "type": "object",
   "required": [
     "match_id",
@@ -57,9 +57,46 @@
         "commitment_hash": {
           "type": "string",
           "pattern": "^sha256:[a-f0-9]{64}$"
+        },
+        "same_goal": {
+          "type": "object",
+          "required": [
+            "task",
+            "scale",
+            "quality"
+          ],
+          "properties": {
+            "task": {
+              "type": "string",
+              "minLength": 1
+            },
+            "scale": {
+              "type": "string",
+              "minLength": 1
+            },
+            "quality": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "additionalProperties": false
         }
       },
-      "additionalProperties": false
+      "additionalProperties": false,
+      "if": {
+        "required": [
+          "same_goal"
+        ]
+      },
+      "then": {
+        "properties": {
+          "criteria": {
+            "contains": {
+              "const": "algorithmic performance"
+            }
+          }
+        }
+      }
     },
     "panel": {
       "type": "array",
@@ -128,9 +165,82 @@
             "type": "integer",
             "minimum": 0,
             "description": "Count of arguments this seat produced that carried no literature/computation anchor and were therefore discarded before voting."
+          },
+          "research": {
+            "type": "object",
+            "required": [
+              "a",
+              "b"
+            ],
+            "properties": {
+              "a": {
+                "$ref": "#/$defs/reading"
+              },
+              "b": {
+                "$ref": "#/$defs/reading"
+              }
+            },
+            "additionalProperties": false
+          },
+          "scores": {
+            "type": "object",
+            "minProperties": 1,
+            "propertyNames": {
+              "enum": [
+                "mechanism insight",
+                "novelty",
+                "generality",
+                "new applications",
+                "problem significance",
+                "testability",
+                "algorithmic performance"
+              ]
+            },
+            "additionalProperties": {
+              "type": "object",
+              "required": [
+                "a",
+                "b"
+              ],
+              "properties": {
+                "a": {
+                  "$ref": "#/$defs/grade"
+                },
+                "b": {
+                  "$ref": "#/$defs/grade"
+                }
+              },
+              "additionalProperties": false
+            },
+            "properties": {
+              "algorithmic performance": {
+                "type": "object",
+                "required": [
+                  "a",
+                  "b"
+                ],
+                "properties": {
+                  "a": {
+                    "$ref": "#/$defs/estimate"
+                  },
+                  "b": {
+                    "$ref": "#/$defs/estimate"
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
           }
         },
-        "additionalProperties": false
+        "additionalProperties": false,
+        "dependentRequired": {
+          "research": [
+            "scores"
+          ],
+          "scores": [
+            "research"
+          ]
+        }
       }
     },
     "outcome": {
@@ -160,7 +270,7 @@
     },
     "observation_write": {
       "type": "object",
-      "description": "Whether the match outcome has been written to the external belief graph as an observation.",
+      "description": "Historical write status. Newly assembled matches leave written false.",
       "required": [
         "written"
       ],
@@ -224,28 +334,49 @@
     },
     "independent_runners": {
       "type": "boolean",
-      "description": "Whether the counted votes' independence was mechanically established: distinct underlying runner commands for every counted seat, none of them a --runner override. False marks a stub-backed or single-command panel, a degraded native subagent panel, or a tally containing an override seat's vote (an override command cannot be mechanically compared against roster-resolved seats, so its independence is unvouched even when it is in fact a distinct backend). The belief layer weights the observation accordingly. Read from the panel run report at assembly time."
+      "description": "Whether counted seats use distinguishable execution routes. This cannot establish independent evidence, independent errors or calibrated scientific value."
     },
     "statement_binding": {
       "type": "object",
       "description": "Per-side binding of the advocacy statement the judges saw: the arguing node id and the sha256 of the statement content. Written when --materials-dir is supplied at assembly (required in a real match); validated by validate_pairwise_match against the recorded node ids.",
-      "required": ["a", "b"],
+      "required": [
+        "a",
+        "b"
+      ],
       "properties": {
         "a": {
           "type": "object",
-          "required": ["idea_node_id", "content_sha256"],
+          "required": [
+            "idea_node_id",
+            "content_sha256"
+          ],
           "properties": {
-            "idea_node_id": { "type": "string", "pattern": "^[0123456789abcdefghjkmnpqrstvwxyz]{8}$" },
-            "content_sha256": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" }
+            "idea_node_id": {
+              "type": "string",
+              "pattern": "^[0123456789abcdefghjkmnpqrstvwxyz]{8}$"
+            },
+            "content_sha256": {
+              "type": "string",
+              "pattern": "^sha256:[0-9a-f]{64}$"
+            }
           },
           "additionalProperties": false
         },
         "b": {
           "type": "object",
-          "required": ["idea_node_id", "content_sha256"],
+          "required": [
+            "idea_node_id",
+            "content_sha256"
+          ],
           "properties": {
-            "idea_node_id": { "type": "string", "pattern": "^[0123456789abcdefghjkmnpqrstvwxyz]{8}$" },
-            "content_sha256": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" }
+            "idea_node_id": {
+              "type": "string",
+              "pattern": "^[0123456789abcdefghjkmnpqrstvwxyz]{8}$"
+            },
+            "content_sha256": {
+              "type": "string",
+              "pattern": "^sha256:[0-9a-f]{64}$"
+            }
           },
           "additionalProperties": false
         }
@@ -254,29 +385,39 @@
     },
     "rationale": {
       "type": "string",
-      "description": "Optional operator-supplied reason for a rematch of the same idea pair, recorded so a repeat observation carries its stated new-evidence justification."
+      "description": "Scientific reason and additional evidence for revisiting the comparison."
     }
   },
   "allOf": [
     {
       "if": {
-        "required": ["panel_independence"],
+        "required": [
+          "panel_independence"
+        ],
         "properties": {
           "panel_independence": {
             "type": "object",
-            "required": ["mode"],
+            "required": [
+              "mode"
+            ],
             "properties": {
-              "mode": { "const": "single_family" }
+              "mode": {
+                "const": "single_family"
+              }
             }
           }
         }
       },
       "then": {
         "properties": {
-          "independent_runners": { "const": false },
+          "independent_runners": {
+            "const": false
+          },
           "panel": {
             "items": {
-              "required": ["seat"]
+              "required": [
+                "seat"
+              ]
             }
           }
         }
@@ -284,13 +425,19 @@
     },
     {
       "if": {
-        "required": ["panel_independence"],
+        "required": [
+          "panel_independence"
+        ],
         "properties": {
           "panel_independence": {
             "type": "object",
-            "required": ["mode"],
+            "required": [
+              "mode"
+            ],
             "properties": {
-              "mode": { "const": "cross_family" }
+              "mode": {
+                "const": "cross_family"
+              }
             }
           }
         }
@@ -299,12 +446,122 @@
         "properties": {
           "panel": {
             "items": {
-              "not": { "required": ["seat"] }
+              "not": {
+                "required": [
+                  "seat"
+                ]
+              }
             }
           }
         }
       }
     }
   ],
-  "additionalProperties": false
+  "additionalProperties": false,
+  "$defs": {
+    "reading": {
+      "type": "object",
+      "required": [
+        "ref",
+        "locator",
+        "quote",
+        "question",
+        "finding",
+        "challenge"
+      ],
+      "properties": {
+        "ref": {
+          "type": "string",
+          "minLength": 1
+        },
+        "locator": {
+          "type": "string",
+          "minLength": 1
+        },
+        "quote": {
+          "type": "string",
+          "minLength": 1
+        },
+        "question": {
+          "type": "string",
+          "minLength": 1
+        },
+        "finding": {
+          "type": "string",
+          "minLength": 1
+        },
+        "challenge": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "additionalProperties": false
+    },
+    "grade": {
+      "type": "object",
+      "required": [
+        "score",
+        "reason"
+      ],
+      "properties": {
+        "score": {
+          "enum": [
+            0,
+            1,
+            2,
+            null
+          ]
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "additionalProperties": false
+    },
+    "estimate": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/grade",
+          "properties": {
+            "score": {
+              "type": "null"
+            }
+          },
+          "type": "object"
+        },
+        {
+          "type": "object",
+          "required": [
+            "score",
+            "reason",
+            "estimate",
+            "uncertainty"
+          ],
+          "properties": {
+            "score": {
+              "enum": [
+                0,
+                1,
+                2
+              ]
+            },
+            "reason": {
+              "type": "string",
+              "minLength": 1
+            },
+            "estimate": {
+              "type": "string",
+              "minLength": 1
+            },
+            "uncertainty": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    }
+  }
 }

@@ -253,6 +253,14 @@ class NotebookSectionCollectorTest(unittest.TestCase):
             for needle in must_survive:
                 self.assertIn(needle, blob, f"{label}: lost {needle!r} from {references}")
 
+    def test_visible_reference_headings_and_examples(self):
+        for header in ("## **12. References**", "  ## 参考文献： ##", "## references (required)"):
+            text = ("## References in progress\n- pending\n"
+                    "~~~~\n## References\n- example\n~~~~\n"
+                    "<!--\n## References\n- hidden\n-->\n"
+                    + header + "\n1) Visible source\n")
+            self.assertEqual(_collect_notebook_sections(text), (["References in progress"], ["- Visible source"]))
+
     def test_references_stop_at_the_next_heading(self):
         notebook = (
             "# Notebook\n\n## References\n\n"

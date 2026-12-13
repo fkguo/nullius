@@ -10,15 +10,14 @@ import os
 from pathlib import Path
 import re
 import shutil
-import signal
-import subprocess
 import sys
 import tempfile
 import time
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from dsh_runtime import incompatible, RunError, runtime, overlay, check_runtime_identity
+from dsh_runtime import (check_runtime_identity, incompatible, overlay, ProcessInterrupted,
+                         run_bounded, RunError, runtime)
 from dsh_session import check_events
 
 
@@ -30,7 +29,8 @@ def write_json(path: Path, value: object) -> None:
     path.write_text(json.dumps(value, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
 
-def publish_output(path: Path, raw: bytes, deadline: float | None = None) -> None:
+def publish_output(path: Path, raw: bytes, deadline: float | None = None, *,
+                   completion: tuple[Path, dict] | None = None) -> None:
     """Publish complete bytes atomically without replacing an existing delivery."""
     fd, name = tempfile.mkstemp(prefix=".dsh-output-", dir=path.parent)
     temporary = Path(name)
@@ -42,6 +42,20 @@ def publish_output(path: Path, raw: bytes, deadline: float | None = None) -> Non
         if deadline is not None and time.monotonic() >= deadline:
             raise RunError("deadline exhausted before atomic output publication")
         os.link(temporary, path)
+        if completion is not None:
+            receipt_path, completed = completion
+            pending = receipt_path.with_suffix(".tmp")
+            try:
+                write_json(pending, completed)
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise RunError("deadline exhausted before recording completion")
+                os.replace(pending, receipt_path)
+            except BaseException:
+                # Undo only the link we published, never another writer's file.
+                if os.path.samestat(path.lstat(), temporary.lstat()):
+                    path.unlink()
+                pending.unlink(missing_ok=True)
+                raise
     finally:
         try:
             temporary.unlink(missing_ok=True)
@@ -81,29 +95,6 @@ def provider_profile(raw: bytes, model: str, cap: int | None, effort: str | None
         profile["reasoning"] = effort
     profile["retryPolicy"] = {"mode": "normal", "maxRetries": 0}
     return profile
-
-
-def terminate(proc: subprocess.Popen) -> None:
-    # Repeated user cancellation must not abort cleanup and orphan the group.
-    handlers = {s: signal.signal(s, signal.SIG_IGN) for s in (signal.SIGTERM, signal.SIGINT)}
-    try:
-        try:
-            os.killpg(proc.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
-        try:
-            proc.wait(timeout=1)
-        except subprocess.TimeoutExpired:
-            pass
-        # The leader may exit while descendants ignore TERM.
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        proc.wait()
-    finally:
-        for signum, handler in handlers.items():
-            signal.signal(signum, handler)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -197,30 +188,20 @@ def main(argv: list[str] | None = None) -> int:
         stdout = run / "stdout.txt"
         stderr = run / "stderr.txt"
         with stdout.open("wb") as sout, stderr.open("wb") as serr:
-            remaining = args.timeout_secs - (time.monotonic() - started)
-            if remaining <= 0:
-                raise RunError("deadline exhausted before launch")
-            proc = subprocess.Popen(cmd, cwd=run / "workspace", env=env, stdout=sout, stderr=serr, start_new_session=True)
-            old_term = signal.getsignal(signal.SIGTERM)
-            def cancel(_signum, _frame):
-                raise KeyboardInterrupt
-            signal.signal(signal.SIGTERM, cancel)
+            deadline = started + args.timeout_secs
             try:
-                proc.wait(timeout=remaining)
-            except (subprocess.TimeoutExpired, KeyboardInterrupt):
-                terminate(proc)
+                exit_code = run_bounded(cmd, run / "workspace", env, sout, serr, deadline)
+            except ProcessInterrupted:
                 partial = stdout.read_bytes()
                 if partial.strip():
                     (run / "output.partial").write_bytes(partial)
                 receipt["status"] = "interrupted"
-                raise RunError("deadline or cancellation interrupted the local process group")
-            finally:
-                signal.signal(signal.SIGTERM, old_term)
-        receipt["exit_code"] = proc.returncode
+                raise
+        receipt.update(status="failed", exit_code=exit_code)  # a dispatch occurred
         raw = stdout.read_bytes()
         if raw.strip():
             (run / "output.partial").write_bytes(raw)
-        if proc.returncode != 0:
+        if exit_code != 0:
             raise RunError("DSH exited unsuccessfully; retain stderr and session log as failure evidence")
         logs = list((run / "home/sessions").rglob("session*.jsonl"))
         if len(logs) != 1:
@@ -231,7 +212,10 @@ def main(argv: list[str] | None = None) -> int:
         if not events or not isinstance(events[0], dict) or events[0].get("version") != 4:
             observed = events[0].get("version") if events and isinstance(events[0], dict) else None
             raise incompatible(identity["version"], f"unsupported session header version {observed!r}; expected 4")
-        final, evidence = check_events(events, args.provider, args.model, args.max_tokens, args.reasoning, str(run / "workspace"))
+        try:
+            final, evidence = check_events(events, args.provider, args.model, args.max_tokens, args.reasoning, str(run / "workspace"))
+        except AttributeError as exc:
+            raise RunError("malformed nested session event") from exc
         if raw.decode("utf-8") != final + "\n":
             raise RunError("stdout differs from the complete committed final assistant text")
         if time.monotonic() - started >= args.timeout_secs:
@@ -240,10 +224,11 @@ def main(argv: list[str] | None = None) -> int:
         if time.monotonic() >= started + args.timeout_secs:
             raise RunError("deadline exhausted during runtime identity verification")
         out.parent.mkdir(parents=True, exist_ok=True)
-        receipt.update(status="completed", evidence=evidence, output_sha256=digest(raw), session_log=str(logs[0]))
+        receipt.update(evidence=evidence, output_sha256=digest(raw), session_log=str(logs[0]))
         receipt["elapsed_secs"] = time.monotonic() - started
-        write_json(run / "receipt.json", receipt)
-        publish_output(out, raw, started + args.timeout_secs)
+        publish_output(out, raw, deadline,
+                       completion=(run / "receipt.json", {**receipt, "status": "completed"}))
+        receipt["status"] = "completed"
         return 0
     except (RunError, OSError, ValueError, KeyError, TypeError) as exc:
         receipt["error"] = str(exc) if isinstance(exc, RunError) else f"invalid input or runtime evidence ({type(exc).__name__})"

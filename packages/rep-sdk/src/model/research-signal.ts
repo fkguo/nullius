@@ -77,6 +77,8 @@ export interface CrossCheckOpportunityPayload {
 
 export interface StagnationPayload {
   consecutive_empty_cycles: number;
+  publication_count?: number;
+  repeat_publication_count?: number;
   threshold: number;
   current_strategy?: string;
   last_productive_cycle?: string;

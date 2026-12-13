@@ -46,7 +46,7 @@ describe('M-21 R2: compactPapersInResult raw array handling', () => {
     collaborations: ['LHCb'],
   };
 
-  it('compacts raw PaperSummary[] array (get_references return format)', () => {
+  it('compacts a raw PaperSummary[] array', () => {
     const raw = [fullPaper, { ...fullPaper, recid: '456', title: 'Another Paper' }];
     const result = compactPapersInResult(raw);
     expect(Array.isArray(result)).toBe(true);

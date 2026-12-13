@@ -4,7 +4,8 @@
  * Domain-agnostic: no INSPIRE dependency.
  */
 
-import { normalizeArxivId, getArxivSource, type ArxivSourceResult } from './arxivSource.js';
+import { invalidParams } from '@nullius/shared';
+import { normalizeArxivRevision, getArxivSource, type ArxivSourceResult } from './arxivSource.js';
 import { getDownloadUrls, type GetDownloadUrlsResult } from './downloadUrls.js';
 import { getPaperContent, type GetPaperContentResult } from './paperContent.js';
 
@@ -19,6 +20,8 @@ export interface SourceOptions {
   extract?: boolean;
   output_dir?: string;
   check_availability?: boolean;
+  refresh?: boolean;
+  manifest_sha256?: string;
 }
 
 export interface PaperSourceParams {
@@ -32,7 +35,7 @@ export interface PaperSourceResult {
   identifier: string;
   provenance: {
     downloaded: boolean;
-    retrieval_level: 'none' | 'urls_only' | 'metadata_only' | 'latex_source' | 'pdf_only';
+    retrieval_level: 'none' | 'urls_only' | 'metadata_only' | 'latex_source' | 'archive' | 'pdf_only';
     source_available?: boolean | null;
   };
   urls?: GetDownloadUrlsResult;
@@ -46,12 +49,17 @@ export interface PaperSourceResult {
 
 /**
  * Unified paper source access.
- * Identifier must be a valid arXiv ID (use normalizeArxivId).
+ * Identifier must be a valid arXiv ID (use normalizeArxivRevision).
  */
 export async function accessPaperSource(
   params: PaperSourceParams
 ): Promise<PaperSourceResult> {
   const { identifier, mode, options = {} } = params;
+
+  if (options.manifest_sha256 && options.refresh) throw invalidParams('Cannot refresh a pinned snapshot');
+  if ((options.refresh || options.manifest_sha256) && mode !== 'content') {
+    throw invalidParams('refresh and manifest_sha256 require content mode');
+  }
 
   const result: PaperSourceResult = {
     mode,
@@ -74,12 +82,14 @@ export async function accessPaperSource(
         prefer: options.prefer,
         extract: options.extract,
         output_dir: options.output_dir,
+        refresh: options.refresh,
+        manifest_sha256: options.manifest_sha256,
       });
       break;
     }
 
     case 'metadata': {
-      const arxivId = normalizeArxivId(identifier);
+      const arxivId = normalizeArxivRevision(identifier);
       if (!arxivId) throw new Error(`Invalid arXiv ID: ${identifier}`);
       result.metadata = await getArxivSource(arxivId);
       break;
@@ -125,11 +135,14 @@ function buildProvenance(
 
   if (mode === 'content') {
     const c = result.content;
+    if (c?.success && c.source_type === 'archive') {
+      return { downloaded: c.downloaded === true, retrieval_level: 'archive', source_available: null };
+    }
     if (c?.success && c.source_type === 'latex') {
-      return { downloaded: true, retrieval_level: 'latex_source', source_available: true };
+      return { downloaded: c.downloaded === true, retrieval_level: 'latex_source', source_available: true };
     }
     if (c?.success && c.source_type === 'pdf') {
-      return { downloaded: true, retrieval_level: 'pdf_only' };
+      return { downloaded: c.downloaded === true, retrieval_level: 'pdf_only' };
     }
     return { downloaded: false, retrieval_level: 'none' };
   }

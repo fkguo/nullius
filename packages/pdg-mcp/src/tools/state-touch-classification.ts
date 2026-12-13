@@ -5,7 +5,8 @@
  * through the pdg-mcp standalone dispatcher are NO_STATE_TOUCH:
  *
  *   - info / find_particle / find_reference / get_reference / get_property
- *     → read-only SQLite queries, no fs writes
+ *     → read-only SQLite queries. info hashes a temporary private snapshot.
+ *       No project files are written.
  *   - get / get_decays / get_measurements / batch
  *     → write JSON/JSONL artifacts via `writeJsonArtifact` /
  *       `writeJsonlArtifact` to `getArtifactsDir()` = `~/.nullius/hep-mcp/pdg/artifacts/`

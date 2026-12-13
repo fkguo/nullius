@@ -14,6 +14,11 @@ const STATUS_CHANGING_EVENTS: Array<[string, string, Record<string, unknown>]> =
   ['approval_approved', 'running', { category: 'A1' }], // state-manager.ts approve (non-final)
   ['approval_approved', 'completed', { category: 'A5' }],
   ['approval_rejected', 'paused', {}],
+  ['approval_rejected', 'rejected', { terminal: true }],
+  ['native_execution_abandoned', 'rejected', {}],
+  ['native_preflight_failed', 'failed', {}],
+  ['native_retry_requested', 'running', {}],
+  ['resumed', 'awaiting_approval', { to: 'awaiting_approval' }],
   ['approval_requested', 'awaiting_approval', {}],
   ['planning_started', 'running', {}],                  // computation/bridge.ts
   ['execution_completed', 'completed', {}],             // computation/runner.ts
@@ -21,6 +26,10 @@ const STATUS_CHANGING_EVENTS: Array<[string, string, Record<string, unknown>]> =
 ];
 
 describe('ledger status derivation covers every status-changing event name', () => {
+  it.each(['verification_recorded', 'proposal_suppressed', 'proposal_decision_recorded', 'skill_proposal_generated',
+    'repair_mutation_proposed', 'opportunity_proposals_recorded', 'computation_derivation_incomplete'])('keeps the terminal status under %s', name => {
+    expect(deriveLedgerStatusFromOperatorEvent(name, {}, 'failed')).toEqual({ status: 'failed', unmappedEvent: null });
+  });
   for (const [eventType, expected, details] of STATUS_CHANGING_EVENTS) {
     it(`${eventType} -> ${expected}`, () => {
       const result = deriveLedgerStatusFromOperatorEvent(eventType, details, 'unknown');

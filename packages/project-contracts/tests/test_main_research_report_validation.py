@@ -1,10 +1,39 @@
 from __future__ import annotations
 
 import re
+from pathlib import Path
 
 import pytest
 
-from report_contract_fixtures import complete_report, error_codes, validate_single_report
+from report_contract_fixtures import (
+    complete_report, error_codes, validate_main_research_report, validate_single_report,
+    write_registry, write_report,
+)
+
+
+@pytest.mark.parametrize("label,code", [
+    ("Human-readable evidence chain", "machine_provenance_substitutes_for_human_evidence"),
+    ("Human-readable validation evidence", "validation_evidence_not_human_readable"),
+])
+def test_each_evidence_field_needs_its_own_clickable_link(label: str, code: str) -> None:
+    report = re.sub(rf"(?m)^- {label}: .*", lambda _: rf"- {label}: \[note](../evidence.md)",
+                    complete_report("report-a"))
+    assert error_codes(validate_single_report(report)) == {code}
+
+
+def test_evidence_cannot_escape_via_a_relative_link_or_symlink(tmp_path: Path) -> None:
+    root = tmp_path / "project"
+    root.mkdir()
+    outside = tmp_path / "private.md"
+    outside.write_text("Outside the project", encoding="utf-8")
+    (root / "alias.md").symlink_to(outside)
+    for target in ("../../private.md", "../alias.md", "../%2e%2e/private.md"):
+        report = complete_report("report-a").replace("../evidence.md", target)
+        path, digest = write_report(root, "report-a", text=report)
+        write_registry(root, "report-a", [("report-a", path, digest, "none", "none")])
+        assert error_codes(validate_main_research_report(root)) == {
+            "machine_provenance_substitutes_for_human_evidence", "validation_evidence_not_human_readable",
+        }
 
 
 @pytest.mark.parametrize(

@@ -1,3 +1,4 @@
+import { normalizeArxivRevision } from '../source/arxivId.js';
 import * as fs from 'fs/promises';
 import * as os from 'os';
 import * as path from 'path';
@@ -152,6 +153,10 @@ function validateArxivRedirectTarget(location: string, currentUrl: string): stri
   }
   if (!ARXIV_ALLOWED_HOSTS.has(target.hostname)) {
     throw upstreamError(`arXiv redirect blocked (host not in allow-list): ${target.hostname}`);
+  }
+  const requested = normalizeArxivRevision(currentUrl);
+  if (requested && /v\d+$/.test(requested) && normalizeArxivRevision(target.href) !== requested) {
+    throw upstreamError('arXiv redirect changes the requested revision: ' + requested);
   }
   return target.toString();
 }

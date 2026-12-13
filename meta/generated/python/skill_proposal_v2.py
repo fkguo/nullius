@@ -98,7 +98,7 @@ class EvidenceTrace(BaseModel):
         extra="forbid",
     )
     trace_id: Annotated[str, Field(pattern="^[0123456789abcdefghjkmnpqrstvwxyz]{8}$")]
-    run_id: Annotated[str, Field(pattern="^run_[0-9a-z-]+$")]
+    run_id: Annotated[str, Field(min_length=1)]
     file_path: str
     timestamp: AwareDatetime
     artifact_uri: Annotated[
@@ -177,7 +177,7 @@ class SkillproposalV2(BaseModel):
     evidence_traces: Annotated[
         list[EvidenceTrace],
         Field(
-            description="Concrete trace events that evidence this pattern. Must include ≥3 instances for agent_trace origin.",
+            description="Supporting references. An agent trace requires at least three references, which may include a manifest and receipts from two distinct executions. Count observations separately.",
             min_length=1,
         ),
     ]

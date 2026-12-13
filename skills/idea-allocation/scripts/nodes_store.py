@@ -38,16 +38,16 @@ Each node object carries:
 - ``posterior`` (optional): ``{"value": float in [0, 1],
   "evidence_count": int >= 0, "updated_at": ISO 8601 date-time,
   "gaia_package_ref": optional string, "status": optional one of "current" |
-  "provisional" | "stale"}``. A missing status is NOT current (the engine's
-  ranking gate reads it the same way); the posterior is produced by the belief
-  graph, and this decision layer only reads it.
+  "provisional" | "stale", "extraction": optional provenance object}``.
+  New allocations require ``assessment_scope: scientific_merit`` and the
+  applicable explicit status. Older records without a scope stay readable
+  as history, including under their original extraction digest.
 - ``literature_coverage`` (optional): ``{"status": one of "saturated" |
   "coverage_incomplete" | "metadata_only", "survey_ref": optional string,
-  "close_prior_matrix_ref": optional string, "exploratory_allocation": optional
-  bool}``. Missing means ``metadata_only``. Scoring eligibility requires BOTH
-  close-prior refs plus ``saturated`` status, or ``coverage_incomplete`` with
-  ``exploratory_allocation`` explicitly true — a status label without the refs
-  is not eligible (the engine's gate reads it the same way).
+  "close_prior_matrix_ref": optional string, "report_ref": optional pinned file,
+  "exploratory_allocation": optional bool}``. Missing means ``metadata_only``.
+  Scoring requires BOTH close-prior refs and saturated coverage. Explicit
+  exploration applies only to unsampled provisional reconnaissance.
 - ``activation_condition`` (required when ``lifecycle_state`` is
   ``"waiting_activation"`` — the external condition to become actionable — or
   ``"admission_blocked"`` — the missing evidence admission needs):
@@ -66,6 +66,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import struct
 import uuid
 from datetime import datetime
 from pathlib import Path
@@ -99,6 +100,9 @@ LITERATURE_COVERAGE_STATUSES = ("saturated", "coverage_incomplete", "metadata_on
 POSTERIOR_STATUSES = ("current", "provisional", "stale")
 
 METHOD_NAME = "thompson_sampling"
+ALGORITHM_VERSION = 2
+ASSESSMENT_SCOPE = "scientific_merit"
+_PINNED_FILE = re.compile(r"project://[^\s#/][^\s#]*#sha256:[0-9a-f]{64}")
 
 # Engine short-id convention for handle ids (decision_id, campaign_id, node_id):
 # 8 chars of lowercase Crockford base32 — digits + lowercase letters excluding
@@ -126,19 +130,13 @@ ACTIVATION_KEY_NAMESPACE = uuid.uuid5(
 
 
 def derive_decision_id(
-    campaign_id: str, seed: int, generated_at: str, nodes_digest: str
+    campaign_id: str, seed: int, generated_at: str, inputs: Dict[str, Any]
 ) -> str:
-    """Deterministic engine-convention decision id.
-
-    Successor of the retired uuid5 derivation, over the SAME semantic inputs
-    (campaign id, seed, generated_at, store digest) plus the fixed domain
-    prefix that replaces the uuid5 namespace: sha256 the canonical input
-    string, then map the first ``SHORT_ID_LENGTH`` digest bytes into
-    ``SHORT_ID_ALPHABET`` via ``byte % 32``. Because 256 % 32 == 0, every
-    byte maps uniformly onto the 32-symbol alphabet — no bias. Same inputs
-    always give the same id; no hidden randomness.
-    """
-    material = f"{_DECISION_ID_DOMAIN}|{campaign_id}|{seed}|{generated_at}|{nodes_digest}"
+    """Short handle over all effective inputs, including unused capacity."""
+    material = json.dumps(
+        [_DECISION_ID_DOMAIN, METHOD_NAME, campaign_id, seed, generated_at, inputs],
+        sort_keys=True, separators=(",", ":"),
+    )
     digest = hashlib.sha256(material.encode("utf-8")).digest()
     alphabet_size = len(SHORT_ID_ALPHABET)
     return "".join(
@@ -203,9 +201,51 @@ def _validate_posterior(node_id: str, posterior: Any, problems: List[str]) -> No
     ref = posterior.get("gaia_package_ref")
     if ref is not None and not isinstance(ref, str):
         problems.append(f"{prefix}.gaia_package_ref must be a string when present, got {ref!r}")
+    if "assessment_scope" in posterior and posterior["assessment_scope"] != ASSESSMENT_SCOPE:
+        problems.append(f"{prefix}.assessment_scope must be {ASSESSMENT_SCOPE!r} when present")
     status = posterior.get("status", "current")
     if status not in POSTERIOR_STATUSES:
         problems.append(f"{prefix}.status must be one of {list(POSTERIOR_STATUSES)} when present, got {status!r}")
+
+
+def _validate_extraction(
+    campaign_id: Optional[str], node: Dict[str, Any], problems: List[str]
+) -> None:
+    """Check the stored binding without re-opening or executing project files."""
+    posterior = node.get("posterior") or {}
+    if "extraction" not in posterior:
+        return
+    prefix = f"node {node['node_id']!r}: posterior.extraction"
+    record = posterior["extraction"]
+    fields = {"version", "root_label", "campaign_id", "node_id", "revision",
+              "ir_ref", "beliefs_ref", "digest"}
+    if not isinstance(record, dict) or set(record) != fields:
+        problems.append(f"{prefix} missing or unexpected fields")
+        return
+    graph = posterior.get("gaia_package_ref")
+    revision = record["revision"]
+    if (
+        record["campaign_id"] != campaign_id or record["node_id"] != node["node_id"]
+        or record["root_label"] != "worth" or not _is_int(record["version"])
+        or record["version"] != 1 or not _is_int(revision) or revision < 1
+        or ("assessment_scope" in posterior and "revision" not in node)
+        or ("revision" in node and (not _is_int(node["revision"]) or revision >= node["revision"]))
+        or not node["literature_coverage"].get("report_ref")
+        or not all(isinstance(ref, str) and _PINNED_FILE.fullmatch(ref)
+                   for ref in (record["ir_ref"], record["beliefs_ref"], graph))
+        or not record["ir_ref"].endswith("#" + graph.split("#")[1])
+    ):
+        problems.append(f"{prefix} inconsistent target, revision, graph or report")
+        return
+    basis = dict(record)
+    digest = basis.pop("digest")
+    if "assessment_scope" in posterior:
+        basis["assessment_scope"] = posterior["assessment_scope"]
+    basis.update(gaia_package_ref=graph, evidence_count=posterior["evidence_count"],
+                 value_hex=struct.pack(">d", posterior["value"]).hex())
+    encoded = json.dumps(basis, sort_keys=True, separators=(",", ":")).encode()
+    if digest != "sha256:" + hashlib.sha256(encoded).hexdigest():
+        problems.append(f"{prefix} digest mismatch")
 
 
 def _validate_literature_coverage(
@@ -226,6 +266,7 @@ def _validate_literature_coverage(
         "status",
         "survey_ref",
         "close_prior_matrix_ref",
+        "report_ref",
         "exploratory_allocation",
     }
     extra = sorted(key for key in coverage if key not in allowed_keys)
@@ -246,6 +287,10 @@ def _validate_literature_coverage(
         problems.append(
             f"{prefix}.exploratory_allocation is only allowed when status is 'coverage_incomplete'"
         )
+    if "report_ref" in coverage and (
+        not isinstance(coverage["report_ref"], str) or not _PINNED_FILE.fullmatch(coverage["report_ref"])
+    ):
+        problems.append(f"{prefix}.report_ref must be a pinned project file")
     for field in ("survey_ref", "close_prior_matrix_ref"):
         ref = coverage.get(field)
         if ref is not None and (not isinstance(ref, str) or not ref.strip()):
@@ -255,7 +300,7 @@ def _validate_literature_coverage(
         "status": status,
         "exploratory_allocation": exploratory,
     }
-    for field in ("survey_ref", "close_prior_matrix_ref"):
+    for field in ("survey_ref", "close_prior_matrix_ref", "report_ref"):
         ref = coverage.get(field)
         if isinstance(ref, str) and ref.strip():
             normalized[field] = ref
@@ -401,6 +446,8 @@ def load_nodes_file(
                 f"node_id {node_id!r} is not an engine short id ({SHORT_ID_RE.pattern})"
             )
             continue
+        if "campaign_id" in node and node["campaign_id"] != campaign_id:
+            problems.append(f"node {node_id!r}: campaign_id mismatch with allocation campaign")
         if node_id in seen_ids:
             problems.append(f"duplicate node_id {node_id!r}")
             continue
@@ -411,7 +458,7 @@ def load_nodes_file(
             hint = (
                 " (missing or legacy value: the engine lifecycle state machine has no"
                 " default; migrate the store — no posterior -> 'candidate',"
-                " posterior.status=current with scoring-eligible coverage -> 'admitted',"
+                " current scientific-merit posterior with eligible coverage -> 'admitted',"
                 " otherwise -> 'needs_refresh')"
                 if state is None or state == "active"
                 else ""
@@ -422,9 +469,12 @@ def load_nodes_file(
             )
             continue
 
+        before = len(problems)
         if node.get("posterior") is not None:
             _validate_posterior(node_id, node["posterior"], problems)
         _validate_literature_coverage(node_id, node, problems)
+        if len(problems) == before:
+            _validate_extraction(campaign_id, node, problems)
 
         condition = node.get("activation_condition")
         if state in CONDITION_CARRYING_STATES:
@@ -448,6 +498,12 @@ def literature_coverage(node: Dict[str, Any]) -> Dict[str, Any]:
     if isinstance(coverage, dict):
         return coverage
     return {"status": "metadata_only", "exploratory_allocation": False}
+
+
+def has_scientific_assessment(node: Dict[str, Any]) -> bool:
+    """Treat only an explicitly scoped scientific assessment as guidance."""
+    posterior = node.get("posterior")
+    return isinstance(posterior, dict) and posterior.get("assessment_scope") == ASSESSMENT_SCOPE
 
 
 def posterior_status(node: Dict[str, Any]) -> Optional[str]:
@@ -475,28 +531,25 @@ def has_close_prior_refs(coverage: Dict[str, Any]) -> bool:
 
 
 def allocation_eligible_from_coverage(coverage: Dict[str, Any]) -> bool:
-    """Close-prior gate exactly as the engine checks it (isPortfolioScoringEligible):
-    BOTH close-prior refs recorded (survey + matrix), AND saturated coverage or
-    coverage_incomplete with the explicit exploratory waiver. A status label
-    without the refs is not scoring-eligible — the survey and matrix are what
-    make the label auditable."""
-    if not has_close_prior_refs(coverage):
-        return False
-    status = coverage.get("status")
-    return status == "saturated" or (
-        status == "coverage_incomplete" and coverage.get("exploratory_allocation") is True
+    """The formal ranking gate also governs return to admitted."""
+    return (
+        has_close_prior_refs(coverage)
+        and coverage.get("status") == "saturated"
+        and coverage.get("exploratory_allocation") is not True
     )
 
 
 def waiting_return_state(node: Dict[str, Any]) -> str:
     """The engine-legal state a waiting_activation node returns to, derived
     from its stored data the same way the engine checks entry preconditions:
-    no posterior -> candidate; current posterior with scoring-eligible
+    no posterior -> candidate; current scientific assessment with eligible
     coverage -> admitted; any other posterior -> needs_refresh."""
     if node.get("posterior") is None:
         return "candidate"
-    if posterior_status(node) == "current" and allocation_eligible_from_coverage(
-        literature_coverage(node)
+    if (
+        has_scientific_assessment(node)
+        and posterior_status(node) == "current"
+        and allocation_eligible_from_coverage(literature_coverage(node))
     ):
         return "admitted"
     return "needs_refresh"

@@ -43,7 +43,7 @@ function workspacePackageName(specifier: string): string {
   return specifier.split('/').slice(0, 2).join('/');
 }
 
-function findWorkspaceImportOffenders(source: string): string[] {
+function findWorkspaceImportOffenders(source: string, relativePath: string): string[] {
   const offenders: string[] = [];
   const importPattern = /['"](@nullius\/[^'"]+)['"]/g;
   for (const [index, line] of source.split('\n').entries()) {
@@ -51,6 +51,9 @@ function findWorkspaceImportOffenders(source: string): string[] {
     if (!/(?:^\s*import\b|^\s*export\b|\bfrom\s*['"]|\bimport\s*\()/.test(line)) continue;
     importPattern.lastIndex = 0;
     for (const match of line.matchAll(importPattern)) {
+      if (match[1] === '@nullius/idea-engine/handoff' && [
+        'computation/idea-source.ts', 'computation/staged-idea-artifacts.ts',
+      ].includes(relativePath)) continue;
       if (!ALLOWED_WORKSPACE_IMPORTS.has(workspacePackageName(match[1]!))) {
         offenders.push(`L${index + 1}:${match[1]}`);
       }
@@ -96,6 +99,7 @@ function packageDependencyOffenders(packageJsonPath: string): string[] {
     const entries = packageJson[group];
     if (!entries || typeof entries !== 'object' || Array.isArray(entries)) continue;
     for (const name of Object.keys(entries)) {
+      if (name === '@nullius/idea-engine' && group === 'dependencies') continue;
       if (name.startsWith('@nullius/') && !ALLOWED_WORKSPACE_IMPORTS.has(name)) {
         offenders.push(`${group}:${name}`);
       }
@@ -130,16 +134,26 @@ function findScatteredRunReadModelLedgerReads(source: string): string[] {
 }
 
 describe('orchestrator package boundary', () => {
-  it('keeps orchestrator source limited to shared plus checked-in literature workflow-pack workspace dependencies', () => {
+  it('limits workspace imports to shared, the literature workflow pack and the read-only promotion boundary', () => {
     const repoRoot = repoRootFromThisFile();
     const srcRoot = path.join(repoRoot, 'packages', 'orchestrator', 'src');
     const offenders = collectTsFiles(srcRoot).flatMap(filePath => {
       const relPath = path.relative(repoRoot, filePath);
       const source = fs.readFileSync(filePath, 'utf-8');
-      return findWorkspaceImportOffenders(source).map(match => `${relPath}:${match}`);
+      return findWorkspaceImportOffenders(source, path.relative(srcRoot, filePath).split(path.sep).join('/')).map(match => `${relPath}:${match}`);
     });
 
     expect(offenders).toEqual([]);
+  });
+
+  it('keeps campaign mutation APIs out of all orchestrator modules', () => {
+    const adapter = 'computation/idea-source.ts';
+    const read = "import { committedHandoffRef } from '@nullius/idea-engine/handoff';";
+    expect(findWorkspaceImportOffenders(read, adapter)).toEqual([]);
+    expect(findWorkspaceImportOffenders(read, 'cli.ts')).toHaveLength(1);
+    for (const name of ['@nullius/idea-engine', '@nullius/idea-engine/dist/index.js', '@nullius/idea-mcp']) {
+      expect(findWorkspaceImportOffenders(`import { IdeaEngineRpcService } from '${name}';`, adapter)).toHaveLength(1);
+    }
   });
 
   it('keeps orchestrator free of UI and app-shell imports/dependencies', () => {

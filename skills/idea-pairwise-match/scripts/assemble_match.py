@@ -10,14 +10,13 @@ outcome, validates the artifact field by field, and writes it to
 
     <campaign>/artifacts/matches/match-<match_id>.json
 
-with observation_write.written = false. The belief layer flips that flag
-when the observation is absorbed into the argument graph.
+with observation_write.written = false. No score is changed by assembly.
 
 Rematch guard: if the campaign already holds a match for the same unordered
 idea pair, assembling a new one requires --rationale (a new-evidence reason),
 which is recorded in the artifact's optional "rationale" field.
 
-The outcome-to-likelihood mapping below is the fixed shared table
+The historical outcome labels below are documented in the shared table
 (MAPPING_TABLE_TEXT); the identical text appears in SKILL.md and a test keeps
 the two copies byte-for-byte in sync.
 
@@ -27,7 +26,6 @@ Standard library only. Python >= 3.9.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import re
 import secrets
@@ -48,26 +46,15 @@ VOTE_VALUES = run_panel.VOTE_VALUES
 ANCHOR_TYPES = run_panel.ANCHOR_TYPES
 
 MAPPING_TABLE_TEXT = """\
-Fixed vote-outcome to likelihood-tier mapping, shared verbatim between this
-skill and the belief-layer skill (idea-posterior); never edit one copy alone.
+Report the votes for each idea and the individual ties separately.
+For at least three valid seats, the conventional grades are:
 
-- Unanimous win: at least 3 valid votes were cast and the losing idea
-  received zero votes. Maps to likelihood tier 10. Individual "tie" votes
-  count toward the valid-vote total and are not votes for the losing idea,
-  so a win with some tie votes but zero opposing votes is still unanimous.
-- Split win: a majority winner exists and the losing idea received at least
-  one vote. Maps to likelihood tier 3.
-- Tie: equal vote counts for the two ideas. No observation is produced.
+- Win with zero opposing votes, including a win with individual ties, tier 10.
+- Win with at least one opposing vote, tier 3.
+- Equal numbers of votes for both ideas, tie and no observation.
 
-Direction is symmetric: one match yields one observation; "the winner's
-worth rises" and "the loser's worth falls" are the same observation stated
-two ways, absorbed once, never double-counted.
-
-Why the tiers stop at 10: the tiers are Jeffreys-style Bayes-factor grades
-(3 / 10 / 30). A single pairwise match is capped at the substantial grade
-(10) and never earns the strong grade (30), so that one panel's votes cannot
-overwhelm the literature and computation anchors accumulated in the argument
-graph. The cap is part of the honesty discipline on evidence weights.
+The grades describe the tally. They do not estimate likelihood ratios
+or measure independence on this task.
 """
 
 # Engine short-id convention for handle ids (match_id, campaign_id, node ids):
@@ -89,7 +76,7 @@ PANEL_ENTRY_KEYS = {
 }
 # A single-family (native subagent) panel numbers its seats; a cross-family
 # panel must not carry the key at all.
-PANEL_ENTRY_OPTIONAL_KEYS = {"seat"}
+PANEL_ENTRY_OPTIONAL_KEYS = {"seat", "research", "scores"}
 ARGUMENT_KEYS = {"argument", "anchor_type", "anchor_ref"}
 OUTCOME_KEYS = {"winner", "vote_margin", "decided_at"}
 PANEL_INDEPENDENCE_KEYS = {"mode", "families_present", "families_absent"}
@@ -162,8 +149,9 @@ def observation_tier(tally):
         return None, "tie: no observation is produced"
     loser_votes = tally["votes_b"] if tally["winner"] == "a" else tally["votes_a"]
     if loser_votes == 0 and tally["n_valid"] >= MIN_FAMILIES:
-        return 10, "unanimous win: likelihood tier 10"
-    return 3, "split win: likelihood tier 3"
+        label = "win with ties and no opposition" if tally["ties"] else "unanimous win"
+        return 10, label + ": tier 10"
+    return 3, "split win: tier 3"
 
 
 # ---------------------------------------------------------------------------
@@ -217,7 +205,14 @@ def validate_pairwise_match(obj):
 
     committed_at = None
     if "criteria_commitment" in obj:
-        problems = commit_criteria.validate_commitment(obj["criteria_commitment"])
+        entries = obj.get("panel")
+        historical = isinstance(entries, list) and all(
+            isinstance(row, dict) and not {"research", "scores"}.intersection(row)
+            for row in entries
+        )
+        problems = commit_criteria.validate_commitment(
+            obj["criteria_commitment"], historical=historical
+        )
         errors.extend(problems)
         if not problems:
             committed_at = commit_criteria.parse_rfc3339(
@@ -355,6 +350,10 @@ def validate_pairwise_match(obj):
                     )
                 else:
                     panel_votes.append(vote)
+                if committed_at is not None and not historical:
+                    errors.extend("%s: %s" % (where, problem) for problem in
+                                  run_panel.scientific_review.check_assessment(
+                                      entry, obj["criteria_commitment"]["criteria"]))
                 arguments = entry.get("anchored_arguments")
                 if not isinstance(arguments, list):
                     errors.append("%s.anchored_arguments must be an array" % where)
@@ -563,6 +562,68 @@ def validate_pairwise_match(obj):
 # Vote-record loading (run_panel wrapper files)
 # ---------------------------------------------------------------------------
 
+def verify_reply(panel_dir, key, record, digest, report):
+    """Compare one vote to both its collection receipt and the original bytes."""
+    binding = report["vote_bindings"].get(key)
+    if not isinstance(binding, dict) or binding.get("record_sha256") != digest:
+        raise MatchError("%s: archived vote digest differs from the panel report" % key)
+    if record.get("judge_prompt_sha256") != report["judge_prompt_sha256"]:
+        raise MatchError("%s: vote belongs to a different judge prompt" % key)
+    collection = record.get("collection")
+    if not isinstance(collection, dict) or collection.get("source") not in (
+        "injected", "runner", "override"
+    ):
+        raise MatchError("%s: missing vote source" % key)
+    injected = collection["source"] == "injected"
+    if not injected and report["independence"] == "single_family":
+        raise MatchError("%s: native seat requires an injected reply" % key)
+    if collection["source"] == "override" and report["independent_runners"]:
+        raise MatchError("%s: override seat cannot establish runner independence" % key)
+    if not injected and report["independent_runners"] and collection.get("distinct_commands") is not True:
+        raise MatchError("%s: runner independence not established at collection" % key)
+    attempts = collection.get("attempts")
+    if (not isinstance(attempts, list) or not attempts
+            or len(attempts) > (1 if injected else run_panel.MAX_ATTEMPTS)
+            or not isinstance(attempts[-1], dict)
+            or attempts[-1].get("attempt") != len(attempts)
+            or attempts[-1].get("ok") is not True
+            or (not injected and attempts[-1].get("exit_code") != 0)):
+        raise MatchError("%s: no successful reply attempt" % key)
+    path = panel_dir / "raw" / key / ("attempt%d" % len(attempts)) / "vote_raw.txt"
+    if not path.is_file() or path.resolve() != panel_dir.resolve() / path.relative_to(panel_dir):
+        raise MatchError("%s: missing or redirected raw reply %s" % (key, path))
+    raw = path.read_bytes()
+    raw_digest = run_panel.sha256(raw)
+    if not (raw_digest == collection.get("reply_sha256") == binding.get("reply_sha256")):
+        raise MatchError("%s: raw reply digest differs from the collection" % key)
+    payload, failure = run_panel.parse_reply(
+        raw, report["judge_prompt_sha256"], report["review"]
+    )
+    spacing_review = payload.pop("spacing_review", {}) if payload else {}
+    if failure or payload != run_panel.clean_vote_payload(record):
+        raise MatchError("%s: %s" % (key, failure or "vote differs from raw reply"))
+    # Derive the required confirmations from the raw bytes, never just
+    # from an editable list of flagged seats in the collection report.
+    if spacing_review != binding.get("spacing_review", {}):
+        raise MatchError("%s: spacing review differs from raw reply" % key)
+    for side, relative in spacing_review.items():
+        note = panel_dir / relative
+        decision = None
+        if note.is_file() and note.resolve() == panel_dir.resolve() / relative:
+            try:
+                decision = run_panel.extract_json_object(note.read_text(encoding="utf-8-sig"))
+            except UnicodeError:
+                pass
+        if (not decision or decision.get("same_meaning") is not True
+                or not run_panel.scientific_review.has_content(decision.get("reason"))):
+            raise MatchError(
+                f"{key}, side {side}: quotation spacing needs review. Compare {path} with "
+                f"the cited source and reasoning. Tallying requires an explicit same_meaning "
+                f"decision of true and a reason in {note}."
+            )
+    return raw_digest
+
+
 def load_vote_records(votes_dir, commitment, report):
     """Load the vote files the panel run report names and re-verify the
     integrity thread.
@@ -587,7 +648,9 @@ def load_vote_records(votes_dir, commitment, report):
     # vote file from outside the panel.
     panel_dir = votes_dir.parent
     votes_root = votes_dir.resolve()
-    paths = []
+    if votes_root != panel_dir.resolve() / "votes":
+        raise MatchError("votes must be in the panel's own votes directory")
+    paths = {}
     for key in sorted(report["votes_collected"]):
         rel = Path(report["votes_collected"][key])
         if rel.is_absolute() or ".." in rel.parts:
@@ -607,8 +670,8 @@ def load_vote_records(votes_dir, commitment, report):
                 "vote must live inside the panel that produced it"
                 % (path, votes_dir)
             )
-        paths.append(path)
-    listed = {path.resolve() for path in paths}
+        paths[key] = path
+    listed = {path.resolve() for path in paths.values()}
     stray = [
         path for path in sorted(votes_dir.glob("*.json"))
         if path.resolve() not in listed
@@ -621,14 +684,18 @@ def load_vote_records(votes_dir, commitment, report):
             % ", ".join(str(path) for path in stray)
         )
     committed_at = commit_criteria.parse_rfc3339(commitment["committed_at"])
-    records = []
+    records = {}
+    digests = {}
     seen_families = set()
     seen_seats = set()
-    for path in paths:
+    for key, path in paths.items():
+        data = path.read_bytes()
         try:
-            record = json.loads(path.read_text(encoding="utf-8"))
-        except json.JSONDecodeError as exc:
+            record = json.loads(data.decode("utf-8"))
+        except (UnicodeError, json.JSONDecodeError) as exc:
             raise MatchError("%s is not valid JSON: %s" % (path, exc))
+        if not isinstance(record, dict):
+            raise MatchError("%s: expected a vote object" % path)
         family = record.get("reviewer_family")
         if not isinstance(family, str) or not FAMILY_LABEL_RE.fullmatch(family):
             raise MatchError(
@@ -667,7 +734,7 @@ def load_vote_records(votes_dir, commitment, report):
         model = record.get("model")
         if not isinstance(model, str) or not model.strip():
             raise MatchError("%s: model must be a non-empty string" % path)
-        problems = run_panel.validate_vote_payload(record)
+        problems = run_panel.validate_vote_payload(record, report["review"])
         if problems:
             raise MatchError("%s: %s" % (path, "; ".join(problems)))
         if record.get("commitment_hash") != commitment["commitment_hash"]:
@@ -686,7 +753,8 @@ def load_vote_records(votes_dir, commitment, report):
                 "%s: vote collected at %s, before the commitment at %s; stage "
                 "order violated" % (path, collected_at, commitment["committed_at"])
             )
-        records.append(record)
+        records[key] = record
+        digests[key] = run_panel.sha256(data)
     floor = max(MIN_FAMILIES, report["min_families"])
     if len(records) < floor:
         raise MatchError(
@@ -699,12 +767,36 @@ def load_vote_records(votes_dir, commitment, report):
             "families_present %s"
             % (sorted(seen_families), sorted(families_present))
         )
-    # Canonical order for a deterministic artifact: family label, then seat.
-    if independence_mode == "cross_family":
-        records.sort(key=lambda rec: rec["reviewer_family"])
-    else:
-        records.sort(key=lambda rec: rec["seat"])
-    return records
+    if independence_mode == "single_family":
+        # Failed seats leave gaps. A panel that counted seats 1, 3, 4 must
+        # neither admit seat 2 nor silently renumber its successful seats.
+        provided = report.get("seats_provided")
+        failed = report.get("seats_failed")
+        if (report.get("native_family") != families_present[0]
+                or type(provided) is not int or not isinstance(failed, list)
+                or provided != len(records) + len(failed)
+                or any(not isinstance(f, dict) or type(f.get("seat")) is not int for f in failed)
+                or seen_seats | {f["seat"] for f in failed} != set(range(1, provided + 1))):
+            raise MatchError("numbered seats disagree with the native panel report")
+    bindings = report.get("vote_bindings")
+    if not isinstance(bindings, dict) or set(bindings) != set(records):
+        raise MatchError("missing or mismatched vote_bindings; unbound votes are read-only")
+    seen_replies = set()
+    for key, record in records.items():
+        expected = record["reviewer_family"]
+        if independence_mode == "single_family":
+            expected += "_seat_%d" % record["seat"]
+        if key != expected or paths[key] != votes_dir / (expected + ".json") or paths[key].is_symlink():
+            raise MatchError("%s: vote file does not identify seat %s" % (paths[key], expected))
+        raw_digest = verify_reply(panel_dir, key, record, digests[key], report)
+        if independence_mode == "single_family" and raw_digest in seen_replies:
+            raise MatchError("%s: byte-identical native seat replies" % key)
+        seen_replies.add(raw_digest)
+    groups = run_panel.matching_replies(records)
+    if groups != report.get("matching_replies"):
+        raise MatchError("matching replies disagree with the panel report")
+    run_panel.warn_matching_replies(groups)
+    return sorted(records.values(), key=lambda rec: (rec["reviewer_family"], rec.get("seat")))
 
 
 def cross_check_materials(materials_dir, commitment, idea_a, idea_b):
@@ -717,78 +809,38 @@ def cross_check_materials(materials_dir, commitment, idea_a, idea_b):
     record, not just a check that happened at assembly time and left no trace.
     """
     materials_dir = Path(materials_dir)
-    node_line_re = re.compile(r"^idea_node_id:\s*(\S+)\s*$")
     binding = {}
     for side, expected_node in (("a", idea_a), ("b", idea_b)):
         path = materials_dir / ("statement_%s.md" % side)
         if not path.is_file():
             raise MatchError("materials cross-check: %s is missing" % path)
-        text = path.read_text(encoding="utf-8")
+        data = path.read_bytes()
+        text = data.decode("utf-8")
         declared_hash = run_panel.statement_hash_line(text)
         if declared_hash != commitment["commitment_hash"]:
             raise MatchError(
                 "materials cross-check: %s declares hash %r, expected %s"
                 % (path, declared_hash, commitment["commitment_hash"])
             )
-        node_id = None
-        for line in text.splitlines():
-            match = node_line_re.match(line.strip())
-            if match:
-                node_id = match.group(1)
-                break
+        node_id = run_panel.statement_node_line(text)
         if node_id != expected_node:
             raise MatchError(
                 "materials cross-check: %s argues for node %r, but the match "
                 "is being assembled for %r" % (path, node_id, expected_node)
             )
-        content_sha = hashlib.sha256(text.encode("utf-8")).hexdigest()
         binding[side] = {
             "idea_node_id": node_id,
-            "content_sha256": "sha256:" + content_sha,
+            "content_sha256": run_panel.sha256(data),
         }
     return {"a": binding["a"], "b": binding["b"]}
 
 
-def read_panel_report(votes_dir, materials_dir=None):
-    """Read the panel composition record from the run report next to the votes.
+def read_panel_report(votes_dir, materials_dir, campaign_id=None):
+    """Check the recorded panel against the original and rendered materials.
 
-    run_panel.py writes panel_run_report.json in the panel directory (the
-    parent of votes/). Four of its fields are carried into the artifact so a
-    low-diversity panel is visible in the artifact itself, not only in a side
-    file: independent_runners (false for a stub-backed or single-command
-    panel), independence ("cross_family" or "single_family"), the families
-    that voted, and the absent families with their reasons. All four are
-    required; a report that is missing or malformed stops assembly, because an
-    artifact that silently omitted the composition record could hide a
-    stub-backed or degraded panel.
-
-    The report also carries judge_prompt_sha256 and word_cap: the digest of
-    the judge prompt this panel voted on (the rendered body plus the two
-    code-owned templates a judge's answer depends on -- the system prompt
-    and the native binding-block wording; see judge_prompt_sha256_of in
-    run_panel.py), and the word_cap it was rendered with. When materials_dir
-    is given, the same digest is REBUILT from the materials currently on
-    disk and the repository's current templates (the identical deterministic
-    renderer and digest function run_panel.py itself uses) and compared
-    against the recorded one. Without this check, editing the source
-    materials AFTER a panel already voted leaves no detectable trace: the
-    existing statement cross-check binds the CURRENT materials to the
-    commitment and idea ids, but never to what the judges actually read, so
-    a report/votes pair from before the edit would still assemble cleanly
-    against the edited materials. The same applies to the templates: judges
-    answered under the system prompt and binding-block wording current at
-    collection time, so a template change equally makes the panel stale. A
-    mismatch here means the panel must be re-run.
-
-    Known boundary: this is a single-operator, sequential local CLI tool
-    with no file locking anywhere in its state (matching the rest of this
-    toolchain); it detects materials edited BETWEEN a completed panel run
-    and assembly, not two processes racing on the same out_dir/materials_dir
-    at once. (An injected native reply formed against an EARLIER rendering
-    is caught separately, at collection time, by the judge_prompt_sha256
-    echo the reply must carry -- see collect_injected_vote in
-    run_panel.py; this assembly-time rebuild-and-compare guards the
-    remaining window, between a completed collection and assembly.)
+    A local, sequential consistency check. The report is the collection
+    receipt. Hashes detect stale or replaced inputs, not coordinated
+    rewriting of the receipt and its entire evidence bundle.
     """
     report_path = Path(votes_dir).parent / "panel_run_report.json"
     if not report_path.is_file():
@@ -801,6 +853,18 @@ def read_panel_report(votes_dir, materials_dir=None):
         report = json.loads(report_path.read_text(encoding="utf-8"))
     except json.JSONDecodeError as exc:
         raise MatchError("%s is not valid JSON: %s" % (report_path, exc))
+    if not isinstance(report, dict):
+        raise MatchError("%s: expected a panel report object" % report_path)
+    panel_valid = report.get("panel_valid")
+    if not isinstance(panel_valid, bool):
+        raise MatchError(
+            "%s has no boolean panel_valid flag" % report_path
+        )
+    if not panel_valid:
+        raise MatchError(
+            "%s records panel_valid=false; an invalid panel run is never "
+            "assembled into an artifact" % report_path
+        )
     flag = report.get("independent_runners")
     if not isinstance(flag, bool):
         raise MatchError(
@@ -835,16 +899,6 @@ def read_panel_report(votes_dir, materials_dir=None):
             "%s records a single-family panel with independent_runners=true; "
             "native subagent seats never count as independent runners, so "
             "this report is malformed" % report_path
-        )
-    panel_valid = report.get("panel_valid")
-    if not isinstance(panel_valid, bool):
-        raise MatchError(
-            "%s has no boolean panel_valid flag" % report_path
-        )
-    if not panel_valid:
-        raise MatchError(
-            "%s records panel_valid=false; an invalid panel run is never "
-            "assembled into an artifact" % report_path
         )
     min_families = report.get("min_families")
     if (
@@ -899,40 +953,32 @@ def read_panel_report(votes_dir, materials_dir=None):
             "%s: word_cap must be a positive integer (the cap the judge "
             "prompt was rendered with)" % report_path
         )
-    if materials_dir is not None:
-        try:
-            current_texts, current_commitment = run_panel.load_materials(
-                materials_dir, word_cap=word_cap
-            )
-        except run_panel.PanelError as exc:
-            raise MatchError(
-                "%s: could not rebuild the judge prompt from %s to verify it "
-                "is unchanged since the panel ran: %s"
-                % (report_path, materials_dir, exc)
-            )
-        rebuilt_prompt = run_panel.render_judge_prompt(current_texts, current_commitment)
-        # The same composite digest run_panel records: rendered body plus
-        # the system-prompt template and the binding-block wording, via the
-        # one shared function (judge_prompt_sha256_of), so collection and
-        # assembly can never drift apart on what the hash covers.
-        rebuilt_sha256 = run_panel.judge_prompt_sha256_of(rebuilt_prompt)
-        if rebuilt_sha256 != judge_prompt_sha256:
-            raise MatchError(
-                "%s: materials in %s no longer rebuild the judge prompt this "
-                "panel voted on (recorded %s, current %s); the panel is stale "
-                "-- re-run it against the current materials before assembling"
-                % (report_path, materials_dir, judge_prompt_sha256, rebuilt_sha256)
-            )
-    return {
-        "independent_runners": flag,
-        "independence": mode,
-        "families_present": present,
-        "absent": absent,
-        "min_families": min_families,
-        "votes_collected": votes_collected,
-        "judge_prompt_sha256": judge_prompt_sha256,
-        "report_path": report_path,
-    }
+    try:
+        texts, commitment = run_panel.load_materials(materials_dir, word_cap=word_cap)
+        body = run_panel.render_judge_prompt(texts, commitment)
+    except run_panel.PanelError as exc:
+        raise MatchError("%s: cannot rebuild judge prompt: %s" % (report_path, exc)) from exc
+    if campaign_id is not None and texts.get("_campaign_id", campaign_id) != campaign_id:
+        raise MatchError("card belongs to a different campaign")
+    system = (run_panel.PROMPTS_DIR / "judge_system.md").read_text(encoding="utf-8")
+    rebuilt = run_panel.judge_prompt_sha256_of(body, system)
+    if rebuilt != judge_prompt_sha256:
+        raise MatchError(
+            "%s: materials in %s no longer rebuild the judge prompt this "
+            "panel voted on (recorded %s, current %s); the panel is stale"
+            % (report_path, materials_dir, judge_prompt_sha256, rebuilt)
+        )
+    if (texts["_materials_sha256"] != report.get("materials_sha256")
+            or commitment["commitment_hash"] != report.get("commitment_hash")):
+        raise MatchError("%s: materials changed or missing bindings; unbound votes are read-only"
+                         % report_path)
+    prompt = body + run_panel.PROMPT_BINDING_TEMPLATE % rebuilt
+    for name, expected in (("judge_prompt.md", prompt), ("judge_system.md", system)):
+        path = report_path.parent / name
+        if not path.is_file() or path.read_bytes() != expected.encode("utf-8"):
+            raise MatchError("%s: rendered prompt missing or changed" % path)
+    report["review"] = texts["_review"]
+    return report
 
 
 def find_existing_match(campaign_dir, idea_a, idea_b):
@@ -979,7 +1025,8 @@ def assemble(
     present and absent families) is always read from panel_run_report.json
     next to the votes and written into the artifact.
     """
-    commitment = json.loads(Path(commitment_path).read_text(encoding="utf-8"))
+    commitment_data = Path(commitment_path).read_bytes()
+    commitment = json.loads(commitment_data.decode("utf-8"))
     problems = commit_criteria.validate_commitment(commitment)
     if problems:
         raise MatchError("commitment failed validation: " + "; ".join(problems))
@@ -1001,16 +1048,6 @@ def assemble(
             % (SHORT_ID_RE.pattern, match_id)
         )
 
-    statement_binding = None
-    if materials_dir is not None:
-        statement_binding = cross_check_materials(
-            materials_dir, commitment, idea_a, idea_b
-        )
-
-    report = read_panel_report(votes_dir, materials_dir=materials_dir)
-    records = load_vote_records(votes_dir, commitment, report)
-    independent_runners = report["independent_runners"]
-
     existing = find_existing_match(campaign_dir, idea_a, idea_b)
     if existing is not None and not rationale:
         raise MatchError(
@@ -1018,6 +1055,16 @@ def assemble(
             "requires --rationale stating the new evidence that justifies it"
             % existing
         )
+
+    # A direct Python call must verify the same inputs as the CLI.
+    if materials_dir is None:
+        materials_dir = Path(commitment_path).parent
+    statement_binding = cross_check_materials(materials_dir, commitment, idea_a, idea_b)
+    report = read_panel_report(votes_dir, materials_dir, campaign_id)
+    if run_panel.sha256(commitment_data) != report["materials_sha256"]["commitment"]:
+        raise MatchError("commitment file differs from the one the judges received")
+    records = load_vote_records(votes_dir, commitment, report)
+    independent_runners = report["independent_runners"]
 
     tally = tally_votes([record["vote"] for record in records])
     tier, tier_label = observation_tier(tally)
@@ -1028,6 +1075,8 @@ def assemble(
             "reviewer_family": record["reviewer_family"],
             "model": record["model"],
             "vote": record["vote"],
+            "research": record["research"],
+            "scores": record["scores"],
             "anchored_arguments": record["anchored_arguments"],
             "unanchored_arguments_discarded": record["unanchored_arguments_discarded"],
         }
@@ -1055,8 +1104,7 @@ def assemble(
         },
         "observation_write": {"written": False},
     }
-    if statement_binding is not None:
-        artifact["statement_binding"] = statement_binding
+    artifact["statement_binding"] = statement_binding
     if rationale:
         artifact["rationale"] = rationale
 
@@ -1103,7 +1151,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
 
     try:
-        artifact_path, artifact, tier, tier_label = assemble(
+        artifact_path, artifact, _, _ = assemble(
             args.commitment,
             args.votes_dir,
             args.campaign_dir,
@@ -1114,7 +1162,7 @@ def main(argv=None):
             rationale=args.rationale,
             materials_dir=args.materials_dir,
         )
-    except MatchError as exc:
+    except (MatchError, OSError, UnicodeError, json.JSONDecodeError) as exc:
         print("error: %s" % exc, file=sys.stderr)
         return 2
 
@@ -1135,11 +1183,20 @@ def main(argv=None):
         )
     independence = artifact["panel_independence"]
     print(
-        "panel independence: %s (present: %s)"
-        % (independence["mode"], ", ".join(independence["families_present"]))
+        "panel independence: %s (present: %s, independent_runners=%s)"
+        % (independence["mode"], ", ".join(independence["families_present"]),
+           artifact["independent_runners"])
     )
     print("winner: %s (vote_margin %.4f)" % (outcome["winner"], outcome["vote_margin"]))
-    print("observation: %s" % tier_label)
+    for criterion in artifact["criteria_commitment"]["criteria"]:
+        parts = []
+        for row in artifact["panel"]:
+            pair = row["scores"][criterion]
+            values = [pair[side]["score"] for side in ("a", "b")]
+            parts.append("/".join("unknown" if n is None else str(n) for n in values))
+        print("%s (A/B in seat order): %s" % (criterion, ", ".join(parts)))
+    tally = tally_votes([row["vote"] for row in artifact["panel"]])
+    print("A %(votes_a)d, B %(votes_b)d, ties %(ties)d (posterior unchanged)" % tally)
     print("artifact: %s" % artifact_path)
     return 0
 

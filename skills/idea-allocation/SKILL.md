@@ -1,6 +1,6 @@
 ---
 name: idea-allocation
-description: "Decision layer for allocating research effort across a portfolio of ideas: Thompson-sampling allocation from per-idea posteriors (a Beta construction with Laplace pseudo-counts), slot-based cuts into deep investment vs reconnaissance vs hold, cold-start handling for ideas without a posterior, and an activation monitor for ideas parked on recorded conditions (external activation conditions and missing admission evidence) with ready-to-paste lifecycle-transition commands. Use before each investment round, after new evidence has updated the belief graph posteriors, or when checking whether waiting ideas can enter play. Keeps utility, cost, and budget OUT of the belief layer; slot counts are caller-supplied (no built-in budget); an explicit random seed makes every allocation reproducible."
+description: "Decision layer for allocating research effort across a portfolio of ideas: Thompson-sampling allocation from per-idea posteriors (a Beta construction with Laplace pseudo-counts), slot-based cuts into deep investment vs reconnaissance vs hold, cold-start handling for ideas without a posterior, and an activation monitor for ideas parked on recorded conditions (external activation conditions and missing admission evidence) with ready-to-paste lifecycle-transition commands. Use before each investment round, after new evidence has updated the belief graph posteriors, or when checking whether waiting ideas can enter play. Verification costs are for the researcher only. The caller supplies slot counts and an explicit random seed for replay."
 ---
 
 # Idea Allocation
@@ -9,7 +9,7 @@ Turn per-idea posteriors into one round of investment decisions, and watch the
 queue of ideas waiting for their entry condition. Two standard-library Python
 scripts, no third-party dependencies:
 
-- `scripts/thompson_allocation.py` — one Thompson-sampling draw per admitted
+- `scripts/thompson_allocation.py` — one Thompson-sampling draw per eligible
   idea, ranked, cut into deep investment / reconnaissance / hold, written as
   an `allocation_decision_v1` artifact.
 - `scripts/activation_monitor.py` — a check report over ideas parked in the
@@ -29,20 +29,33 @@ scripts, no third-party dependencies:
   condition, or blocked on missing admission evidence) can move: run the
   activation monitor and follow its check guidance.
 
-## Layering principle
+## Scientific merit and resource planning
 
-The belief graph computes one thing per idea: the probability that the idea
-is worth investing in, given the evidence. Utility, cost, capacity, and
-budget NEVER enter the belief graph — they belong to the decision layer,
-which is this skill. Concretely:
+Read each posterior and its evidence count from the store. For a new
+allocation, require `posterior.assessment_scope` to be `scientific_merit`.
+This declaration covers both numbers. It does not establish the quality
+of the evidence. A historical posterior without a scope remains readable,
+even with status `current`. Keep it out of sampling, exploration and
+readmission until a fresh scientific assessment has been made. Never
+add a scope to a past score by hand.
 
-- Posteriors come in read-only. These scripts never write back to the belief
-  graph and never adjust a posterior because an idea is cheap or expensive.
-- Budget lives in the slot counts you pass on the command line, in the
-  `budget_note` strings of the artifact, and nowhere else.
-- If an allocation feels wrong because the belief feels wrong, fix it with
-  evidence (route new observations into the belief graph), not by editing
-  numbers here.
+The sampler uses these two numbers for each eligible idea. The caller sets the number
+of slots for the whole round. A slot is a proposal for the researcher.
+
+- Report equipment, compute time, expense and uncertainty separately to
+  the researcher using the estimates in the card’s `minimal_compute_plan`.
+  Mark missing estimates as unknown. Never use verification cost to change
+  a posterior, eligibility, rank, tie, sampling weight or slot assignment.
+  A test can discriminate between competing predictions even if it requires
+  substantial resources.
+- A pairwise review may identify a source or a test worth following up.
+  Check that evidence independently before updating the belief graph.
+  Panel scores, votes and preferences carry no evidential weight. Never
+  use them to break a tie or adjust a draw.
+- For fixed evidence, posteriors, node IDs, eligibility, seed and slot
+  counts, changing resource estimates leaves all draws and assignments
+  unchanged. The full snapshot digest and decision ID still record the
+  changed input.
 
 ## Input: the campaign store snapshot
 
@@ -58,8 +71,8 @@ the campaign id. Per node, the pinned fields are:
 | --- | --- |
 | `node_id` | engine short id: 8 chars of lowercase Crockford base32 (digits + lowercase letters minus `i`/`l`/`o`/`u`), as pinned by the engine idea_node_v1 contract |
 | `lifecycle_state` | one of the engine lifecycle machine's states: `candidate`, `admission_review`, `admitted`, `needs_refresh`, `admission_blocked`, `waiting_activation`, `archived`. Required — there is no default, and the retired `active` value marks an unmigrated store (rejected with a migration hint) |
-| `posterior` | optional object: `value` in [0, 1], `evidence_count` >= 0, `updated_at` ISO 8601, optional `gaia_package_ref`, optional `status` (`current`, `provisional`, `stale`); a missing status is NOT current — the engine's ranking gate reads it the same way |
-| `literature_coverage` | optional object from `idea-posterior`: `status` (`saturated`, `coverage_incomplete`, `metadata_only`), optional `survey_ref`, optional `close_prior_matrix_ref`, optional `exploratory_allocation`; missing means `metadata_only` |
+| `posterior` | optional object with `value` in [0, 1], `evidence_count` >= 0, `updated_at` ISO 8601, optional `gaia_package_ref`, `extraction` and `status` (`current`, `provisional`, `stale`). Sampling requires explicit status and `assessment_scope: scientific_merit`. |
+| `literature_coverage` | optional object from `idea-posterior` with `status` (`saturated`, `coverage_incomplete`, `metadata_only`) and optional `survey_ref`, `close_prior_matrix_ref`, `report_ref`, `exploratory_allocation`. Missing coverage means `metadata_only`. |
 | `activation_condition` | required for the two condition-carrying states — `waiting_activation` (external condition) and `admission_blocked` (missing evidence admission needs): `kind`, `description`, `satisfied`, optional `last_checked_at` |
 
 `activation_condition.kind` is one of `tool_readiness`, `data_release`,
@@ -71,23 +84,19 @@ The engine enforces the lifecycle machine at the store: nodes are born
 `candidate`, a posterior write is legal only in `admission_review` /
 `admitted` / `needs_refresh`, and the engine itself derives `admitted`
 (posterior `current`) or `needs_refresh` (anything else) from each writeback.
-This decision layer therefore samples exactly the `admitted` nodes — and still
-re-checks their stored data, because a hand-migrated store can carry an
-`admitted` label the data no longer supports.
-
-Literature coverage is a portfolio gate, not a display hint. An admitted node
-is sampled only when the posterior is `current`, both close-prior refs
-(`survey_ref` + `close_prior_matrix_ref`) are recorded, and
-`literature_coverage.status` is `saturated` — the same predicate the engine's
-scoring gate applies; a status label without the refs is not eligible.
-`coverage_incomplete` can be sampled only when `exploratory_allocation: true`
-is explicit; the artifact then labels the candidate as exploratory. An
-admitted node failing these data re-checks is a hold whose note says to
-repair the store.
+The allocation script checks those conditions again. Sampling requires
+`admitted`, a current scientific assessment, `saturated` coverage, both nonblank
+`survey_ref` and `close_prior_matrix_ref`, and no exploratory flag.
+An explicit grounding failure also puts the idea on hold until resolved.
+An admitted node that fails these checks stays on hold. When the posterior
+includes an `extraction`, the loader also checks its target, graph pin,
+input revision and digest and requires a pinned `report_ref`. The digest
+binds the assessment scope when present. File contents
+are checked at writeback. Allocation reads only the stored record.
 
 ## The Beta construction, and why
 
-Each admitted idea with posterior summary `value = v`, `evidence_count = n`
+Each eligible idea with posterior summary `value = v`, `evidence_count = n`
 samples from:
 
 ```
@@ -126,9 +135,10 @@ python skills/idea-allocation/scripts/thompson_allocation.py \
   default slot counts on purpose: slots encode real person-time and compute
   capacity for the coming round, which only the caller knows. Pick them per
   round and treat them as the budget dial.
-- One draw per eligible idea (admitted with a current posterior and eligible
+- One draw per eligible idea (admitted with a current scientific assessment and eligible
   literature coverage), draw order fixed by sorted node id, ranked by sampled
-  value descending. The top `deep_slots` become `deep_investment`, the next
+  value descending, with exact draw ties ordered by node ID. The top
+  `deep_slots` become `deep_investment`, the next
   `recon_slots` become `reconnaissance`, the rest `hold`.
 - Every candidate carries a `budget_note` explaining its cut, including
   whether the draw landed above the posterior mean (an exploration draw) or
@@ -142,20 +152,27 @@ python skills/idea-allocation/scripts/thompson_allocation.py \
 
 Ideas still in the admission pipeline (`candidate` and `admission_review`) are
 never sampled and never occupy a deep slot; they are appended to the tail of
-the reconnaissance list with a fixed note, outside the slot budget. The first
+the reconnaissance list with a fixed note, outside the slot budget. An explicit
+grounding failure or a historical posterior without a scope during
+admission review puts the idea on hold instead. The first
 unit of work for such an idea is always the same: run the admission gate and
 close-prior survey, build its belief-graph entry, and obtain a first posterior
 through the engine's writeback (which itself moves the node to `admitted` or
 `needs_refresh`), then it competes normally. If many cold starts pile up,
 batch them across rounds — their notes make them easy to spot.
 
-`needs_refresh` ideas are not cold starts; they are holds. Their stored
-posterior is history, not current allocation guidance — the next work item is
-the close-prior re-review and a fresh posterior writeback. `admission_blocked`
-ideas are holds carrying the missing-evidence condition; produce the evidence,
-then re-enter `admission_review` (the activation monitor prints the exact
-command once the condition is satisfied). A `coverage_incomplete` idea must
-never be reported as allocation eligible unless the artifact says exploratory.
+A `needs_refresh` idea stays on hold pending fresh review and writeback,
+with one exception. A `provisional` posterior with
+`assessment_scope: scientific_merit`, `coverage_incomplete`, both
+close-prior references and explicit `exploratory_allocation: true`
+may use an unfilled reconnaissance slot. These ideas are considered in
+node ID order after the formal draws. Their rows have
+`allocation_eligible: false` and `sampled_value: null` even when a slot is available. This never
+authorizes deep investment, formal ranking or promotion.
+
+For `admission_blocked` ideas, produce the missing evidence and re-enter
+`admission_review`. The activation monitor prints the command once the
+condition is satisfied.
 
 ### What reconnaissance means
 
@@ -167,8 +184,9 @@ destinations:
   estimates. Their results feed back as observations into the belief graph
   ONLY after passing the numerical reliability checks; a scouting number that
   failed its checks is not evidence.
-- Entering the idea into the pairwise contest, whose outcomes are themselves
-  evidence for the belief graph.
+- Commissioning a pairwise review to identify unresolved scientific
+  questions. The review requires independent investigation and an explicit
+  rubric. Keep its judgments separate from the evidence count.
 
 Deep investment is the full treatment: sustained derivations, production
 computations, manuscript-grade work.
@@ -194,10 +212,10 @@ groups them by condition kind, and prints check guidance per kind:
 | `required_evidence` | whether the named missing evidence now exists as a recorded artifact (and, for computed evidence, passed its reliability checks) |
 | `other` | no standard probe — follow the condition description verbatim |
 
-For every node whose condition is already `satisfied: true` but which still
-sits in its parked state, the report prints a ready-to-paste command that
-performs the lifecycle transition through the campaign store's thin RPC
-helper:
+For a parked node with `satisfied: true` and a positive `revision`, the report
+prints a ready-to-paste command for the campaign store's RPC helper. The
+command includes `expected_revision`. Records missing their revision remain
+visible with no command.
 
 ```
 echo '{"method":"node.set_lifecycle","params":{...},"store_root":"..."}' \
@@ -207,15 +225,15 @@ echo '{"method":"node.set_lifecycle","params":{...},"store_root":"..."}' \
 The suggested target respects the engine's lifecycle machine: a satisfied
 `admission_blocked` node re-enters `admission_review`, while a satisfied
 `waiting_activation` node returns to the state its stored data supports (no
-posterior means `candidate`; a current posterior with scoring-eligible
+posterior means `candidate`; a current scientific assessment with eligible
 coverage means `admitted`; any other posterior means `needs_refresh`).
 
-The monitor itself NEVER performs the transition — executing the command is
-the caller's action. The suggested `idempotency_key` is a deterministic
-function of campaign id, node id, and target state, so pasting the same
-suggestion twice is safe if the store honours idempotency keys.
-`last_checked_at` is read-only for the monitor: whoever actually performs a
-check or a transition updates it in the campaign store at that moment.
+The monitor reads the store and leaves execution to the caller. The
+`idempotency_key` identifies the campaign, node, revision, source and
+target states, and condition kind and description. Retry an unchanged
+request with its original key. A later return to the same waiting state
+requires a fresh command from the current snapshot. The monitor only reads
+`last_checked_at`, which the caller updates when performing a check.
 
 ## The decision artifact
 
@@ -225,11 +243,12 @@ fails validation):
 
 | field | content |
 | --- | --- |
-| `decision_id` | deterministic engine short id (8 chars of lowercase Crockford base32): sha256 over campaign id, seed, timestamp, store digest, mapped byte-by-byte onto the engine alphabet — same inputs always give the same id |
+| `decision_id` | deterministic 8-character engine handle derived from the campaign ID, seed, timestamp, method and all fields of `inputs` |
 | `campaign_id` | campaign short id (8-char engine convention, same alphabet) |
 | `generated_at` | ISO 8601 date-time |
 | `method` | always `thompson_sampling` |
 | `random_seed` | the seed that produced the draws |
+| `inputs` | `algorithm_version`, `deep_slots`, `recon_slots` and `nodes_sha256` over the normalized store ordered by node ID. New decisions use algorithm version 2. Decisions without inputs or with version 1 remain read-only. |
 | `candidates` | per idea: `node_id`, `lifecycle_state`, `posterior_value`, `evidence_count`, `sampled_value`, `posterior_status`, `allocation`, `literature_coverage_status`, `allocation_eligible`, `exploratory_allocation`, `budget_note`; only `admitted` rows may carry a `sampled_value`, `posterior_status` is null without posterior data, and sampled/eligible candidates must be `current` |
 | `waiting_activation` | per waiting idea: `node_id`, `activation_condition`, `last_checked_at` (admission_blocked ideas appear among candidates as holds instead) |
 
@@ -239,13 +258,13 @@ store snapshot.
 
 ## Seed and reproducibility
 
-The seed is a required argument and is recorded in the artifact. Same seed +
-same store content + same `--generated-at` reproduce the artifact byte for
-byte (draw order is fixed by sorted node id; Python's random module is
-deterministic for a given Python version; JSON is written with sorted keys).
-Recomputing a past decision therefore needs the artifact's `random_seed`, the
-store snapshot, and the slot counts from the original command — record the
-command line in your run notes when the round matters.
+Keep the original store snapshot. For byte-for-byte replay, use the same
+Python and algorithm versions, campaign, store, seed, both slot counts and
+`--generated-at`. Changing even unused capacity changes the decision
+identity. A completed file is published atomically in the destination
+directory. Replays leave identical files untouched. If an existing file
+differs, preserve it and inspect the conflict with `--dry-run`. Writing
+requires a filesystem that supports same-directory hard links.
 
 ## Interfaces to the sibling machinery
 
@@ -254,11 +273,11 @@ command line in your run notes when the round matters.
   here. The artifact structure is pinned with the store's
   `allocation_decision_v1` contract.
 - Belief graph: sole source of `posterior`. New evidence (deep-read notes,
-  checked exploratory computations, contest outcomes) goes into the graph,
+  checked exploratory computations) goes into the graph,
   the graph re-derives posteriors, and the next allocation round simply reads
   the fresh values — that loop is the revival mechanism.
-- Pairwise contest: one of the reconnaissance destinations; its outcomes
-  return to the belief graph as evidence.
+- Pairwise review can inform the researcher. Its outcome never updates the
+  posterior or the allocation automatically.
 
 ## Tests
 

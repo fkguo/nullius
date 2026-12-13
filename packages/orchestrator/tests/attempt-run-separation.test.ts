@@ -3,6 +3,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { mintUlid } from '@nullius/shared';
+import { sanitizeRunRefComponent } from '../src/run-origin.js';
 import { openRetryAttempt, removeEmptyDirTree, stampRunDirectory } from '../src/run-stamp.js';
 import { appendValidityEvent, buildValidityEvent, readValidityLedger } from '../src/validity-ledger.js';
 import { setCurrentResult, validateResultRegistry } from '../src/result-registry.js';
@@ -106,7 +107,8 @@ describe('the retry loop (hand path)', () => {
     const second = openRetryAttempt(projectRoot, runDir, { actor: 'test' });
     expect(second.kind).toBe('retried');
     const refs = execFileSync('git', ['-C', projectRoot, 'for-each-ref', '--format=%(refname)', 'refs/nullius/'], { encoding: 'utf-8' });
-    expect(refs).toContain(`refs/nullius/attempts/${runId}/3`);
+    if (second.kind !== 'retried') return;
+    expect(refs).toContain(`refs/nullius/attempts/${sanitizeRunRefComponent(runId)}+${second.origin!.snapshot_commit}/3`);
   });
 
   it('missing self-heal: an empty surface advances the chain at zero ceremony and consumes no crash budget', () => {
@@ -702,7 +704,8 @@ describe('confirmation-round regressions (review r5)', () => {
     // Change the tracked tree, then jam the ledger lock: the boundary
     // cannot rule, so the relaunch must refuse rather than execute.
     fs.writeFileSync(path.join(projectRoot, 'solver.py'), 'V = 2\n');
-    commitAll(projectRoot);
+    execFileSync('git', ['-C', projectRoot, 'add', 'solver.py']);
+    execFileSync('git', ['-C', projectRoot, 'commit', '-q', '-m', 'change code']);
     fs.mkdirSync(path.join(projectRoot, 'artifacts', 'runs', 'validity_ledger.jsonl.lock'), { recursive: true });
     await expect(executeComputationManifest({ manifestPath, projectRoot, runDir, runId }))
       .rejects.toThrow(/could not rule/);
@@ -905,14 +908,19 @@ describe('confirmation-round regressions (review r6)', () => {
     expect(buildTraceabilityView(projectRoot).runs.crashed_unretried).not.toContain(runId);
     // …and the changed-tree relaunch fork refuses on the same witness.
     fs.writeFileSync(path.join(projectRoot, 'seed.txt'), 'changed for relaunch\n');
-    execFileSync('git', ['-C', projectRoot, 'add', '-A']);
+    execFileSync('git', ['-C', projectRoot, 'add', 'seed.txt']);
     execFileSync('git', ['-C', projectRoot, 'commit', '-q', '-m', 'change']);
     const relaunch = stampComputationLaunch(projectRoot, runDir);
     expect(relaunch.status).toBe('refused_relaunch');
     if (relaunch.status === 'refused_relaunch') expect(relaunch.detail).toContain('unreadable');
-    // A FAILED terminal artifact (what every front-door crash writes) is
-    // NOT a refusal — the entrance admits it as ordinary residue.
-    fs.rmSync(artifactPath);
+    // A link to an existing file is still not this attempt's own receipt.
+    const linkedTarget = path.join(runDir, 'artifacts', 'no-such-target.json');
+    fs.writeFileSync(linkedTarget, JSON.stringify({ run_id: runId, execution_status: 'failed' }));
+    expect(fs.lstatSync(artifactPath).isSymbolicLink()).toBe(true);
+    expect(openRetryAttempt(projectRoot, runDir, { actor: 'test' }).kind).toBe('rejected');
+    fs.unlinkSync(artifactPath);
+    fs.unlinkSync(linkedTarget);
+    // A regular failed receipt of this run can be archived.
     fs.writeFileSync(
       artifactPath,
       JSON.stringify({ schema_version: 1, run_id: runId, execution_status: 'failed' }),

@@ -62,3 +62,6 @@ mistaken for reviewer disagreement:
 - `--max-prompt-overflow fail|truncate`
 
 When enabled, guardrails apply to global inputs and backend override inputs.
+A seat that receives a truncated input can supply diagnostics only. The launcher records
+`input_truncated` per seat using its actual post-fallback inputs. A complete backend
+override keeps its own eligibility when an unused default input was truncated.

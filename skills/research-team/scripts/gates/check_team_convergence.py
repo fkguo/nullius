@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import hashlib
 import subprocess
 import re
@@ -29,6 +30,10 @@ from typing import Any, List, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
 
+from md_utils import (
+    BLOCKING_HEADINGS, VERDICT_HEADINGS as _VERDICT_HEADINGS, field_parts, finding_items, no_blockers,
+    report_field_values, report_sections, report_verdict, reviewer_text, step_spans,
+)
 from convergence_schema import (
     build_gate_meta,
     default_member_status,
@@ -63,7 +68,8 @@ class ReportStatus:
     # Severity-graded convergence: counts surfaced for the coordinator.
     blocking_count: int | None = None  # parsed from the Verdict "Blocking issues" line
     minor_issues_count: int = 0  # list items under "## Minor Issues"
-    minor_issues_malformed: bool = False  # section nonempty but zero parsable items
+    source_sha256: str = ""
+    sweep_declared: bool = False
 
 
 def _normalize_pass_fail(token: str, pass_tokens: tuple[str, ...], fail_tokens: tuple[str, ...]) -> str:
@@ -75,131 +81,132 @@ def _normalize_pass_fail(token: str, pass_tokens: tuple[str, ...], fail_tokens: 
     return "unknown"
 
 
+def _sections(text: str, *headings: str) -> list[str]:
+    """Collect every matching heading, including repeated or empty ones."""
+    return report_sections(reviewer_text(text), *headings)
+
+
 def _extract_section(text: str, heading: str) -> str:
-    """Extract content between ## {heading} and the next ## heading.
-
-    Tolerates 0-3 leading spaces per CommonMark ATX heading spec.
-    """
-    pat = re.compile(rf"^\s{{0,3}}##\s+{re.escape(heading)}\s*$", re.MULTILINE | re.IGNORECASE)
-    m = pat.search(text)
-    if not m:
-        return ""
-    start = m.end()
-    m2 = re.compile(r"^\s{0,3}##\s+", re.MULTILINE).search(text, start)
-    end = m2.start() if m2 else len(text)
-    return text[start:end]
+    sections = _sections(text, heading)
+    return sections[0] if sections else ""
 
 
-def _parse_pass_fail_from_table(text: str, row_name: str, pass_tokens: tuple[str, ...], fail_tokens: tuple[str, ...]) -> str:
-    """Parse pass/fail from a Markdown table row, tolerant to light formatting."""
-    m = re.search(
-        rf"\|\s*{re.escape(row_name)}\s*\|\s*[*`_~\s]*(pass|fail|通过|失败|合格|不合格)[*`_~\s]*\s*\|",
-        text,
-        flags=re.IGNORECASE,
-    )
-    if not m:
+def _field_values(section: str, label: str) -> list[str]:
+    # Keep the answer on the same line. A missing value must not borrow the next field.
+    values = [v for k, v in map(field_parts, section.splitlines()) if k == label.casefold()]
+    return [v.strip(" \t*_`✓✔✅").lower() for v in values]
+
+
+def _parse_pass_fail_from_table(text: str, row_name: str, pass_tokens: tuple[str, ...],
+                                fail_tokens: tuple[str, ...]) -> str | None:
+    """A missing row allows a standalone comparison. An ambiguous row never does."""
+    cells = re.findall(rf"^[ \t]*\|?[ \t*_\x60]*{re.escape(row_name)}[ \t*_\x60]*\|([^|\n]*)",
+                       text, re.IGNORECASE | re.MULTILINE)
+    if not cells:
+        return None
+    if len(cells) != 1:
         return "unknown"
-    return _normalize_pass_fail(m.group(1), pass_tokens, fail_tokens)
+    return _normalize_pass_fail(cells[0].strip(" \t*_`✓✔✅"), pass_tokens, fail_tokens)
 
 
-def _parse_comparison(section_text: str) -> str:
-    """Parse 'Comparison: ...' line. mismatch checked before match to avoid substring collision.
+def _outcome_values(section: str, label: str) -> list[str]:
+    return [" ".join(v.strip(" \t*_`✓✔✅").casefold().split())
+            for v in report_field_values(section, label, paragraph=True)]
 
-    Tolerates markdown decoration (bold, bullets) around the label.
-    """
-    m = re.search(r"^\s*[-*]?\s*\*{0,2}Comparison:?\*{0,2}\s*([^\n]+)$", section_text, flags=re.IGNORECASE | re.MULTILINE)
-    if not m:
-        return "unknown"
-    value = m.group(1).strip().lower()
-    # BUG FIX: "mismatch" contains "match" as a substring.
-    # Check mismatch FIRST (more specific pattern wins).
-    if "mismatch" in value:
+
+def _reports_failure(value: str) -> bool:
+    # A qualified success can still say that a required check failed.
+    value = re.sub(r"\b(?:no|zero|0) (?:required )?(?:(?:checks?|tests?|points?) failed|failed (?:checks?|tests?|points?)|failures?)\b"
+                   r"|\b(?:did|does) not fail\b", "", value)
+    return bool(re.search(r"\bfail(?:s|ed|ures?)?\b(?![ -]modes?\b)|\b(?:no|not)\s+(?:a\s+)?pass(?:ed)?\b"
+                          r"|[未不]\s*(?:通过|合格)|失败", value))
+
+
+def _contrary_result(value: str) -> bool:
+    value = re.sub(r"\bno mismatch(?:es)?\b", "", value)
+    return _reports_failure(value) or bool(re.search(r"\bmismatch(?:es)?\b|\b(?:no|not)\s+(?:a\s+)?match\b|不匹配", value))
+
+
+def _parse_comparison(section_text: str) -> str | None:
+    # An explicit contrary finding in this replication section vetoes a
+    # positive summary. Other findings are not substitutes for a comparison.
+    if any(_contrary_result(finding) for finding in _outcome_values(section_text, "finding")):
         return "fail"
-    if "match" in value:
+    values = _outcome_values(section_text, "comparison")
+    if not values:
+        return None
+    if len(values) != 1:
+        return "unknown"
+    if re.fullmatch(r"no mismatch(?:es)?(?: (?:found|observed|detected))?[.。]?", values[0]):
+        return "pass"
+    value = values[0]
+    if _contrary_result(value):
+        return "fail"
+    # Some decorated reports repeat the label in the value.
+    if re.match(r"^(?:comparison:\**\s*)?match\b", value):
         return "pass"
     return "unknown"
+
+
+def _replication_status(text: str, heading: str, pass_tokens: tuple[str, ...], fail_tokens: tuple[str, ...]) -> str:
+    sections = _sections(text, heading)
+    summaries = _sections(text, "Reproduction Summary")
+    if len(sections) > 1 or len(summaries) > 1:
+        return "unknown"
+    table = _parse_pass_fail_from_table(text, heading, pass_tokens, fail_tokens)
+    # Preserve duplicate/failing rows anywhere, but only the summary can
+    # supply a positive row when no standalone comparison is present.
+    if table == "pass" and (not summaries or not _parse_pass_fail_from_table(summaries[0], heading, pass_tokens, fail_tokens)):
+        table = None
+    body = _parse_comparison(sections[0]) if sections else None
+    checks = [status for status in (table, body) if status is not None]
+    if "fail" in checks:
+        return "fail"
+    return "pass" if checks and all(status == "pass" for status in checks) else "unknown"
 
 
 def _parse_verdict(text: str, ready_tokens: tuple[str, ...], needs_tokens: tuple[str, ...]) -> str:
-    """Parse verdict from ## Verdict (or known heading variants). No fulltext fallback."""
-    # BUG FIX: try multiple heading variants instead of falling back to full text.
-    verdict_sec = ""
-    for h in ("Verdict", "Final Verdict", "结论", "总结"):
-        verdict_sec = _extract_section(text, h)
-        if verdict_sec:
-            break
-    if not verdict_sec:
-        # No Verdict section found at all — return unknown (do NOT search full text
-        # to avoid matching system-prompt boilerplate like "choose needs revision").
+    """Read one explicit verdict, without matching mentions in explanations or blockers."""
+    sections = _sections(text, *_VERDICT_HEADINGS)
+    if len(sections) != 1:
         return "unknown"
-
-    lower = verdict_sec.lower()
-
-    has_needs = ("needs revision" in lower) or ("not ready" in lower) or any(tok in verdict_sec for tok in needs_tokens)
-    has_ready = ("ready for next milestone" in lower) or any(tok in verdict_sec for tok in ready_tokens)
-
-    if has_needs and has_ready:
-        return "unknown"
-    if has_needs:
-        return "needs_revision"
-    if has_ready:
-        return "ready"
-    return "unknown"
+    return report_verdict(sections[0], (*ready_tokens, "ready for next milestone"), needs_tokens)
 
 
-def _parse_sweep_semantics(text: str) -> str:
-    """Parse sweep semantics consistency verdict."""
-    sec = _extract_section(text, "Sweep Semantics / Parameter Dependence")
-    if not sec:
-        return "unknown"
-    m = re.search(r"^\s*[-*]?\s*\*{0,2}Consistency verdict:?\*{0,2}\s*(.+?)\s*$", sec, flags=re.IGNORECASE | re.MULTILINE)
-    if not m:
-        return "unknown"
-    tail = m.group(1)
-    tail_l = tail.lower()
-
-    has_pass = False
-    has_fail = False
-    if re.search(r"(?<![a-z])pass(?![a-z])", tail_l):
-        has_pass = True
-    if re.search(r"(?<![a-z])fail(?![a-z])", tail_l):
-        has_fail = True
-    # Chinese tokens (handle "不合格" before "合格").
-    if "不合格" in tail:
-        has_fail = True
-    elif "合格" in tail:
-        has_pass = True
-    if "失败" in tail:
-        has_fail = True
-    if "通过" in tail:
-        has_pass = True
-
-    if has_pass and has_fail:
-        return "unknown"
-    if has_pass:
-        return "pass"
-    if has_fail:
-        return "fail"
-    return "unknown"
+def _parse_sweep_semantics(text: str) -> str | None:
+    """None means no applicable answer. A failure in either template copy blocks."""
+    outcomes = []
+    for section in _sections(text, "Sweep Semantics / Parameter Dependence"):
+        for value in _outcome_values(section, "consistency verdict"):
+            if re.fullmatch(r"\{?pass\s*/\s*fail\}?", value):
+                outcomes.append(False)
+            elif _reports_failure(value):
+                return "fail"
+            elif value and not re.match(r"(?:n/a|not applicable|不适用)(?:$|[ .。:：—])", value):
+                outcomes.append(bool(re.match(r"pass\b|通过|合格", value)))
+    if not outcomes:
+        return None
+    return "pass" if all(outcomes) else "unknown"
 
 
 # ---------------------------------------------------------------------------
 # Step verdicts parsing (leader/asymmetric modes)
 # ---------------------------------------------------------------------------
 
-_STEP_VERDICT_RE = re.compile(
-    r"^\s{0,3}##\s+Step\s+(\d+):\s*(.+?)$(?:(?!^\s{0,3}#{2,}\s)[\s\S])*?^\s*\*{0,2}Step\s+verdict:?\*{0,2}\s*(CONFIRMED|CHALLENGED|UNVERIFIABLE)",
-    re.MULTILINE | re.IGNORECASE,
-)
-
-
 def _parse_step_verdicts(text: str) -> list[tuple[str, str]]:
-    """Extract (step_name, verdict) pairs from 'Step verdict: CONFIRMED|CHALLENGED|UNVERIFIABLE'."""
-    results: list[tuple[str, str]] = []
-    for m in _STEP_VERDICT_RE.finditer(text):
-        step_name = f"Step {m.group(1)}: {m.group(2).strip()}"
-        verdict = m.group(3).strip().upper()
-        results.append((step_name, verdict))
+    """One verdict per numbered step. A second answer cannot mask a challenge."""
+    results = []
+    seen = set()
+    lines = text.splitlines(keepends=True)
+    for index, name, start, end in step_spans(text):
+        body = "".join(lines[start:end])
+        values = _field_values(body, "Step verdict")
+        if not values:
+            continue
+        verdicts = re.findall(r"\b(?:confirmed|challenged|unverifiable)\b", values[0])
+        unique = index not in seen and len(values) == len(verdicts) == 1 and values[0].startswith(verdicts[0])
+        results.append((f"Step {index}: {name.strip()}", verdicts[0].upper() if unique else "UNKNOWN"))
+        seen.add(index)
     return results
 
 
@@ -228,47 +235,21 @@ def _validate_nontriviality(text: str) -> bool:
     if not comp_sec:
         return False
 
-    # Helper: match a "Label: value" line tolerating bullets/bold prefixes
-    def _field(label: str) -> re.Match | None:
-        return re.search(
-            rf"^\s*[-*]?\s*\*{{0,2}}{re.escape(label)}:?\*{{0,2}}[ \t]*(\S[^\n]*)$",
-            comp_sec, re.IGNORECASE | re.MULTILINE,
-        )
-
-    # Check classification tag
-    m_class = re.search(r"\*{0,2}Triviality classification:?\*{0,2}\s*(NONTRIVIAL|TRIVIAL)", comp_sec, re.IGNORECASE)
-    if not m_class or m_class.group(1).upper() != "NONTRIVIAL":
+    if _field_values(comp_sec, "Triviality classification") != ["nontrivial"]:
         return False
-
-    # Require all three supporting fields
-    m_fp = _field("Falsification pathway")
-    m_fm = _field("Failure mode targeted")
-
-    if not m_fp or not m_fp.group(1).strip():
-        return False
-    if not m_fm or not m_fm.group(1).strip():
-        return False
-
-    # Enforce controlled vocabulary for nontriviality reason
-    reason = _parse_nontriviality_reason(text)
-    if reason is None:
-        return False
-
-    return True
+    for label in ("Falsification pathway", "Failure mode targeted", "Evidence pointer"):
+        answers = _field_values(comp_sec, label)
+        if len(answers) != 1 or _is_unfilled_placeholder(answers[0]) or not any(c.isalnum() for c in answers[0]):
+            return False
+    return _parse_nontriviality_reason(text) is not None
 
 
 def _parse_nontriviality_reason(text: str) -> str | None:
-    """Extract and validate the Nontriviality reason value. Returns None if unparseable."""
     comp_sec = _extract_section(text, "Computation Replication")
-    if not comp_sec:
+    values = _field_values(comp_sec, "Nontriviality reason")
+    if len(values) != 1:
         return None
-    m = re.search(
-        r"^\s*[-*]?\s*\*{0,2}Nontriviality reason:?\*{0,2}[ \t]*(\S[^\n]*)$",
-        comp_sec, re.IGNORECASE | re.MULTILINE,
-    )
-    if not m:
-        return None
-    raw = m.group(1).strip()
+    raw = values[0].upper()
     # Check controlled vocabulary
     if raw in NONTRIVIALITY_REASONS:
         return raw
@@ -288,48 +269,6 @@ def _is_unfilled_placeholder(value: str) -> bool:
     return bool(re.fullmatch(r"<.*>", v)) or "list or" in v.lower()
 
 
-def _count_section_items(text: str, heading: str) -> tuple[int, bool]:
-    """Count list-like finding lines under a section (bullets / numbered),
-    ignoring placeholders like "(none)" / "none" / "...".
-
-    Returns (count, malformed): malformed is True when the section carries
-    real content but zero parsable list items — prose-only findings would
-    otherwise be laundered into a zero count.
-    """
-    section = _extract_section(text, heading)
-    if not section.strip():
-        return 0, False
-    placeholders = {"", "(none)", "none", "...", "n/a"}
-    count = 0
-    has_content = False
-    has_nonlist_content = False
-    for ln in section.splitlines():
-        s = ln.strip()
-        if not s:
-            continue
-        is_list_item = bool(re.match(r"^[-*+]\s", s) or re.match(r"^\d+\.\s", s))
-        if is_list_item:
-            # Judge a list item by its marker-stripped body: a bulleted
-            # placeholder ("- none", "- ...", "- (none)") is a no-issues
-            # indicator, not prose content.
-            body = re.sub(r"^(?:[-*+]\s+|\d+\.\s+)", "", s).strip("*_`").strip().lower()
-            if body in placeholders:
-                continue
-            has_content = True
-            count += 1
-            continue
-        # Non-list line: whole-line normalization. A bold line like
-        # "**Note:**" or prose is content that is NOT a countable item — a
-        # prose finding beside list items would silently escape the
-        # disposition obligation, so any non-placeholder non-list content
-        # marks the section malformed.
-        normalized = s.strip("*_`").strip().lower()
-        if normalized in placeholders:
-            continue
-        has_nonlist_content = True
-    return count, (has_nonlist_content or (has_content and count == 0))
-
-
 def _parse_blocking_count(text: str) -> int | None:
     """Parse the Verdict section's "Blocking issues:" line.
 
@@ -338,76 +277,65 @@ def _parse_blocking_count(text: str) -> int | None:
     zero; the parse-error collector rejects a ready verdict whose blocking
     count is unknown.
     """
-    for heading in ("Verdict",):
-        section = _extract_section(text, heading)
-        if not section:
-            continue
-        matches = re.findall(r"Blocking issues:?\s*(.+)$", section, flags=re.IGNORECASE | re.MULTILINE)
-        if not matches:
-            continue
-        if len(matches) > 1:
-            # Duplicate lines are ambiguous by construction — the first-match
-            # reading would let "none" on line one launder a real blocker on
-            # line two. Ambiguity is unknown, and unknown cannot converge.
-            return None
-        raw_value = matches[0].strip()
-        # An unfilled template placeholder is UNKNOWN, never zero — a zero
-        # here would silently launder an unfilled report into "no blockers".
-        if re.fullmatch(r"\[.*\]", raw_value) or _is_unfilled_placeholder(raw_value):
-            return None
-        value = raw_value.strip("*_`").strip().lower()
-        # A closed emphasis span ends the structured field; subsequent prose
-        # is a separate statement. A comma/semicolon continuation stays a finding.
-        if re.match(r"^none\.?(?:\*\*|__|\*|_|`)(?:\s|$)", raw_value.lstrip("*_`"), re.IGNORECASE):
-            return 0
-        if value in {"none", "none."}:
-            return 0
-        if not value:
-            return None
-        # A non-"none" value is one-or-more findings; count separators
-        # conservatively (semicolons), floor 1.
-        return max(1, value.count(";") + 1)
-    return None
+    if any(finding_items(text, name) for name in (*BLOCKING_HEADINGS, "Major Gaps")):
+        return 1
+    if len(_sections(text, *_VERDICT_HEADINGS)) != 1:
+        return None
+    # Do not discard a contradictory field elsewhere in the report.
+    matches = report_field_values(reviewer_text(text), *BLOCKING_HEADINGS)
+    if len(matches) != 1:
+        return None
+    raw_value = matches[0].strip()
+    # An unfilled template placeholder is UNKNOWN, never zero — a zero
+    # here would silently launder an unfilled report into "no blockers".
+    if re.fullmatch(r"\[.*\]", raw_value) or _is_unfilled_placeholder(raw_value):
+        return None
+    value = re.sub(r"^(?:[-*+]|\d+[.)])\s+", "", raw_value).lower()
+    # Styling never cancels a qualification. Only an explicitly separate
+    # non-blocking annotation may follow a no-issues statement.
+    value = re.sub(r"[*_`]+", "", value).strip()
+    if no_blockers(value):
+        return 0
+    if not value:
+        return None
+    # A non-"none" value is one-or-more findings; count separators
+    # conservatively (semicolons), floor 1.
+    return max(1, value.count(";") + 1)
 
 
 def _parse_report(path: Path, cfg: TeamConfig | None = None) -> ReportStatus:
-    text = path.read_text(encoding="utf-8", errors="replace")
+    raw = path.read_bytes()
+    text = reviewer_text(raw.decode("utf-8"))
 
     cfg = cfg if cfg is not None else load_strict_team_config(path)
     pass_tokens, fail_tokens, ready_tokens, needs_tokens = get_language_tokens(cfg)
 
-    deriv_from_table = _parse_pass_fail_from_table(text, "Derivation replication", pass_tokens, fail_tokens)
-    comp_from_table = _parse_pass_fail_from_table(text, "Computation replication", pass_tokens, fail_tokens)
-
-    deriv_section = _extract_section(text, "Derivation Replication")
-    comp_section = _extract_section(text, "Computation Replication")
-
-    deriv_from_comp = _parse_comparison(deriv_section)
-    comp_from_comp = _parse_comparison(comp_section)
-
-    derivation = deriv_from_table if deriv_from_table != "unknown" else deriv_from_comp
-    computation = comp_from_table if comp_from_table != "unknown" else comp_from_comp
+    derivation = _replication_status(text, "Derivation Replication", pass_tokens, fail_tokens)
+    computation = _replication_status(text, "Computation Replication", pass_tokens, fail_tokens)
     verdict = _parse_verdict(text, ready_tokens, needs_tokens)
     sweep_semantics = _parse_sweep_semantics(text)
 
     step_verdicts = _parse_step_verdicts(text)
+    if len(_field_values(text, "Step verdict")) > len(step_verdicts):
+        step_verdicts.append(("Unassigned step verdict", "UNKNOWN"))
     has_indep = _has_independent_derivation(text)
     nontriviality_ok = _validate_nontriviality(text)
     blocking_count = _parse_blocking_count(text)
-    minor_issues_count, minor_issues_malformed = _count_section_items(text, "Minor Issues")
+    minor_issues_count = len(finding_items(text, "Minor Issues"))
 
     return ReportStatus(
         path=path,
         derivation=derivation,
         computation=computation,
         verdict=verdict,
-        sweep_semantics=sweep_semantics,
+        sweep_semantics=sweep_semantics or "unknown",
+        sweep_declared=sweep_semantics is not None,
         step_verdicts=step_verdicts,
         has_independent_derivation=has_indep,
         nontriviality_validated=nontriviality_ok,
         blocking_count=blocking_count,
         minor_issues_count=minor_issues_count,
-        minor_issues_malformed=minor_issues_malformed,
+        source_sha256=hashlib.sha256(raw).hexdigest(),
     )
 
 
@@ -420,15 +348,16 @@ def _is_converged(status: ReportStatus, *, require_sweep: bool = True) -> bool:
 
     Args:
         require_sweep: If True (default), sweep_semantics must be "pass".
-            If False (theory milestones), sweep "unknown" is tolerated but
-            explicit "fail" still blocks.
+            If False, an absent or inapplicable sweep is allowed. Supplied
+            results must still be unambiguous and successful.
     """
     base = (
         status.derivation == "pass"
         and status.computation == "pass"
         and status.verdict == "ready"
+        and status.blocking_count == 0
     )
-    if require_sweep:
+    if require_sweep or status.sweep_declared:
         return base and status.sweep_semantics == "pass"
     # theory milestones: unknown sweep does not block, but explicit fail still blocks
     return base and status.sweep_semantics != "fail"
@@ -495,6 +424,8 @@ def check_convergence(a: ReportStatus, b: ReportStatus, mode: str, require_sweep
 
 def _collect_parse_errors(status: ReportStatus, member: str, require_sweep: bool) -> list[str]:
     errors: list[str] = []
+    if any(v == "UNKNOWN" for _, v in status.step_verdicts):
+        errors.append(f"{member}: duplicate or ambiguous step verdict")
     if status.derivation == "unknown":
         errors.append(f"{member}: failed to parse derivation replication status")
     if status.computation == "unknown":
@@ -513,13 +444,7 @@ def _collect_parse_errors(status: ReportStatus, member: str, require_sweep: bool
             f"{status.blocking_count} item(s) — a self-contradictory report cannot "
             "converge (blocking findings force needs revision)"
         )
-    if status.minor_issues_malformed:
-        errors.append(
-            f"{member}: the Minor Issues section has content but no parsable list "
-            "items — findings must be list items so the disposition obligation can "
-            "be counted; prose-only content would launder findings into a zero count"
-        )
-    if require_sweep and status.sweep_semantics == "unknown":
+    if (require_sweep or status.sweep_declared) and status.sweep_semantics == "unknown":
         errors.append(f"{member}: failed to parse sweep semantics consistency verdict")
     return errors
 
@@ -542,6 +467,7 @@ def _summarize_member(status: ReportStatus, parse_errors: list[str]) -> dict[str
         "independent_derivation": status.has_independent_derivation,
         "nontriviality_validated": status.nontriviality_validated,
         "source_path": str(status.path),
+        "source_sha256": status.source_sha256,
         "errors": parse_errors,
     }
 
@@ -674,7 +600,8 @@ def main() -> int:
         )
 
     try:
-        cfg = load_strict_team_config(args.project_root if args.project_root else (args.notes or args.member_a))
+        cfg = load_strict_team_config(args.notes or args.project_root or args.member_a,
+                                      project_root=args.project_root)
     except (ValueError, OSError, UnicodeError) as error:
         return _emit_result_or_fallback(
             status="parse_error", exit_code=2,
@@ -742,6 +669,7 @@ def main() -> int:
                 "--assessor-timeout-secs", str(args.assessor_timeout_secs),
                 "--assessor-context-tokens", str(args.assessor_context_tokens),
                 *(["--assessor-context-bytes", str(args.assessor_context_bytes)] if args.assessor_context_bytes is not None else [])],
+                env={**os.environ, "RESEARCH_TEAM_CONFIG": str(cfg.path.resolve())} if cfg.path else None,
                 capture_output=True, text=True, check=False) if not independence_errors else None
             if checked and checked.stderr:
                 print(checked.stderr, end="", file=sys.stderr)

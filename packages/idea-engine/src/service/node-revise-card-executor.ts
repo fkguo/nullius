@@ -2,7 +2,8 @@ import type { IdeaEngineContractCatalog } from '../contracts/catalog.js';
 import { payloadHash as canonicalPayloadHash } from '../hash/payload-hash.js';
 import type { IdeaEngineStore } from '../store/engine-store.js';
 import { NodeLogCorruptionError } from '../store/node-log-store.js';
-import { ensureCampaignNotCompleted, loadCampaignOrError } from './campaign-state.js';
+import { ensureCampaignNotCompleted, loadCampaignWithNodes } from './campaign-state.js';
+import { cardComparisonHash } from './card-comparison.js';
 import { RpcError } from './errors.js';
 import { recordOrReplay, storeIdempotency } from './idempotency.js';
 import {
@@ -58,10 +59,9 @@ export function executeNodeReviseCard(options: {
       const expectedRevision = Number(options.params.expected_revision);
       const reason = String(options.params.reason);
 
-      const campaign = loadCampaignOrError(options.store, campaignId);
+      const { campaign, nodes } = loadCampaignWithNodes(options.store, campaignId);
       ensureCampaignNotCompleted(campaign);
 
-      const nodes = options.store.loadNodes<Record<string, unknown>>(campaignId);
       const node = ensureNodeInCampaign({
         campaignId,
         contracts: options.contracts,
@@ -119,12 +119,14 @@ export function executeNodeReviseCard(options: {
 
       const beforeIdeaCardHash = canonicalPayloadHash(currentCard);
       const afterIdeaCardHash = canonicalPayloadHash(replacementCard);
-      if (beforeIdeaCardHash === afterIdeaCardHash) {
+      if (cardComparisonHash(currentCard) === cardComparisonHash(replacementCard)) {
         throw revisionValidationError(
           'replacement_idea_card_unchanged',
           campaignId,
           nodeId,
-          'replacement_idea_card is canonically identical to the current card; use the original idempotency key to replay an earlier revision',
+          beforeIdeaCardHash === afterIdeaCardHash
+            ? 'replacement_idea_card is canonically identical to the current card; use the original idempotency key to replay an earlier revision'
+            : 'Only resource estimates changed. Record the update in a separate planning note.',
           { idea_card_hash: beforeIdeaCardHash },
         );
       }

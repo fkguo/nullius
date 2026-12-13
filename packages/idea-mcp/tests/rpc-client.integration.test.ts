@@ -41,6 +41,24 @@ describe('IdeaRpcClient integration', () => {
     }
   });
 
+  it('preserves the engine rejection and allows the corrected seed batch with the same key', async () => {
+    dataDir = await mkdtemp(path.join(tmpdir(), 'idea-mcp-seed-cap-'));
+    client = new IdeaRpcClient({ rootDir: dataDir });
+    await expect(client.call('campaign.init', { ...initParams(), budget: { max_nodes: 1 } })).rejects.toMatchObject({
+      code: 'INVALID_PARAMS',
+      data: {
+        reason: 'dimension_exhausted',
+        details: { exhausted_dimensions: ['nodes'], max_nodes: 1, nodes_used: 0, requested: 2 },
+        rpc: { code: -32001, message: 'budget_exhausted' },
+      },
+    });
+    const exact = { ...initParams(), budget: { max_nodes: 2 } };
+    await expect(client.call('campaign.init', exact)).resolves.toMatchObject({
+      status: 'running', budget_snapshot: { nodes_used: 2, nodes_remaining: 0 },
+    });
+    await expect(client.call('campaign.init', exact)).resolves.toMatchObject({ idempotency: { is_replay: true } });
+  });
+
   it('round-trips the TS idea-engine host for campaign lifecycle, posterior updates, and ranking', async () => {
     dataDir = await mkdtemp(path.join(tmpdir(), 'idea-mcp-engine-'));
     client = new IdeaRpcClient({
@@ -76,14 +94,18 @@ describe('IdeaRpcClient integration', () => {
       campaign_id: campaignId,
       node_id: nodeIds[0],
       idempotency_key: 'posterior-roundtrip',
-      posterior: { value: 0.58, evidence_count: 3 },
+      posterior: {
+        assessment_scope: 'scientific_merit',
+        reviewed_revision: (reviewResult.node as Record<string, unknown>).revision,
+        value: 0.58, evidence_count: 3,
+      },
       literature_coverage: {
         status: 'saturated',
         survey_ref: `project://artifacts/literature/${nodeIds[0]}-literature_survey_v1.json#sha256:${'a'.repeat(64)}`,
         close_prior_matrix_ref: `project://artifacts/literature/${nodeIds[0]}-close-prior-matrix.json#sha256:${'b'.repeat(64)}`,
       },
     }) as Record<string, unknown>;
-    expect(((posteriorResult.node as Record<string, unknown>).posterior as Record<string, unknown>).value).toBe(0.58);
+    expect(posteriorResult.node).toMatchObject({ posterior: { assessment_scope: 'scientific_merit', value: 0.58 } });
 
     const rankResult = await client.call('rank.compute', {
       campaign_id: campaignId,

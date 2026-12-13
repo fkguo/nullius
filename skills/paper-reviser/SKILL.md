@@ -94,7 +94,7 @@ python3 "$PAPER_REVISER/scripts/bin/paper_reviser_edit.py" \
 
 Writer/auditor backends: `--writer-backend` / `--auditor-backend` accept any of `{claude, gemini, codex, opencode, kimi}` (defaults writer=`claude`, auditor=`gemini`). The auditor pass is independent — prefer a family OTHER than the writer's for genuine cross-family review. `--fallback-auditor` and `--secondary-deep-verify-backend` accept the same set. Each backend auto-resolves its `<family>-cli-runner` beside this skill.
 
-With `--run-models` (and no `--dry-run`), both `--writer-model` and `--auditor-model` are required: the script exits with status 2 if either is missing or empty. `<GEMINI_MODEL>` above is a placeholder; replace every `<MODEL>`-style placeholder with a real model name or alias before running. Every `--run-models` run also needs `claude-cli-runner` and `gemini-cli-runner` installed beside this skill (or passed with `--claude-runner` / `--gemini-runner`), whichever backends you select, plus the runner skill of any other family you choose.
+With `--run-models` (and no `--dry-run`), both `--writer-model` and `--auditor-model` are required: the script exits with status 2 if either is missing or empty. `<GEMINI_MODEL>` above is a placeholder; replace every `<MODEL>`-style placeholder with a real model name or alias before running. Install the runner skills for the selected writer, auditor and any configured fallback or secondary auditor. For Claude and Gemini, `--claude-runner` and `--gemini-runner` can specify their paths.
 
 Common optional flags:
 - `--max-rounds 2` (allow one repair cycle after the first audit)
@@ -111,7 +111,7 @@ Common optional flags:
 Robustness notes:
 - Auditor END-only marker recovery: if `AUDIT_MD` has END but misses BEGIN, the tool can recover it as an implicit BEGIN case.
 - Gemini auditor malformed/empty output: the tool retries once with a stricter marker reminder; if still bad and `--fallback-auditor=claude` is enabled, it falls back automatically.
-- Clean-size guard is adaptive: `--min-clean-size-ratio` now considers both raw bytes and non-comment bytes (best-effort comment stripping), reducing false positives on comment-heavy drafts.
+- When the raw length and estimated non-comment byte ratios both fall below `--min-clean-size-ratio`, the auditor must check the removed passages and give `CONTENT_PRESERVED: PASS` with a specific `REMOVAL_REVIEW`. Empty TeX, missing document boundaries and changes to protected blocks still fail directly.
 - Deep verifier timeout is auditable: on timeout (policy `stub` / `allow-secondary`), `deep_verification.md` is written as `VERDICT: NOT_READY` with timeout cause.
 - Latexdiff delivery is fail-closed for full documents: if `latexdiff` is missing, fails, or returns empty output, the run records `tracked_delivery.status = not_ready`, forces `audit.md` to `NOT_READY`, and does not write a fake `tracked.tex`.
 - Latexdiff repair/verification contract: this repo tool only records `tracked_delivery`, `repair_loop`, and compile-verification audit state in `run.json`; it does not provide a generic TeX compile/fix runtime. Clean/latexdiff PDF compilation, real log reading, and bounded repair attempts belong to the use-time agent inside the concrete paper project.
@@ -160,7 +160,8 @@ Finally re-run `paper-reviser` with either `--context-file evidence.md` or `--co
 ## Contract Highlights
 
 - Evidence-calibrated revision contract: do not default to hedging. Keep strong supported statements, strengthen underclaimed text when evidence warrants it, and weaken only for genuine evidence/logic/literature gaps.
-- Referee-response mode contract: detected from context/structure rather than file naming; referee comments are read-only, only author responses/manuscript revisions may change, and every `we revised/clarified/added/corrected` declaration must be localized to the shortest sufficient manuscript location.
+- The initial reader sets `DOCUMENT_MODE` from the text and context. Ambiguous speaker roles stop editing. In a referee response, keep referee comments read-only. The auditor compares each declaration of a change with the manuscript and diff, then reports `RESPONSE_LOCALIZATION` and `LOCALIZATION_EVIDENCE`. A verified mapping gives the shortest sufficient location for each declaration or explains why there are none. The host checks the mapping before delivery.
+- Each review needs one explicit first-line verdict. A failed invocation cannot supply it. Fast mode records skipped derivation checks as `SKIPPED`.
 - Claim-strength audit + literature/novelty gate: novelty claims require full-text support, not title/abstract/metadata-only checks.
 - Author color versus latexdiff color contract: author color remains an independent semantic layer; diff colors must stay distinct so colored insertions/deletions remain visible.
 - Correction-convergence contract: bounded repair rounds must resolve blockers with the smallest sufficient edit and no silent fallback success.

@@ -8,7 +8,7 @@ import {
   INSPIRE_CLEANUP_DOWNLOADS,
   INSPIRE_VALIDATE_BIBLIOGRAPHY,
 } from '@nullius/shared';
-import { notFound } from '@nullius/shared';
+import { notFound, upstreamError } from '@nullius/shared';
 import { OutputBatch, resolveOutputDir } from '../../core/outputDir.js';
 import type { ToolSpec } from './types.js';
 import {
@@ -39,25 +39,31 @@ export const RAW_INSPIRE_RESEARCH_TOOL_SPECS: Omit<ToolSpec, 'riskLevel'>[] = [
       const options = params.options
         ? Object.fromEntries(Object.entries(params.options).filter(([, value]) => value !== undefined))
         : undefined;
-      const hash = hashParseLatexRequest({
-        identifier: params.identifier,
-        components: params.components,
-        options,
-      });
-      const artifactName = `parse_latex_${hash}.json`;
+      const selection = {
+        ...(params.manifest_sha256 ? { manifest_sha256: params.manifest_sha256 } : {}),
+        ...(params.source_output_dir ? { source_output_dir: params.source_output_dir } : {}),
+      };
       const generatedAt = new Date().toISOString();
       const output = resolveOutputDir(params.output_dir);
       const batch = new OutputBatch(output);
-      batch.reserve({ artifact_name: artifactName });
 
       try {
         const result = await parseLatexContent({
           identifier: params.identifier,
           components: params.components,
           options,
+          ...selection,
           ...(ctx.createMessage ? { _mcp: { createMessage: ctx.createMessage } } : {}),
         });
 
+        const hash = hashParseLatexRequest({
+          identifier: params.identifier,
+          components: params.components,
+          options,
+          manifest_sha256: result.metadata.manifest_sha256,
+        });
+        const artifactName = `parse_latex_${hash}.json`;
+        batch.reserve({ artifact_name: artifactName });
         const ref = batch.json(artifactName, {
           version: 1,
           generated_at: generatedAt,
@@ -67,6 +73,7 @@ export const RAW_INSPIRE_RESEARCH_TOOL_SPECS: Omit<ToolSpec, 'riskLevel'>[] = [
             identifier: params.identifier,
             components: params.components,
             options: options ?? null,
+            ...selection,
           },
           result,
         });
@@ -81,6 +88,11 @@ export const RAW_INSPIRE_RESEARCH_TOOL_SPECS: Omit<ToolSpec, 'riskLevel'>[] = [
             components: params.components,
             metadata: {
               arxiv_id: result.metadata.arxiv_id,
+              resolved_arxiv_id: result.metadata.resolved_arxiv_id,
+              source_sha256: result.metadata.source_sha256,
+              manifest_sha256: result.metadata.manifest_sha256,
+              manifest_path: result.metadata.manifest_path,
+              unresolved_includes: result.metadata.unresolved_includes,
               source_file: result.metadata.source_file,
               title: result.metadata.title,
             },
@@ -142,8 +154,8 @@ export const RAW_INSPIRE_RESEARCH_TOOL_SPECS: Omit<ToolSpec, 'riskLevel'>[] = [
       'Find structural relationships inside a paper set (network): internal edges, bridge papers, isolated papers, and optional external hubs.',
     zodSchema: FindConnectionsToolSchema,
     handler: async params => {
-      const { findConnections } = await import('../research/findConnections.js');
-      return findConnections(params);
+      const { queryConnections } = await import('../research/connectionRecovery.js');
+      return queryConnections(params);
     },
   },
   {
@@ -174,10 +186,9 @@ export const RAW_INSPIRE_RESEARCH_TOOL_SPECS: Omit<ToolSpec, 'riskLevel'>[] = [
 
 To download arXiv LaTeX source, use mode='content' with options.prefer='latex' and options.extract=true.
 
-Safety: if you set options.output_dir, it must be within HEP_DATA_DIR. Prefer a relative output_dir (e.g. "arxiv_sources/<arxiv_id>"); relative paths are resolved under HEP_DATA_DIR. Or set HEP_DATA_DIR to change the root.`,
+Source snapshots are retained. Pass content.manifest_sha256 to parsing and bibliography validation. If you set options.output_dir within the active data root, pass that value as source_output_dir too.`,
     zodSchema: PaperSourceToolSchema,
     handler: async params => {
-      const path = await import('path');
       const { resolveArxivIdRich } = await import('../../utils/resolveArxivId.js');
       const resolved = await resolveArxivIdRich(params.identifier);
       if (!resolved.arxivId) {
@@ -195,18 +206,7 @@ Safety: if you set options.output_dir, it must be within HEP_DATA_DIR. Prefer a 
           };
         }
         if (params.mode === 'content') {
-          return {
-            mode: params.mode,
-            identifier: params.identifier,
-            provenance: { downloaded: false, retrieval_level: 'none' },
-            content: {
-              success: false,
-              source_type: 'pdf',
-              file_path: '',
-              arxiv_id: '',
-              error: `Could not resolve arXiv ID for: ${params.identifier}`,
-            },
-          };
+          throw notFound('Could not resolve arXiv ID for: ' + params.identifier);
         }
         if (params.mode === 'metadata') {
           return {
@@ -226,26 +226,17 @@ Safety: if you set options.output_dir, it must be within HEP_DATA_DIR. Prefer a 
       }
       const { auto_cleanup, output_dir: _outputDir, ...arxivOptions } = params.options ?? {};
       if (params.mode === 'content') {
-        const { resolvePathWithinParent } = await import('../../data/pathGuard.js');
-        const { getDataDir, getDownloadsDir } = await import('../../data/dataDir.js');
-        const outputDir = params.options?.output_dir
-          ? resolvePathWithinParent(getDataDir(), params.options.output_dir, 'output_dir')
-          : getDownloadsDir();
-        const destDir = path.join(outputDir, `arxiv-${resolved.arxivId.replace('/', '-')}`);
-        const fs = await import('fs');
-        fs.mkdirSync(destDir, { recursive: true });
-        const { writeDirectoryMarker } = await import('../../data/markers.js');
-        writeDirectoryMarker(destDir, 'download_dir');
-        if (auto_cleanup) {
-          const { registerDownloadDir } = await import('../../data/downloadSession.js');
-          registerDownloadDir(destDir);
-        }
+        const { sourceDirectory } = await import('../../utils/arxivCompat.js');
+        const outputDir = sourceDirectory(params.options?.output_dir);
         const { accessPaperSource } = await import('@nullius/arxiv-mcp/tooling');
         const result = await accessPaperSource({
           identifier: resolved.arxivId,
           mode: params.mode,
           options: { ...arxivOptions, output_dir: outputDir },
         });
+        if (result.content && !result.content.success) {
+          throw upstreamError('Could not retrieve a verified source', result.content);
+        }
         result.identifier = params.identifier;
         return result;
       }
@@ -272,7 +263,7 @@ Safety: if you set options.output_dir, it must be within HEP_DATA_DIR. Prefer a 
     tier: 'advanced',
     exposure: 'full',
     description:
-      'Delete cached arXiv source download directories created by this server (marker-checked). Supports `dry_run`, `older_than_hours`, and `arxiv_id` filtering (local-only).',
+      'Delete explicitly marked temporary arXiv downloads only. Directories holding source snapshots are retained. Supports `dry_run`, `older_than_hours`, and `arxiv_id` filtering (local-only).',
     zodSchema: CleanupDownloadsToolSchema,
     handler: async params => {
       const { cleanupDownloads } = await import('../research/cleanupDownloads.js');

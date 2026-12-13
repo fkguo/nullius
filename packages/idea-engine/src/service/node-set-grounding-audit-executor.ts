@@ -1,15 +1,16 @@
+import { payloadHash } from '../hash/payload-hash.js';
 import type { IdeaEngineContractCatalog } from '../contracts/catalog.js';
 import type { IdeaEngineStore } from '../store/engine-store.js';
 import { budgetSnapshot } from './budget-snapshot.js';
 import { recordOrReplay, responseIdempotency, storeIdempotency } from './idempotency.js';
-import { RpcError } from './errors.js';
+import { RpcError, schemaValidationError } from './errors.js';
 import {
   POSTERIOR_WRITE_STATES,
   ensureNodeInCampaign,
   nodeLifecycleReason,
   nodeLifecycleState,
 } from './node-shared.js';
-import { ensureCampaignNotCompleted, loadCampaignOrError } from './campaign-state.js';
+import { ensureCampaignNotCompleted, loadCampaignWithNodes } from './campaign-state.js';
 
 /**
  * node.set_grounding_audit: record the result of an independently produced
@@ -49,10 +50,9 @@ export function executeNodeSetGroundingAudit(options: {
       return replay.payload;
     }
 
-    const campaign = loadCampaignOrError(options.store, campaignId);
+    const { campaign, nodes } = loadCampaignWithNodes(options.store, campaignId);
     ensureCampaignNotCompleted(campaign);
 
-    const nodes = options.store.loadNodes<Record<string, unknown>>(campaignId);
     const node = ensureNodeInCampaign({
       campaignId,
       contracts: options.contracts,
@@ -60,6 +60,15 @@ export function executeNodeSetGroundingAudit(options: {
       nodes,
     });
 
+    const expected = options.params.expected_revision;
+    if (node.revision !== expected) {
+      const data = {
+        reason: 'stale_revision', campaign_id: campaignId, node_id: nodeId,
+        details: { expected_revision: expected, current_revision: node.revision, message: 'review the current revision before submitting the audit' },
+      };
+      options.contracts.validateErrorData(data);
+      throw new RpcError(-32019, 'revision_conflict', data);
+    }
     const currentLifecycle = nodeLifecycleState(node);
     if (!(POSTERIOR_WRITE_STATES as readonly string[]).includes(currentLifecycle)) {
       const data = {
@@ -83,6 +92,9 @@ export function executeNodeSetGroundingAudit(options: {
     // value slips through and would promote without a usable reference to the
     // independent-verification record it is supposed to name. report_ref is the
     // whole point of the mandatory field, so a blank one is rejected.
+    if (auditParams.status === 'pass' && (auditParams.failures as unknown[]).length) {
+      throw schemaValidationError('a passing grounding audit cannot list failures');
+    }
     const reportRef = String(auditParams.report_ref);
     if (reportRef.trim().length === 0) {
       const data = {
@@ -128,7 +140,12 @@ export function executeNodeSetGroundingAudit(options: {
     };
     options.contracts.validateResult('node.set_grounding_audit', result);
 
+    const extra = {
+      operation_id: payloadHash(['node.set_grounding_audit', idempotencyKeyValue]),
+      report_ref: String(auditParams.report_ref),
+    };
     storeIdempotency({
+      nodeChange: { before: payloadHash(node), after: payloadHash(updatedNode), extra },
       campaignId,
       createdAt: now,
       idempotencyKeyValue,
@@ -141,9 +158,7 @@ export function executeNodeSetGroundingAudit(options: {
     });
 
     options.store.saveNodes(campaignId, nodes);
-    options.store.appendNodeLog(campaignId, updatedNode, 'set_grounding_audit', {
-      report_ref: String(auditParams.report_ref),
-    });
+    options.store.appendNodeLog(campaignId, updatedNode, 'set_grounding_audit', extra);
 
     storeIdempotency({
       campaignId,

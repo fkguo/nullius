@@ -3,6 +3,7 @@ import * as path from 'node:path';
 import { createHash } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import { TextDecoder } from 'node:util';
+import { byteQuotation, notebookReply } from './notebook-review-input.js';
 import { fromMarkdown } from 'mdast-util-from-markdown';
 import { writeBytesAtomicDurable, type ArtifactRefV1 } from '@nullius/shared';
 import { createRunArtifactRef } from './computation/artifact-refs.js';
@@ -140,14 +141,13 @@ function assertPlan(plan: BatchPlan, scope: NotebookReviewScope, sources: Map<st
 function anchor(a: unknown, sources: Map<string, Buffer>, unit?: Unit): Anchor {
   if (!obj(a) || typeof a.path !== 'string' || typeof a.quote !== 'string' || !a.quote.trim()) throw new Error('batch review needs a concrete original-source anchor');
   const bytes = sources.get(a.path); if (!bytes) throw new Error('anchor source is outside the full closure');
-  let from = a.start_byte; let to = a.end_byte;
-  if (from === undefined && to === undefined) {
-    from = bytes.indexOf(Buffer.from(a.quote), unit?.start_byte ?? 0); to = from + Buffer.byteLength(a.quote);
-  }
-  if (!Number.isSafeInteger(from) || !Number.isSafeInteger(to) || from < 0 || to <= from || to > bytes.length
-    || (unit && (a.path !== unit.path || from < unit.start_byte || to > unit.end_byte))
-    || decode(bytes.subarray(from, to)) !== a.quote) throw new Error('batch review anchor does not equal the original frozen bytes');
-  return { path: a.path, start_byte: from, end_byte: to, quote: a.quote };
+  if (unit && unit.path !== a.path) throw new Error('anchor belongs to a different source');
+  const from = a.start_byte; const to = a.end_byte;
+  const lo = unit?.start_byte ?? 0; const hi = unit?.end_byte ?? bytes.length;
+  if (from === undefined && to === undefined) return { path: a.path, ...byteQuotation(bytes, a.quote, lo, hi, false) };
+  if (!Number.isSafeInteger(from) || !Number.isSafeInteger(to) || from < lo || to <= from || to > hi)
+    throw new Error('batch review anchor outside source interval');
+  return { path: a.path, ...byteQuotation(bytes, a.quote, from, to, true) };
 }
 function validateReportBase(report: unknown, receipt: BatchReceipt): Record<string, any> {
   if (!obj(report) || report.schema_version !== 1 || report.review_kind !== (receipt.phase === 'source' ? 'notebook_batch' : 'notebook_cross_section')
@@ -207,11 +207,12 @@ function assessReceipt(root: string, originDir: string, originId: string, receip
     const target = resolveVerifiedRunArtifact(originDir, originId, ref, 'batch packet input');
     if (!manifest.file_inputs.some((i: any) => i.path === target.filePath && i.sha256 === ref.sha256 && i.bytes === target.bytes.length)) throw new Error('batch original text or inventory was not supplied');
   }
-  if (meta.agents[0].out !== resolveVerifiedRunArtifact(originDir, originId, receipt.report_ref, 'batch output').filePath) throw new Error('batch report is not the executed output');
+  const output = resolveVerifiedRunArtifact(originDir, originId, receipt.report_ref, 'batch output');
+  if (meta.agents[0].out !== output.filePath) throw new Error('batch report is not the executed output');
   const events = resolveVerifiedRunArtifact(originDir, originId, receipt.trace_ref, 'batch trace').bytes.toString('utf8').trim().split('\n').map(line => JSON.parse(line));
   if (!events.some(e => e.event === 'agent_0_start') || !events.some(e => e.event === 'agent_0_end' && e.exit_code === 0 && e.timed_out === false)) throw new Error('batch reviewer process did not complete');
   if (pre.status !== 'FRESH' || post.status !== 'FRESH' || pre.manifest_sha256 !== receipt.manifest_ref.sha256 || post.manifest_sha256 !== receipt.manifest_ref.sha256) throw new Error('batch inputs changed during execution');
-  const report = validateReportBase(loadVerifiedRunJson<any>(originDir, originId, receipt.report_ref, 'batch semantic report'), receipt);
+  const report = validateReportBase(notebookReply(output.bytes), receipt);
   const originStart = JSON.parse(fs.readFileSync(path.join(originDir, 'batches/start.json'), 'utf8'));
   if (originStart.schema_version !== 1) throw new Error('original batch budget plan is unavailable');
   const originPlan = loadVerifiedRunJson<BatchPlan>(originDir, originId, originStart.plan_ref, 'original batch budget plan');
@@ -252,16 +253,22 @@ function openCodeResponseUsage(activity: Record<string, any>[]): Array<OpenCodeS
   const usage: Array<OpenCodeStepUsage | null> = [];
   let openMessage: string | undefined;
   let emittedOutput = false;
-  for (const event of activity) {
+  for (const [index, event] of activity.entries()) {
     const part = event.part;
     if (!obj(part) || typeof part.messageID !== 'string' || !part.messageID) {
       throw new NotebookRequestCapacityError('missing OpenCode step message ID');
     }
     // A compact stream can begin with content or a finish in place of a start.
-    if (openMessage !== undefined && (part.messageID !== openMessage || event.type === 'step_start')) {
+    // Repeated starts with no intervening activity are a single message.
+    const restarted = event.type === 'step_start' && activity[index - 1]?.type !== 'step_start';
+    if (openMessage !== undefined && (part.messageID !== openMessage || restarted)) {
       throw new NotebookRequestCapacityError('captured OpenCode step has no matching finish');
     }
+    if (event.type === 'tool_use' || event.type === 'tool_result' || (event.type === 'text' && typeof part.text !== 'string')) {
+      throw new NotebookRequestCapacityError('expected text-only OpenCode review');
+    }
     if (event.type === 'step_finish') {
+      if (!['tool-calls', 'length', 'stop'].includes(part.reason)) throw new NotebookRequestCapacityError('incomplete OpenCode step');
       usage.push(parseOpenCodeStepUsage(part, emittedOutput));
       openMessage = undefined;
       emittedOutput = false;
@@ -344,7 +351,7 @@ function verifyOpenCodeCapture(runDir: string, runId: string, captureDir: string
       }
       events.push(event);
     }
-    const activity = events.filter(item => ['step_start', 'step_finish', 'text', 'reasoning', 'tool_use'].includes(item.type));
+    const activity = events.filter(item => ['step_start', 'step_finish', 'text', 'reasoning', 'tool_use', 'tool_result'].includes(item.type));
     const finish = activity.at(-1);
     const finishPart = finish && obj(finish.part) ? finish.part : undefined;
     const expectedReason = index < attempts.length - 1 ? 'length' : 'stop';
@@ -440,6 +447,9 @@ export function assessNotebookRequestCapacity(runDir: string, runId: string, cap
   if (observation.status !== 0 || observed?.valid !== true) throw new NotebookRequestCapacityError(`original reviewer invocation has no valid runtime observation: ${observed?.reason ?? observation.error?.message ?? 'verification unavailable'}`);
   let captureDir: string | undefined;
   let budget: any;
+  if (observed.backend === 'kimi' && observed.complete_output?.protocol !== 'kimi_prompt_stream_json') {
+    throw new NotebookRequestCapacityError('incomplete original text-only capture');
+  }
   if (typeof receipt === 'string') {
     const receiptRef = capturedRefs.find(ref => resolveVerifiedRunArtifact(runDir, runId, ref, 'capacity original capture').filePath === path.resolve(receipt));
     if (!receiptRef) throw new NotebookRequestCapacityError('actual capture receipt is missing from frozen request evidence');
@@ -457,6 +467,16 @@ export function assessNotebookRequestCapacity(runDir: string, runId: string, cap
     }
     if (completeOutput.protocol === 'opencode_review_stream_json') {
       measured = verifyOpenCodeCapture(runDir, runId, captureDir, capturedRefs, budget, completeOutput, raw.bytes, contextTokens);
+    } else if (completeOutput.protocol === 'kimi_prompt_stream_json') {
+      // The signed observation verifier replays the original text-only
+      // protocol and rejects extra assistant, tool or error records.
+      const files = [completeOutput.stdout, completeOutput.stderr];
+      if (observed.backend !== 'kimi' || completeOutput.completion_authority !== 'observed_process_exit_zero'
+        || completeOutput.report_text_sha256 !== digest(raw.bytes)
+        || !files.every(name => typeof name === 'string' && capturedRefs.some(ref =>
+          resolveVerifiedRunArtifact(runDir, runId, ref, 'original text stream').filePath === path.join(captureDir!, name)))) {
+        throw new NotebookRequestCapacityError('missing original text-only capture');
+      }
     } else if (completeOutput.protocol === 'complete_assistant_text_v1' || completeOutput.protocol === undefined) {
       if (typeof completeOutput.terminal !== 'string' || typeof completeOutput.events !== 'string'
         || !capturedRefs.some(ref => resolveVerifiedRunArtifact(runDir, runId, ref, 'complete original terminal').filePath === path.join(captureDir!, completeOutput.terminal))
@@ -490,9 +510,10 @@ export function assessNotebookRequestCapacity(runDir: string, runId: string, cap
   for (const ref of inputs) resolveVerifiedRunArtifact(runDir, runId, ref, 'capacity source input');
   const inputBound = requestBytes + 8192;
   if (measured && Math.max(measured.window_tokens ?? 0, measured.input_tokens + measured.output_tokens) > contextTokens) throw new NotebookRequestCapacityError('observed backend token usage exceeds the declared context window');
-  if (!measured && inputBound + 32768 > contextTokens) throw new NotebookRequestCapacityError('context token capacity cannot be verified: no observed token usage and conservative byte bound exceeds the window');
+  const outputBound = Math.max(32768, raw.bytes.length);
+  if (!measured && inputBound + outputBound > contextTokens) throw new NotebookRequestCapacityError('context token capacity cannot be verified: no observed token usage and conservative byte bound exceeds the window');
   return { observed: measured ?? null, runtime_observation: observed.observation_id,
-    persisted_request_bytes: requestBytes, protocol_token_reserve: 8192, output_token_reserve: 32768,
+    persisted_request_bytes: requestBytes, protocol_token_reserve: 8192, output_token_reserve: outputBound,
     conservative_input_token_upper_bound: inputBound, declared_context_tokens: contextTokens };
 }
 function assertSourcePacket(dir: string, originId: string, receipt: BatchReceipt, plan: BatchPlan, sources: Map<string, Buffer>, scope: NotebookReviewScope): void {
@@ -609,7 +630,7 @@ function assertDeclaredIntegrationReport(report: Record<string, any>, scope: Not
     const anchors = item.anchors.map((a: unknown) => anchor(a, sources, unit));
     const nonempty = decode(bytes.subarray(from, to)).trim();
     const hasBody = bodyAnchor({ path: unit.path, start_byte: from, end_byte: to, quote: nonempty }, bytes);
-    if (nonempty && (!anchors.length || (hasBody && !anchors.some((a: Anchor) => bodyAnchor(a, bytes))))) throw new Error('integration section lacks substantive original body anchors');
+    if (hasBody && !anchors.some((a: Anchor) => bodyAnchor(a, bytes))) throw new Error('integration section lacks substantive original body anchors');
     seen.add(section.section_id);
   }
 }
@@ -775,7 +796,7 @@ export async function executeNotebookBatches(root: string, runDir: string, runId
           units: plan.units, opaque_links: (scope.opaque_links ?? []).map(i => ({ path: i.path, sha256: i.sha256 })),
           directory_links: scope.directory_links, remote_links: scope.remote_links, navigation_links: scope.navigation_links ?? [],
           run_states: scope.run_states,
-          obligations: 'Read every full original source and every interval jointly. Check all definitions, assumptions, conventions, formal claims and cross-section inferences. Each original_unit_coverage entry requires anchors: an array of exact original path/start_byte/end_byte/quote objects within that unit, including substantive body text when present. Empty or whitespace-only units use an empty anchors array. No selected quote or summary substitutes for the full original joint input.' };
+          obligations: 'Read every full original source and every interval jointly. Check all definitions, assumptions, conventions, formal claims and cross-section inferences. Each original_unit_coverage entry requires anchors: an array of original path and quote objects within that unit (add both start_byte and end_byte for ambiguous passages), including substantive body text when present. Empty or whitespace-only units use an empty anchors array. No selected quote or summary substitutes for the full original joint input.' };
         const entry = await executeBatch(root, runDir, runId, plan, 'cross_section', 'cross-section', [], payload, inventory, Math.max(1, Math.ceil((deadline - Date.now()) / 1000)));
         state.entries.push(entry); progress();
         if (!liveMaterial(root, scope)) state.stop_reason = 'Original notebook or dependency changed during the full-original joint audit.';

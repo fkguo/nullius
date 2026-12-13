@@ -1,6 +1,6 @@
 {
   "name": "@nullius/arxiv-mcp",
-  "version": "0.6.1",
+  "version": "0.7.0",
   "description": "Domain-agnostic arXiv MCP server for paper search, metadata, and source content access",
   "author": "Feng-Kun Guo",
   "type": "module",

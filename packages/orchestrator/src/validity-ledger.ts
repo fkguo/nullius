@@ -6,7 +6,7 @@ import type { ValidityEventV1 } from '@nullius/shared';
 import type { RunOriginV1 } from '@nullius/shared';
 import validityEventSchema from '../../../meta/schemas/validity_event_v1.schema.json' with { type: 'json' };
 import runOriginSchema from '../../../meta/schemas/run_origin_v1.schema.json' with { type: 'json' };
-import { RUN_ROOTS } from './run-directories.js';
+import { readRunDirectoryInventory, runIdentityIssue, RUN_ROOTS } from './run-directories.js';
 import { resolveProjectContainedPath, resolveUnderRoot } from './computation/path-safety.js';
 
 /** Project validity ledger: the append-only record separating result VALIDITY
@@ -117,6 +117,8 @@ export type RunValidity = {
   reason: string | null;
   scoped_annotations: ScopedAnnotation[];
   stamped: boolean;
+  /** A retrospective estimate cannot identify an attempt at launch. */
+  backfilled?: true;
   attempts: RunAttempts;
   origin: RunOriginV1 | null;
   /** True when more than one stamp event claims this run with DIFFERENT
@@ -145,6 +147,8 @@ export type ValidityLedgerView = {
   events: ValidityEventV1[];
   malformed_lines: number;
   integrity_defects: LedgerIntegrityDefect[];
+  /** Effective full-scope cycles after replay, without a repeated endpoint. */
+  supersession_cycles?: string[][];
   /** Derived state per run_id that has at least one ledger event. Runs with
    *  no event at all are the consumer's `unclassified` class (decided there,
    *  because only the directory scan knows which runs exist). */
@@ -230,6 +234,28 @@ function parseLedgerLines(text: string): { parsed: ParsedLine[]; malformed: numb
   return { parsed, malformed };
 }
 
+/** Each run has at most one effective successor. Walk each edge once,
+ *  iteratively, so merged history cannot cause unbounded recursion. */
+function supersessionCycles(runs: Map<string, RunValidity>): string[][] {
+  const seen = new Set<string>();
+  const cycles: string[][] = [];
+  for (const start of runs.keys()) {
+    if (seen.has(start)) continue;
+    const trail: string[] = [];
+    let id: string | null = start;
+    while (id !== null && !seen.has(id)) {
+      seen.add(id);
+      trail.push(id);
+      id = runs.get(id)?.superseded_by ?? null;
+    }
+    if (id !== null) {
+      const index = trail.indexOf(id);
+      if (index >= 0) cycles.push(trail.slice(index));
+    }
+  }
+  return cycles;
+}
+
 /** Read the ledger and derive per-run validity.
  *
  *  Reader obligations (the union-merge safety contract):
@@ -254,7 +280,12 @@ export function readValidityLedger(projectRoot: string): ValidityLedgerView {
       runs: new Map(),
     };
   }
-  const { parsed, malformed } = parseLedgerLines(fs.readFileSync(ledgerPath, 'utf-8'));
+  return replayValidityLedger(fs.readFileSync(ledgerPath, 'utf-8'), ledgerPath);
+}
+
+/** Replay a captured ledger without installing it as a project's live ledger. */
+export function replayValidityLedger(text: string, ledgerPath: string): ValidityLedgerView {
+  const { parsed, malformed } = parseLedgerLines(text);
 
   // Dedup pass: group by event_id, compare canonical forms.
   const byId = new Map<string, { canon: Set<string>; first: ValidityEventV1; lineCount: number }>();
@@ -392,6 +423,7 @@ export function readValidityLedger(projectRoot: string): ValidityLedgerView {
             // certifies the prior attempt left no retained result).
             entry.attempts.chain_defect = true;
           } else {
+            if (event.actor === 'backfill') entry.backfilled = true;
             recordBinding(entry, 1, incoming);
             recordOpener(entry.run_id, 1, event.event_id);
           }
@@ -558,9 +590,14 @@ export function readValidityLedger(projectRoot: string): ValidityLedgerView {
     if (worst) entry.validity = worstValidity(entry.validity, worst);
   }
 
+  const cycles = supersessionCycles(runs);
+  for (const cycle of cycles) {
+    for (const id of cycle) ensure(id).no_authoritative_identity = true;
+  }
   return {
     ledger_path: ledgerPath,
     exists: true,
+    ...(cycles.length > 0 ? { supersession_cycles: cycles } : {}),
     events,
     malformed_lines: malformed,
     integrity_defects: integrityDefects.sort((a, b) => a.event_id.localeCompare(b.event_id)),
@@ -570,7 +607,36 @@ export function readValidityLedger(projectRoot: string): ValidityLedgerView {
 
 export type AppendOutcome = 'appended' | 'already_present' | 'skipped_run_already_stamped' | 'skipped_attempt_not_chain_head';
 
+export class ValidityRulingError extends Error {}
+
+function checkRuling(projectRoot: string, event: ValidityEventV1, requireKnown: boolean): void {
+  if (event.event !== 'supersede' && event.event !== 'void' && event.event !== 'reinstate') return;
+  const ids = new Set([event.run_id]);
+  if (event.by_run_id) ids.add(event.by_run_id);
+  const ledger = readValidityLedger(projectRoot);
+  const inventory = readRunDirectoryInventory(projectRoot, ids);
+  for (const id of ids) {
+    const issue = runIdentityIssue(inventory, id);
+    if (issue) throw new ValidityRulingError(`${issue.code}: ${issue.message}`);
+    if (requireKnown && !inventory.runs.some(run => run.run_id === id) && !ledger.runs.has(id)) {
+      throw new ValidityRulingError(`run ${id} names no run directory and no ledger entry`);
+    }
+  }
+  if (event.event !== 'supersede' || !event.by_run_id) return;
+  if (event.by_run_id === event.run_id) throw new ValidityRulingError('a run cannot supersede itself');
+  if ((event.scope ?? 'full') !== 'full') return;
+  const visited = new Set([event.run_id]);
+  let id: string | null = event.by_run_id;
+  while (id !== null) {
+    if (visited.has(id)) throw new ValidityRulingError(`supersession reaches a cycle through ${id}`);
+    visited.add(id);
+    id = ledger.runs.get(id)?.superseded_by ?? null;
+  }
+}
+
 export type AppendValidityEventOptions = {
+  /** Recheck an interactive ruling's known identities after taking the lock. */
+  requireKnownRuns?: boolean;
   /** Stamp-writer guard, evaluated INSIDE the ledger lock: refuse to append
    *  when ANY stamp event for this run_id is already on the ledger, returning
    *  'skipped_run_already_stamped' instead. One run id carries one stamp —
@@ -701,6 +767,9 @@ export function appendValidityEvent(
           return 'skipped_attempt_not_chain_head';
         }
       }
+    }
+    checkRuling(projectRoot, event, options.requireKnownRuns === true);
+    if (fs.existsSync(ledgerPath)) {
       // A hand edit can leave the last line unterminated; appending blindly
       // would corrupt both lines. Repair in place (append-only, inode kept).
       const text = fs.readFileSync(ledgerPath, 'utf-8');
@@ -862,18 +931,15 @@ export function resolveRunIdReference(
     };
   }
   const view = ledgerView ?? readValidityLedger(projectRoot);
-  // A run is a real DIRECTORY directly under a run root; a plain file
-  // there (the ledger itself, .gitattributes) must not satisfy the gate,
-  // and neither must a symlink — the directory scan and the stamp
-  // containment both refuse symlinks, and this gate must agree with them
-  // about what exists (lstat, so a symlink-to-directory does not pass).
-  const onDisk = RUN_ROOTS.some(root => {
-    try {
-      return fs.lstatSync(path.join(projectRoot, root, bare)).isDirectory();
-    } catch {
-      return false;
-    }
-  });
+  let onDisk: boolean;
+  try {
+    const inventory = readRunDirectoryInventory(projectRoot, new Set([bare]));
+    const issue = runIdentityIssue(inventory, bare);
+    if (issue) return { kind: 'rejected', message: `${context.verb}: ${context.role} ${issue.code}: ${issue.message}` };
+    onDisk = inventory.runs.length === 1;
+  } catch (error) {
+    return { kind: 'rejected', message: `${context.verb}: ${context.role} ${String(error)}` };
+  }
   const inLedger = view.runs.has(bare);
   if (!onDisk && !inLedger) {
     // Path-shaped ledger keys (historical strays) are excluded: suggesting

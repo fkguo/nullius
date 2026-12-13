@@ -156,6 +156,9 @@ export function recoverIdeaCardRevision(store: IdeaEngineStore, record: Idempote
         before_idea_card_hash: beforeHash,
       });
     }
+    if (store.loadCampaign(campaignId)?.status === 'completed') {
+      throw recoveryConflict(campaignId, nodeId, 'cannot apply a pending card revision after completion', {});
+    }
     nodes[nodeId] = structuredClone(expectedNode);
     store.saveNodes(campaignId, nodes);
     store.appendNodeLogEntry(campaignId, structuredClone(event));

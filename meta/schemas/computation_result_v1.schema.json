@@ -220,6 +220,29 @@
           "type": "string",
           "const": "A3"
         },
+        "approval": {
+          "description": "A3 policy and matching decision at dispatch. Absent on historical results, where approval is unknown. The gate name alone is not evidence of approval.",
+          "type": "object",
+          "required": ["required", "decision"],
+          "properties": {
+            "required": { "type": "boolean" },
+            "decision": { "type": "string", "enum": ["not_required", "not_granted", "approved"] },
+            "approval_id": { "type": "string", "minLength": 1 },
+            "packet_sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" }
+          },
+          "additionalProperties": false,
+          "if": { "properties": { "decision": { "const": "approved" } } },
+          "then": {
+            "properties": { "required": { "const": true } },
+            "required": ["approval_id", "packet_sha256"]
+          },
+          "else": {
+            "not": { "anyOf": [{ "required": ["approval_id"] }, { "required": ["packet_sha256"] }] },
+            "if": { "properties": { "decision": { "const": "not_required" } } },
+            "then": { "properties": { "required": { "const": false } } },
+            "else": { "properties": { "required": { "const": true } } }
+          }
+        },
         "step_tools": {
           "type": "array",
           "items": {

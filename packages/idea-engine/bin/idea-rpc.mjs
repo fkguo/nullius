@@ -68,4 +68,4 @@ const response = handleJsonRpcRequest(service, {
   params: request.params ?? {},
 });
 process.stdout.write(`${JSON.stringify(response)}\n`);
-process.exit(response.error ? 1 : 0);
+process.exitCode = response.error ? 1 : 0;

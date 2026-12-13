@@ -22,7 +22,7 @@
 //
 // Returns { total_claims, converged, unconverged:[ids], clean_first_pass, needed_iteration:[{claim,rounds}], matrix:[...] }.
 // Each matrix row: { claim, converged, independent_confirmations, total_derivations, iterate_rounds,
-//                    agreed_answer, adjudicated_correct, outliers }.
+//                    agreed_answer, adjudicated_correct, adjudication_reason, outliers }.
 // Derivers MAY run python(sympy/mpmath)/julia via Bash; they are told to SHOW the computation.
 // ============================================================================
 export const meta = {
@@ -38,8 +38,27 @@ export const meta = {
 // `args` may arrive as a JS object OR as a JSON string — the Workflow tool serializes complex args
 // to a string in some environments. Accept both so a caller can pass either form. (Found by smoke-test:
 // without this, a stringified args silently yielded zero claims — total_claims:0, no agents spawned.)
+// Inspect keys only on syntactically valid JSON. The host's object form has
+// already lost wire-level duplicates and cannot recover them here.
+function repeatedKey(json) {
+  const objects = []
+  for (const [token] of json.matchAll(/"(?:\\.|[^"\\])*"\s*:?|[{}]/g)) {
+    if (token === '{') objects.push(new Set())
+    else if (token === '}') objects.pop()
+    else if (token.endsWith(':')) {
+      const key = JSON.parse(token.slice(0, -1))
+      const keys = objects[objects.length - 1]
+      if (keys.has(key)) return true
+      keys.add(key)
+    }
+  }
+  return false
+}
 let A = args
-if (typeof A === 'string') { try { A = JSON.parse(A) } catch (e) { A = {} } }
+let duplicateKey = false
+if (typeof args === 'string') {
+  try { A = JSON.parse(args); duplicateKey = repeatedKey(args) } catch { A = {} }
+}
 A = (A && typeof A === 'object') ? A : {}
 const CTX = String(A.context || '')
 const CLAIMS = Array.isArray(A.claims) ? A.claims : []
@@ -76,7 +95,7 @@ const ASSESSMENT = { type: 'object', properties: {
   evidence: { type: 'object', properties: Object.fromEntries(
     ['input','execution','construction','applicability','diagnostic'].map(k => [k, EVIDENCE_ITEM])),
     required: ['input','execution','construction','applicability','diagnostic'], additionalProperties: false },
-}, required: ['index','input_independent','execution_independent','construction_independent',
+}, required: ['index','observed_method','input_independent','execution_independent','construction_independent',
   'method_applicable','diagnostic','unresolved_defects','evidence'], additionalProperties: false }
 const COMPARE = {
   type: 'object', additionalProperties: false,
@@ -94,13 +113,17 @@ const COMPARE = {
     majority_size: { type: 'integer', description: 'how many supplied derivations are mathematically equivalent to majority_answer' },
     all_equivalent: { type: 'boolean' },
     outliers: { type: 'string', description: 'for each derivation NOT in the majority: its index and the specific error; "none" if all agree' },
-    correct_answer_adjudicated: { type: 'string', description: 'the answer YOU independently judge correct (recompute if needed), with a one-line reason' },
+    correct_answer_adjudicated: { type: 'string', description: 'the independently recomputed canonical answer alone in the requested format' },
+    adjudication_reason: { type: 'string', description: 'one sentence explaining the recomputation' },
   },
-  required: ['method_risk_assessments','majority_indices','adjudicated_matches_majority','independence_assessments','majority_answer', 'majority_size', 'all_equivalent', 'outliers', 'correct_answer_adjudicated'],
+  required: ['method_risk_assessments','majority_indices','adjudicated_matches_majority','independence_assessments','majority_answer', 'majority_size', 'all_equivalent', 'outliers', 'correct_answer_adjudicated', 'adjudication_reason'],
 }
 
+function claimContext(c) {
+  return c.decimal_semantics ? `${CTX}\nDecimal literals in this claim are ${c.decimal_semantics}.` : CTX
+}
 function vPrompt(c, method) {
-  return `${CTX}\nBLIND TASK (do NOT assume the answer; derive it from scratch):\n${c.statement}\n\n${method || ''}\n\nOUTPUT: canonical_answer in EXACTLY this format: ${c.report_format}. Give derivation as the full written derivation, as it would appear in a paper appendix: every mathematical step stated explicitly, with conventions, raw input, method applicability and diagnostic limits; do not abbreviate it. If you used computation, include complete source and actual records, never invent execution. A short derivation_summary may help navigation but is not the evidence. Give confidence.`
+  return `${claimContext(c)}\nBLIND TASK (do NOT assume the answer; derive it from scratch):\n${c.statement}\n\n${method || ''}\n\nOUTPUT: canonical_answer in EXACTLY this format: ${c.report_format}. Give derivation as the full written derivation, as it would appear in a paper appendix: every mathematical step stated explicitly, with conventions, raw input, method applicability and diagnostic limits; do not abbreviate it. If you used computation, include complete source and actual records, never invent execution. A short derivation_summary may help navigation but is not the evidence. Give confidence.`
 }
 function stringValues(value) {
   if (typeof value === 'string') return [value]
@@ -116,7 +139,7 @@ function sourceMaterial(d) {
   return [d.derivation || '', d.derivation_summary || '', JSON.stringify(d.transport || {}), ...stringValues(d.transport || {})]
 }
 function cmpPrompt(c, ds) {
-  return `${CTX}\nClaim: ${c.statement}\nExpected canonical format: ${c.report_format}\nFULL_DERIVATION_RECORDS_JSON:\n${JSON.stringify(ds)}\n\nRead COMPLETE original derivations, runtime-observed requests/raw outputs and successful call records. A summary alone, a self-filled freshness checkbox or a name is not provenance. Cluster mathematical equivalence and independently recompute. majority_answer must copy an actual canonical_answer from majority_indices, and majority_size must equal their enumerated cardinality; empty or contradictory clusters are unavailable. For every lane provide independence_assessments for input/execution/construction, applicability, diagnostic power and unresolved defects, plus observed_method grounded in actual steps. Every evidence item quotes an exact source_span with a substantive reason. Construction/applicability/diagnostic MUST anchor the COMPLETE original derivation BODY itself; only input/execution may also anchor the transport record exactly as shown (request, raw_output) or any of its decoded values, or derivation_summary. Missing original steps, failed invocation, contaminated input, copied reasoning, relevant defects or non-diagnostic checks refuse. Same/similar methods, same family and legitimate shared libraries alone do not reject. Explicit method risk required: ${c.requires_method_diversity === true}; declared risk: ${c.method_diversity_risk || 'assess shared failure modes substantively'}. Give method_risk_assessments with indices [i,j], addresses_shared_failure and methods_distinct booleans (actual mechanisms, never labels), specific risk and method_analysis, plus evidence [{index,source_span,reason}] from BOTH COMPLETE original derivation BODIES, never metadata. Explain why the shared failure mode is independently tested or avoided; distinct hint names or wording do not establish orthogonality. Unsupported evidence is unavailable.`
+  return `${claimContext(c)}\nClaim: ${c.statement}\nExpected canonical format: ${c.report_format}\nFULL_DERIVATION_RECORDS_JSON:\n${JSON.stringify(ds)}\n\nRead COMPLETE original derivations, runtime-observed requests/raw outputs and successful call records. A summary alone, a self-filled freshness checkbox or a name is not provenance. Cluster mathematical equivalence and independently recompute. Put the canonical result alone in correct_answer_adjudicated and explain the computation separately in adjudication_reason. When equal, report it in exactly the representation of majority_answer. majority_answer must copy an actual canonical_answer from majority_indices, and majority_size must equal their enumerated cardinality; empty or contradictory clusters are unavailable. For every lane provide independence_assessments for input/execution/construction, applicability, diagnostic power and unresolved defects, plus observed_method grounded in actual steps. Every evidence item quotes an exact source_span with a substantive reason. Construction/applicability/diagnostic MUST anchor the COMPLETE original derivation BODY itself; only input/execution may also anchor the transport record exactly as shown (request, raw_output) or any of its decoded values, or derivation_summary. Missing original steps, failed invocation, contaminated input, copied reasoning, relevant defects or non-diagnostic checks refuse. Same/similar methods, same family and legitimate shared libraries alone do not reject. Explicit method risk required: ${c.requires_method_diversity === true}; declared risk: ${JSON.stringify(c.method_diversity_risk || '')}. When required, copy the declared risk verbatim into risk once per unordered pair and explain the test in method_analysis. Give method_risk_assessments with indices [i,j], addresses_shared_failure and methods_distinct booleans (actual mechanisms, never labels), specific risk and method_analysis, plus evidence [{index,source_span,reason}] from BOTH COMPLETE original derivation BODIES, never metadata. Explain why the shared failure mode is independently tested or avoided; distinct hint names or wording do not establish orthogonality. Unsupported evidence is unavailable.`
 }
 const runtimeObservations = new WeakSet()
 
@@ -135,11 +158,43 @@ function validTransport(d) {
 }
 function riskPasses(c, ds, idx, cmp) {
   if (c.requires_method_diversity !== true) return true
-  return (Array.isArray(cmp.method_risk_assessments) ? cmp.method_risk_assessments : []).some(r => {
-    if (!r || r.addresses_shared_failure !== true || r.methods_distinct !== true || !Array.isArray(r.indices) || r.indices.length !== 2 || r.indices[0] === r.indices[1] || r.indices.some(i => !Number.isInteger(i) || !idx.includes(i))) return false
-    if (['risk','method_analysis'].some(k => typeof r[k] !== 'string' || r[k].trim().length < 20) || !Array.isArray(r.evidence) || r.evidence.length !== 2) return false
-    return r.indices.every(i => r.evidence.some(e => e && e.index === i && typeof e.source_span === 'string' && e.source_span.trim() && occursIn(e.source_span, ds[i].derivation) && typeof e.reason === 'string' && e.reason.trim().length >= 20))
+  const pairs = new Map()
+  for (const r of Array.isArray(cmp.method_risk_assessments) ? cmp.method_risk_assessments : []) {
+    if (!Array.isArray(r?.indices) || r.indices.length !== 2 || r.indices[0] === r.indices[1] || r.indices.some(i => !Number.isInteger(i) || !idx.includes(i))) continue
+    const key = [...r.indices].sort().join(',')
+    pairs.set(key, pairs.has(key) ? null : r)
+  }
+  return [...pairs.values()].some(r => {
+    if (!r || r.addresses_shared_failure !== true || r.methods_distinct !== true) return false
+    if (typeof r.risk !== 'string' || r.risk.trim() !== c.method_diversity_risk.trim()) return false
+    if (typeof r.method_analysis !== 'string' || !r.method_analysis.trim() || !Array.isArray(r.evidence) || r.evidence.length !== 2) return false
+    return r.indices.every(i => r.evidence.some(e => e && e.index === i && typeof e.source_span === 'string' && e.source_span.trim() && occursIn(e.source_span, ds[i].derivation) && typeof e.reason === 'string' && e.reason.trim()))
   })
+}
+function answerText(value) {
+  if (typeof value !== 'string') return ''
+  const text = value.trim()
+  if (/^(?:[+-]?(?:nan|inf(?:inity)?|∞)|[+-]?[0-9]+\s*\/\s*[+-]?0+)$/i.test(text.replace(/−/g, '-'))) return ''
+  return /^\(?(?:unadjudicated|unavailable|undecided|unknown|pending|not adjudicated|not available|n\/a|null|tbd|未裁定|待核)(?:\s*[-:—].*)?\)?$/i.test(text) ? '' : text
+}
+// Only plain numeric literals have a local exact comparison on this host.
+// No floating-point conversion of operands or evaluation of model text.
+function exactScalar(text, semantics) {
+  if (text.length > 4000) return null
+  text = text.replace(/−/g, '-')
+  const fraction = /^([+-]?[0-9]+)(?:\s*\/\s*([+-]?[0-9]+))?$/.exec(text)
+  if (fraction) return /^[+-]?0+$/.test(fraction[2]) ? null : [BigInt(fraction[1]), BigInt(fraction[2] || '1')]
+  if (semantics !== 'exact') return null
+  const decimal = /^([+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+))(?:[eE]([+-]?[0-9]+))?$/.exec(text)
+  if (!decimal) return null
+  const exponent = Number(decimal[2] || '0')
+  if (Math.abs(exponent) + decimal[1].length > 4000) return null
+  const scale = exponent - (decimal[1].split('.')[1] || '').length
+  return [BigInt(decimal[1].replace('.', '')) * BigInt(10) ** BigInt(Math.max(scale, 0)),
+    BigInt(10) ** BigInt(Math.max(-scale, 0))]
+}
+function equalScalars(a, b) {
+  return !!a && !!b && a[0] * b[1] === a[1] * b[0]
 }
 function accepted(c, ds, cmp) {
   if (cmp.assessment_input !== JSON.stringify(ds)) return []
@@ -149,17 +204,27 @@ function accepted(c, ds, cmp) {
     if (!a) continue
     const i = a.index
     if (!Number.isInteger(i) || i < 0 || i >= ds.length || !validTransport(ds[i]) || records.filter(x => x && x.index === i).length !== 1) continue
+    if (typeof a.observed_method !== 'string' || !a.observed_method.trim()) continue
     if (['input_independent','execution_independent','construction_independent','method_applicable','diagnostic'].some(k => a[k] !== true)) continue
     if (!Array.isArray(a.unresolved_defects) || a.unresolved_defects.length) continue
     if (['input','execution','construction','applicability','diagnostic'].every(k => {
       const e = (a.evidence || {})[k]
-      return e && typeof e.reason === 'string' && e.reason.trim().length >= 20 && typeof e.source_span === 'string' && e.source_span.trim() && (['input','execution'].includes(k) ? sourceMaterial(ds[i]).some(text => occursIn(e.source_span, text)) : occursIn(e.source_span, ds[i].derivation))
+      return e && typeof e.reason === 'string' && e.reason.trim() && typeof e.source_span === 'string' && e.source_span.trim() && (['input','execution'].includes(k) ? sourceMaterial(ds[i]).some(text => occursIn(e.source_span, text)) : occursIn(e.source_span, ds[i].derivation))
     })) good.add(i)
   }
   const rawIndices = cmp.majority_indices
   if (!Array.isArray(rawIndices) || rawIndices.some(i => !Number.isInteger(i) || i < 0 || i >= ds.length) || new Set(rawIndices).size !== rawIndices.length) return []
   const idx = rawIndices.filter(i => good.has(i))
-  const representative = typeof cmp.majority_answer === 'string' && cmp.majority_answer.trim() && idx.some(i => typeof ds[i].canonical_answer === 'string' && ds[i].canonical_answer.trim() === cmp.majority_answer.trim())
+  const answer = answerText(cmp.majority_answer)
+  const adjudicated = answerText(cmp.correct_answer_adjudicated)
+  const scalar = exactScalar(answer, c.decimal_semantics)
+  if (!answerText(cmp.adjudication_reason) || !adjudicated || !answer ||
+      (adjudicated !== answer && !equalScalars(scalar, exactScalar(adjudicated, c.decimal_semantics)))) return []
+  const candidates = idx.map(i => answerText(ds[i].canonical_answer))
+  if (candidates.some(text => !text)) return []
+  const values = candidates.map(text => exactScalar(text, c.decimal_semantics)).filter(Boolean)
+  if (values.some(value => !equalScalars(scalar || values[0], value))) return []
+  const representative = candidates.includes(answer) || values.some(value => equalScalars(scalar, value))
   return idx.length >= 2 && Number.isInteger(cmp.majority_size) && cmp.majority_size === rawIndices.length && representative && cmp.adjudicated_matches_majority === true && riskPasses(c, ds, idx, cmp) ? idx : []
 }
 async function derive(c, method, label, stage) {
@@ -184,6 +249,7 @@ async function compare(c, ds, label, stage) {
     ...configured, status: 'unavailable', reason, conservative_input_bound: inputBound,
     observed_usage: null, capture_observation: 'unavailable', compaction_witness: 'unavailable',
   } })
+  if (!ds.length) return unavailable('No derivations available.')
   if (!validBudgets) return unavailable('Invalid configured comparator request budget.')
   // Length decides only carriage. This host protocol returns one object per agent() call and no capture of
   // tool calls or their results, so it cannot show which bytes of frozen files a comparator was returned:
@@ -196,8 +262,11 @@ async function compare(c, ds, label, stage) {
   if (!reply || typeof reply !== 'object' || Array.isArray(reply)) return unavailable('Host comparator returned no complete object.')
   const outputBound = utf8Bytes(JSON.stringify(reply))
   if (outputBound > OUTPUT_RESERVE || inputBound + outputBound > CONTEXT_TOKENS) return unavailable('Host comparator output exceeds conservative output/window budget.')
-  return { ...reply, assessment_input: JSON.stringify(ds), request_capacity: {
-    ...configured, status: 'completed', conservative_input_bound: inputBound, conservative_output_bound: outputBound,
+  const assessments = Array.isArray(reply.independence_assessments) ? reply.independence_assessments : []
+  const duplicates = ds.map((_, i) => i).filter(i => assessments.filter(a => a?.index === i).length > 1)
+  return { ...reply, raw_response: JSON.stringify(reply), assessment_input: JSON.stringify(ds), request_capacity: {
+    ...configured, ...(duplicates.length ? { assessment_rejection: 'duplicate_target', duplicate_indices: duplicates } : {}),
+    status: 'completed', conservative_input_bound: inputBound, conservative_output_bound: outputBound,
     capacity_evidence: 'conservative_host_bound', observed_usage: null,
     capture_observation: 'unavailable', compaction_witness: 'unavailable',
   } }
@@ -219,26 +288,37 @@ function unavailableRow(c, reason, derivations = [], rounds = 0) {
     claim: c?.id ?? null,
     status: 'unavailable',
     converged: false,
-    independent_confirmations: 0,
+    independent_confirmations: 0, cross_family_confirmations: 0,
+    families: derivations.length ? ['host'] : [], verification: 'unavailable',
     independence_evidence: { accepted_evidence_indices: [], method_diversity: [], method_hints: [],
-      model_family_diversity: ['host'], execution_independence: 'unavailable', input_independence: 'unavailable' },
+      model_family_diversity: derivations.length ? ['host'] : [], execution_independence: 'unavailable', input_independence: 'unavailable' },
     method_risk_assessments: [],
     total_derivations: derivations.length,
     derivation_records: derivations,
     iterate_rounds: rounds,
     agreed_answer: null,
-    adjudicated_correct: null,
+    adjudicated_correct: null, adjudication_reason: null,
     outliers: null,
     failure_reason: reason,
   }
 }
 
+const claimIds = new Map()
+for (const c of CLAIMS) {
+  if (typeof c?.id === 'string') claimIds.set(c.id.trim(), (claimIds.get(c.id.trim()) || 0) + 1)
+}
 phase('Verify')
 const matrix = await parallel(CLAIMS.map(c => async () => {
+  if (duplicateKey) return unavailableRow(c, 'Repeated JSON key in supplied claims.')
+  if (!c || typeof c !== 'object' || Array.isArray(c)) return unavailableRow(c, 'Expected a claim object.')
   const invalid = [['requires_method_diversity', 'boolean'], ['method_diversity_risk', 'string']]
     .filter(([key, expected]) => Object.prototype.hasOwnProperty.call(c, key) && typeof c[key] !== expected)
     .map(([key]) => key)
-  if (invalid.length) return unavailableRow(c, `Invalid claim control types: ${invalid.join(', ')}`)
+  if (c.requires_method_diversity === true && !invalid.length && !c.method_diversity_risk?.trim()) invalid.push('method_diversity_risk')
+  invalid.push(...['id', 'statement', 'report_format'].filter(k => typeof c[k] !== 'string' || !c[k].trim()))
+  if (Object.prototype.hasOwnProperty.call(c, 'decimal_semantics') && !['exact', 'approximate'].includes(c.decimal_semantics)) invalid.push('decimal_semantics')
+  if (typeof c.id === 'string' && claimIds.get(c.id.trim()) > 1) invalid.push('duplicate id')
+  if (invalid.length) return unavailableRow(c, `Invalid claim controls: ${invalid.join(', ')}`)
   let ds = []
   let rounds = 0
   try {
@@ -256,22 +336,34 @@ const matrix = await parallel(CLAIMS.map(c => async () => {
       if (extra) ds.push(extra)
       cmp = await compare(c, ds, `compare:${c.id}#r${rounds}`, 'Iterate')
     }
+    const indices = accepted(c, ds, cmp)
+    if (cmp.request_capacity?.status === 'unavailable') {
+      return { ...unavailableRow(c, cmp.request_capacity.reason, ds, rounds),
+        comparator_diagnostics: { request_capacity: cmp.request_capacity } }
+    }
+    const unavailable = cmp.majority_size === 0
+    const observed = (Array.isArray(cmp.independence_assessments) ? cmp.independence_assessments : [])
+      .filter(a => Number.isInteger(a?.index) && a.index >= 0 && a.index < ds.length)
     return {
-      claim: c.id,
-      status: accepted(c, ds, cmp).length >= 2 ? 'converged' : (ds.length === 0 || cmp.majority_size === 0 ? 'unavailable' : 'unconverged'),
-      converged: accepted(c, ds, cmp).length >= 2,
-      independent_confirmations: accepted(c, ds, cmp).length,
-      independence_evidence: { accepted_evidence_indices: accepted(c, ds, cmp),
-        method_diversity: [...new Set((cmp.independence_assessments || []).map(a => a.observed_method).filter(m => typeof m === 'string' && m.trim()))],
-        method_hints: ds.map(d => d.method_hint), model_family_diversity: ['host'],
-        execution_independence: accepted(c, ds, cmp).length ? 'assessed' : 'unavailable', input_independence: accepted(c, ds, cmp).length ? 'assessed' : 'unavailable' },
+      claim: c.id, decimal_semantics: c.decimal_semantics ?? null,
+      cross_family_confirmations: indices.length ? 1 : 0, families: ds.length ? ['host'] : [], verification: 'llm',
+      status: indices.length >= 2 ? 'converged' : (unavailable ? 'unavailable' : 'unconverged'),
+      failure_reason: unavailable ? 'Comparator returned no majority.' : null,
+      converged: indices.length >= 2,
+      independent_confirmations: indices.length,
+      independence_evidence: { accepted_evidence_indices: indices,
+        method_diversity: [...new Set(observed.map(a => a.observed_method).filter(m => typeof m === 'string' && m.trim()))],
+        method_hints: ds.map(d => d.method_hint), model_family_diversity: ds.length ? ['host'] : [],
+        execution_independence: indices.length ? 'assessed' : 'unavailable', input_independence: indices.length ? 'assessed' : 'unavailable' },
       method_risk_assessments: cmp.method_risk_assessments || [],
       total_derivations: ds.length,
       derivation_records: ds,
       iterate_rounds: rounds,
-      agreed_answer: accepted(c, ds, cmp).length >= 2 ? cmp.majority_answer : null,
-      adjudicated_correct: accepted(c, ds, cmp).length >= 2 ? cmp.correct_answer_adjudicated : null,
-      comparator_diagnostics: { majority_answer: cmp.majority_answer,
+      agreed_answer: indices.length >= 2 ? cmp.majority_answer.trim() : null,
+      adjudicated_correct: indices.length >= 2 ? cmp.correct_answer_adjudicated.trim() : null,
+      adjudication_reason: indices.length ? cmp.adjudication_reason.trim() : null,
+      comparator_diagnostics: { raw_response: cmp.raw_response, adjudication_reason: cmp.adjudication_reason,
+        majority_answer: cmp.majority_answer,
         correct_answer_adjudicated: cmp.correct_answer_adjudicated, request_capacity: cmp.request_capacity },
       outliers: cmp.outliers,
     }

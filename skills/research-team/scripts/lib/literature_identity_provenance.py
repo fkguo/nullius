@@ -34,6 +34,12 @@ def _load_citation_contract() -> Any | None:
     return module
 
 
+def title_identity_key(value: object) -> str | None:
+    """Use the same evidence comparison as the archived provider records."""
+    key = getattr(_load_citation_contract(), "title_identity_key", None)
+    return key(value) if callable(key) and isinstance(value, str) else None
+
+
 def _record_keys(blocks: list[dict[str, Any]], contract: Any) -> set[str]:
     keys: set[str] = set()
     for block in blocks:
@@ -100,13 +106,19 @@ def validate_provenance_record(
     kind = str(provenance.get("kind") or "").strip()
     provider_name = str(provenance.get("provider") or "").strip()
     provider_names = {str(block["provider"]).casefold() for block in blocks}
+    if len(provider_names) != len(blocks):
+        errors.append(f"{label}.canonical_identity provenance contains a duplicate provider")
+        return frozenset()
     if kind == "citation_triangulation":
         if contract.compare_blocks(blocks).get("verdict") != "consistent":
             errors.append(f"{label}.canonical_identity citation triangulation must recompute to verdict='consistent'")
     elif provider_name.casefold() not in provider_names:
         errors.append(f"{label}.canonical_identity provenance provider is absent from its archived provider blocks")
 
-    candidate_title = contract.fold_text(str(identity.get("title") or "")).replace(" ", "")
+    candidate_title = title_identity_key(identity.get("title"))
+    if not candidate_title or not any(block.get("title") for block in blocks):
+        errors.append(f"{label}.canonical_identity needs a comparable archived title. Check the original title page.")
+        return frozenset()
     candidate_year = int(normalize_year(identity.get("year")) or 0)
     authors = identity.get("authors")
     candidate_authors = (
@@ -117,7 +129,7 @@ def validate_provenance_record(
     for index, block in enumerate(blocks):
         block_label = f"{label}.canonical_identity.provenance.providers[{index}]"
         if block.get("title") is not None:
-            block_title = contract.fold_text(block["title"]).replace(" ", "")
+            block_title = title_identity_key(block["title"])
             if block_title != candidate_title:
                 errors.append(f"{block_label}.title does not match canonical candidate metadata")
         if block.get("year") is not None and int(block["year"]) != candidate_year:

@@ -27,7 +27,32 @@ The directory must exist, be outside the development checkout, and not be a pare
 | `project_delivery_read` | Read a persistent response for a submitted mutation. |
 | Selected `orch_*` | Existing create/status/list, pause/resume/export, approval inspection, policy query, staging, computation, verification, final-conclusion evaluation and sampling-dependent delegation. |
 
-An MCP-only client can initialize a project, upload a method handoff, stage and plan it, execute its manifest, upload and execute a checker, read the actual output, register a result, and refresh project projections. A successful tool response is not proof that a scientific claim is correct. Verification retains the canonical checker contract; A5 remains unavailable with the current incomplete dependency closure.
+Full `project_cli` initialization defaults to `file` on first use. Omitting the mode on an existing project preserves it. A runtime-only refresh leaves the declaration unchanged. Replaying a creation key returns the original run identity, workflow and status. A delivery ID separately binds the submitted request and its saved response. Reusing one with a different request fails. Inspect an unknown delivery before proceeding.
+
+For direct computation upload, create the matching computation run and stage its inputs there. Preview before execution. A pending approval reserves that run. Local approval of the matching packet is required when A3 is enabled. Resuming a paused approval restores only the request. To leave a stopped native attempt after its child has returned, use the local CLI `nullius abandon --run-id <run_id>` and a fresh ID.
+
+An MCP-only client can initialize a project, upload a method handoff, stage and plan it, execute its manifest, upload and execute a checker, read the actual output, register a result, and refresh project projections. A successful tool response is not proof that a scientific claim is correct. Dependency and import records remain incomplete.
+
+When using `project_file_write`, stage reference data in `artifacts/runs/<run_id>/inputs/`
+before execution. Use that run-relative reference path and the original file
+digest in verification. After registering the result and obtaining a current
+notebook review, upload [one supported notebook statement](../../docs/RUN_STORAGE.md#requesting-a5-review)
+as `claim.json` at the project root. Call `orch_run_request_final_conclusions`
+with `run_id`, the project-relative `claim` path and a stable `delivery_id`.
+Omit `claim` to inspect readiness. Read the response with `project_delivery_read`.
+The project transport can request A5 review and list the packet. Only a local operator can resolve it.
+For `requires_approval` give the operator the recorded approval ID, packet
+path and SHA-256. Check `orch_run_status` again after the decision.
+
+For a recheck, use a fresh delivery ID. Reusing a delivery reads the same
+receipt. Inspect both `status` and `subject_status` from
+`orch_run_record_verification`. An expectation mismatch is an error.
+A valid unexpected failure or block counts immediately. Inspect the error's
+`recorded` and `check_run_uri` fields before retrying.
+To correct an existing check, supply
+`supersedes_check_run_uri` and `supersession_reason` for the same question.
+For `project_cli` action `result_set_current`, set `source` to
+`<owner-run-id>@<sha256>` when the artifact belongs to another run.
 
 ### Author and review the user notebook through MCP
 

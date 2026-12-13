@@ -67,14 +67,13 @@ python3 scripts/bin/run_multi_task.py \
   --convergence-threshold 0.8
 ```
 
-`--check-convergence` measures **lexical similarity** between completed eligible reviewer outputs
-(Jaccard). It is a signal that reviewers are talking about the same things —
-it is **not** the acceptance convergence defined in the [gate-loop discipline](gate-loop-and-freshness.md): two similar NOT_READY reviews sharing the same blockers score high
-similarity while the artifact is not accepted at all. Acceptance convergence
-is always read from **contract-valid** verdicts (zero BLOCKING findings on the
-current artifact, dispositions complete), never from this similarity score; a
-malformed delivery joins the count only after its same-model normalization
-rerun (see the [delivery disposition rule](delivery-and-runtime-evidence.md)). `convergence.converged` additionally requires
-at least two eligible outputs and the declared completed-family quorum. Unknown identities, unchecked
-contracts and unavailable roster entries cannot supply that quorum. `quorum_satisfied` records this
-condition separately from the similarity value.
+`--check-convergence` reports lexical similarity (Jaccard) for eligible, completed reviews.
+The `converged` flag needs at least two such reviews, the declared family quorum
+(`quorum_satisfied`), agreement on their explicit verdicts (`verdict_agreement`) and the
+configured similarity threshold. Opposing verdicts remain visible even when the reports use
+nearly identical wording. Two negative reviews may agree. The score cannot decide acceptance
+or justify rerunning a reviewer solely for a different choice of words.
+
+Apply the [gate-loop discipline](gate-loop-and-freshness.md) to the actual evidence, blockers
+and dispositions. Unknown identities, unchecked contracts and unavailable roster entries
+cannot supply quorum. See also [incomplete reviews](delivery-and-runtime-evidence.md).

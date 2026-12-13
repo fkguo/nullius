@@ -26,14 +26,9 @@ provider does not supply MUST be an explicit null (never an absent key):
     }
 
 Comparison (key fields: title, authors, year, doi):
-  - title: case folding plus common LaTeX <-> Unicode symbol folding
-    (accents, greek letters, dashes, math wrappers, spacing commands);
-    relation symbols fold to distinct tokens, and a negated relation folds
-    to one "not <base>" form whether written precomposed, as the base
-    symbol plus combining U+0338, or with LaTeX \\not; the comparison is
-    whitespace-insensitive (token boundaries differ between LaTeX markup
-    and Unicode spellings, e.g. superscripts), so the normalized form is
-    the concatenated token stream.
+  - title: conservative comparison of original symbols, scripts, numbers
+    and word boundaries. Unknown notation requires checking the original
+    and prevents a consistent verdict even if other fields agree.
   - authors: author count plus ordered family-name sequence; given-name
     initials versus full given names are tolerated by design.
   - year: integer equality.
@@ -49,8 +44,8 @@ supplied a comparable value). Verdict:
   - consistent           all key fields free of disagreement, at least two
                          providers, and at least one key field agreeing;
   - conflicted           at least one key field disagrees;
-  - insufficient_sources fewer than two providers, or no key field has two
-                         comparable values.
+  - insufficient_sources fewer than two providers, no key field has two
+                         comparable values, or unresolved title notation.
 
 Exit codes (fail-closed for pipeline use):
   0 consistent, 1 conflicted, 2 insufficient_sources, 3 invalid input/usage,
@@ -405,6 +400,57 @@ def fold_text(value: str) -> str:
     return " ".join(_RE_TOKENIZE.findall(text))
 
 
+# Keep fold_text for loose matching and names. Evidence comparison must
+# start with the raw title: compatibility folding erases script positions
+# and signs, and named tokens can collide with prose.
+_TITLE_SYMBOLS = {
+    "lt": "<", "gt": ">", "le": "≤", "leq": "≤", "ge": "≥", "geq": "≥", "ne": "≠", "neq": "≠",
+    "nless": "≮", "ngtr": "≯", "nle": "≰", "nleq": "≰", "nge": "≱", "ngeq": "≱",
+    "approx": "≈", "napprox": "≉", "equiv": "≡", "nequiv": "≢", "ll": "≪", "gg": "≫",
+    "sim": "∼", "nsim": "≁", "simeq": "≃", "nsimeq": "≄", "propto": "∝", "in": "∈", "notin": "∉",
+    "pm": "±", "mp": "∓", "times": "×", "to": "→", "rightarrow": "→", "leftarrow": "←",
+    "leftrightarrow": "↔", "prime": "′", "dagger": "†", "ddagger": "‡", "hbar": "ℏ", "infty": "∞",
+    "ast": "∗", "star": "⋆", "degree": "°", "varepsilon": "ε", "vartheta": "θ", "varphi": "φ",
+    "varrho": "ρ", "varsigma": "ς", "o": "ø", "O": "Ø", "l": "ł", "L": "Ł", "ss": "ß",
+}
+for _name, _lower, _upper in zip(_GREEK_NAMES, _GREEK_LOWER, _GREEK_UPPER):
+    _TITLE_SYMBOLS[_name] = _lower
+    _TITLE_SYMBOLS[_name.capitalize()] = _upper
+
+
+def title_identity_key(value: str) -> Optional[str]:
+    """Preserve scientific notation. Return None when the title needs a human check."""
+    # Only fold prose initials and hyphens, before removing math delimiters. Keep case
+    # in short tokens, abbreviations, scripts and possible units.
+    text = " ".join(value.split())
+    # Strip only paired math markers. A stray dollar can denote currency,
+    # and two prices can look like a single expression.
+    outside = re.sub(r"\$\$[^$]+\$\$|\$[^$]+\$|\\\((?:(?!\\[()[\]]).)+\\\)|\\\[(?:(?!\\[()[\]]).)+\\\]", "", text)
+    if re.search(r"\$|\\[()[\]]", outside) or re.search(r"\$[0-9][^$]*\$[0-9]", text):
+        return None
+    text = re.sub(r"\\[()[\]]", "$", text)
+    text = re.sub(
+        r"\$\$[^$]*\$\$|\$[^$]*\$|\\ensuremath\s*\{(?:[^{}]|\{[^{}]*\})*\}|[A-Za-z]+(?:-[A-Za-z]+)+ *(?=[=<>≠≤≥≈])|[=<>≠≤≥≈] *[A-Za-z]+(?:-[A-Za-z]+)+|"
+        r"(?<![\\A-Za-z0-9_{^])(?<![0-9] )([A-Z][a-z]{2,}|^A(?= [A-Za-z]{3}))(?![A-Za-z0-9_^}])|"
+        r"(?<=[a-z]{2})(-{1,3}|[‐‑–—])(?=[A-Za-z][a-z])",
+        lambda m: " " if m[2] else m[1].lower() if m[1] else m[0], text,
+    ).replace("$", "")
+    text = re.sub(r"\\[,;:!> ]", " ", text)
+    text = re.sub(r"\\([A-Za-z]+)", lambda m: _TITLE_SYMBOLS.get(m[1], m[0]), text)
+    text = re.sub(r"\\(?:mathrm|text|textrm|textit|textbf|emph|ensuremath|mbox)\s*\{([^{}]+)\}", r"\1", text)
+    text = re.sub(r"\\(?:bar|overline)(?![A-Za-z])\s*(?:\{([^\W\d_])\}|([^\W\d_]))", r"\1\2" + "\u0305", text)
+    text = re.sub(r"\\not(?![A-Za-z])\s*([=<>≤≥≈≡≪≫∼≃∝∈≠≮≯≰≱≉≢≁≄∉])", r"\1" + "\u0338", text)
+    text = unicodedata.normalize("NFD", text).replace("\u0304", "\u0305")
+    text = re.sub(r"[⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁼⁽⁾ⁱⁿᵃᵇᶜᵈᵉᶠᵍʰʲᵏˡᵐᵒᵖʳˢᵗᵘᵛʷˣʸᶻ]+", lambda m: "^{" + unicodedata.normalize("NFKC", m[0]) + "}", text)
+    text = re.sub(r"[₀₁₂₃₄₅₆₇₈₉₊₋₌₍₎ₐₑₒₓₔₕₖₗₘₙₚₛₜᵢⱼᵣᵤᵥ]+", lambda m: "_{" + unicodedata.normalize("NFKC", m[0]) + "}", text)
+    text = re.sub(r"([_^])\s*([^\s{}])", r"\1{\2}", text)
+    text = " ".join(text.replace("−", "-").split())
+    text = re.sub(r"\s*([=<>≤≥≈≡≪≫∼≃∝∈→←↔]\u0338*)\s*", r"\1", text)
+    if "\\" in text or not any(c.isalnum() for c in text):
+        return None
+    return text
+
+
 # Generational suffixes, compared after stripping a trailing period, so
 # "Jr", "Jr.", and "JR." all match.
 _NAME_SUFFIX_BASES = {"jr", "sr", "ii", "iii", "iv", "v"}
@@ -582,7 +628,7 @@ def _validate_block(block: Any, origin: str) -> Dict[str, Any]:
     if title is not None:
         if not isinstance(title, str) or not title.strip():
             raise InputError(f"{origin}: 'title' must be a non-empty string or null")
-        if not fold_text(title):
+        if not any(c.isalnum() for c in title):
             raise InputError(f"{origin}: 'title' normalizes to an empty string")
 
     authors = block["authors"]
@@ -732,10 +778,7 @@ def _normalized_field_value(field: str, block: Dict[str, Any]) -> Optional[Any]:
     if raw is None:
         return None
     if field == "title":
-        # Whitespace-insensitive: LaTeX markup and Unicode spellings tokenize
-        # differently around superscripts/subscripts and hyphenation, so the
-        # canonical form is the concatenated token stream.
-        return fold_text(raw).replace(" ", "")
+        return title_identity_key(raw)
     if field == "authors":
         return [extract_family_name(author) for author in raw]
     if field == "year":
@@ -743,6 +786,20 @@ def _normalized_field_value(field: str, block: Dict[str, Any]) -> Optional[Any]:
     if field == "doi":
         return normalize_doi(raw)
     raise ValueError(f"not a key field: {field}")
+
+
+def _uncertain_capitalization(left: str, right: str, originals: Sequence[str]) -> bool:
+    """A case-only difference between prose words needs the title page."""
+    if left.lower() != right.lower() or any(re.search(r"[$\\_^]", raw) for raw in originals):
+        return False
+    if any(re.fullmatch(r"[A-Z]+(?: [A-Z]+)+", key) for key in (left, right)):
+        return True
+    words = left.split()
+    changed = [(i, a, b) for i, (a, b) in enumerate(zip(words, right.split())) if a != b]
+    return bool(changed) and all(
+        not (i and words[i - 1][-1].isdigit()) and all(re.fullmatch(r"[A-Za-z][a-z]+", w) for w in (a, b))
+        for i, a, b in changed
+    )
 
 
 def compare_blocks(blocks: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
@@ -753,6 +810,7 @@ def compare_blocks(blocks: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
 
     any_agree = False
     any_disagree = False
+    unresolved_titles = set()
 
     for field in KEY_FIELDS:
         raw_values = {block["provider"]: block[field] for block in blocks}
@@ -774,8 +832,19 @@ def compare_blocks(blocks: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
                     provider_a, value_a = present[index_a]
                     provider_b, value_b = present[index_b]
                     if value_a != value_b:
-                        disagreements.append([provider_a, provider_b])
+                        if field == "title" and _uncertain_capitalization(
+                            value_a, value_b, (raw_values[provider_a], raw_values[provider_b])
+                        ):
+                            unresolved_titles.update((provider_a, provider_b))
+                        else:
+                            disagreements.append([provider_a, provider_b])
             status = "disagree" if disagreements else "agree"
+        if field == "title":
+            unresolved_titles.update(p for p in providers if raw_values[p] is not None and normalized[p] is None)
+            if unresolved_titles:
+                reasons.append("check original title notation for " + ", ".join(p for p in providers if p in unresolved_titles))
+                if status != "disagree":
+                    status = "missing"
         if status == "agree":
             any_agree = True
         if status == "disagree":
@@ -804,6 +873,8 @@ def compare_blocks(blocks: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
         )
     elif any_disagree:
         verdict = "conflicted"
+    elif unresolved_titles:
+        verdict = "insufficient_sources"
     elif not any_agree:
         verdict = "insufficient_sources"
         reasons.append(

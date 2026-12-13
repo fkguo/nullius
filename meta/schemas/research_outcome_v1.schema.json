@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://nullius.dev/schemas/research_outcome_v1.schema.json",
   "title": "ResearchOutcome V1",
-  "description": "A verified research result produced by applying a ResearchStrategy. Content-addressed via SHA-256 of RFC 8785 (JCS) canonical JSON.",
+  "description": "A research result produced by applying a ResearchStrategy. Historical assets remain readable. Current RDI scoring additionally requires CurrentRdiCandidate, matching verification evidence and an active reuse decision. Content-addressed via SHA-256 of RFC 8785 (JCS) canonical JSON.",
   "type": "object",
   "required": [
     "schema_version",
@@ -43,7 +43,7 @@
     "status": {
       "type": "string",
       "enum": ["pending", "verified", "rejected", "superseded"],
-      "description": "Verification status. 'verified' means passed RDI gate. 'superseded' means a newer outcome replaced this one."
+      "description": "Recorded status. 'verified' records a prior RDI pass. 'superseded' means a newer outcome replaced this one."
     },
     "metrics": {
       "type": "object",
@@ -75,7 +75,7 @@
       "items": {
         "$ref": "https://nullius.dev/schemas/artifact_ref_v1.schema.json"
       },
-      "description": "Evidence pointers to computation artifacts (ArtifactRef V1)."
+      "description": "Evidence pointers to computation artifacts (ArtifactRef V1). Current RDI scoring requires the complete verified set. Hash the canonical JSON array of [uri, sha256] pairs ordered by URI in UTF-16 code unit order, with one entry per distinct URI. Duplicate URIs are invalid for scoring."
     },
     "integrity_report_ref": {
       "type": "string",
@@ -137,7 +137,7 @@
           "description": "Composite ranking score: w_n*novelty + w_g*generality + w_s*significance + w_c*citation_impact."
         }
       },
-      "description": "RDI (Research Desirability Index) scores. Only populated after RDI evaluation."
+      "description": "Recorded Research Desirability Index (RDI) scores. Prior scores confer no current eligibility."
     },
     "applicability_range": {
       "type": "object",
@@ -161,7 +161,7 @@
         },
         "run_id": {
           "type": "string",
-          "description": "Run in which this outcome was produced."
+          "description": "Run in which this outcome was produced. Required for current RDI scoring. Historical assets may lack this field."
         },
         "tool_versions": {
           "type": "object",
@@ -192,6 +192,24 @@
     }
   },
   "additionalProperties": false,
+  "$defs": {
+    "CurrentRdiCandidate": {
+      "description": "Additional constraints on an already validated outcome for current scoring. Eligibility also requires a current decision and matching run, outcome ID and verification evidence.",
+      "type": "object",
+      "required": ["status", "produced_by", "artifacts"],
+      "properties": {
+        "status": { "type": "string", "enum": ["pending", "verified"] },
+        "produced_by": {
+          "type": "object",
+          "required": ["run_id"],
+          "properties": { "run_id": { "type": "string", "pattern": "\\S" } }
+        },
+        "artifacts": { "type": "array", "minItems": 1 },
+        "reproducibility_status": { "not": { "const": "failed" } }
+      },
+      "not": { "required": ["superseded_by"] }
+    }
+  },
   "if": {
     "properties": { "status": { "const": "verified" } },
     "required": ["status"]

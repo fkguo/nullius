@@ -70,7 +70,7 @@ def test_main_requires_force_to_overwrite_existing_bundle(tmp_path: Path) -> Non
     mod = _load_module()
     _write_project_docs(tmp_path)
     existing = tmp_path / "export" / "paper_bundle_M3-r1"
-    existing.mkdir(parents=True)
+    assert _run_main_with_argv(mod, ["export_paper_bundle.py", "--tag", "M3-r1"], tmp_path) == 0
     (existing / "stale.txt").write_text("stale\n", encoding="utf-8")
 
     assert _run_main_with_argv(mod, ["export_paper_bundle.py", "--tag", "M3-r1"], tmp_path) == 2
@@ -284,3 +284,52 @@ def test_writer_receipt_rejects_source_or_output_drift(tmp_path: Path, monkeypat
     args[2] = "drifted"
     assert _run_main_with_argv(mod, args, project) == 2
     assert not (project / "export/paper_bundle_drifted").exists()
+
+
+def test_graphics_follow_tex_comments_and_require_unique_files(tmp_path: Path):
+    mod = _load_module()
+    main = tmp_path / "main.tex"
+    for filename in ("a b.pdf", "ab.pdf", "ab.png"):
+        (tmp_path / filename).write_text(filename)
+    for ref, expected in (("a \n  b.pdf", "a b.pdf"), ("a% break\n  b.pdf", "ab.pdf")):
+        main.write_text("\\includegraphics{" + ref + "}")
+        deps, warnings = mod.collect_tex_dependencies(main)
+        assert not warnings and deps == [main, tmp_path / expected]
+    main.write_text("\\includegraphics{ab}")
+    deps, warnings = mod.collect_tex_dependencies(main)
+    assert deps == [main] and "ambiguous graphic" in warnings[0]
+
+
+def test_force_cannot_replace_other_runs_or_unrelated_folders(tmp_path):
+    mod = _load_module()
+    _write_project_docs(tmp_path)
+    dest = tmp_path / "export/paper_bundle_copy"
+    dest.parent.mkdir()
+    args = ["export_paper_bundle.py", "--tag", "copy", "--force"]
+    for base in ("artifacts/runs", "team/runs"):
+        other = tmp_path / base / "earlier"
+        other.mkdir(parents=True)
+        evidence = other / "input"
+        evidence.write_bytes(b"original")
+        dest.symlink_to(other)
+        assert _run_main_with_argv(mod, args, tmp_path) == 2
+        assert evidence.read_bytes() == b"original" and dest.is_symlink()
+        dest.unlink()
+        assert _run_main_with_argv(mod, args + ["--out", base], tmp_path) == 2
+        assert not (other.parent / dest.name).exists()
+    dest.mkdir()
+    (dest / "unrelated").write_text("keep")
+    assert _run_main_with_argv(mod, args, tmp_path) == 2
+    assert (dest / "unrelated").read_text() == "keep"
+
+
+def test_adjacent_references_and_numbered_list_body_remain_reachable(tmp_path):
+    mod = _load_module()
+    _write_project_docs(tmp_path)
+    (tmp_path / "research_notebook.md").write_text(
+        "[a][1]\n[b][2]\n\n[1]: a.txt\n[2]: b.txt\n\n1. See\n    [c](c.txt)\n")
+    for name in ("a.txt", "b.txt", "c.txt"):
+        (tmp_path / name).write_text(name)
+    assert _run_main_with_argv(mod, ["export_paper_bundle.py", "--tag", "view"], tmp_path) == 0
+    for name in ("a.txt", "b.txt", "c.txt"):
+        assert (tmp_path / "export/paper_bundle_view" / name).read_text() == name

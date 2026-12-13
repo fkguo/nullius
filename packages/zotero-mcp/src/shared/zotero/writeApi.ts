@@ -180,7 +180,10 @@ export async function zoteroInspireWrite<T extends ZoteroWriteResponse = ZoteroW
     });
   }
 
-  if (!res.ok || json.ok === false) {
+  if (!json || typeof json !== 'object' || Array.isArray(json)) {
+    throw upstreamError('Invalid Zotero write receipt. Check the library before retrying.', { op });
+  }
+  if (!res.ok || json.ok !== true) {
     throw upstreamError('Zotero write op failed', {
       url,
       op,
@@ -190,6 +193,13 @@ export async function zoteroInspireWrite<T extends ZoteroWriteResponse = ZoteroW
     });
   }
 
+  if ((json.op !== undefined && json.op !== op) ||
+      (op === 'attach_file' && ((json.parent_item_key !== undefined && json.parent_item_key !== body.parent_item_key) ||
+        (json.mode !== undefined && json.mode !== body.mode))) ||
+      ((op === 'trash_item' || op === 'erase_item') && (json.item_key !== body.item_key ||
+        json[op === 'trash_item' ? 'trashed' : 'erased'] === false))) {
+    throw upstreamError('Mismatched Zotero write receipt. Check the library before retrying.', { op });
+  }
   return json;
 }
 

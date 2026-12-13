@@ -1,10 +1,7 @@
-import { createHash } from 'node:crypto';
-import * as fs from 'node:fs';
-import * as path from 'node:path';
-import { invalidParams, notFound, verifyIntegrityReceipt } from '@nullius/shared';
+import { invalidParams, verifyIntegrityReceipt } from '@nullius/shared';
+import { readApprovalPacket } from '../approval-packet.js';
 import { z } from 'zod';
 import { createStateManager, requireState } from './common.js';
-import { consumeApprovedFinalConclusions } from './final-conclusions.js';
 import { readApprovalsView } from './run-read-model.js';
 import {
   OrchRunApproveSchema,
@@ -26,40 +23,31 @@ function getPendingApproval(state: { pending_approval?: unknown }, approvalId: s
   return pending;
 }
 
-function approvalPacketJsonPath(projectRoot: string, packetPathRel: string): string {
-  const packetDir = path.join(projectRoot, path.dirname(packetPathRel));
-  return path.join(packetDir, 'approval_packet_v1.json');
-}
-
 export async function handleOrchRunApprove(
   params: z.output<typeof OrchRunApproveSchema>,
 ): Promise<unknown> {
   const { manager, projectRoot } = createStateManager(params.project_root);
   const state = requireState(projectRoot, manager);
-  const pending = getPendingApproval(state, params.approval_id);
-
-  // P3-A followup-4: refuse to approve without an integrity receipt for this
-  // approval_id. Honors the NULLIUS_INTEGRITY_VERIFY skip semantics
-  // (NODE_ENV=test default-skips so the existing approval suite stays green;
-  // the regression test forces verify=on to exercise the rejection path).
-  verifyIntegrityReceipt(projectRoot, params.approval_id);
-
-  const packetPathRel = typeof pending.packet_path === 'string' ? pending.packet_path : null;
-  if (!packetPathRel) {
-    throw invalidParams('Pending approval has no packet_path — cannot verify SHA-256.', {});
+  if (state.pending_approval?.category === 'A5') {
+    if (params._confirm !== true) throw invalidParams('An A5 approval requires explicit confirmation.');
+    const finalConclusions = await manager.approveFinalConclusions(
+      state, params.approval_id, params.approval_packet_sha256, params.note,
+    );
+    return {
+      approved: true,
+      approval_id: params.approval_id,
+      category: 'A5',
+      run_status: 'completed',
+      uri: `orch://runs/${state.run_id}`,
+      ...finalConclusions,
+      message: `Approved: ${params.approval_id}`,
+    };
   }
 
-  const packetJsonPath = approvalPacketJsonPath(projectRoot, packetPathRel);
-  if (!fs.existsSync(packetJsonPath)) {
-    throw notFound(`approval_packet_v1.json not found at ${packetJsonPath}`);
-  }
-  // B-4: SINGLE read into a Buffer; hash AND parse from the same bytes so
-  // a writer racing the approve flow cannot pass integrity with bytes A and
-  // have the consumer see bytes B. Prior to this, approval.ts read the file
-  // for the SHA check and `consumeApprovedFinalConclusions` re-read the file
-  // for JSON.parse — opening a TOCTOU window between the two reads.
-  const packetBytes = fs.readFileSync(packetJsonPath);
-  const actualSha256 = createHash('sha256').update(packetBytes).digest('hex');
+  const pending = manager.requireOpenApproval(state, params.approval_id);
+  const { binding } = readApprovalPacket(projectRoot, state, params.approval_id);
+  verifyIntegrityReceipt(projectRoot, binding);
+  const actualSha256 = binding.packet_sha256;
   if (actualSha256 !== params.approval_packet_sha256) {
     throw invalidParams('approval_packet_sha256 mismatch — packet may have been tampered with.', {
       expected: params.approval_packet_sha256,
@@ -68,46 +56,6 @@ export async function handleOrchRunApprove(
   }
 
   const category = typeof pending.category === 'string' ? pending.category : null;
-  if (category === 'A5') {
-    const finalConclusions = await consumeApprovedFinalConclusions({
-      approvalId: params.approval_id,
-      note: params.note,
-      packetBytes,
-      packetJsonPath,
-      packetPathRel,
-      packetSha256: actualSha256,
-      projectRoot,
-      state,
-    });
-    try {
-      manager.approveRun(state, params.approval_id, params.note, {
-        final_status: 'completed',
-        state_note: `final conclusions ${params.approval_id} granted`,
-        details: {
-          final_conclusions_path: finalConclusions.final_conclusions_path,
-          final_conclusions_uri: finalConclusions.final_conclusions_uri,
-        },
-        artifact_updates: {
-          final_conclusions_v1: finalConclusions.final_conclusions_path,
-        },
-      });
-    } catch (error) {
-      finalConclusions.cleanup();
-      throw error;
-    }
-    return {
-      approved: true,
-      approval_id: params.approval_id,
-      category,
-      run_status: 'completed',
-      uri: `orch://runs/${state.run_id}`,
-      final_conclusions_path: finalConclusions.final_conclusions_path,
-      final_conclusions_uri: finalConclusions.final_conclusions_uri,
-      message: `Approved: ${params.approval_id}`,
-    };
-  }
-
-  if (pending.packet_sha256 && pending.packet_sha256 !== actualSha256) throw invalidParams('pending approval packet changed after request');
   manager.approveRun(state, params.approval_id, params.note, { packet_sha256: actualSha256 });
   return {
     approved: true,
@@ -126,14 +74,15 @@ export async function handleOrchRunReject(
   const state = requireState(projectRoot, manager);
   const pending = getPendingApproval(state, params.approval_id);
   const category = typeof pending.category === 'string' ? pending.category : null;
+  if (category === 'A5' && params._confirm !== true) throw invalidParams('Ending A5 requires explicit confirmation.');
   manager.rejectRun(state, params.approval_id, params.note);
   return {
     rejected: true,
     approval_id: params.approval_id,
     category,
-    run_status: 'paused',
+    run_status: state.run_status,
     uri: `orch://runs/${state.run_id}`,
-    message: `Rejected: ${params.approval_id}. Run is now paused.`,
+    message: `Rejected: ${params.approval_id}. Run is now ${state.run_status}.`,
   };
 }
 
@@ -142,6 +91,5 @@ export async function handleOrchRunApprovalsList(
 ): Promise<unknown> {
   const { manager, projectRoot } = createStateManager(params.project_root);
   const state = requireState(projectRoot, manager);
-  const { run_id, approvals, total } = readApprovalsView(projectRoot, state, params);
-  return { run_id, approvals, total };
+  return readApprovalsView(projectRoot, state, params);
 }

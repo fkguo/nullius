@@ -4,7 +4,7 @@ import * as os from 'os';
 import * as path from 'path';
 import { spawnSync } from 'child_process';
 
-import { handleToolCall } from '../src/tools/index.js';
+import { getToolSpec, handleToolCall } from '../src/tools/index.js';
 
 function runSqlite(dbPath: string, sql: string): void {
   const res = spawnSync('sqlite3', [dbPath, sql], { encoding: 'utf-8' });
@@ -189,5 +189,36 @@ describe('pdg_batch', () => {
 
     const decays = detail.calls.find((c: any) => c.tool === 'pdg_get_decays')?.result;
     expect(decays?.uri).toBe('pdg://artifacts/w_decays.jsonl');
+  });
+});
+
+describe('batch artifact integrity', () => {
+  it('refuses a batch when a previously returned artifact has changed', async () => {
+    process.env.PDG_DB_PATH = makeBatchFixtureDb();
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pdg-recheck-'));
+    process.env.PDG_DATA_DIR = dir;
+    const spec = getToolSpec('pdg_get')!;
+    const get = spec.handler;
+    const file = path.join(dir, 'artifacts', 'row.json');
+    spec.handler = async (args, ctx) => {
+      const result = await get(args, ctx);
+      const bytes = fs.readFileSync(file);
+      bytes[0] ^= 1;
+      fs.writeFileSync(file, bytes);
+      return result;
+    };
+    try {
+      const response = await handleToolCall('pdg_batch', {
+        calls: [{ tool: 'pdg_get', arguments: { pdgid: 'S043M', artifact_name: 'row.json' } }],
+        continue_on_error: true,
+        artifact_name: 'batch.json',
+      }, 'full');
+      expect(fs.existsSync(file)).toBe(true);
+      expect(response.isError).toBe(true);
+      expect(JSON.parse(response.content[0]!.text).error.message).toMatch(/artifact/i);
+      expect(fs.readdirSync(path.dirname(file))).toEqual(['row.json']);
+    } finally {
+      spec.handler = get;
+    }
   });
 });

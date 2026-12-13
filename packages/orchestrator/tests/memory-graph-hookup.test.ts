@@ -1,9 +1,13 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { createHash } from 'node:crypto';
-import { createMemoryGraph, type ArtifactRefV1 } from '@nullius/shared';
+import { _setAtomicWriteAuditHook, createMemoryGraph, type ArtifactRefV1 } from '@nullius/shared';
+import { maybeGenerateSkillProposal } from '../src/computation/skill-proposal-genesis.js';
+import { executionHistoryView } from '../src/computation/execution-history.js';
+import { appendValidityEvent, buildValidityEvent } from '../src/validity-ledger.js';
+import { shouldSuppressProposal } from '../src/proposal-decisions.js';
 import { runCli } from '../src/cli.js';
 import { executeComputationManifest } from '../src/computation/index.js';
 import { handleOrchRunExport } from '../src/orch-tools/control.js';
@@ -177,7 +181,7 @@ function createFailedFixture(projectRoot: string, runId: string): { runDir: stri
   return { runDir, manifestPath };
 }
 
-async function prepareCompletedRun(projectRoot: string, runId: string) {
+async function prepareCompletedRun(projectRoot: string, runId: string, scriptSuffix = '') {
   const manager = new StateManager(projectRoot);
   manager.ensureDirs();
   const state = manager.readState();
@@ -187,6 +191,7 @@ async function prepareCompletedRun(projectRoot: string, runId: string) {
   state.gate_satisfied.A3 = 'A3-0001';
   manager.saveState(state);
   const { runDir, manifestPath } = createCompletedFixture(projectRoot, runId);
+  if (scriptSuffix) fs.appendFileSync(path.join(runDir, 'computation/scripts/write_ok.py'), scriptSuffix);
   const { io, stdout } = makeIo(projectRoot);
   const code = await runCli([
     'run',
@@ -197,7 +202,7 @@ async function prepareCompletedRun(projectRoot: string, runId: string) {
   ], io);
   expect(code).toBe(0);
   expect(JSON.parse(stdout.join(''))).toMatchObject({ status: 'completed', run_id: runId });
-  return { manager, runDir, runId };
+  return { manager, runDir, runId, receipt: JSON.parse(stdout.join('')) };
 }
 
 const TEAM_PERMISSIONS: TeamPermissionMatrix = {
@@ -304,6 +309,9 @@ describe('memory-graph hookup', () => {
       check_run_refs: [expect.objectContaining({ uri: verification.check_run_uri })],
     });
     expect(manager.readState().pending_approval).toBeNull();
+    expect(executionHistoryView(projectRoot)).toMatchObject({ completed_executions: 1,
+      included: [{ scientific_outcome: 'unknown', validation: 'unknown', adoption: 'unknown',
+        verification_records: [{ content_matches: true }] }] });
   });
 
   it('emits a local repair mutation proposal after the same failed signal repeats and surfaces it via status/export', async () => {
@@ -360,6 +368,20 @@ describe('memory-graph hookup', () => {
     });
     expect(exportView.current_run_repair_mutation_proposal_error).toBeNull();
     expect(manager.readState().artifacts.mutation_proposal_repair_v1).toBe('artifacts/runs/run-memory-repeat-b/mutation_proposal_repair_v1.json');
+    const file = path.join(projectRoot, '.nullius/gene_library_v1.json');
+    const library = readJson<{ genes: Array<Record<string, unknown>> }>(file);
+    expect(library.genes[0]).not.toHaveProperty('confidence');
+    expect(JSON.stringify(library)).not.toContain('npx');
+    expect(statusView.repair_mutation_proposal).toMatchObject({ evidence: {
+      recorded_success_rate: null, recorded_counts: { successes: 0, trials: 0 }, benefit: 'unknown',
+      evidence_refs: expect.arrayContaining([expect.stringContaining('run-memory-repeat-b')]),
+    } });
+    Object.assign(library.genes[0]!, { success_count: 1, total_uses: 2 });
+    fs.writeFileSync(file, JSON.stringify(library));
+    const current = await handleOrchRunStatus({ project_root: projectRoot });
+    expect(current).toMatchObject({ repair_mutation_proposal: { evidence: {
+      recorded_counts: { successes: 1, trials: 2 }, recorded_success_rate: 0.5, benefit: 'unknown',
+    } } });
   });
 
   it.each([
@@ -458,6 +480,128 @@ describe('memory-graph hookup', () => {
       decision: 'dismissed',
     })).rejects.toThrow(/proposal_id does not match/i);
   });
+
+  it('does not display or dismiss a previous run proposal even if its pointer survives', async () => {
+    const projectRoot = makeTempProjectRoot();
+    await prepareCompletedRun(projectRoot, 'prior');
+    const { manager, runDir } = await prepareCompletedRun(projectRoot, 'producer');
+    const proposal = readJson<{ proposal_id: string }>(path.join(runDir, 'skill_proposal_v2.json'));
+    const decide = () => handleOrchRunRecordProposalDecision({ project_root: projectRoot, proposal_kind: 'skill',
+      proposal_id: proposal.proposal_id, decision: 'dismissed' });
+    const state = manager.readState();
+    state.run_id = 'other';
+    manager.saveState(state);
+    const decisions = path.join(projectRoot, '.nullius/proposal_decisions_v1.json');
+    const original = [decisions, manager.ledgerPath].map(file => fs.readFileSync(file));
+    const view = await handleOrchRunStatus({ project_root: projectRoot }) as Record<string, unknown>;
+    expect(view.skill_proposal).toBeNull();
+    await expect(decide()).rejects.toThrow(/current|owner|run/i);
+    expect([decisions, manager.ledgerPath].map(file => fs.readFileSync(file))).toEqual(original);
+    state.run_id = 'producer';
+    manager.saveState(state);
+    expect(await decide()).toMatchObject({ run_id: 'producer', recorded: true });
+  });
+
+  it.each(['state', 'artifact'])('rechecks %s at proposal decision commit', async changed => {
+    const projectRoot = makeTempProjectRoot();
+    await prepareCompletedRun(projectRoot, 'prior');
+    const { manager, runDir } = await prepareCompletedRun(projectRoot, 'producer');
+    const file = path.join(runDir, 'skill_proposal_v2.json');
+    const proposal = readJson<{ proposal_id: string }>(file);
+    const decisions = path.join(projectRoot, '.nullius/proposal_decisions_v1.json');
+    const before = [decisions, manager.ledgerPath].map(f => fs.readFileSync(f));
+    let fd: number | undefined;
+    let injected = false;
+    const restore = _setAtomicWriteAuditHook(event => {
+      if (event.kind === 'open' && path.basename(event.path).startsWith(path.basename(decisions) + '.tmp.')) fd = event.fd;
+      if (event.kind !== 'fsync' || event.fd !== fd || injected) return;
+      injected = true;
+      fs.appendFileSync(changed === 'state' ? manager.statePath : file, ' ');
+    });
+    try {
+      await expect(handleOrchRunRecordProposalDecision({ project_root: projectRoot, proposal_kind: 'skill',
+        proposal_id: proposal.proposal_id, decision: 'dismissed' })).rejects.toThrow(/stale state|proposal changed/i);
+    } finally { restore(); }
+    expect(injected).toBe(true);
+    expect([decisions, manager.ledgerPath].map(f => fs.readFileSync(f))).toEqual(before);
+  });
+
+  it('keeps damaged decision records intact and idempotently appends after recovery', async () => {
+    const projectRoot = makeTempProjectRoot();
+    await prepareCompletedRun(projectRoot, 'first');
+    const { runDir } = await prepareCompletedRun(projectRoot, 'second');
+    const proposal = readJson<{ proposal_id: string }>(path.join(runDir, 'skill_proposal_v2.json'));
+    const file = path.join(projectRoot, '.nullius', 'proposal_decisions_v1.json');
+    const decide = (note: string) => handleOrchRunRecordProposalDecision({
+      project_root: projectRoot, proposal_kind: 'skill', proposal_id: proposal.proposal_id,
+      decision: 'dismissed', note,
+    });
+    await decide('initial');
+    const before = fs.readFileSync(file);
+    const saved = JSON.parse(before.toString());
+    const suppress = () => shouldSuppressProposal({
+      projectRoot, proposalKind: 'skill', proposalFingerprint: saved.decisions[0].proposal_fingerprint,
+    });
+    expect(suppress().suppressed).toBe(true);
+    const invalidUtf8 = Buffer.from(before);
+    invalidUtf8[before.indexOf('initial')] = 0xff;
+    for (const broken of [invalidUtf8, before.subarray(0, 25), Buffer.from('{"schema_version":1,"decisions":[{}]}')]) {
+      fs.writeFileSync(file, broken);
+      await expect(decide('another')).rejects.toThrow(/proposal_decisions_v1.*restore/i);
+      expect(suppress).toThrow(/proposal_decisions_v1/);
+      expect(fs.readFileSync(file)).toEqual(broken);
+    }
+    expect(await handleOrchRunStatus({ project_root: projectRoot })).toMatchObject({
+      project_recent_digest: { reliable: false }, project_recent_digest_error: { code: 'PROJECT_RECENT_DIGEST_PARTIAL' },
+    });
+    fs.unlinkSync(file);
+    expect(suppress).toThrow(/previously recorded decisions/);
+    expect(fs.existsSync(file)).toBe(false);
+    fs.symlinkSync(file + '.absent', file);
+    await expect(decide('another')).rejects.toThrow(/proposal_decisions_v1/);
+    expect(fs.lstatSync(file).isSymbolicLink()).toBe(true);
+    fs.unlinkSync(file);
+    fs.writeFileSync(file, before);
+    await decide('another');
+    const once = fs.readFileSync(file);
+    await decide('another');
+    expect(fs.readFileSync(file)).toEqual(once);
+    expect(JSON.parse(once.toString()).decisions).toEqual([...saved.decisions, expect.objectContaining({ note: 'another' })]);
+    const ledger = vi.spyOn(StateManager.prototype, 'appendLedger').mockImplementationOnce(() => {
+      throw new Error('ledger unavailable');
+    });
+    try {
+      expect(await decide('final')).toMatchObject({ recorded: true, ledger_warning: expect.stringContaining('ledger unavailable') });
+      expect(JSON.parse(fs.readFileSync(file, 'utf8')).decisions).toHaveLength(3);
+    } finally { ledger.mockRestore(); }
+  });
+
+  it.each(['computation/manifest.json', 'artifacts/computation_result_v1.json'])(
+    'keeps the committed receipt when historical %s is truncated', async relative => {
+      const projectRoot = makeTempProjectRoot();
+      const first = await prepareCompletedRun(projectRoot, 'prior');
+      expect(first.receipt.derivation_warnings).toBeUndefined();
+      const file = path.join(first.runDir, relative);
+      const before = fs.readFileSync(file);
+      fs.writeFileSync(file, '{');
+      const { manager, runDir, runId, receipt } = await prepareCompletedRun(projectRoot, 'current');
+      expect(manager.readState().run_status).toBe('completed');
+      expect(receipt.derivation_warnings).toContainEqual(expect.objectContaining({
+        stage: 'skill', reason: expect.stringContaining(relative), result_committed: true,
+      }));
+      expect(fs.readFileSync(file, 'utf8')).toBe('{');
+      expect(fs.existsSync(path.join(runDir, 'skill_proposal_v2.json'))).toBe(false);
+      const result = path.join(runDir, 'artifacts/computation_result_v1.json');
+      const bytes = fs.readFileSync(result);
+      fs.writeFileSync(file, before);
+      const proposal = maybeGenerateSkillProposal({
+        projectRoot, runId, manifest: readJson(path.join(runDir, 'computation/manifest.json')),
+        computationResult: readJson(result),
+      });
+      expect(proposal).toMatchObject({ proposalPath: path.join(runDir, 'skill_proposal_v2.json') });
+      expect(fs.readFileSync(result)).toEqual(bytes);
+    },
+  );
 
   it('emits a local skill proposal after repeated successful package-usage workflows and surfaces it via status/export', async () => {
     const projectRoot = makeTempProjectRoot();
@@ -597,6 +741,140 @@ describe('memory-graph hookup', () => {
       ]),
     });
   });
+
+  it('distinguishes repeated outputs from copies, mutated evidence and inactive runs', async () => {
+    const root = makeTempProjectRoot();
+    const first = await prepareCompletedRun(root, 'sample-a');
+    const copies = ['duplicate', '.hidden'].map(id => path.join(root, 'artifacts/runs', id));
+    for (const dir of copies) fs.cpSync(first.runDir, dir, { recursive: true });
+    const second = await prepareCompletedRun(root, 'sample-b');
+    const view = () => executionHistoryView(root);
+    expect(view()).toMatchObject({ completed_executions: 2, failed_executions: 0 });
+    expect(view().excluded.map(r => r.run_id)).toEqual(['.hidden', 'duplicate']);
+    expect(fs.existsSync(path.join(second.runDir, 'mutation_proposal_optimize_v1.json'))).toBe(false);
+    const status = await handleOrchRunStatus({ project_root: root });
+    expect(status).toMatchObject({ skill_proposal: { reference_count: 3, referenced_runs: ['sample-a', 'sample-b'] },
+      learning_summary: { execution_history: view() } });
+    const dual = path.join(root, 'team/runs/sample-a');
+    fs.mkdirSync(dual, { recursive: true });
+    expect(view().completed_executions).toBe(1);
+    fs.rmdirSync(dual);
+    for (const relative of ['computation/manifest.json', 'computation/outputs/ok.txt',
+      'computation/execution_status.json', 'artifacts/computation_result_v1.json']) {
+      const file = path.join(first.runDir, relative);
+      const original = fs.readFileSync(file);
+      if (relative.includes('computation_result')) {
+        fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(original.toString()), summary: 'altered' }));
+      } else fs.appendFileSync(file, ' ');
+      expect(view().completed_executions, relative).toBe(1);
+      fs.writeFileSync(file, original);
+    }
+    for (const event of ['void', 'reinstate'] as const) {
+      appendValidityEvent(root, buildValidityEvent({ run_id: first.runId, event, reason: 'control', actor: 'test' }));
+      expect(view().completed_executions).toBe(event === 'void' ? 1 : 2);
+    }
+    const file = first.manager.ledgerPath;
+    const commit = fs.readFileSync(file, 'utf8').split('\n').find(row => row.includes('sample-a') && row.includes('execution_completed'));
+    expect(commit).toBeDefined();
+    fs.appendFileSync(file, commit + '\n');
+    expect(view().completed_executions).toBe(1);
+  }, 30000);
+
+  it('withdraws unsupported suggestions from all current views and rejects changed content under the same ID', async () => {
+    const root = makeTempProjectRoot();
+    await prepareCompletedRun(root, 'first');
+    const { runDir } = await prepareCompletedRun(root, 'candidate');
+    const file = path.join(runDir, 'skill_proposal_v2.json');
+    const original = fs.readFileSync(file);
+    const proposal = JSON.parse(original.toString());
+    const decide = () => handleOrchRunRecordProposalDecision({ project_root: root, proposal_kind: 'skill',
+      proposal_id: proposal.proposal_id, decision: 'dismissed' });
+    const inactive = async () => {
+      expect(await handleOrchRunStatus({ project_root: root })).toMatchObject({
+        skill_proposal: null, learning_summary: { entries: [] },
+        project_recent_digest: { reliable: false, latest_proposals: { skill: null } },
+      });
+      expect(await handleOrchRunExport({ project_root: root, include_artifacts: true, include_state: false, _confirm: true }))
+        .toMatchObject({ current_run_skill_proposal: null, current_run_learning_summary: { entries: [] } });
+      await expect(decide()).rejects.toThrow(/proposal.*changed|binding/i);
+    };
+    appendValidityEvent(root, buildValidityEvent({ run_id: 'first', event: 'void', reason: 'control', actor: 'test' }));
+    await inactive();
+    appendValidityEvent(root, buildValidityEvent({ run_id: 'first', event: 'reinstate', reason: 'control', actor: 'test' }));
+    expect(await decide()).toMatchObject({ recorded: true, suppress_duplicates: true });
+    fs.writeFileSync(file, JSON.stringify({ ...proposal, gate_level: 'A2' }));
+    await inactive();
+    fs.writeFileSync(file, original);
+    expect(await handleOrchRunStatus({ project_root: root })).toMatchObject({
+      skill_proposal: { decision: 'dismissed', observation_count: 2, reference_count: 3 },
+    });
+    await prepareCompletedRun(root, 'repeat');
+    expect(await handleOrchRunStatus({ project_root: root })).toMatchObject({ skill_proposal: null,
+      learning_summary: { suppressed_proposals: [expect.objectContaining({ prior_proposal_id: proposal.proposal_id, status: 'duplicate' })] } });
+    appendValidityEvent(root, buildValidityEvent({ run_id: 'candidate', event: 'void', reason: 'control', actor: 'test' }));
+    expect(await handleOrchRunStatus({ project_root: root })).toMatchObject({ skill_proposal: null,
+      learning_summary: { suppressed_proposals: [expect.objectContaining({ prior_run_id: 'candidate', status: 'manual_review_required' })] } });
+    for (const suffix of ['a', 'b']) await prepareCompletedRun(root, 'other-' + suffix, "assert Path('outputs/ok.txt').is_file()\n");
+    expect(await handleOrchRunStatus({ project_root: root })).toMatchObject({
+      skill_proposal: { decision: null, observation_count: 2, referenced_runs: ['other-a', 'other-b'] },
+    });
+  }, 25000);
+
+  it('checks each failed step before treating a continued run as a matching failure', async () => {
+    const root = makeTempProjectRoot();
+    const manager = new StateManager(root);
+    manager.ensureDirs();
+    for (const [id, code] of [['first', 2], ['other', 7], ['repeat', 2]] as const) {
+      const state = manager.readState();
+      state.run_id = id;
+      state.workflow_id = 'computation';
+      state.run_status = 'running';
+      state.gate_satisfied.A3 = 'A3-0001';
+      manager.saveState(state);
+      const { runDir, manifestPath } = createFailedFixture(root, id);
+      const workspace = path.dirname(manifestPath);
+      const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+      manifest.on_failure = 'continue';
+      manifest.dependencies.data_files = ['input.txt'];
+      manifest.steps.push({ ...manifest.steps[0], id: 'other', script: 'scripts/other.py' });
+      fs.writeFileSync(manifestPath, JSON.stringify(manifest));
+      fs.writeFileSync(path.join(workspace, 'input.txt'), String(code));
+      fs.writeFileSync(path.join(workspace, 'scripts/other.py'), "raise SystemExit(int(open('input.txt').read()))\n");
+      const result = await executeComputationManifest({ projectRoot: root, runId: id, runDir, manifestPath });
+      expect(result.status).toBe('failed');
+      expect(fs.existsSync(path.join(runDir, 'mutation_proposal_repair_v1.json'))).toBe(id === 'repeat');
+    }
+    const view = () => executionHistoryView(root);
+    expect(view().failed_executions).toBe(3);
+    const directory = path.join(root, 'artifacts/runs/first/computation/logs/other');
+    for (const file of ['meta.json', 'pre_snapshot_v1.json']) {
+      const source = path.join(directory, file);
+      const original = fs.readFileSync(source);
+      fs.appendFileSync(source, ' ');
+      expect(view().failed_executions).toBe(2);
+      fs.writeFileSync(source, original);
+      expect(view().failed_executions).toBe(3);
+    }
+  }, 20000);
+
+  it('keeps an opportunity decision stable as the observed count rises', async () => {
+    const root = makeTempProjectRoot();
+    for (let index = 1; index <= 5; index++) {
+      const { runDir } = await prepareCompletedRun(root, 'repeat-' + index);
+      for (const [kind, threshold] of [['optimize', 3], ['innovate', 4]] as const) {
+        const file = path.join(runDir, `mutation_proposal_${kind}_v1.json`);
+        expect(fs.existsSync(file)).toBe(index === threshold);
+        if (index !== threshold) continue;
+        const proposal = readJson<{ proposal_id: string; signals: string[] }>(file);
+        expect(proposal.signals).toContain('completed_executions:' + threshold);
+        await handleOrchRunRecordProposalDecision({ project_root: root, proposal_kind: kind,
+          proposal_id: proposal.proposal_id, decision: 'dismissed' });
+      }
+    }
+    expect(executionHistoryView(root).completed_executions).toBe(5);
+    const ledger = fs.readFileSync(new StateManager(root).ledgerPath, 'utf8').split('\n');
+    expect(ledger.filter(line => line.includes('proposal_suppressed') && line.includes('repeat-5'))).toHaveLength(2);
+  }, 30000);
 
   it('adds a compact team summary when team state exists for the current run', async () => {
     const projectRoot = makeTempProjectRoot();

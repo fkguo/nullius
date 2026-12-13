@@ -1,10 +1,17 @@
 import pLimit from 'p-limit';
-import { inspireFetch } from './rateLimiter.js';
+import { createHash } from 'node:crypto';
+import { inspireFetch, recordInspireCacheHit } from './rateLimiter.js';
+import {
+  literatureArxivId, literatureDoi, literatureRecid, matchesLiteratureIdentity,
+  normalizeLiteratureRecid, type LiteratureIdentity,
+} from './literatureIdentity.js';
+import { invalidProviderAnswer } from '../core/cache/externalApiCache.js';
 import {
   INSPIRE_API_URL,
   McpError,
   type PaperSummary,
   type Paper,
+  PaperSummarySchema,
   invalidParams,
   notFound,
   upstreamError,
@@ -12,7 +19,7 @@ import {
 } from '@nullius/shared';
 import {
   searchCache,
-  buildSearchCacheKey,
+  cacheKey,
   isExpired,
   getPaperFromCache,
   setPaperToCache,
@@ -47,21 +54,19 @@ const API_BASE = INSPIRE_API_URL;
 const MAX_PAGE_SIZE = 1000;
 const MAX_SEARCH_RESULTS = 10000;  // Technical limitation for search results
 
-const ARXIV_NEW_ID_RE = /^\d{4}\.\d{4,5}(v\d+)?$/i;
-const ARXIV_OLD_ID_RE = /^[a-z-]+\/\d{7}(v\d+)?$/i;
+export interface Acquisition {
+  source: 'memory' | 'network';
+  url: string;
+  fetched_at: string;
+  /** Hash of the parsed JSON reserialized with JSON.stringify, not the HTTP bytes. */
+  provider_json_sha256: string;
+}
 
-function normalizeArxivIdForLookup(raw: string): string | null {
-  const trimmed = raw.trim();
-  if (!trimmed) return null;
-
-  const withoutPrefix = trimmed.replace(/^arxiv\s*:/i, '').trim();
-  if (!withoutPrefix) return null;
-
-  if (!ARXIV_NEW_ID_RE.test(withoutPrefix) && !ARXIV_OLD_ID_RE.test(withoutPrefix)) {
-    return null;
-  }
-
-  return withoutPrefix.replace(/v\d+$/i, '');
+function acquisition(url: string, data: unknown): Acquisition {
+  return {
+    url, source: 'network', fetched_at: new Date().toISOString(),
+    provider_json_sha256: createHash('sha256').update(JSON.stringify(data)).digest('hex'),
+  };
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -122,15 +127,18 @@ export const API_FIELDS_ENRICHMENT = [
 // ─────────────────────────────────────────────────────────────────────────────
 
 export interface SearchResult {
+  acquisition?: Acquisition;
   total: number;
   papers: PaperSummary[];
   has_more: boolean;
   next_url?: string;
-  /** Warning if results exceed API limit */
+  /** A missing next URL does not by itself prove exhaustion. */
+  coverage_incomplete?: boolean;
   warning?: string;
 }
 
 export interface SearchAllOptions {
+  refresh?: boolean;
   sort?: string;
   /**
    * Page size. INSPIRE enforces `1..1000` (see rest-api-doc).
@@ -222,7 +230,7 @@ export function validateInspireApiUrl(
     const sizeParam = url.searchParams.get('size');
     if (sizeParam !== null) {
       const n = Number(sizeParam);
-      if (!Number.isFinite(n) || n <= 0) {
+      if (!Number.isSafeInteger(n) || n <= 0 || url.searchParams.getAll('size').length !== 1) {
         throw invalidParams('next_url has invalid size parameter', { next_url: rawUrl, size: sizeParam });
       }
       if (n > maxPageSize) {
@@ -298,9 +306,11 @@ interface InspireReference {
 }
 
 interface InspireAuthorResponse {
+  id?: string;
+  links?: { next?: string };
   hits?: {
     total?: number;
-    hits?: { metadata?: InspireAuthorMetadata }[];
+    hits?: { id?: string; metadata?: InspireAuthorMetadata }[];
   };
   metadata?: InspireAuthorMetadata;
 }
@@ -387,19 +397,16 @@ function buildPublicationSummary(pubInfo: InspirePublicationInfo[] | undefined, 
 
 function extractPaperSummary(hit: InspireHit): PaperSummary {
   const meta = hit.metadata || {};
-  const recid = String(meta.control_number || hit.id || '');
+  const recid = literatureRecid(hit);
+  // Preserve every declared identifier when INSPIRE lists more than one.
+  const dois = meta.dois?.map(d => d?.value).filter((value): value is string => typeof value === 'string' && !!value.trim());
+  const arxivIds = meta.arxiv_eprints?.map(e => e?.value).filter((value): value is string => typeof value === 'string' && !!value.trim());
 
   // Extract arXiv ID
-  let arxiv_id: string | undefined;
-  if (meta.arxiv_eprints?.length) {
-    arxiv_id = meta.arxiv_eprints[0].value;
-  }
+  const arxiv_id = arxivIds?.[0];
 
   // Extract DOI
-  let doi: string | undefined;
-  if (meta.dois?.length) {
-    doi = meta.dois[0].value;
-  }
+  const doi = dois?.[0];
 
   // Extract publication info
   const publication_summary = buildPublicationSummary(meta.publication_info, arxiv_id, meta.earliest_date);
@@ -420,6 +427,8 @@ function extractPaperSummary(hit: InspireHit): PaperSummary {
     recid,
     arxiv_id,
     doi,
+    ...(dois && dois.length > 1 ? { dois } : {}),
+    ...(arxivIds && arxivIds.length > 1 ? { arxiv_ids: arxivIds } : {}),
     title: cleanMathTitle(meta.titles?.[0]?.title ?? '') || 'Untitled',
     authors: (meta.authors || []).slice(0, 10).map((a) => a.full_name || ''),
     author_count:
@@ -543,27 +552,38 @@ function joinWarnings(first?: string, second?: string): string | undefined {
   return [first, second].filter(Boolean).join(' ') || undefined;
 }
 
-export async function search(
-  query: string,
-  options?: { sort?: string; size?: number; page?: number; arxiv_categories?: string }
-): Promise<SearchResult> {
-  // Resolve author record ids to BAIs, then preprocess for morphological variants
-  const expanded = await expandAuthorRecordReferences(query);
-  const processedQuery = preprocessQuery(expanded.query);
+interface SearchOptions {
+  sort?: string;
+  size?: number;
+  page?: number;
+  arxiv_categories?: string;
+  refresh?: boolean;
+}
 
-  // Check cache first (use processed query for cache key)
-  const cacheKey = buildSearchCacheKey(processedQuery, options?.sort, options?.size, options?.page, options?.arxiv_categories);
-  const cached = searchCache.get(cacheKey);
-  if (cached && !isExpired(cached.timestamp)) {
-    return {
-      total: cached.total,
-      papers: cached.papers,
-      has_more: cached.has_more,
-      next_url: cached.next_url,
-      warning: joinWarnings(cached.warning, expanded.warning),
-    };
-  }
+interface AuthorLookup {
+  recid: string;
+  url: string;
+  source: 'memory' | 'network';
+  outcome: 'resolved' | 'placeholder' | 'unresolved';
+  bai?: string;
+  fetched_at?: string;
+  provider_json_sha256?: string;
+}
 
+export interface PreparedSearch {
+  effective_query: string;
+  resolution_warning?: string;
+  author_lookups: AuthorLookup[];
+}
+
+/** Resolve once before consulting any literature cache, including on disk. */
+export async function prepareSearch(query: string, refresh = false): Promise<PreparedSearch> {
+  const author_lookups: AuthorLookup[] = [];
+  const expanded = await expandAuthorRecordReferences(query, refresh, author_lookups);
+  return { effective_query: preprocessQuery(expanded.query), resolution_warning: expanded.warning, author_lookups };
+}
+
+export function searchUrl(processedQuery: string, options?: SearchOptions): string {
   const params = new URLSearchParams({ q: processedQuery });
   if (options?.sort) params.set('sort', options.sort);
   if (options?.size !== undefined) {
@@ -584,76 +604,115 @@ export async function search(
   // Add fields parameter to reduce response size
   params.set('fields', API_FIELDS_SEARCH);
 
-  const url = `${API_BASE}/literature?${params}`;
+  return `${API_BASE}/literature?${params}`;
+}
+
+async function readSearchPage(url: string): Promise<SearchResult & { acquisition: Acquisition }> {
   const response = await limitedFetch(url);
+  if (!response.ok) throw upstreamError(`INSPIRE API error: ${response.status}`, { url, status: response.status });
 
-  if (!response.ok) {
-    throw upstreamError(`INSPIRE API error: ${response.status}`, { url, status: response.status });
+  let data: InspireSearchResponse;
+  try {
+    data = await response.json() as InspireSearchResponse;
+  } catch {
+    throw invalidProviderAnswer('INSPIRE search returned invalid JSON', { url });
   }
-
-  const data = await response.json() as InspireSearchResponse;
-  const hits = data.hits?.hits || [];
-  const papers = hits.map(extractPaperSummary);
-  const total = data.hits?.total || 0;
-  const next_url = data.links?.next;
-  const has_more = Boolean(next_url);
-
-  // Check for result limit warning
-  const warning = total > MAX_SEARCH_RESULTS
-    ? `Results exceed INSPIRE API limit (${MAX_SEARCH_RESULTS}). Consider narrowing your search.`
-    : undefined;
-
-  // Cache the result
-  searchCache.set(cacheKey, { total, papers, has_more, next_url, warning, timestamp: Date.now() });
-
+  const hits = data?.hits?.hits;
+  const total = data?.hits?.total;
+  let next_url = data?.links?.next;
+  if (!Array.isArray(hits) || typeof total !== 'number' || !Number.isSafeInteger(total) || total < hits.length
+      || (data.links !== undefined && (!data.links || typeof data.links !== 'object' || Array.isArray(data.links)))
+      || (next_url !== undefined && (typeof next_url !== 'string' || !next_url.trim() || hits.length === 0))) {
+    throw invalidProviderAnswer('INSPIRE search returned missing or inconsistent hits, total or next link', { url });
+  }
+  if (next_url) {
+    try {
+      next_url = literaturePageUrl(next_url, { previous_url: url }).href;
+    } catch (error) {
+      if (error instanceof McpError && error.code === 'UPSTREAM_ERROR') throw error;
+      throw invalidProviderAnswer('INSPIRE returned an invalid next page URL', { url, next_url });
+    }
+  }
+  const papers = hits.map((hit, index) => {
+    try {
+      if (hit?.metadata && typeof hit.metadata === 'object' && !Array.isArray(hit.metadata)) {
+        const paper = extractPaperSummary(hit);
+        if (PaperSummarySchema.safeParse(paper).success) return paper;
+      }
+    } catch (error) {
+      if (error instanceof McpError) throw error;
+    }
+    throw invalidProviderAnswer('INSPIRE search returned a malformed literature record', { url, index });
+  });
+  const params = new URL(url).searchParams;
+  const offset = (Number(params.get('page') ?? 1) - 1) * Number(params.get('size') ?? 0);
+  const unique = new Set(papers.map(paper => paper.recid).filter(Boolean)).size;
+  const gap = unique < papers.length || (!next_url && offset + unique < total);
   return {
-    total,
-    papers,
-    has_more,
-    next_url,
-    warning: joinWarnings(warning, expanded.warning),
+    total, papers, has_more: Boolean(next_url), next_url,
+    ...(gap ? { coverage_incomplete: true } : {}),
+    warning: joinWarnings(gap ? 'Incomplete INSPIRE page. Check record IDs and continuation before claiming coverage.' : undefined,
+      total > MAX_SEARCH_RESULTS ? `Results exceed INSPIRE API limit (${MAX_SEARCH_RESULTS}). Consider narrowing your search.` : undefined),
+    acquisition: acquisition(url, data),
   };
+}
+
+export async function search(query: string, options?: SearchOptions & { prepared?: PreparedSearch }): Promise<SearchResult> {
+  const prepared = options?.prepared ?? await prepareSearch(query, options?.refresh);
+  const url = searchUrl(prepared.effective_query, options);
+  const key = cacheKey(url);
+  const cached = options?.refresh ? undefined : searchCache.get(key);
+  if (cached && !isExpired(cached.timestamp)) {
+    recordInspireCacheHit();
+    const { timestamp, ...page } = structuredClone(cached);
+    return {
+      ...page, acquisition: { ...page.acquisition, source: 'memory' },
+      warning: joinWarnings(page.warning, prepared.resolution_warning),
+    };
+  }
+  const page = await readSearchPage(url);
+  searchCache.set(key, { ...structuredClone(page), timestamp: Date.now() });
+  return { ...page, warning: joinWarnings(page.warning, prepared.resolution_warning) };
+}
+
+export function literaturePageUrl(nextUrl: string, options?: { previous_url?: string; max_page_size?: number }): URL {
+  const requiredPrefix = `${new URL(API_BASE).pathname.replace(/\/+$/, '')}/literature`;
+  const page = validateInspireApiUrl(nextUrl, {
+    max_page_size: options?.max_page_size ?? MAX_PAGE_SIZE,
+    require_path_prefix: requiredPrefix,
+  });
+  // Compare decoded parameters. Do not silently supply a missing query or
+  // sort order, or assume the provider's default is the one requested.
+  const previous = options?.previous_url ? new URL(options.previous_url).searchParams : undefined;
+  if (previous) {
+    const nextPage = page.searchParams.getAll('page');
+    const nextSize = page.searchParams.getAll('size');
+    const originalSize = previous.get('size');
+    if (nextPage.length !== 1 || !/^[1-9]\d*$/.test(nextPage[0])
+      || !Number.isSafeInteger(Number(nextPage[0])) || Number(nextPage[0]) !== Number(previous.get('page') ?? 1) + 1
+      || nextSize.length > 1 || (originalSize && Number(nextSize[0]) !== Number(originalSize))) {
+      throw invalidProviderAnswer('INSPIRE pagination must advance exactly one page without resizing', {
+        previous_url: options?.previous_url, next_url: nextUrl,
+      });
+    }
+  }
+  for (const key of ['q', 'sort', 'arxiv_categories']) {
+    const values = page.searchParams.getAll(key);
+    const expected = previous?.get(key);
+    if (values.length > 1 || (expected != null && values[0] !== expected)) {
+      throw invalidProviderAnswer(`INSPIRE pagination drops, changes or repeats ${key}`, {
+        previous_url: options?.previous_url, next_url: nextUrl,
+      });
+    }
+  }
+  return page;
 }
 
 export async function searchByUrl(
   nextUrl: string,
   options?: { max_page_size?: number }
 ): Promise<SearchResult> {
-  const base = new URL(API_BASE);
-  const requiredPrefix = `${base.pathname.replace(/\/+$/, '')}/literature`;
-  const url = validateInspireApiUrl(nextUrl, { ...options, require_path_prefix: requiredPrefix });
-
-  const response = await limitedFetch(url.toString());
-
-  if (!response.ok) {
-    throw upstreamError(`INSPIRE API error: ${response.status}`, { url: url.toString(), status: response.status });
-  }
-
-  const data = await response.json() as InspireSearchResponse;
-  const hits = data.hits?.hits || [];
-  const papers = hits.map(extractPaperSummary);
-  const total = data.hits?.total || 0;
-
-  // Check for result limit warning
-  const warning = total > MAX_SEARCH_RESULTS
-    ? `Results exceed INSPIRE API limit (${MAX_SEARCH_RESULTS}). Consider narrowing your search.`
-    : undefined;
-
-  return {
-    total,
-    papers,
-    has_more: Boolean(data.links?.next),
-    next_url: data.links?.next,
-    warning,
-  };
-}
-
-export interface SearchAllOptions {
-  sort?: string;
-  /** Page size (INSPIRE max is 1000) */
-  size?: number;
-  /** Hard cap on returned papers (defaults to INSPIRE technical limit) */
-  max_results?: number;
+  return readSearchPage(literaturePageUrl(nextUrl, options).href);
 }
 
 /**
@@ -677,25 +736,32 @@ export async function searchAll(
   let total = 0;
   let warning: string | undefined;
 
+  const prepared = await prepareSearch(query, options?.refresh);
+  let providerHasMore = false;
   const maxPages = Math.ceil(MAX_SEARCH_RESULTS / pageSize) + 1;
   for (let page = 1; page <= maxPages; page += 1) {
-    const res = await search(query, { sort: options?.sort, size: pageSize, page });
+    const res = await search(query, { sort: options?.sort, size: pageSize, page, prepared, refresh: options?.refresh });
     if (page === 1) {
       total = res.total;
       warning = res.warning;
     }
 
+    total = Math.max(total, res.total);
     papers.push(...res.papers);
+    if (papers.length > total) throw invalidProviderAnswer('INSPIRE returned more rows than its total', { query, page });
 
+    providerHasMore = res.has_more;
     if (!res.has_more) break;
     if (papers.length >= hardCap) break;
     if (res.papers.length === 0) break; // safety: avoid infinite loops on bad pagination
   }
 
   const sliced = papers.slice(0, hardCap);
-  const has_more = total > sliced.length;
+  const unique = new Set(sliced.map(paper => paper.recid).filter(Boolean)).size;
+  const has_more = providerHasMore || total > unique;
+  if (unique < sliced.length) warning = joinWarnings(warning, `Only ${unique} distinct INSPIRE record numbers in ${sliced.length} rows.`);
 
-  if (has_more && options?.max_results !== undefined) {
+  if (has_more && sliced.length >= hardCap && options?.max_results !== undefined) {
     warning = warning
       ? `${warning} Truncated to max_results=${hardCap} (total=${total}).`
       : `Truncated to max_results=${hardCap} (total=${total}).`;
@@ -723,116 +789,134 @@ async function fetchLiteratureRecord(url: string, identifiers: Record<string, st
   throw upstreamError(`INSPIRE API error: ${response.status}`, data);
 }
 
-export async function getPaper(recid: string): Promise<Paper> {
-  // Check cache first (with TTL)
-  const cached = getPaperFromCache(recid);
-  if (cached) return cached;
+type InspirePaper = Paper & LiteratureIdentity & { acquisition: Acquisition };
 
-  const url = `${API_BASE}/literature/${recid}`;
-  const response = await fetchLiteratureRecord(url, { recid });
-
-  const data = await response.json() as InspireHit;
-  const meta = data.metadata || {};
-  const summary = extractPaperSummary(data);
-
-  const paper: Paper = {
-    ...summary,
-    abstract: meta.abstracts?.[0]?.value,
-    collaborations: meta.collaborations?.map((c) => c.value).filter((v): v is string => !!v) || [],
-    keywords: meta.keywords?.map((k) => k.value).filter((v): v is string => !!v) || [],
-    arxiv_categories: meta.arxiv_eprints?.[0]?.categories || [],
+/** Check the complete identifier set before selecting a display DOI or e-print. */
+async function readLiteraturePaper(
+  url: string, expected: LiteratureIdentity, details: Record<string, string>,
+): Promise<InspirePaper> {
+  const response = await fetchLiteratureRecord(url, details);
+  let data: InspireHit;
+  try {
+    data = await response.json() as InspireHit;
+  } catch {
+    throw invalidProviderAnswer('INSPIRE literature response is not valid JSON', { url, expected });
+  }
+  const original = data?.metadata;
+  if (!original || typeof original !== 'object' || Array.isArray(original)) {
+    throw invalidProviderAnswer('INSPIRE literature response lacks metadata', { url, expected });
+  }
+  const meta = { ...original };
+  if ((meta.dois !== undefined && !Array.isArray(meta.dois))
+      || (meta.arxiv_eprints !== undefined && !Array.isArray(meta.arxiv_eprints))) {
+    throw invalidProviderAnswer('INSPIRE literature response contains malformed identifiers', { url, expected });
+  }
+  const recid = literatureRecid(data);
+  const observed: LiteratureIdentity = {
+    recid,
+    dois: meta.dois?.map(d => d?.value).filter((s): s is string => typeof s === 'string'),
+    arxiv_ids: meta.arxiv_eprints?.map(e => e?.value).filter((s): s is string => typeof s === 'string'),
   };
+  if (response.redirected && expected.recid && recid && expected.recid !== recid) {
+    observed.recid_redirect = { from: expected.recid, to: recid, url: response.url };
+  }
+  if (!matchesLiteratureIdentity(observed, expected)) {
+    throw invalidProviderAnswer('INSPIRE literature identifiers are missing or conflict with the lookup', {
+      url, expected, observed,
+    });
+  }
+  const origin = acquisition(url, data);
+  // Display the exact match first, keeping all alternative identifiers on record.
+  if (expected.doi && meta.dois) {
+    const doi = expected.doi.toLowerCase();
+    const match = meta.dois.find(d => literatureDoi(d?.value)?.toLowerCase() === doi);
+    if (match) meta.dois = [match, ...meta.dois.filter(d => d !== match)];
+  }
+  if (expected.arxiv_id && meta.arxiv_eprints) {
+    const arxiv = expected.arxiv_id.toLowerCase();
+    const match = meta.arxiv_eprints.find(e => literatureArxivId(e?.value)?.toLowerCase() === arxiv);
+    if (match) meta.arxiv_eprints = [match, ...meta.arxiv_eprints.filter(e => e !== match)];
+  }
+  return {
+    ...extractPaperSummary({ ...data, metadata: meta }),
+    ...(observed.recid_redirect ? { recid_redirect: observed.recid_redirect } : {}),
+    abstract: meta.abstracts?.[0]?.value,
+    collaborations: meta.collaborations?.map(c => c.value).filter((v): v is string => !!v) || [],
+    keywords: meta.keywords?.map(k => k.value).filter((v): v is string => !!v) || [],
+    arxiv_categories: meta.arxiv_eprints?.[0]?.categories || [],
+    acquisition: origin,
+  };
+}
 
-  // Cache the result (with TTL)
-  setPaperToCache(recid, paper);
-
+export async function getPaper(raw: string): Promise<Paper> {
+  const recid = normalizeLiteratureRecid(raw);
+  if (!recid) throw invalidParams('Invalid INSPIRE literature record number', { recid: raw });
+  const cached = getPaperFromCache(recid) as InspirePaper | undefined;
+  if (cached?.acquisition && matchesLiteratureIdentity(cached, { recid })) {
+    recordInspireCacheHit();
+    return { ...structuredClone(cached), acquisition: { ...cached.acquisition, source: 'memory' } } as InspirePaper;
+  }
+  const paper = await readLiteraturePaper(`${API_BASE}/literature/${recid}`, { recid }, { recid });
+  setPaperToCache(recid, structuredClone(paper));
   return paper;
 }
 
-/**
- * Get paper by DOI using direct endpoint
- * Reference: https://github.com/inspirehep/rest-api-doc
- * Example: /api/doi/10.1103/PhysRevLett.19.1264
- */
-export async function getByDoi(doi: string): Promise<Paper> {
-  const url = `${API_BASE}/doi/${encodeURIComponent(doi)}`;
-  const response = await fetchLiteratureRecord(url, { doi });
-
-  const data = await response.json() as InspireHit;
-  const meta = data.metadata || {};
-  const summary = extractPaperSummary(data);
-
-  return {
-    ...summary,
-    abstract: meta.abstracts?.[0]?.value,
-    collaborations: meta.collaborations?.map((c) => c.value).filter((v): v is string => !!v) || [],
-    keywords: meta.keywords?.map((k) => k.value).filter((v): v is string => !!v) || [],
-    arxiv_categories: meta.arxiv_eprints?.[0]?.categories || [],
-  };
+export async function getByDoi(raw: string): Promise<Paper> {
+  const doi = literatureDoi(raw);
+  if (!doi) throw invalidParams('Invalid DOI', { doi: raw });
+  return readLiteraturePaper(`${API_BASE}/doi/${encodeURIComponent(doi)}`, { doi }, { doi });
 }
 
-/**
- * Get paper by arXiv ID using direct endpoint
- * Reference: https://github.com/inspirehep/rest-api-doc
- * Example: /api/arxiv/1207.7214 or /api/arxiv/hep-ph/0603175
- */
 export async function getByArxiv(arxivId: string): Promise<Paper> {
-  const normalized = normalizeArxivIdForLookup(arxivId);
+  const normalized = literatureArxivId(arxivId);
   if (!normalized) {
-    throw invalidParams('Invalid arXiv identifier. Use plain arXiv ID like "2504.14997" or "hep-ph/0603175" (optional "arXiv:" prefix is accepted).', {
-      input_arxiv_id: arxivId,
-      examples: ['2504.14997', 'hep-ph/0603175'],
+    throw invalidParams('Invalid arXiv identifier. Use a bare ID or the arXiv: prefix.', {
+      input_arxiv_id: arxivId, examples: ['2504.14997', 'hep-ph/0603175'],
     });
   }
-
-  const url = `${API_BASE}/arxiv/${encodeURIComponent(normalized)}`;
-  const response = await fetchLiteratureRecord(url, {
-    input_arxiv_id: arxivId,
-    normalized_arxiv_id: normalized,
+  return readLiteraturePaper(`${API_BASE}/arxiv/${encodeURIComponent(normalized)}`, { arxiv_id: normalized }, {
+    input_arxiv_id: arxivId, normalized_arxiv_id: normalized,
   });
-
-  const data = await response.json() as InspireHit;
-  const meta = data.metadata || {};
-  const summary = extractPaperSummary(data);
-
-  return {
-    ...summary,
-    abstract: meta.abstracts?.[0]?.value,
-    collaborations: meta.collaborations?.map((c) => c.value).filter((v): v is string => !!v) || [],
-    keywords: meta.keywords?.map((k) => k.value).filter((v): v is string => !!v) || [],
-    arxiv_categories: meta.arxiv_eprints?.[0]?.categories || [],
-  };
 }
 
-export async function getReferences(recid: string, size?: number): Promise<PaperSummary[]> {
-  // Check cache first (only for full references, not size-limited, with TTL)
-  if (!size) {
-    const cached = getReferencesFromCache(recid);
-    if (cached) return cached;
+/**
+ * The metadata endpoint returns the full reference list. Only a complete
+ * resolved list can answer a later request from cache (including a smaller
+ * page). A missing field or a record mismatch cannot establish zero links.
+ */
+export async function getReferencePage(raw: string, size?: number): Promise<{
+  papers: PaperSummary[];
+  truncated_by_limit: boolean;
+}> {
+  const recid = normalizeLiteratureRecid(raw);
+  if (!recid) throw invalidParams('Invalid INSPIRE literature record number', { recid: raw });
+  const cached = getReferencesFromCache(recid);
+  if (cached) {
+    recordInspireCacheHit();
+    return { papers: cached.slice(0, size), truncated_by_limit: size !== undefined && cached.length > size };
   }
 
-  // Use fields parameter to get references from paper metadata (more reliable than /references endpoint)
-  // This approach doesn't have size limits and returns all references
-  const url = `${API_BASE}/literature/${recid}?fields=metadata.references`;
+  const url = `${API_BASE}/literature/${recid}?fields=metadata.references,metadata.control_number`;
   const response = await fetchLiteratureRecord(url, { recid });
+  const data = await response.json() as InspireHit & { links?: { next?: string } };
+  const refs = data?.metadata?.references;
+  if (!Array.isArray(refs) || literatureRecid(data) !== recid) {
+    throw invalidProviderAnswer('INSPIRE returned no reference list for the requested record', { url, recid });
+  }
 
-  const data = await response.json() as InspireHit;
-  const refs = data.metadata?.references || [];
-
-  // Apply size limit if specified
-  const limitedRefs = size ? refs.slice(0, size) : refs;
-
-  const result = limitedRefs.map((refWrapper: InspireReference) => {
-    const ref = (refWrapper?.reference || refWrapper) as InspireReferenceData;
-    // Extract recid from record.$ref or control_number
-    let refRecid = '';
-    if (refWrapper?.record?.['$ref']) {
-      const match = refWrapper.record['$ref'].match(/\/(\d+)$/);
-      if (match) refRecid = match[1];
-    }
-    if (!refRecid && ref.control_number) {
-      refRecid = String(ref.control_number);
-    }
+  const truncated = Boolean(data.links?.next) || (size !== undefined && refs.length > size);
+  const result = refs.slice(0, size).map((refWrapper: InspireReference) => {
+    const ref = (refWrapper?.reference ?? refWrapper ?? {}) as InspireReferenceData;
+    // Never promote the numeric suffix of an unrelated URL to a literature
+    // identifier. Keep contradictory or malformed references as unresolved.
+    const link = refWrapper?.record?.$ref;
+    const linked = typeof link === 'string' ? normalizeLiteratureRecid(
+      /^https?:\/\/inspirehep\.net\/(?:api\/)?literature\/(\d+)\/?$/.exec(link)?.[1]
+    ) : undefined;
+    const control = normalizeLiteratureRecid(ref.control_number);
+    const conflict = (link !== undefined && !linked) || (ref.control_number !== undefined && !control)
+      || (linked && control && linked !== control);
+    const refRecid = conflict ? '' : linked ?? control ?? '';
 
     // Build title from available data
     let title = ref.title?.title || ref.titles?.[0]?.title || ref.label;
@@ -840,7 +924,7 @@ export async function getReferences(recid: string, size?: number): Promise<Paper
       const pi = ref.publication_info;
       title = `${pi.journal_title || ''} ${pi.journal_volume || ''} (${pi.year || ''})`.trim();
     }
-    if (!title) title = 'Unknown';
+    if (typeof title !== 'string' || !title) title = 'Unknown';
 
     // Extract DOI
     const doi = Array.isArray(ref.dois) && ref.dois.length ? ref.dois[0] : undefined;
@@ -855,7 +939,7 @@ export async function getReferences(recid: string, size?: number): Promise<Paper
     return {
       recid: refRecid,
       title,
-      authors: (ref.authors || []).slice(0, 5).map((a: { full_name?: string }) => a.full_name || ''),
+      authors: Array.isArray(ref.authors) ? ref.authors.slice(0, 5).map(a => a?.full_name || '') : [],
       author_count: Array.isArray(ref.authors) ? ref.authors.length : undefined,
       year: ref.publication_info?.year,
       arxiv_id,
@@ -867,20 +951,21 @@ export async function getReferences(recid: string, size?: number): Promise<Paper
     } as PaperSummary;
   });
 
-  // Cache full references (not size-limited, with TTL)
-  if (!size) {
-    setReferencesToCache(recid, result);
-  }
+  if (!truncated && result.every(paper => paper.recid)) setReferencesToCache(recid, result);
+  return { papers: result, truncated_by_limit: truncated };
+}
 
-  return result;
+export async function getReferences(recid: string, size?: number): Promise<PaperSummary[]> {
+  return (await getReferencePage(recid, size)).papers;
 }
 
 export async function getCitations(
   recid: string,
   options?: { sort?: string; size?: number; page?: number }
 ): Promise<SearchResult> {
-  const query = `refersto:recid:${recid}`;
-  return search(query, options);
+  const id = normalizeLiteratureRecid(recid);
+  if (!id) throw invalidParams('Invalid INSPIRE literature record number', { recid });
+  return search(buildCitingQuery(id), options);
 }
 
 export async function getBibtex(recids: string[]): Promise<string> {
@@ -923,37 +1008,42 @@ const BATCH_SIZE = 25;
  * Uses "recid:1 or recid:2 ..." syntax for efficient batch queries
  * Results are cached for subsequent lookups
  */
-export async function batchGetPapers(recids: string[]): Promise<PaperSummary[]> {
-  if (!recids.length) return [];
+export async function batchGetPapers(
+  recids: string[],
+  onBatchFailure?: (error: unknown) => void,
+): Promise<PaperSummary[]> {
+  const results = new Map<string, PaperSummary>();
+  const uniqueRecids = [...new Set(recids.filter(Boolean).map(raw => {
+    const id = normalizeLiteratureRecid(raw);
+    if (!id) throw invalidParams('Invalid INSPIRE literature record number', { recid: raw });
+    return id;
+  }))];
+  const pending = uniqueRecids.filter(id => {
+    const cached = getPaperSummaryFromCache(id);
+    if (!cached || cached.recid !== id) return true;
+    recordInspireCacheHit();
+    results.set(id, cached);
+    return false;
+  });
 
-  const results: PaperSummary[] = [];
-  const uniqueRecids = [...new Set(recids.filter(id => id))];
-
-  // Check cache first, collect uncached recids
-  const uncachedRecids: string[] = [];
-  for (const recid of uniqueRecids) {
-    const cached = getPaperSummaryFromCache(recid);
-    if (cached) {
-      results.push(cached);
-    } else {
-      uncachedRecids.push(recid);
+  for (let i = 0; i < pending.length; i += BATCH_SIZE) {
+    const batch = pending.slice(i, i + BATCH_SIZE);
+    const query = batch.map(id => `recid:${id}`).join(' or ');
+    try {
+      const { papers } = await search(query, { size: batch.length });
+      if (papers.some(p => !p.recid || !batch.includes(p.recid))) {
+        throw invalidProviderAnswer('INSPIRE returned an unexpected record in the batch', { batch });
+      }
+      batchSetPaperSummariesToCache(papers);
+      for (const paper of papers) results.set(paper.recid!, paper);
+    } catch (error) {
+      if (!onBatchFailure) throw error;
+      onBatchFailure(error);
     }
   }
 
-  // Fetch uncached papers in batches
-  if (uncachedRecids.length > 0) {
-    for (let i = 0; i < uncachedRecids.length; i += BATCH_SIZE) {
-      const batch = uncachedRecids.slice(i, i + BATCH_SIZE);
-      const query = batch.map(id => `recid:${id}`).join(' or ');
-      const result = await search(query, { size: batch.length });
-
-      // Cache the fetched papers
-      batchSetPaperSummariesToCache(result.papers);
-      results.push(...result.papers);
-    }
-  }
-
-  return results;
+  // Preserve the caller's ranking across unordered results and mixed cache hits.
+  return uniqueRecids.map(id => results.get(id)).filter((p): p is PaperSummary => !!p);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1934,13 +2024,19 @@ function toAuthorCandidate(metadata: InspireAuthorMetadata): AuthorCandidate {
 }
 
 /** Fetch one author record; null when INSPIRE has no record with that id. */
-async function fetchAuthorRecord(url: string): Promise<InspireAuthorMetadata | null> {
+async function fetchAuthorRecord(url: string, observe?: (origin: Acquisition) => void): Promise<InspireAuthorMetadata | null> {
   const response = await limitedFetch(url);
   if (response.status === 404) return null;
   if (!response.ok) {
     throw upstreamError(`INSPIRE API error: ${response.status}`, { url, status: response.status });
   }
   const data = await response.json() as InspireAuthorResponse;
+  if (observe) observe(acquisition(url, data));
+  const expected = /\/authors\/(\d+)$/.exec(url)?.[1];
+  if (expected && (normalizeLiteratureRecid(data.metadata?.control_number) !== expected
+    || (data.id !== undefined && normalizeLiteratureRecid(data.id) !== expected))) {
+    throw invalidProviderAnswer('INSPIRE returned missing or conflicting author record numbers', { url, expected });
+  }
   return data.metadata ?? null;
 }
 
@@ -2240,19 +2336,44 @@ export async function getAuthor(identifier: string, options: GetAuthorOptions = 
     return resolution;
   }
   if (trimmed.includes('.') && /\.\d+$/.test(trimmed) && !/[\s/]/.test(trimmed)) {
-    const url = `${API_BASE}/authors?q=ids.value:${encodeURIComponent(trimmed)}&size=1`;
+    const url = `${API_BASE}/authors?q=ids.value:${encodeURIComponent(trimmed)}&size=${AUTHOR_CANDIDATE_LIMIT}`;
     const response = await limitedFetch(url);
     if (!response.ok) {
       throw upstreamError(`INSPIRE API error: ${response.status}`, { url, status: response.status });
     }
     const data = await response.json() as InspireAuthorResponse;
-    const metadata = data.hits?.hits?.[0]?.metadata ?? data.metadata;
-    if (!metadata) throw notFound('Author not found', { identifier, bai: trimmed });
-    return resolveOneAuthor('bai', trimmed, metadata, options);
+    const hits = data?.hits?.hits;
+    const total = data?.hits?.total;
+    if (!Array.isArray(hits)) throw invalidProviderAnswer('Malformed INSPIRE author search', { url });
+    const exact: InspireAuthorMetadata[] = [];
+    let incomplete = total !== hits.length || Boolean(data.links?.next);
+    for (const hit of hits) {
+      const meta = hit?.metadata;
+      const number = normalizeLiteratureRecid(meta?.control_number);
+      if (!number || !meta || !Array.isArray(meta.ids) || !meta.ids.length
+        || meta.ids.some(id => !id?.schema || typeof id.value !== 'string' || !id.value.trim())
+        || (hit.id !== undefined && normalizeLiteratureRecid(hit.id) !== number)) {
+        incomplete = true;
+        continue;
+      }
+      const bai = meta.ids.find(id => id?.schema === 'INSPIRE BAI' && id.value === trimmed);
+      if (bai) exact.push({ ...meta, ids: [bai, ...meta.ids.filter(id => id !== bai)] });
+    }
+    if (!incomplete && exact.length === 0) throw notFound('Author not found', { identifier, bai: trimmed });
+    if (!incomplete && exact.length === 1) return resolveOneAuthor('bai', trimmed, exact[0], options);
+    return {
+      matched_by: 'bai', query: trimmed, resolved: false, ambiguous: true,
+      candidates: exact.slice(0, AUTHOR_CANDIDATE_LIMIT).map(toAuthorCandidate),
+      note: incomplete ? 'INSPIRE author results may be incomplete.' : 'Several INSPIRE author records carry this BAI.',
+    };
   }
   if (/^\d{4}-\d{4}-\d{4}-\d{3}[\dX]$/i.test(trimmed)) {
     const metadata = await fetchAuthorRecord(`${API_BASE}/orcid/${trimmed}`);
     if (!metadata) throw notFound('Author not found', { identifier, orcid: trimmed });
+    const ids = metadata.ids?.filter(id => id.schema === 'ORCID').map(id => id.value?.toUpperCase());
+    if (!ids?.length || ids.some(value => value !== trimmed.toUpperCase())) {
+      throw invalidProviderAnswer('INSPIRE returned missing or conflicting ORCID evidence', { identifier });
+    }
     return resolveOneAuthor('orcid', trimmed, metadata, options);
   }
   return resolveAuthorByName(trimmed, options);
@@ -2303,7 +2424,7 @@ export async function getAuthorPapers(
  * resolves. Returns the query and a warning when an id was not resolved.
  * At most `AUTHOR_REFERENCE_LIMIT` distinct ids are looked up for one query.
  */
-async function expandAuthorRecordReferences(query: string): Promise<{ query: string; warning?: string }> {
+async function expandAuthorRecordReferences(query: string, refresh: boolean, lookups: AuthorLookup[]): Promise<{ query: string; warning?: string }> {
   const references = findAuthorRecordReferences(query);
   if (references.length === 0) return { query };
 
@@ -2313,7 +2434,7 @@ async function expandAuthorRecordReferences(query: string): Promise<{ query: str
   const baiByRecid = new Map<string, string>();
   const placeholders: string[] = [];
   for (const recid of lookedUp) {
-    const author = await authorByRecid(recid);
+    const author = await authorByRecid(recid, refresh, lookups);
     if (author?.placeholderBai) placeholders.push(`${recid} (BAI ${author.placeholderBai})`);
     else if (author?.bai) baiByRecid.set(recid, author.bai);
     else unresolved.push(recid);
@@ -2408,23 +2529,33 @@ interface AuthorRecordName {
  * when it has none or cannot be read. A placeholder's BAI is kept apart, as
  * `placeholder:<bai>` in the cache, so that it is never substituted silently.
  */
-async function authorByRecid(recid: string): Promise<AuthorRecordName | undefined> {
-  const cached = getAuthorBaiFromCache(recid);
-  if (cached !== undefined) {
-    if (cached === null) return undefined;
-    return cached.startsWith('placeholder:') ? { placeholderBai: cached.slice('placeholder:'.length) } : { bai: cached };
+async function authorByRecid(recid: string, refresh: boolean, lookups: AuthorLookup[]): Promise<AuthorRecordName | undefined> {
+  const url = `${API_BASE}/authors/${recid}`;
+  const cached = getAuthorBaiFromCache(recid, refresh);
+  const lookup: AuthorLookup = { recid, url, source: 'network', outcome: 'unresolved' };
+  lookups.push(lookup);
+  let bai = cached?.bai;
+  if (cached) {
+    recordInspireCacheHit();
+    Object.assign(lookup, cached.acquisition, { source: 'memory' });
+  } else {
+    let origin: Acquisition | undefined;
+    try {
+      const metadata = await fetchAuthorRecord(url, value => { origin = value; Object.assign(lookup, value); });
+      const name = metadata && toAuthorCandidate(metadata).bai;
+      if (!name || !origin) return undefined;
+      bai = metadata.stub ? `placeholder:${name}` : name;
+      setAuthorBaiToCache(recid, bai, origin);
+    } catch {
+      // Never cache an unresolved author. A later call may resolve it.
+      return undefined;
+    }
   }
-  let name: AuthorRecordName | undefined;
-  try {
-    const metadata = await fetchAuthorRecord(`${API_BASE}/authors/${recid}`);
-    const bai = metadata ? toAuthorCandidate(metadata).bai : undefined;
-    name = bai ? (metadata?.stub ? { placeholderBai: bai } : { bai }) : undefined;
-  } catch {
-    // The lookup failed; nothing is cached and the reference is reported as unresolved.
-    return undefined;
-  }
-  setAuthorBaiToCache(recid, name?.bai ?? name?.placeholderBai?.replace(/^/, 'placeholder:'));
-  return name;
+  if (!bai) return undefined;
+  const placeholder = bai.startsWith('placeholder:');
+  lookup.bai = placeholder ? bai.slice('placeholder:'.length) : bai;
+  lookup.outcome = placeholder ? 'placeholder' : 'resolved';
+  return placeholder ? { placeholderBai: lookup.bai } : { bai };
 }
 
 /**

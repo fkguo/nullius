@@ -1,3 +1,4 @@
+import { matchingExecutions, readExecutionHistory } from './execution-history.js';
 import type { ComputationResultV1 } from '@nullius/shared';
 import type { DelegatedFollowupTeamConfig } from './feedback-followups.js';
 import type {
@@ -124,6 +125,13 @@ export async function progressRunFollowups(params: {
     team: DelegatedFollowupTeamConfig;
   }) => Promise<DelegatedComputationFollowupLaunchOutcome>;
 }): Promise<ProgressFollowupsResult> {
+  if (params.computationResult.feedback_lowering?.basis === 'producer_declaration') {
+    const history = readExecutionHistory(params.projectRoot, params.runId);
+    if (!matchingExecutions(history, params.computationResult).length) {
+      return { status: 'skipped_invalid_team_execution', branch: 'none',
+        error: 'Follow-up requires the current valid, committed execution and its original producer decision.' };
+    }
+  }
   const feedbackResult = await progressDelegatedFeedbackFollowups({
     computationResult: params.computationResult,
     projectRoot: params.projectRoot,

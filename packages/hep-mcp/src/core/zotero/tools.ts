@@ -23,6 +23,7 @@ import {
   isRecord,
   normalizeZoteroKey,
   parseAttachmentSummaries,
+  verifyZoteroChildren,
   isPdfAttachment,
 } from '@nullius/zotero-mcp/shared/zotero';
 
@@ -141,76 +142,61 @@ export async function hepImportFromZotero(params: {
     const itemRes = itemSettled.value;
     const childRes = childSettled.value;
 
-    if (!Array.isArray(childRes.data)) {
-      throw invalidParams('Zotero returned a malformed child-item listing (fail-fast): not a list', { item_key: itemKey });
+    if (!isRecord(itemRes.data) || itemRes.data.key !== itemKey || !isRecord(itemRes.data.data) ||
+        (itemRes.data.data.key !== undefined && itemRes.data.data.key !== itemKey)) {
+      throw invalidParams('Zotero returned a missing or mismatched item key', { item_key: itemKey });
     }
-    // Every child entry is checked, so none is skipped silently by the attachment parser.
-    childRes.data.forEach((child, index) => {
-      const ok = isRecord(child)
-        && typeof child.key === 'string' && child.key.trim().length > 0
-        && isRecord(child.data) && typeof child.data.itemType === 'string';
-      if (!ok) {
-        throw invalidParams(`Zotero returned a malformed child-item listing (fail-fast): entry ${index} lacks an item key, data or item type`, {
-          item_key: itemKey,
-        });
-      }
-    });
+    verifyZoteroChildren(childRes.data, itemKey, childRes.meta.total_results);
     const attachments = parseAttachmentSummaries(childRes.data);
 
     const ids = extractZoteroItemIdentifiers(itemRes.data);
+    if (ids.conflicts?.length) {
+      throw invalidParams('Conflicting Zotero identifiers', { item_key: itemKey, conflicts: ids.conflicts });
+    }
     const resolvedRecid = await (async () => {
-      if (ids.inspire_recid) {
-        return { recid: ids.inspire_recid, method: 'inspire_recid', confidence: 1 };
+      const { doi, arxiv_id, inspire_recid } = ids;
+      if (!doi && !arxiv_id) {
+        return inspire_recid ? { recid: inspire_recid, method: 'inspire_recid', verification: 'local_only' } : null;
       }
-      if (ids.doi) {
-        const doi = ids.doi;
-        const cached = await cachedExternalApiJsonCall({
-          batch,
-          namespace: 'inspire',
-          operation: 'getByDoi',
-          request: { doi },
-          fetch: () => inspireApi.getByDoi(doi),
-          validate: response => paperRecid(response, 'getByDoi'),
-        });
-        const [requestRef, responseRef] = cached.artifacts;
-        indexCall({
-          version: 1,
-          namespace: 'inspire',
-          operation: 'getByDoi',
-          request_hash: cached.request_hash,
-          cache_hit: cached.cache_hit,
-          cached_response_uri: cached.cached_response_uri,
-          request_path: requestRef.path,
-          response_path: responseRef.path,
-        });
-        const recid = cached.response;
-        return recid === undefined ? null : { recid, method: 'doi', confidence: 1 };
+      const operation = doi ? 'getByDoi' : 'getByArxiv';
+      const request = doi ? { doi } : { arxiv_id };
+      const cached = await cachedExternalApiJsonCall({
+        batch,
+        namespace: 'inspire',
+        operation,
+        request,
+        fetch: () => doi ? inspireApi.getByDoi(doi) : inspireApi.getByArxiv(arxiv_id!),
+        validate: response => {
+          paperRecid(response, operation, request);
+          return response;
+        },
+      });
+      const [requestRef, responseRef] = cached.artifacts;
+      indexCall({
+        version: 1,
+        namespace: 'inspire',
+        operation,
+        ...cached.receipt,
+        request_hash: cached.request_hash,
+        cache_hit: cached.cache_hit,
+        cached_response_uri: cached.cached_response_uri,
+        request_path: requestRef.path,
+        response_path: responseRef.path,
+      });
+      // Only the primary lookup is shared. Each item can carry different
+      // secondary identifiers, even when it uses the very same cached DOI.
+      const paper = cached.response;
+      const missingArxiv = doi && arxiv_id && isRecord(paper) && paper.arxiv_id === undefined &&
+        !(Array.isArray(paper.arxiv_ids) && paper.arxiv_ids.length);
+      const recid = paperRecid(paper, operation, {
+        doi, arxiv_id: missingArxiv ? undefined : arxiv_id, recid: inspire_recid,
+      });
+      if (!recid) return null;
+      if (missingArxiv) {
+        ids.warnings.push('DOI matched, but INSPIRE did not report the Zotero arXiv ID');
+        return { recid, method: 'doi', verification: 'partial', unverified_identifiers: ['arxiv_id'] };
       }
-      if (ids.arxiv_id) {
-        const arxivId = ids.arxiv_id;
-        const cached = await cachedExternalApiJsonCall({
-          batch,
-          namespace: 'inspire',
-          operation: 'getByArxiv',
-          request: { arxiv_id: arxivId },
-          fetch: () => inspireApi.getByArxiv(arxivId),
-          validate: response => paperRecid(response, 'getByArxiv'),
-        });
-        const [requestRef, responseRef] = cached.artifacts;
-        indexCall({
-          version: 1,
-          namespace: 'inspire',
-          operation: 'getByArxiv',
-          request_hash: cached.request_hash,
-          cache_hit: cached.cache_hit,
-          cached_response_uri: cached.cached_response_uri,
-          request_path: requestRef.path,
-          response_path: responseRef.path,
-        });
-        const recid = cached.response;
-        return recid === undefined ? null : { recid, method: 'arxiv', confidence: 1 };
-      }
-      return null;
+      return { recid, method: doi ? 'doi' : 'arxiv', verification: 'matched', confidence: 1 };
     })();
 
     return {

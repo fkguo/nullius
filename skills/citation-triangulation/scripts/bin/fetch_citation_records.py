@@ -9,8 +9,8 @@ provider block (v1 schema of triangulate_citation.py) is written per
 provider that returned exactly one record, every supplied identifier is
 cross-checked against every admitted record (a contradicting record is
 withdrawn and the verdict forced to conflicted), and the offline comparator
-is run on those blocks. An output directory that already holds a run's
-artifacts is refused unless --overwrite is given, so generations never mix.
+is run on those blocks. Use a fresh output directory. With --overwrite, only
+one complete, unmodified generation at its original location can be replaced.
 The resulting report.json / report.md are what a "references verified"
 sentence must point to.
 
@@ -74,7 +74,6 @@ import json
 import os
 import re
 import shlex
-import shutil
 import sys
 import tempfile
 import time
@@ -82,6 +81,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 FETCH_LOG_VERSION = 1
@@ -1084,49 +1084,105 @@ RUN_ARTIFACTS = ("blocks.json", "report.json", "report.md", "report.cross_index.
 MANIFEST_ARTIFACTS = ("summary.json", "summary.md")
 
 
-def _prepare_out_dir(out_dir: str, overwrite: bool, artifacts: Sequence[str] = RUN_ARTIFACTS) -> None:
-    """Refuse to mix generations: a directory holding a previous run's artifacts is rejected unless --overwrite."""
-    present = [name for name in artifacts if os.path.lexists(os.path.join(out_dir, name))]
-    if not present:
+def _record_text(record: Dict[str, Any]) -> str:
+    return json.dumps(record, ensure_ascii=False, indent=2, sort_keys=True, allow_nan=False) + "\n"
+
+
+def _generation_files(root: Path, record: Dict[str, Any]) -> List[Path]:
+    """Derive the tool's exact output names; never take deletion paths from a stored list."""
+    if "fetch_summary_version" in record:
+        files = [root / "summary.md"]
+        for row in record["citations"]:
+            directory = root / _safe_segment(row["citation_key"])
+            if directory.is_symlink() or not directory.is_dir() or directory.name != row["directory"]:
+                raise InputError(f"{directory}: unexpected citation directory")
+            files.append(directory / "fetch_log.json")
+        return files
+
+    files = [root / "report.json", root / "report.md"]
+    if record["comparator"]["blocks"]:
+        files.extend(root / name for name in ("blocks.json", "report.cross_index.json", "report.cross_index.md"))
+    if (root / "raw").is_symlink():
+        raise InputError(f"{root}: raw directory is a symbolic link")
+    for provider, outcome in record["providers"].items():
+        responses = [outcome, *outcome["details"].get("author_fetches", [])]
+        for index, response in enumerate(responses):
+            if response["raw_path"]:
+                name = provider if index == 0 else f"openlibrary_author_{index - 1}"
+                ext = os.path.splitext(response["raw_path"])[1]
+                if (provider not in PROVIDERS or ext not in (".xml", ".json")
+                        or response["raw_path"] != os.path.join("raw", name + ext)):
+                    raise InputError(f"{root}: unrecognized response record")
+                files.extend([root / "raw" / (name + ext), root / "raw" / (name + ".meta.json")])
+    return files
+
+
+def _artifact_bytes(path: Path) -> bytes:
+    if path.is_symlink() or not path.is_file() or path.stat().st_nlink != 1:
+        raise InputError(f"{path}: expected a regular, unshared output file")
+    return path.read_bytes()
+
+
+def _bind_record(path: Path, record: Dict[str, Any], files: List[Path]) -> str:
+    """Add a digest for this location, the record and the exact bytes of its outputs."""
+    hashes = {str(file.relative_to(path.parent)): _sha256(_artifact_bytes(file)) for file in files}
+    record["generation_sha256"] = _sha256(_record_text({"path": str(path), "record": record, "outputs": hashes}).encode())
+    return _record_text(record)
+
+
+def _check_generation(root: Path, manifest: bool) -> List[Path]:
+    """Preflight the entire tree, including every child, before unlinking any file."""
+    path = root / ("summary.json" if manifest else "fetch_log.json")
+    try:
+        original = _artifact_bytes(path)
+        record = json.loads(original)
+        version = "fetch_summary_version" if manifest else "fetch_log_version"
+        if ("fetch_summary_version" in record) != manifest or record[version] != FETCH_LOG_VERSION:
+            raise ValueError
+        del record["generation_sha256"]
+        files = _generation_files(root, record)
+        if _bind_record(path, record, files).replace("\n", os.linesep).encode() != original:
+            raise ValueError
+    except (ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise InputError(f"{root}: missing or changed generation record or outputs; use a fresh --out-dir") from exc
+
+    approved = [path]
+    directories = [root]
+    if manifest:
+        for child in files[1:]:
+            approved.extend(_check_generation(child.parent, False))
+            approved.append(child.parent)
+        approved.append(files[0])
+    else:
+        approved.extend(files)
+        if any(file.parent != root for file in files):
+            approved.append(root / "raw")
+            directories.append(root / "raw")
+    for directory in directories:
+        owned = {file for file in approved if file.parent == directory}
+        if set(directory.iterdir()) != owned or not os.access(directory, os.W_OK | os.X_OK):
+            raise InputError(f"{directory}: unexpected files or unwritable directory; use a fresh --out-dir")
+    return approved
+
+
+def _guard_generations(out_dir: str, overwrite: bool) -> None:
+    root = Path(out_dir)
+    if not root.is_dir() or not any(root.iterdir()):
         return
     if not overwrite:
-        raise InputError(
-            f"{out_dir}: already holds artifacts of a previous run ({', '.join(present)}); "
-            "use a fresh --out-dir or pass --overwrite to replace them"
-        )
-    for name in present:
-        path = os.path.join(out_dir, name)
-        if os.path.isdir(path) and not os.path.islink(path):
-            shutil.rmtree(path)
+        # Non-colliding files are harmless on a fresh write, but never grant ownership.
+        if any(os.path.lexists(root / name) for name in MANIFEST_ARTIFACTS + RUN_ARTIFACTS) or any(
+            not item.is_symlink() and item.is_dir() and any(os.path.lexists(item / name) for name in RUN_ARTIFACTS)
+            for item in root.iterdir()
+        ):
+            raise InputError(f"{root}: already holds run artifacts; use a fresh --out-dir or --overwrite")
+        return
+    approved = _check_generation(root, os.path.lexists(root / "summary.json"))
+    for path in approved:
+        if path.is_dir():
+            path.rmdir()
         else:
-            os.unlink(path)
-
-
-def _stale_citation_dirs(out_dir: str, keep_segments: Sequence[str]) -> List[str]:
-    """Sub-directories holding run artifacts that the current run will not rewrite."""
-    if not os.path.isdir(out_dir):
-        return []
-    stale = []
-    for entry in sorted(os.listdir(out_dir)):
-        path = os.path.join(out_dir, entry)
-        if os.path.isdir(path) and not os.path.islink(path) and entry not in keep_segments \
-                and any(os.path.lexists(os.path.join(path, a)) for a in RUN_ARTIFACTS):
-            stale.append(path)  # any remnant counts, including a raw-only or report-only partial generation
-    return stale
-
-
-def _guard_generations(out_dir: str, overwrite: bool, keep_segments: Sequence[str], root_run_artifacts: bool = False) -> None:
-    """Top-level generation guard: summaries, a single-citation generation at the root (manifest mode),
-    and foreign citation directories must not survive into a new run."""
-    _prepare_out_dir(out_dir, overwrite, MANIFEST_ARTIFACTS + (RUN_ARTIFACTS if root_run_artifacts else ()))
-    stale = _stale_citation_dirs(out_dir, keep_segments)
-    if stale and not overwrite:
-        raise InputError(
-            f"{out_dir}: holds citation directories from a previous run that this run would not rewrite "
-            f"({', '.join(os.path.basename(p) for p in stale)}); use a fresh --out-dir or pass --overwrite"
-        )
-    for path in stale:
-        shutil.rmtree(path)
+            path.unlink()
 
 
 def resolve_destination(out_dir: str) -> str:
@@ -1403,7 +1459,7 @@ def triangulate_citation(
     if citation_key is not None:
         _require_encodable(citation_key, "--citation-key")
         citation_key = " ".join(citation_key.split()) or None  # headers and logs stay one line
-    _prepare_out_dir(out_dir, overwrite)
+    _guard_generations(out_dir, overwrite)
     request_start = len(session.requests)  # this citation's slice of the session request log
 
     raw_dir = os.path.join(out_dir, "raw")
@@ -1612,7 +1668,8 @@ def triangulate_citation(
         },
         "requests": list(session.requests[request_start:]),
     }
-    COMPARATOR.write_atomic(os.path.join(out_dir, "fetch_log.json"), json.dumps(log, ensure_ascii=False, indent=2, sort_keys=True, allow_nan=False) + "\n")
+    path = Path(out_dir, "fetch_log.json")
+    COMPARATOR.write_atomic(str(path), _bind_record(path, log, _generation_files(path.parent, log)))
     return log
 
 
@@ -1766,7 +1823,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--providers", default=",".join(PROVIDERS),
                         help=f"comma-separated subset of {', '.join(PROVIDERS)} (default: all)")
     parser.add_argument("--overwrite", action="store_true",
-                        help="replace a previous run's artifacts found in the output directory (default: refuse)")
+                        help="replace only a complete, unmodified run in a dedicated directory (default: refuse)")
     parser.add_argument("--no-derived", action="store_true",
                         help="do not follow DOIs / arXiv ids found in fetched records to providers not yet queried")
     parser.add_argument("--timeout", type=float, default=30.0, help="per-request timeout in seconds (default 30)")
@@ -1829,16 +1886,13 @@ def main(argv: Optional[Sequence[str]] = None, fetcher: Fetcher = urllib_fetcher
             entries = _read_manifest(manifest)
             segments = [_safe_segment(key) for key, _ids in entries]
             _reject_destination_aliases(manifest, out_dir, segments)
-            # Preflight every destination before the first fetch so one
-            # generation never half-replaces another: stale summaries and
-            # citation directories absent from this manifest go first.
-            _guard_generations(out_dir, args.overwrite, segments, root_run_artifacts=True)
-            for key, _ids in entries:
-                _prepare_out_dir(os.path.join(out_dir, _safe_segment(key)), args.overwrite)
+            _guard_generations(out_dir, args.overwrite)
+            for segment in segments:
+                _guard_generations(os.path.join(out_dir, segment), False)
             summaries: List[Dict[str, Any]] = []
             for key, ids in entries:
                 sub_dir = os.path.join(out_dir, _safe_segment(key))
-                log = triangulate_citation(session, key, ids, sub_dir, providers, not args.no_derived, args.overwrite)
+                log = triangulate_citation(session, key, ids, sub_dir, providers, not args.no_derived)
                 _say(lambda: _print_log(log, args.quiet))  # a terminal that cannot encode one label must not abort the batch
                 summaries.append({
                     "citation_key": key,
@@ -1849,13 +1903,14 @@ def main(argv: Optional[Sequence[str]] = None, fetcher: Fetcher = urllib_fetcher
                     "report_md": os.path.relpath(log["comparator"]["report_md"], out_dir),
                 })
             summary = {"fetch_summary_version": FETCH_LOG_VERSION, "generated_at": _now(), "citations": summaries}
-            COMPARATOR.write_atomic(os.path.join(out_dir, "summary.json"), json.dumps(summary, ensure_ascii=False, indent=2, allow_nan=False) + "\n")
             lines = ["# Citation triangulation summary", "", f"- generated_at: {summary['generated_at']}", "",
                      "| citation_key | verdict | providers | report |", "| --- | --- | --- | --- |"]
             for row in summaries:
                 cells = [row["citation_key"], row["verdict"], ", ".join(row["admitted_providers"]) or "(none)", row["report_md"]]
                 lines.append("| " + " | ".join(str(c).replace("|", "\\|").replace("\r", " ").replace("\n", " ") for c in cells) + " |")
             COMPARATOR.write_atomic(os.path.join(out_dir, "summary.md"), "\n".join(lines) + "\n")
+            path = Path(out_dir, "summary.json")
+            COMPARATOR.write_atomic(str(path), _bind_record(path, summary, _generation_files(path.parent, summary)))
             _say(lambda: print(f"summary: {os.path.join(out_dir, 'summary.md')}"))
             return _aggregate_exit([row["exit_code"] for row in summaries])
 
@@ -1863,7 +1918,6 @@ def main(argv: Optional[Sequence[str]] = None, fetcher: Fetcher = urllib_fetcher
         if args.citation_key is not None:
             _require_encodable(args.citation_key, "--citation-key")
         _reject_destination_aliases(None, out_dir, [])
-        _guard_generations(out_dir, args.overwrite, [])  # a previous manifest run must not share this directory
         log = triangulate_citation(session, args.citation_key, args.ids, out_dir, providers, not args.no_derived, args.overwrite)
         _say(lambda: _print_log(log, args.quiet))
         return log["comparator"]["exit_code"]

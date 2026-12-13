@@ -46,8 +46,9 @@ inside the manuscript directory (no absolute paths, no '..' segments); they
 are resolved against the manuscript root — the --root directory, else the
 directory of the first --tex file, never the manifest's own location — and
 the artifact on disk must itself resolve inside that root (a symlink whose
-target escapes it is a violation). A checksum therefore verifies exactly the
-bytes that enter the manuscript, never bytes outside the paper root.
+target escapes it is a violation). A static checksum verifies the declared
+file only. Use --compile or --build-receipt to check the actual recorded
+figure inputs of a PDF build. Neither mode verifies scientific meaning.
 
 Exit codes:
 - 0: READY (no unexempted violations)
@@ -59,9 +60,9 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import os
 import re
 import sys
+from bisect import bisect_right
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable
@@ -74,8 +75,13 @@ KNOWN_KINDS = ("figure", "number")
 # Anchor/entry id charset: conservative, unambiguous inside a TeX comment.
 _RE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]*")
 _RE_ID_FULL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]*$")
-_RE_ANCHOR = re.compile(r"^\s*origin:\s*(\S*)")
-_RE_INCLUDEGRAPHICS = re.compile(r"\\includegraphics\*?\s*(?:\[[^\]]*\])?\s*\{([^}]+)\}")
+_RE_ANCHOR = re.compile(r"^\s*origin\s*[:：]\s*(\S*)", re.I)
+_RE_INCLUDEGRAPHICS = re.compile(r"\\includegraphics(?![a-zA-Z])\*?\s*(?:\[[^\]]*\])?\s*(?:\{([^}]*)\})?")
+_RE_GRAPHICSPATH = re.compile(r"\\graphicspath\s*\{\s*((?:\{[^{}]+\}\s*)+)\}")
+_RE_EXTENSIONS = re.compile(r"\\DeclareGraphicsExtensions\s*\{([^}]+)\}")
+# Possible graphic formats, never a preference order. Literal declarations can add formats.
+_GRAPHIC_SUFFIXES = {".pdf", ".png", ".jpg", ".jpeg", ".jbig2", ".jb2", ".mps", ".eps", ".ps",
+                     ".bmp", ".tif", ".tiff", ".svg", ".gif", ".webp"}
 _RE_SHA256_HEX = re.compile(r"^[0-9a-fA-F]{64}$")
 
 
@@ -129,8 +135,7 @@ def _is_contained_relpath(norm: str) -> bool:
 
 @dataclass(frozen=True)
 class GraphicRef:
-    # The brace-group content with whitespace collapsed (multi-line macro
-    # calls are joined), i.e. the path as the author wrote it modulo layout.
+    # Literal brace-group text after TeX comments and interword spaces.
     path_as_written: str
     tex_file: Path
     line: int
@@ -160,13 +165,21 @@ class GateResult:
     n_entries: int = 0
     n_figure_entries: int = 0
     n_number_entries: int = 0
+    figure_hashes: dict[str, str | None] = field(default_factory=dict)
+    figure_sources: set[Path] = field(default_factory=set)
+    graphic_suffixes: set[str] = field(default_factory=lambda: _GRAPHIC_SUFFIXES.copy())
+    compiled_figures: str = "pending"
+    build_evidence: dict[str, str] = field(default_factory=dict)
+    protected_files: set[Path] = field(default_factory=set)
 
     @property
     def ready(self) -> bool:
         return not self.violations
 
 
-def scan_tex_file(path: Path) -> tuple[list[GraphicRef], list[AnchorRef]]:
+def scan_tex_file(
+    path: Path, *, search_dirs: set[str] | None = None, suffixes: set[str] | None = None
+) -> tuple[list[GraphicRef], list[AnchorRef]]:
     """
     Extract \\includegraphics targets (from non-comment text) and origin
     anchors (from comment text) of a single .tex file.
@@ -178,19 +191,36 @@ def scan_tex_file(path: Path) -> tuple[list[GraphicRef], list[AnchorRef]]:
     """
     text = _read_text(path)
     code_lines: list[str] = []
+    offsets: list[int] = []
+    offset = 0
     anchors: list[AnchorRef] = []
     for lineno, line in enumerate(text.splitlines(), start=1):
         cut = _comment_start(line)
-        code_lines.append(line if cut is None else line[:cut])
+        # A comment eats the line ending. TeX also skips indentation on
+        # the next physical line. Keep offsets for original source locations.
+        chunk = (line + "\n" if cut is None else line[:cut]).lstrip(" \t")
+        offsets.append(offset)
+        offset += len(chunk)
+        code_lines.append(chunk)
         comment = "" if cut is None else line[cut:].lstrip("%")
         am = _RE_ANCHOR.match(comment)
         if am:
             anchors.append(AnchorRef(anchor_id=am.group(1), tex_file=path, line=lineno))
-    code_text = "\n".join(code_lines)
+    code_text = "".join(code_lines)
+    if search_dirs is not None:
+        directories = _RE_GRAPHICSPATH.findall(code_text)
+        for group in directories:
+            for entry in re.findall(r"\{([^{}]+)\}", group):
+                search_dirs.add(re.sub(r"[ \t\n]+", " ", entry).strip())
+        if len(directories) != len(re.findall(r"\\graphicspath\b", code_text)):
+            search_dirs.add("")  # a non-literal search path
+    if suffixes is not None:
+        for formats in _RE_EXTENSIONS.findall(code_text):
+            suffixes.update(ext.strip().lower() for ext in formats.split(","))
     graphics: list[GraphicRef] = []
     for m in _RE_INCLUDEGRAPHICS.finditer(code_text):
-        lineno = code_text.count("\n", 0, m.start()) + 1
-        raw_path = re.sub(r"\s+", "", m.group(1))
+        lineno = bisect_right(offsets, m.start())
+        raw_path = re.sub(r"[ \t\n]+", " ", m.group(1) or "").strip()
         graphics.append(GraphicRef(path_as_written=raw_path, tex_file=path, line=lineno))
     return graphics, anchors
 
@@ -233,9 +263,15 @@ def load_manifest(path: Path) -> tuple[list[dict[str, Any]] | None, list[Violati
                 detail="traceability manifest not found; every delivered figure/result number must be registered",
             )
         ]
+    def unique_fields(pairs):
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise ValueError("duplicate field in traceability manifest")
+        return fields
+
     try:
-        obj = json.loads(_read_text(path))
-    except json.JSONDecodeError as e:
+        obj = json.loads(_read_text(path), object_pairs_hook=unique_fields)
+    except ValueError as e:
         return None, [
             Violation(
                 kind="manifest_invalid",
@@ -372,6 +408,42 @@ def _validate_entry(ent: dict[str, Any], idx: int, manifest_path: Path) -> list[
     return out
 
 
+def _figure_candidates(
+    name: str, root: Path, registered: dict[str, list[dict[str, Any]]],
+    search_dirs: set[str], suffixes: set[str],
+) -> tuple[list[dict[str, Any]], set[str]]:
+    """Conservative union across literal search directories, with no format ranking."""
+    if not _is_contained_relpath(name):
+        return [], set()
+    explicit = bool(Path(name).suffix)
+    paths = {name}
+    if not (explicit and (root / name).is_file()):
+        for directory in search_dirs:
+            if not directory.endswith("/") or "\\" in directory or not _is_contained_relpath(directory):
+                raise ValueError(f"unresolved or external graphics directory {directory!r}")
+            paths.add((Path(directory) / name).as_posix())
+    disk: set[str] = set()
+    entries: list[dict[str, Any]] = []
+    for path in paths:
+        target = root / path
+        if not target.parent.resolve().is_relative_to(root):
+            raise ValueError(f"graphics directory escapes the paper root: {target.parent}")
+        entries.extend(registered.get(path, []))
+        if target.is_file():
+            disk.add(path)
+        if not explicit:
+            for art, items in registered.items():
+                if Path(art).suffix and Path(art).with_suffix("").as_posix() == path:
+                    entries.extend(items)
+            if target.parent.is_dir():
+                for candidate in target.parent.iterdir():
+                    suffix = candidate.suffix
+                    if (suffix.lower() in suffixes and candidate.stem.casefold() == target.name.casefold()
+                            and target.with_suffix(suffix).is_file()):
+                        disk.add(candidate.relative_to(root).as_posix())
+    return entries, disk
+
+
 def evaluate(
     *,
     tex_files: list[Path],
@@ -388,11 +460,14 @@ def evaluate(
 
     graphics: list[GraphicRef] = []
     anchors: list[AnchorRef] = []
+    search_dirs: set[str] = set()
     for p in tex_files:
-        g, a = scan_tex_file(p)
+        g, a = scan_tex_file(p, search_dirs=search_dirs, suffixes=res.graphic_suffixes)
         graphics.extend(g)
         anchors.extend(a)
     res.n_tex = len(tex_files)
+    if not graphics:
+        res.compiled_figures = "not_applicable"
 
     by_id: dict[str, dict[str, Any]] = {}
     figure_by_artifact: dict[str, list[dict[str, Any]]] = {}
@@ -437,17 +512,16 @@ def evaluate(
         resolved_root = paper_root.resolve()
         for ref in graphics:
             norm = _normalize_relpath(ref.path_as_written)
-            candidates = list(figure_by_artifact.get(norm, []))
-            if not candidates and "." not in norm.rsplit("/", 1)[-1]:
-                # LaTeX allows extension-less \includegraphics{figures/foo};
-                # match manifest artifacts by stem path.
-                candidates = [
-                    e
-                    for art, ents in figure_by_artifact.items()
-                    for e in ents
-                    if art.rsplit(".", 1)[0] == norm
-                ]
             where = f"{ref.tex_file}:{ref.line}"
+            try:
+                if not norm or any(ch in ref.path_as_written for ch in "\\{}#~"):
+                    raise ValueError(f"expected a literal figure path, got {ref.path_as_written!r}")
+                candidates, disk = _figure_candidates(
+                    norm, resolved_root, figure_by_artifact, search_dirs, res.graphic_suffixes
+                )
+            except (OSError, RuntimeError, ValueError) as exc:
+                all_violations.append(Violation("unresolved_figure", None, where, str(exc)))
+                continue
             if not candidates:
                 all_violations.append(
                     Violation(
@@ -458,14 +532,15 @@ def evaluate(
                     )
                 )
                 continue
-            if len(candidates) > 1:
+            if len(candidates) > 1 or len(disk) > 1:
                 ids = ", ".join(sorted(str(e.get("id")) for e in candidates))
+                files = ", ".join(sorted(disk))
                 all_violations.append(
                     Violation(
                         kind="ambiguous_figure_binding",
                         exemption_key=ref.path_as_written,
                         where=where,
-                        detail=f"\\includegraphics{{{ref.path_as_written}}} matches multiple manifest entries: {ids}",
+                        detail=f"\\includegraphics{{{ref.path_as_written}}} has ambiguous candidates (entries: {ids}, files: {files}); use a unique explicit path",
                     )
                 )
                 # The ambiguity itself is the violation; do not additionally
@@ -478,7 +553,16 @@ def evaluate(
             bound_entry_ids.add(ent_id)
             raw_checksum = ent.get("checksum")
             want = _parse_checksum(raw_checksum) if isinstance(raw_checksum, str) else None
-            artifact_fs = paper_root / _normalize_relpath(str(ent.get("artifact")))
+            artifact = _normalize_relpath(str(ent["artifact"]))
+            if disk and artifact not in disk:
+                all_violations.append(Violation(
+                    "unbound_figure", None, where,
+                    f"declared figure {artifact!r} does not match on-disk candidate {next(iter(disk))!r}",
+                ))
+                continue
+            res.figure_hashes[artifact] = want
+            res.figure_sources.add(ref.tex_file)
+            artifact_fs = paper_root / artifact
             if artifact_fs.is_file():
                 # Resolved-path containment applies to EVERY bound artifact
                 # that exists on disk, checksummed or not: lexical containment
@@ -620,6 +704,72 @@ def evaluate(
     return res
 
 
+def _check_compiled(
+    result: GateResult, root: Path, tex_files: list[Path], *,
+    main: Path | None, receipt: Path | None, source_hashes: dict[Path, str],
+) -> None:
+    # Ordinary manuscripts and external paper manifests use one compiler
+    # and one verifier. No compiler (or bibliography edit) in receipt mode.
+    from research_writer_consume_paper_manifest import (
+        _check_destination, _input_key, compile_manuscript, manuscript_inputs, verify_compilation,
+    )
+
+    def check_recorded(recorded: set[Path]) -> None:
+        if any(_sha256_file(p) != digest for p, digest in source_hashes.items()):
+            raise ValueError("manuscript or traceability manifest changed during verification")
+        if not result.figure_sources.issubset(recorded):
+            raise ValueError("figure reference in a source file not used by this build")
+        expected = {root / name for name in result.figure_hashes}
+        actual = {p for p in recorded if p.suffix.lower() in result.graphic_suffixes or p in expected}
+        if actual != expected:
+            raise ValueError(f"recorded graphics differ from declared figures "
+                             f"(missing {sorted(map(str, expected - actual))}, extra {sorted(map(str, actual - expected))})")
+        identities: set[tuple[int, int]] = set()
+        for path, checksum in result.figure_hashes.items():
+            figure = root / path
+            if not figure.resolve().is_relative_to(root) or inputs.get(_input_key(figure, root)) != checksum:
+                raise ValueError(f"compiled figure has no matching bound checksum: {path}")
+            stat = figure.stat()
+            identity = stat.st_dev, stat.st_ino
+            if identity in identities:
+                raise ValueError(f"multiple declared paths alias one figure: {path}")
+            identities.add(identity)
+
+    if result.exempted or None in result.figure_hashes.values():
+        raise ValueError("compiled figures require checksums and complete, unexempted bindings")
+    if receipt is not None:
+        if receipt.resolve() != root / "export_manifest.json":
+            raise ValueError("use the current export_manifest.json in the manuscript directory")
+        payload = json.loads(receipt.read_text(encoding="utf-8"))
+        if (not isinstance(payload, dict) or payload.get("tool") != "research-writer"
+                or payload.get("entrypoint") != "consume_paper_manifest" or payload.get("status") != "ok"
+                or not isinstance(payload.get("compile"), dict) or not isinstance(payload.get("paper"), dict)
+                or payload["paper"].get("main_tex") != payload["compile"].get("main_tex")):
+            raise ValueError("not a successful writer build receipt for this manuscript")
+        details = payload["compile"]
+        inputs = payload.get("input_hashes")
+        outputs = payload.get("output_hashes")
+    else:
+        assert main is not None
+        _check_destination(root / main, root)
+        entry = (root / main).resolve()
+        if not entry.is_relative_to(root) or entry not in tex_files:
+            raise ValueError("--compile requires a .tex entry point in the scanned manuscript")
+        paths = [*manuscript_inputs(root, tex_files), *(root / name for name in result.figure_hashes)]
+        inputs = {_input_key(p, root): _sha256_file(p) for p in paths}
+        outputs = {}
+        details = {}
+        compile_manuscript(root, entry, inputs, outputs, details, check_recorded=check_recorded)
+
+    recorded = verify_compilation(root, details, inputs, outputs)
+    check_recorded(recorded)
+    result.protected_files.update((root / key).resolve() for key in [*inputs, *outputs])
+    if result.figure_hashes:
+        result.compiled_figures = "verified"
+        result.build_evidence = {"binding": details["binding_sha256"],
+                                 "configuration": details["configuration_sha256"], **outputs}
+
+
 def _load_exemptions(args: argparse.Namespace) -> tuple[set[str] | None, str | None]:
     """Return (ids, error). Wildcard or empty tokens are rejected (fail-closed)."""
     toks: list[str] = list(args.exempt_id or [])
@@ -640,11 +790,20 @@ def _load_exemptions(args: argparse.Namespace) -> tuple[set[str] | None, str | N
     return out, None
 
 
-def _write_report_atomic(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + f".tmp.{os.getpid()}")
-    tmp.write_text(text, encoding="utf-8")
-    tmp.replace(path)
+def _validate_report_path(path: Path, manifest: Path, protected: set[Path]) -> None:
+    # Do not infer ownership from a successful scan. A stale or malformed
+    # receipt can still name the only copy of a previously delivered PDF.
+    from research_writer_consume_paper_manifest import _check_destination
+
+    _check_destination(path, path.parent)
+    if (path.resolve() in protected
+            or path.suffix.lower() in _GRAPHIC_SUFFIXES | {".tex", ".bib", ".log", ".fls", ".bbl", ".json", ".jsonl"}):
+        raise ValueError("the report would overwrite a manuscript input, output or receipt")
+    if path.exists():
+        with path.open("r", encoding="utf-8") as existing:
+            if (existing.readline() != "# Result Traceability Report\n"
+                    or not any(line.rstrip("\n") == f"- manifest: {manifest}" for line in existing)):
+                raise ValueError("report path already contains a different document")
 
 
 def _render_report(res: GateResult, manifest_path: Path) -> str:
@@ -653,6 +812,10 @@ def _render_report(res: GateResult, manifest_path: Path) -> str:
     lines.append("# Result Traceability Report")
     lines.append("")
     lines.append(f"- status: {status}")
+    lines.append(f"- compiled figures: {res.compiled_figures}")
+    if res.build_evidence:
+        for name, digest in {**res.build_evidence, **res.figure_hashes}.items():
+            lines.append(f"- {name} SHA-256: `{digest}`")
     lines.append(f"- manifest: {manifest_path}")
     lines.append(f"- scanned tex files: {res.n_tex}")
     lines.append(f"- manifest entries: {res.n_entries} (figures: {res.n_figure_entries}, numbers: {res.n_number_entries})")
@@ -684,8 +847,16 @@ def main() -> int:
     ap.add_argument("--manifest", type=Path, default=None, help=f"Traceability manifest path (default: {MANIFEST_DEFAULT_NAME} next to --root, else next to the first --tex).")
     ap.add_argument("--exempt-id", action="append", default=[], help="Baseline exemption: exempt violations keyed by this explicit id/path (can repeat). No wildcards.")
     ap.add_argument("--exempt-file", type=Path, default=None, help="File with one exemption id per line ('#' comments allowed). No wildcards.")
-    ap.add_argument("--report", type=Path, default=None, help="Also write a Markdown report to this path (atomic write).")
+    ap.add_argument("--report", type=Path, default=None, help="Write to a fresh Markdown path or refresh this manifest's own report.")
+    verification = ap.add_mutually_exclusive_group()
+    verification.add_argument("--compile", type=Path, metavar="MAIN.tex",
+                              help="Build a trusted ordinary manuscript with latexmk -recorder and check its recorded figures.")
+    verification.add_argument("--build-receipt", type=Path, metavar="export_manifest.json",
+                              help="Check recorded figures against the current writer build receipt without compiling.")
     args = ap.parse_args()
+    compiled_check = args.compile is not None or args.build_receipt is not None
+    if compiled_check and (args.root is None or args.tex):
+        ap.error("compiled figure checks require --root and no partial --tex scans")
 
     tex_files: list[Path] = []
     if args.root is not None:
@@ -719,6 +890,9 @@ def main() -> int:
         print(f"ERROR: {err}", file=sys.stderr)
         return 2
 
+    source_hashes = {
+        p: _sha256_file(p) for p in [*tex_files, manifest_path] if p.is_file()
+    } if compiled_check else {}
     res = evaluate(
         tex_files=tex_files,
         manifest_path=manifest_path,
@@ -727,9 +901,48 @@ def main() -> int:
         strict_unused=args.root is not None,
     )
 
+    if args.report:
+        res.protected_files.update(p.resolve() for p in [*tex_files, manifest_path])
+        res.protected_files.update((paper_root / name).resolve() for name in res.figure_hashes)
+        if args.exempt_file:
+            res.protected_files.add(args.exempt_file.expanduser().resolve())
+        receipt = args.build_receipt or paper_root / "export_manifest.json"
+        try:
+            res.protected_files.add(receipt.resolve())
+            # Even a stale build may have consumed an earlier Markdown report.
+            # Reserve the declared slots before any verification can fail.
+            if receipt.is_file():
+                try:
+                    payload = json.loads(receipt.read_bytes())
+                except ValueError:
+                    payload = {}
+                if isinstance(payload, dict):
+                    for group in ("input_hashes", "output_hashes"):
+                        bound = payload.get(group)
+                        if isinstance(bound, dict):
+                            res.protected_files.update((paper_root / name).resolve() for name in bound)
+            _validate_report_path(args.report.expanduser(), manifest_path, res.protected_files)
+        except (OSError, ValueError, RuntimeError) as exc:
+            ap.error(str(exc))
+
+    if compiled_check and res.ready:
+        try:
+            _check_compiled(res, paper_root, tex_files, main=args.compile, receipt=args.build_receipt,
+                            source_hashes=source_hashes)
+        except (ValueError, OSError, RuntimeError) as exc:
+            res.violations.append(Violation("compiled_figure_binding", None, str(paper_root), str(exc)))
+            res.compiled_figures = "pending"
+
     report = _render_report(res, manifest_path)
     if args.report is not None:
-        _write_report_atomic(args.report.expanduser(), report)
+        path = args.report.expanduser()
+        try:
+            _validate_report_path(path, manifest_path, res.protected_files)
+            from research_writer_consume_paper_manifest import _write_text
+
+            _write_text(path, report)
+        except (OSError, ValueError, RuntimeError) as exc:
+            ap.error(str(exc))
 
     for v in res.violations:
         print(f"[result-traceability] VIOLATION [{v.kind}] {v.where} — {v.detail}")
@@ -738,6 +951,7 @@ def main() -> int:
     for w in res.warnings:
         print(f"[result-traceability] warning: {w}")
 
+    print(f"[result-traceability] compiled figures: {res.compiled_figures}")
     if not res.ready:
         print(f"[result-traceability] NOT_READY: {len(res.violations)} violation(s); see report above (fail-closed, no warn-only mode)")
         return 2

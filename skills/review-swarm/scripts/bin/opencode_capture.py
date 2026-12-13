@@ -50,15 +50,22 @@ def _response_step_usage(activity: list[dict]) -> list[dict | None]:
     usage = []
     open_message = None
     emitted_output = False
-    for event in activity:
+    for index, event in enumerate(activity):
         kind = event["type"]
         part = event.get("part")
         message = part.get("messageID") if isinstance(part, dict) else None
         if not isinstance(message, str) or not message:
             raise ValueError("unavailable: missing OpenCode step message ID")
-        if open_message is not None and (message != open_message or kind == "step_start"):
+        # An internal retry can announce the same message twice before
+        # emitting anything. Never bridge content or a different message.
+        restarted = kind == "step_start" and index > 0 and activity[index - 1]["type"] != "step_start"
+        if open_message is not None and (message != open_message or restarted):
             raise ValueError("unavailable: OpenCode step has no matching finish")
+        if kind == "text" and not isinstance(part.get("text"), str):
+            raise ValueError("unavailable: unreadable OpenCode assistant text")
         if kind == "step_finish":
+            if part.get("reason") not in ("tool-calls", "length", "stop"):
+                raise ValueError("unavailable: incomplete OpenCode step")
             usage.append(_step_usage(part, emitted_output))
             open_message = None
             emitted_output = False
@@ -71,7 +78,7 @@ def _response_step_usage(activity: list[dict]) -> list[dict | None]:
     return usage
 
 
-def validate_opencode_capture(root: Path, report: str) -> tuple[list[Path], dict]:
+def validate_opencode_capture(root: Path, report: str, *, allow_tools: bool = False) -> tuple[list[Path], dict]:
     budget_path = root / "budget.json"
     if budget_path.is_symlink():
         raise ValueError("unavailable: linked OpenCode capture budget")
@@ -95,7 +102,12 @@ def validate_opencode_capture(root: Path, report: str) -> tuple[list[Path], dict
             raise ValueError("unavailable: unsuccessful or mixed OpenCode capture attempts")
         files.extend((stdout, stderr))
         events = _events(stdout)
-        activity = [item for item in events if item.get("type") in {"step_start", "step_finish", "text", "reasoning", "tool_use"}]
+        activity = [item for item in events if item.get("type") in {"step_start", "step_finish", "text", "reasoning", "tool_use", "tool_result"}]
+        if not allow_tools and any(item["type"] in ("tool_use", "tool_result") for item in activity):
+            raise ValueError("unavailable: tool activity in text-only OpenCode response")
+        if any(event["type"] == "step_finish" and isinstance(event.get("part"), dict)
+               and event["part"].get("reason") in ("stop", "length") for event in activity[:-1]):
+            raise ValueError("unavailable: multiple terminal events in one OpenCode response")
         finish = activity[-1] if activity else {}
         finish_part = finish.get("part")
         reason = "length" if i < len(attempts) else "stop"

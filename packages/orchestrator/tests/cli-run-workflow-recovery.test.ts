@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import * as fs from 'node:fs';
+import { createHash } from 'node:crypto';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { runCommand, type RunCommandInput } from '../src/cli-run.js';
@@ -45,6 +46,38 @@ const result = (index: number) => ({
   ok: true, isError: false, rawText: `result-${index}`, json: { index }, errorCode: null,
 });
 
+const packetDir = 'artifacts/runs/generic-run/approvals/A3-0001';
+const packetFile = packetDir + '/approval_packet_v1.json';
+
+function requestApproval(f: ReturnType<typeof fixture>, change?: 'envelope' | 'unbound' | 'bytes') {
+  const packet = JSON.stringify({ approval_id: 'A3-0001', gate_id: 'A3', run_id: 'generic-run' });
+  const digest = createHash('sha256').update(packet).digest('hex');
+  const packetPath = packetDir + '/packet.md';
+  fs.mkdirSync(path.join(f.root, packetDir), { recursive: true });
+  fs.writeFileSync(path.join(f.root, packetFile), packet);
+  const approvalId = f.manager.requestApproval(f.manager.readState(), 'A3', {
+    packet_path: packetPath, packet_sha256: change === 'unbound' ? undefined : digest, plan_step_ids: ['step-1'],
+  });
+  if (change === 'bytes') fs.appendFileSync(path.join(f.root, packetFile), '\n');
+  const json = {
+    status: 'requires_approval', requires_approval: true, gate_id: 'A3', run_id: 'generic-run',
+    approval_id: approvalId, packet_path: packetPath, approval_packet_sha256: change === 'envelope' ? 'a'.repeat(64) : digest,
+  };
+  return { ok: true, isError: false, json, rawText: JSON.stringify(json), errorCode: null };
+}
+
+function approvalFixture(change?: Parameters<typeof requestApproval>[1], degradeMode = 'fail_closed') {
+  const f = fixture(1);
+  const state = f.manager.readState();
+  const { execution } = (state.plan!.steps as Array<{ execution: { tool: string; degrade_mode: string } }>)[0]!;
+  execution.tool = 'orch_run_execute_manifest';
+  execution.degrade_mode = degradeMode;
+  f.manager.saveState(state);
+  const callTool = vi.fn(async () => f.manager.readState().gate_satisfied.A3 ? result(1) : requestApproval(f, change));
+  const run = () => runCommand(f.input, f.io, { workflowToolCaller: { callTool } });
+  return { ...f, callTool, run };
+}
+
 afterEach(() => vi.restoreAllMocks());
 
 describe('persisted workflow dispatch recovery', () => {
@@ -68,13 +101,9 @@ describe('persisted workflow dispatch recovery', () => {
     const callTool = vi.fn(async (_name: string, params: Record<string, unknown>) => {
       calls.push(Number(params.index));
       if (params.index === 1 && !f.manager.readState().gate_satisfied.A3) {
-        const packetPath = 'artifacts/runs/generic-run/approvals/A3-0001/packet.md';
-        approvalId = f.manager.requestApproval(f.manager.readState(), 'A3', { packet_path: packetPath, plan_step_ids: ['step-1'] });
-        const json = {
-          status: 'requires_approval', requires_approval: true, gate_id: 'A3', run_id: 'generic-run',
-          approval_id: approvalId, packet_path: packetPath, approval_packet_sha256: 'a'.repeat(64),
-        };
-        return { ok: true, isError: false, json, rawText: JSON.stringify(json), errorCode: null };
+        const response = requestApproval(f);
+        approvalId = response.json.approval_id;
+        return response;
       }
       return result(Number(params.index));
     });
@@ -89,6 +118,85 @@ describe('persisted workflow dispatch recovery', () => {
     expect(calls).toEqual([1, 1, 2]);
     expect(f.manager.readState().workflow_outputs['step-1']?.payload).toEqual({ index: 1 });
     expect(f.manager.readState().run_status).toBe('completed');
+  });
+
+  it('accepts a normal result from an approval-capable tool without requiring a packet', async () => {
+    const f = approvalFixture();
+    f.callTool.mockResolvedValueOnce(result(1));
+    expect(await f.run()).toBe(0);
+    expect(f.callTool).toHaveBeenCalledTimes(1);
+    expect(f.manager.readState()).toMatchObject({ run_status: 'completed', approval_history: [] });
+    expect(fs.existsSync(path.join(f.root, packetFile))).toBe(false);
+  });
+
+  it.each(['envelope', 'unbound', 'bytes'] as const)('rejects a packet mismatch at workflow handoff (%s)', async change => {
+    const f = approvalFixture(change);
+    expect(await f.run()).toBe(1);
+    expect(JSON.parse(f.output.join(''))).toMatchObject({ status: 'failed', error: expect.stringMatching(/packet/i) });
+    expect(f.manager.readState().pending_approval?.approval_id).toBe('A3-0001');
+    const manifest = f.journal.loadManifest('generic-run')!;
+    expect(manifest.pending_tool_intents).toHaveLength(0);
+    expect(manifest.checkpoints[0]?.outcome.json).toMatchObject({ status: 'requires_approval' });
+    if (change === 'envelope') {
+      // Approving the actual packet must not redeem a different provider response.
+      f.manager.approveRun(f.manager.readState(), 'A3-0001');
+      expect(await f.run()).toBe(1);
+    }
+    expect(f.callTool).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['history', 'unbound', 'boundary', 'bytes', 'at-dispatch'] as const)(
+    'does not redispatch on a mismatching workflow approval packet (%s)', async change => {
+      const f = approvalFixture();
+      expect(await f.run()).toBe(0);
+      f.manager.approveRun(f.manager.readState(), 'A3-0001');
+      const state = f.manager.readState();
+      expect(state.gate_satisfied.A3).toBe('A3-0001');
+      const file = path.join(f.root, packetFile);
+      const entry = state.approval_history[0]!;
+      expect(entry.packet_sha256).toBe(createHash('sha256').update(fs.readFileSync(file)).digest('hex'));
+      if (change === 'history' || change === 'unbound') {
+        if (change === 'history') entry.packet_sha256 = 'b'.repeat(64);
+        else delete entry.packet_sha256;
+        f.manager.saveState(state);
+      } else if (change === 'boundary') {
+        const manifest = f.journal.loadManifest('generic-run')!;
+        manifest.pending_tool_intents[0]!.last_approval_boundary!.approval_packet_sha256 = 'c'.repeat(64);
+        fs.writeFileSync(path.join(f.root, 'artifacts/runs/generic-run/manifest.json'), JSON.stringify(manifest));
+      } else if (change === 'at-dispatch') {
+        const observe = RunManifestManager.prototype.observeToolIntents;
+        vi.spyOn(RunManifestManager.prototype, 'observeToolIntents').mockImplementationOnce(function (this: RunManifestManager, ...args) {
+          observe.apply(this, args);
+          fs.appendFileSync(file, '\n');
+        });
+      } else {
+        fs.appendFileSync(file, '\n');
+      }
+      f.output.length = 0;
+      expect(await f.run()).toBe(1);
+      expect(f.callTool).toHaveBeenCalledTimes(1);
+      expect(f.manager.readState().run_status).toBe('failed');
+      expect(JSON.parse(f.output.join(''))).toMatchObject({ status: 'failed', error: expect.stringMatching(/approval|packet/i) });
+      expect(f.journal.loadManifest('generic-run')?.pending_tool_intents[0]?.state).toBe('not_started');
+    },
+  );
+
+  it.each(['skip_with_reason', 'partial_result'])('refuses approval journal drift during dispatch setup under %s', async mode => {
+    const f = approvalFixture(undefined, mode);
+    expect(await f.run()).toBe(0);
+    f.manager.approveRun(f.manager.readState(), 'A3-0001');
+    const observe = RunManifestManager.prototype.observeToolIntents;
+    vi.spyOn(RunManifestManager.prototype, 'observeToolIntents').mockImplementationOnce(function (this: RunManifestManager, ...args) {
+      observe.apply(this, args);
+      const manifest = f.journal.loadManifest('generic-run')!;
+      manifest.pending_tool_intents[0]!.last_approval_boundary!.approval_packet_sha256 = 'a'.repeat(64);
+      fs.writeFileSync(path.join(f.root, 'artifacts/runs/generic-run/manifest.json'), JSON.stringify(manifest));
+    });
+    f.output.length = 0;
+    expect(await f.run()).toBe(1);
+    expect(f.callTool).toHaveBeenCalledTimes(1);
+    expect(f.manager.readState().run_status).toBe('failed');
+    expect(JSON.parse(f.output.join('')).error).toContain('approval boundary changed before dispatch');
   });
 
   it.each(['fail_closed', 'skip_with_reason', 'partial_result'])('rejects an approval envelope with no matching canonical pending state even under %s', async degradeMode => {
@@ -116,15 +224,7 @@ describe('persisted workflow dispatch recovery', () => {
     const state = f.manager.readState();
     (state.plan as { steps: Array<{ execution: { tool: string } }> }).steps[0]!.execution.tool = 'orch_run_execute_manifest';
     f.manager.saveState(state);
-    const callTool = vi.fn(async () => {
-      const packetPath = 'artifacts/runs/generic-run/approvals/A3-0001/packet.md';
-      const approvalId = f.manager.requestApproval(f.manager.readState(), 'A3', { packet_path: packetPath, plan_step_ids: ['step-1'] });
-      const json = {
-        status: 'requires_approval', requires_approval: true, gate_id: 'A3', run_id: 'generic-run',
-        approval_id: approvalId, packet_path: packetPath, approval_packet_sha256: 'a'.repeat(64),
-      };
-      return { ok: true, isError: false, json, rawText: JSON.stringify(json), errorCode: null };
-    });
+    const callTool = vi.fn(async () => requestApproval(f));
     expect(await runCommand(f.input, f.io, { workflowToolCaller: { callTool } })).toBe(0);
     const manuallyResumed = f.manager.readState();
     manuallyResumed.pending_approval = null;

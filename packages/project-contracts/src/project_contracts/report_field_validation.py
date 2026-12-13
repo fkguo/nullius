@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
+from urllib.parse import unquote, urlsplit
 
-from .report_registry import MARKDOWN_LINK, markdown_link_targets
 from .markdown_visibility import without_inline_code
+from .report_links import inline_links, local_link_path, markdown_link_targets
 
 
 VALIDATION_FIELDS = (
@@ -33,19 +34,22 @@ def field_is_filled(value: str) -> bool:
     plain = value.strip().strip("`").lower()
     if not plain or plain in {"none", "n/a", "not applicable", "(none yet)", "-"}:
         return False
-    return not re.search(r"<[^>]+>|\b(?:todo|tbd|fill this|placeholder)\b", value, re.IGNORECASE)
+    # A bracketed URL is legal Markdown even when its path contains spaces.
+    visible = re.sub(r"\]\([ \t]*<[^<>]+>", "](", value)
+    return not re.search(r"<[^>]+>|\b(?:todo|tbd|fill this|placeholder)\b", visible, re.IGNORECASE)
 
 
 def machine_only_reference(value: str) -> bool:
-    targets = markdown_link_targets(value)
-    machine_links = [
-        target for target in targets
-        if target.startswith(("project:", "rep:", "file:"))
-        or target.split("#", 1)[0].split("?", 1)[0].lower().endswith(MACHINE_SUFFIXES)
-    ]
-    if not machine_links:
+    links = inline_links(value)
+    if not any(
+        target.lower().startswith(("project:", "rep:", "file:"))
+        or unquote(target.split("#", 1)[0].split("?", 1)[0]).lower().endswith(MACHINE_SUFFIXES)
+        for _, _, target in links
+    ):
         return False
-    residual = MARKDOWN_LINK.sub("", without_inline_code(value))
+    residual = without_inline_code(value)
+    for start, end, _ in reversed(links):
+        residual = residual[:start] + residual[end:]
     residual = re.sub(r"[`*_~\s.,;:()[\]{}\-–—→]+", "", residual)
     return not residual
 
@@ -53,22 +57,21 @@ def machine_only_reference(value: str) -> bool:
 def human_links(value: str, report_path: Path, project_root: Path) -> list[str]:
     valid: list[str] = []
     for target in markdown_link_targets(value):
-        target = target.strip()
-        base = target.split("#", 1)[0].split("?", 1)[0]
-        if target.startswith(("project:", "rep:", "file:")) or base.lower().endswith(MACHINE_SUFFIXES):
-            continue
-        if target.startswith(("http://", "https://")):
-            valid.append(target)
-            continue
-        if not base or Path(base).is_absolute():
-            continue
-        resolved = (report_path.parent / base).resolve()
         try:
+            url = urlsplit(target)
+            if url.scheme in {"http", "https"} and url.hostname:
+                if not unquote(url.path).lower().endswith(MACHINE_SUFFIXES) and not any(c.isspace() for c in url.netloc):
+                    valid.append(target)
+                continue
+            path = local_link_path(target)
+            if path is None:
+                continue
+            resolved = (report_path.parent / path).resolve()
             resolved.relative_to(project_root)
-        except ValueError:
+            if resolved.is_file() and resolved.suffix.lower() in HUMAN_SUFFIXES:
+                valid.append(target)
+        except (OSError, RuntimeError, ValueError):
             continue
-        if resolved.is_file() and resolved.suffix.lower() in HUMAN_SUFFIXES:
-            valid.append(target)
     return valid
 
 
@@ -111,6 +114,8 @@ def validate_validation_section(
             continue
         raw_values = {label: first_field(block, label) for label in VALIDATION_FIELDS}
         values = {label: value.strip("`") for label, value in raw_values.items()}
+        if not human_links(raw_values["Human-readable validation evidence"], report_path, root):
+            errors.append(_issue("validation_evidence_not_human_readable", "Human-readable validation evidence needs a visible, reachable [label](target) link", rel))
         missing = [label for label, value in values.items() if not field_is_filled(value)]
         if missing:
             errors.append(_issue("incomplete_validation_record", f"validation record has unfilled fields: {', '.join(missing)}", rel))
@@ -120,8 +125,6 @@ def validate_validation_section(
         if classification not in {"independent", "replay", "supporting_only"} or any(value not in {"same", "different", "not_applicable"} for value in relations):
             errors.append(_issue("invalid_validation_classification", "validation classification or relation vocabulary is invalid", rel))
             continue
-        if not human_links(raw_values["Human-readable validation evidence"], report_path, root):
-            errors.append(_issue("validation_evidence_not_human_readable", "validation evidence must use a reachable human-readable link", rel))
         if classification == "independent":
             independent += 1
             if relations[0] == "same" and relations[1] == "same":

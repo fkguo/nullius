@@ -1,6 +1,6 @@
 /* AUTO-GENERATED — DO NOT EDIT. Source: meta/schemas/ */
 /**
- * Evolution mutation proposal — repair, optimize, or innovate. Produced by EVO-21 proactive evolution engine.
+ * Suggestion for human review. A proposed repair, optimization or innovation does not attest execution or benefit.
  */
 export interface MutationProposalV1 {
   /**

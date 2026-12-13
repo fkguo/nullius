@@ -74,7 +74,7 @@ def test_refuse_unknown_prune_and_link(scratch, target):
 
 
 @pytest.mark.parametrize("kind", ["repo", "nested", "bare", "inside-bare", "inside-project", "store",
-                                  "nested-run", "pinned-evidence", "bundle"])
+                                  "nested-run", "nested-history", "inside-history", "pinned-evidence", "bundle"])
 def test_refuse_protected_tree_before_changing_anything(scratch, kind):
     if kind in {"repo", "nested", "bare", "inside-bare"}:
         repo = {"repo": scratch, "nested": scratch / "__pycache__/nested",
@@ -87,6 +87,12 @@ def test_refuse_protected_tree_before_changing_anything(scratch, kind):
         (scratch / "__pycache__/sha256").mkdir()
     elif kind == "nested-run":
         (scratch / "__pycache__/artifacts/runs").mkdir(parents=True)
+    elif kind == "nested-history":
+        (scratch / "__pycache__/team/runs").mkdir(parents=True)
+    elif kind == "inside-history":
+        history = scratch.parent / "team/runs"
+        history.mkdir(parents=True)
+        scratch = scratch.rename(history / "past")
     elif kind == "pinned-evidence":
         (scratch / "__pycache__/bulk_manifest.json").write_text("{}")
     else:

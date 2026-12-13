@@ -23,12 +23,13 @@ async function loadLiveCard(fileName: 'hep-mcp.json' | 'idea-engine.json') {
 }
 
 describe('agent card discovery helpers', () => {
-  it('validates the live checked-in agent card fixtures', async () => {
-    const hepCard = validateAgentCard(await loadLiveCard('hep-mcp.json'));
-    const ideaCard = validateAgentCard(await loadLiveCard('idea-engine.json'));
-
-    expect(hepCard.ok).toBe(true);
-    expect(ideaCard.ok).toBe(true);
+  it.each(['hep-mcp', 'idea-engine'] as const)('keeps the %s card aligned with its package', async agent => {
+    const card = validateAgentCard(await loadLiveCard(`${agent}.json`));
+    const manifest = JSON.parse(
+      await readFile(new URL(`../../${agent}/package.json`, import.meta.url), 'utf8'),
+    ) as { version: string };
+    expect(card.ok).toBe(true);
+    expect(card.data?.version).toBe(manifest.version);
   });
 
   it('fails closed on duplicate capability ids and unknown contract references', async () => {
@@ -86,7 +87,7 @@ describe('agent card discovery helpers', () => {
       capabilities: [...LIVE_IDEA_ENGINE_DISCOVERY_CAPABILITIES],
       domain: 'theory',
       agent_name: 'Idea Engine',
-      agent_version: '0.6.0',
+      agent_version: card.data!.version,
       supported_check_domains: ['ward', 'cross-check'],
     });
   });

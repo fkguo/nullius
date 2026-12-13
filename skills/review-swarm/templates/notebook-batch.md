@@ -43,7 +43,7 @@ author's routing declaration, not scientific support. If the primary argument
 needs an original behind such a link that was not supplied, record it in
 `missing_dependencies`; do not certify a missing premise because of its label.
 
-Return one JSON object without a fence:
+Return exactly one JSON object. A single code fence is optional.
 
 ```
 {
@@ -65,7 +65,8 @@ Return one JSON object without a fence:
 }
 ```
 
-You may provide exact start_byte/end_byte (zero-based, end exclusive) for an
+Keep wording, signs and units intact. Whitespace may reflow between words.
+Use a distinctive passage. You may provide exact start_byte/end_byte (zero-based, end exclusive) for an
 anchor when known; otherwise the host resolves the quotation inside the primary
 interval. Never estimate byte offsets from character counts. Full local reading
 coverage is not global acceptance. FAIL may still have complete coverage: explain

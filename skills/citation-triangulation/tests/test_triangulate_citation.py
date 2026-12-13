@@ -47,6 +47,44 @@ def _write_json(directory, name, payload):
 
 
 class TitleNormalizationTests(unittest.TestCase):
+    def test_identity_uses_original_title_not_the_discovery_fold(self):
+        expected = {
+            "matched": ("agree", "consistent", 0),
+            "mismatch": ("disagree", "conflicted", 1),
+            "metadata_unavailable": ("missing", "insufficient_sources", 2),
+        }
+        cases = json.loads(Path(__file__).with_name("title-identity.json").read_text(encoding="utf-8"))
+        for label, original, shown, decision in cases:
+            with self.subTest(case=label):
+                report = MOD.build_report([
+                    _block("one", title=original, year=2021),
+                    _block("two", title=shown, year=2021),
+                ], "title")
+                title = report["fields"]["title"]
+                self.assertEqual((title["status"], report["verdict"], report["exit_code"]), expected[decision])
+                self.assertEqual(title["values"], {"one": original, "two": shown})
+                if decision == "metadata_unavailable":
+                    self.assertIn("check original title", MOD.render_markdown(report))
+
+    def test_case_uncertainty_does_not_erase_a_third_providers_conflict(self):
+        report = MOD.compare_blocks([
+            _block("one", title="An Example", year=2021),
+            _block("two", title="an example", year=2021),
+            _block("three", title="A different work", year=2021),
+        ])
+        self.assertEqual(report["verdict"], "conflicted")
+        self.assertEqual(report["fields"]["title"]["disagreements"], [["one", "three"], ["two", "three"]])
+        self.assertIn("check original title notation for one, two", report["verdict_reasons"])
+
+    def test_two_agreeing_providers_cannot_override_uncertain_notation(self):
+        report = MOD.compare_blocks([
+            _block("one", title="Study of X", year=2021),
+            _block("two", title="Study of X", year=2021),
+            _block("three", title=r"Study of \unknown{X}", year=2021),
+        ])
+        self.assertEqual(report["verdict"], "insufficient_sources")
+        self.assertEqual(report["fields"]["title"]["status"], "missing")
+
     def test_latex_greek_matches_unicode_greek(self):
         latex = MOD.fold_text(r"Study of the $\alpha$ decay").replace(" ", "")
         unicode_form = MOD.fold_text("Study of the α decay").replace(" ", "")

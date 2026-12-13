@@ -1,9 +1,14 @@
 import { assertExecutionRunDirectory } from '../run-paths.js';
+import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { invalidParams } from '@nullius/shared';
+import type { RunState } from '../types.js';
+import { executionBinding, executionSourceDigest } from './execution-binding.js';
 import { prepareManifest } from './manifest.js';
-import { ensureA3Approval } from './approval.js';
-import { stampComputationLaunch } from './launch-stamp.js';
+import { assertA3Destination, ensureA3Approval } from './approval.js';
+import { assertComputationReentry, stampComputationLaunch } from './launch-stamp.js';
+import { StateManager } from '../state-manager.js';
+import { assertRunOwnership } from '../run-admission.js';
 import { assertNativeEntry, nativeDeadlineExpired, readExpiredNativeFailure } from './native-control.js';
 import { isInsideStampableRoot } from '../run-stamp.js';
 import { runPreparedManifest } from './runner.js';
@@ -11,12 +16,15 @@ import type {
   DryRunExecutionResult,
   ExecuteComputationManifestInput,
   ExecuteComputationManifestResult,
+  PreparedManifest,
 } from './types.js';
 import { bridgeStagedIdeaToComputation } from './bridge.js';
+import { readReviewedMethod } from './reviewed-method.js';
 import { loadStagedIdeaSurfaceFromRunDir } from './staged-idea-artifacts.js';
 
 function dryRunResult(input: ExecuteComputationManifestInput): DryRunExecutionResult {
   const prepared = prepareManifest(input);
+  executionBinding(input.projectRoot, prepared);
   return {
     status: 'dry_run',
     validated: true,
@@ -40,6 +48,7 @@ function dryRunResult(input: ExecuteComputationManifestInput): DryRunExecutionRe
 
 export async function executeComputationManifest(
   input: ExecuteComputationManifestInput,
+  prepareFresh?: (state: RunState) => void,
 ): Promise<ExecuteComputationManifestResult> {
   // Inside a stampable run root, a run's directory basename IS its identity:
   // the traceability read model scans directories by name and the launch
@@ -69,14 +78,85 @@ export async function executeComputationManifest(
     );
   }
   assertExecutionRunDirectory(input.runDir, input.projectRoot, input.runId);
+  const manager = new StateManager(input.projectRoot);
+  const checkAdmission = () => {
+    assertRunOwnership(manager, input.runId, 'computation');
+    assertA3Destination(input.projectRoot, input.runId);
+  };
+  checkAdmission();
   if (input.dryRun) {
     return dryRunResult(input);
   }
+  const check = () => assertComputationReentry(input.projectRoot, input.runId, input.runDir, input.manifestPath);
+  // The state manager's short write lock cannot span child execution.
+  // Serialize native launches separately, leaving status and pause available.
+  if (!fs.existsSync(manager.statePath)) {
+    check();
+    // An uninitialized project can still report a malformed or blocked
+    // manifest. It cannot create a lock or execute any of its commands.
+    prepareManifest(input);
+    throw invalidParams('orchestrator run_id does not match execution run_id: initialize a computation run before execution');
+  }
+  const lock = path.join(path.dirname(manager.statePath), 'native-execution.lock');
+  let fd: number;
+  try {
+    fd = fs.openSync(lock, 'wx');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+    throw new Error(`Native execution is locked (${lock}). Check its holder and all children before manually removing a stale lock.`);
+  }
+  try {
+    fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, run_id: input.runId, ts: new Date().toISOString() }));
+    checkAdmission();
+    const prior = check();
+    const active = manager.readState();
+    const workspaceDir = path.dirname(input.manifestPath);
+    // Only the CLI may select another id. The bridge can start the idle
+    // computation it created, but cannot adopt a different run or workflow.
+    if (active.run_id !== input.runId) prepareFresh?.(active);
+    if (active.run_id === input.runId && !active.workflow_id && active.run_status === 'idle') {
+      active.workflow_id = 'computation';
+    }
+    assertNativeEntry(input.projectRoot, input.runId, workspaceDir, active);
+    const previousFailure = readExpiredNativeFailure(input.projectRoot, input.runId, input.runDir, workspaceDir);
+    if (previousFailure) return previousFailure;
+    const prepared = prepareManifest(input);
+    const binding = executionBinding(input.projectRoot, prepared);
+    if (prior?.preflight_source_sha256 === executionSourceDigest(binding)) {
+      throw invalidParams('No production origin binding: correct the rejected preflight or its inputs before retrying');
+    }
+    const guard = () => {
+      checkAdmission();
+      assertExecutionRunDirectory(input.runDir, input.projectRoot, input.runId);
+      if (manager.checkStopPause() || executionBinding(input.projectRoot, prepared).sha256 !== binding.sha256) {
+        throw invalidParams('computation inputs or pause state changed during admission');
+      }
+    };
+    if (active.run_status === 'idle') {
+      manager.createRun(active, input.runId, 'computation', { commit_guard: guard });
+    } else if (active.run_status === 'failed') {
+      // The attempt boundary was checked under the native lock. Keep the
+      // approval history and counter so changed inputs cannot inherit a gate.
+      active.run_status = 'running';
+      manager.saveStateWithLedger(active, 'native_retry_requested', { commit_guard: guard });
+    }
+    return await executeAdmittedManifest(input, prepared, binding);
+  } finally {
+    try {
+      const owned = fs.fstatSync(fd);
+      const live = fs.lstatSync(lock, { throwIfNoEntry: false });
+      if (live?.dev === owned.dev && live.ino === owned.ino) fs.unlinkSync(lock);
+    } finally {
+      fs.closeSync(fd);
+    }
+  }
+}
+
+async function executeAdmittedManifest(
+  input: ExecuteComputationManifestInput, prepared: PreparedManifest, binding: ReturnType<typeof executionBinding>,
+): Promise<ExecuteComputationManifestResult> {
   assertNativeEntry(input.projectRoot, input.runId, path.dirname(input.manifestPath));
-  const previousFailure = readExpiredNativeFailure(input.projectRoot, input.runId, input.runDir, path.dirname(input.manifestPath));
-  if (previousFailure) return previousFailure;
-  const expired = nativeDeadlineExpired(path.dirname(input.manifestPath));
-  const prepared = prepareManifest(input);
+  const expired = nativeDeadlineExpired(prepared.workspaceDir);
   const approval = expired ? null : ensureA3Approval(input.projectRoot, prepared);
   if (approval) {
     return approval;
@@ -84,20 +164,24 @@ export async function executeComputationManifest(
   let originStamp: ReturnType<typeof stampComputationLaunch> | undefined;
   const result = await runPreparedManifest(input.projectRoot, prepared, () => {
     originStamp = stampComputationLaunch(input.projectRoot, input.runDir);
-    if (originStamp.status === 'refused_relaunch') throw invalidParams(originStamp.detail, { validation_layer: 'attempt_boundary', run_id: input.runId });
-  });
+    if (originStamp.status === 'refused_relaunch' || originStamp.status === 'stale_stamp') throw invalidParams(originStamp.detail, { validation_layer: 'attempt_boundary', run_id: input.runId });
+    return 'event_id' in originStamp ? originStamp.event_id : undefined;
+  }, binding);
   return originStamp ? { ...result, origin_stamp: originStamp } : result;
 }
 
 export async function planComputationFromRunDir(input: {
+  methodPath: string;
+  methodSha256: string;
   projectRoot: string;
   runId: string;
   runDir: string;
   dryRun?: boolean;
 }) {
   assertExecutionRunDirectory(input.runDir, input.projectRoot, input.runId);
-  const stagedIdea = loadStagedIdeaSurfaceFromRunDir(input.runDir);
+  const stagedIdea = loadStagedIdeaSurfaceFromRunDir(input.runDir, input.projectRoot);
   return bridgeStagedIdeaToComputation({
+    ...readReviewedMethod(input.projectRoot, input.runDir, input.methodPath, input.methodSha256, stagedIdea.hints?.handoff_sha256),
     dryRun: input.dryRun,
     projectRoot: input.projectRoot,
     runDir: input.runDir,
@@ -111,7 +195,6 @@ export {
   extractIdeaStagingHints,
   parseIdeaHandoffRecord,
   readIdeaHandoffRecord,
-  stageIdeaArtifactsIntoRun,
   stageIdeaArtifactsIntoRunFromPath,
   type StagedIdeaHintsSnapshotV1,
 } from './staged-idea-artifacts.js';

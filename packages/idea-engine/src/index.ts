@@ -13,4 +13,6 @@ export {
   handleJsonRpcRequest,
   parseJsonRpcLine,
 } from './rpc/jsonrpc.js';
-export const VERSION = '0.6.1';
+export const VERSION = '0.7.0';
+export { assertCommittedPromotion } from './service/campaign-effects.js';
+export { PLACEHOLDER_EVIDENCE_URI } from './service/node-shared.js';

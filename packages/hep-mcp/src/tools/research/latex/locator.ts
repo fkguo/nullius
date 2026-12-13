@@ -304,54 +304,14 @@ export function mapLocatorToSource(
   sourceMap: SourceMap,
   getFileContent: FileContentProvider
 ): Locator {
-  if (locator.unknown) return locator;
-  const mappedStart = mapGlobalOffsetToSource(sourceMap, locator.offset);
-  if (!mappedStart) return locator;
-
-  const content = getFileContent(mappedStart.file);
-  const lineStarts = buildLineStartOffsets(content);
-  const startLC = offsetToLineColumn(lineStarts, mappedStart.localOffset);
-
-  const mapped: Locator = {
-    ...locator,
-    file: mappedStart.file,
-    offset: mappedStart.localOffset,
-    line: startLC.line,
-    column: startLC.column,
-    anchor: createAnchor(content, mappedStart.localOffset),
-    unknown: false,
-  };
-
-  if (locator.endOffset !== undefined) {
-    if (locator.endOffset <= locator.offset) {
-      mapped.endOffset = mapped.offset;
-      mapped.endLine = mapped.line;
-      mapped.endColumn = mapped.column;
-    } else {
-      const endProbe = locator.endOffset - 1;
-      const mappedEndProbe = mapGlobalOffsetToSource(sourceMap, endProbe);
-      if (mappedEndProbe && mappedEndProbe.file === mapped.file) {
-        const endLocal = mappedEndProbe.localOffset + 1;
-        const endLC = offsetToLineColumn(lineStarts, endLocal);
-        mapped.endOffset = endLocal;
-        mapped.endLine = endLC.line;
-        mapped.endColumn = endLC.column;
-      } else {
-        delete mapped.endOffset;
-        delete mapped.endLine;
-        delete mapped.endColumn;
-      }
-    }
-  }
-
-  return mapped;
+  return createSourceLocatorMapper(sourceMap, getFileContent)(locator);
 }
 
-export function applySourceMapToLocatorIndex(
-  index: LocatorIndex,
+/** Cache line offsets for the lifetime of one expanded document. */
+export function createSourceLocatorMapper(
   sourceMap: SourceMap,
-  getFileContent: FileContentProvider
-): LocatorIndex {
+  getFileContent: FileContentProvider,
+): (locator: Locator) => Locator {
   const contentCache = new Map<string, string>();
   const lineStartCache = new Map<string, number[]>();
 
@@ -371,7 +331,7 @@ export function applySourceMapToLocatorIndex(
     return starts;
   };
 
-  const mapLocatorFast = (loc: Locator): Locator => {
+  return (loc: Locator): Locator => {
     if (loc.unknown) return loc;
     const mappedStart = mapGlobalOffsetToSource(sourceMap, loc.offset);
     if (!mappedStart) return loc;
@@ -414,7 +374,14 @@ export function applySourceMapToLocatorIndex(
 
     return mapped;
   };
+}
 
+export function applySourceMapToLocatorIndex(
+  index: LocatorIndex,
+  sourceMap: SourceMap,
+  getFileContent: FileContentProvider
+): LocatorIndex {
+  const mapLocatorFast = createSourceLocatorMapper(sourceMap, getFileContent);
   for (const entry of index.labels.values()) {
     entry.locator = mapLocatorFast(entry.locator);
   }

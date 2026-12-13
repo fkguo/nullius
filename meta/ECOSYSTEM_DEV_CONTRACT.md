@@ -687,14 +687,18 @@ make codegen-check
 
 ### REL-01: 发布偏差防护
 
-**规则**: 创建 release tag 前，必须在干净检出上通过 `make release`。它依次执行：(1) `pnpm -r build`；(2) `make codegen-check`（SYNC-06：`packages/shared/src/generated/`、`meta/generated/python/` 重生成后无 diff）；(3) `meta/scripts/check_version_sync.sh` 与 `node scripts/check-version-consistency.mjs`（所有包版本一致）；(4) `pnpm --filter @nullius/hep-mcp catalog` 后 `tool_catalog.{standard,full}.json` 无 diff（SYNC-02）；(5) `node scripts/check-skill-tool-name-anti-drift.mjs`（技能 `SKILL.md` 引用的工具名存在于 `packages/shared/src/tool-names.ts` 与 `packages/hep-mcp/src/tool-names.ts` 的常量清单中）。`make release` 是打 tag 前在本地执行的门，不随每次 CI 运行；tag 必须指向通过以上全部检查的提交。`hep_health.tool_catalog_hash` 是客户端可钉住的运行时自检值，不是发布门。
+**规则**: 创建 release tag 前，必须在干净检出上通过 `make release`。它依次执行：(1) `pnpm -r build`；(2) `make codegen-check`（SYNC-06：`packages/shared/src/generated/`、`meta/generated/python/` 重生成后无 diff）；(3) `meta/scripts/check_version_sync.sh` 与 `node scripts/check-version-consistency.mjs --tag`（包版本、引用版本和获准的 GitHub 标签一致）；(4) `pnpm --filter @nullius/hep-mcp catalog` 后 `tool_catalog.{standard,full}.json` 无 diff（SYNC-02）；(5) `node scripts/check-skill-tool-name-anti-drift.mjs`（技能 `SKILL.md` 引用的工具名存在于 `packages/shared/src/tool-names.ts` 与 `packages/hep-mcp/src/tool-names.ts` 的常量清单中）。`make release` 是打 tag 前在本地执行的门，不随每次 CI 运行；tag 必须指向通过以上全部检查的提交。`hep_health.tool_catalog_hash` 是客户端可钉住的运行时自检值，不是发布门。
 
 **CI 验证**:
 ```bash
-make release
+# 发布前，使用已核准的版本与标签，引用链接指向该标签。
+make release RELEASE_VERSION="<版本>" RELEASE_TAG="v<版本>"
+
+# GitHub Release 触发 Zenodo 归档。核实仓库、标签和版本 DOI 后更新主分支的引用。
+RELEASE_VERSION="<归档版本，不含 v>" RELEASE_DOI="<该版的 DOI>" node scripts/check-version-consistency.mjs --release
 ```
 
-**违规行为**: **fail-closed** — 任一步失败则不得创建 tag
+发布前任一步失败则不得创建 tag。标签中的引用使用该版本的发布链接，不预填 DOI。归档记录尚未生成或与发布版本不符时保留此链接，不能将旧版 DOI 或概念 DOI 用作版本 DOI。归档后引用校验失败则不得合入引用更新，不得移动已发布的标签。
 
 ### REL-02: 生成产物确定性 (R3 新增)
 

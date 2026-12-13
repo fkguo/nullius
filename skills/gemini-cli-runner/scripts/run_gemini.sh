@@ -301,22 +301,15 @@ while text:
         continue
     break
 
-if text and not text.startswith("{") and not text.startswith("```"):
-    lines = text.split("\n")
-    for i, line in enumerate(lines):
-        if line.strip().startswith("VERDICT: "):
-            text = "\n".join(lines[i:]).lstrip()
-            break
-    else:
-        json_start = text.find("{")
-        if json_start > 0:
-            candidate = text[json_start:]
-            try:
-                json.loads(candidate)
-            except Exception:
-                pass
-            else:
-                text = candidate
+# Do not select an apparent verdict or JSON excerpt inside a real answer.
+# Only a known leading thought line before an intact JSON response is noise.
+if text.startswith("thought:") and "\n" in text:
+    candidate = text.split("\n", 1)[1].lstrip()
+    try:
+        if isinstance(json.loads(candidate), dict):
+            text = candidate
+    except ValueError:
+        pass
 
 path.write_text(text.rstrip() + "\n", encoding="utf-8")
 PY
@@ -1034,6 +1027,8 @@ try:
             event = json.loads(line)
             if not isinstance(event, dict):
                 sys.exit(65)
+            if final_status is not None:
+                sys.exit("Gemini stream continued after the terminal result.")
             kind = event.get("type")
             if kind in ("init", "message", "tool_use", "tool_result", "error", "result"):
                 seen_event = True

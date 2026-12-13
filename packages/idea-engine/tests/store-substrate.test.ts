@@ -4,6 +4,7 @@ import { tmpdir } from 'os';
 import { dirname, join, resolve } from 'path';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { afterEach, describe, expect, it } from 'vitest';
+import { payloadHash } from '../src/hash/payload-hash.js';
 import { IdeaEngineStore } from '../src/store/engine-store.js';
 
 function collectTempFiles(rootDir: string): string[] {
@@ -136,7 +137,7 @@ describe('store substrate', () => {
     const rootDir = join(projectRoot, 'idea-store');
     const store = new IdeaEngineStore(rootDir);
     const artifactPath = store.artifactPath('stcmp001', 'generation', 'pack-demo.json');
-    const artifactHash = `sha256:${'a'.repeat(64)}`;
+    const artifactHash = payloadHash({ ok: true });
     store.writeArtifact('stcmp001', 'generation', 'pack-demo.json', { ok: true });
 
     const portableRef = store.portableArtifactRef(artifactPath, artifactHash);
@@ -153,7 +154,7 @@ describe('store substrate', () => {
     tempDirs.push(projectRoot);
     const store = new IdeaEngineStore(join(projectRoot, '..ideas'), { projectRoot });
     const artifactPath = store.artifactPath('stcmp001', 'generation', 'pack-demo.json');
-    const artifactHash = `sha256:${'c'.repeat(64)}`;
+    const artifactHash = payloadHash({ ok: true });
     store.writeArtifact('stcmp001', 'generation', 'pack-demo.json', { ok: true });
 
     const portableRef = store.portableArtifactRef(artifactPath, artifactHash);
@@ -171,7 +172,7 @@ describe('store substrate', () => {
     const artifactPath = join(store.rootDir, '..notes', 'pack-demo.json');
     mkdirSync(dirname(artifactPath), { recursive: true });
     writeFileSync(artifactPath, JSON.stringify({ ok: true }), 'utf-8');
-    const artifactHash = `sha256:${'d'.repeat(64)}`;
+    const artifactHash = payloadHash({ ok: true });
 
     const portableRef = store.portableArtifactRef(artifactPath, artifactHash);
 

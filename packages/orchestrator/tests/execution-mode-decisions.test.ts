@@ -252,39 +252,41 @@ describe('decision ledger', () => {
   it('drains large decision-list JSON before the CLI process exits', async () => {
     const projectRoot = makeTempProjectRoot();
     await initRuntimeOnly(projectRoot);
-    writeLedger(
-      projectRoot,
-      Array.from({ length: 80 }, (_, index) => ({
-        id: `D${index + 1}`,
-        ts: new Date(Date.UTC(2026, 6, 10, 0, index, 0)).toISOString(),
-        kind: 'decided',
-        text: `entry ${index + 1}: ${'x'.repeat(2_000)}`,
-        by: 'user',
-        resolves: null,
-      })),
-    );
+    const records = Array.from({ length: 80 }, (_, index) => ({
+      id: `D${index + 1}`,
+      ts: new Date(Date.UTC(2026, 6, 10, 0, index, 0)).toISOString(),
+      kind: 'decided',
+      text: `entry ${index + 1}: ${'x'.repeat(2_000)}`,
+      by: 'user',
+      resolves: null,
+    }));
+    writeLedger(projectRoot, records);
 
-    const child = spawnSync(
-      path.join(REPO_ROOT, 'node_modules', '.bin', 'tsx'),
-      [
-        path.join(REPO_ROOT, 'packages', 'orchestrator', 'src', 'cli.ts'),
-        `--project-root=${projectRoot}`,
-        'decision',
-        'list',
-        '--json',
-      ],
-      {
-        cwd: REPO_ROOT,
-        encoding: 'utf-8',
-        maxBuffer: 4 * 1024 * 1024,
-      },
-    );
-    expect(child.status).toBe(0);
-    expect(child.stderr).toBe('');
-    expect(Buffer.byteLength(child.stdout, 'utf-8')).toBeGreaterThan(65_536);
-    const payload = JSON.parse(child.stdout) as { records: unknown[]; invalid_lines: number };
-    expect(payload.invalid_lines).toBe(0);
-    expect(payload.records).toHaveLength(80);
+    // The tsx CLI opens its own IPC socket under TMPDIR before loading the
+    // command. Use its Node loader to exercise source even on long paths.
+    const longTemp = fs.mkdtempSync(path.join(os.tmpdir(), 'decision-'.repeat(12)));
+    const args = [`--project-root=${projectRoot}`, 'decision', 'list', '--json'];
+    let reference: string | undefined;
+    for (const temp of [os.tmpdir(), longTemp]) {
+      for (const entry of [['--import', 'tsx', 'packages/orchestrator/src/cli.ts'], ['packages/orchestrator/dist/cli.js']]) {
+        const child = spawnSync(process.execPath, [...entry, ...args], {
+          cwd: REPO_ROOT,
+          env: { ...process.env, TMPDIR: temp, TMP: temp, TEMP: temp },
+          encoding: 'utf-8',
+          maxBuffer: 4 * 1024 * 1024,
+        });
+        expect(child.error).toBeUndefined();
+        expect(child.status, child.stderr).toBe(0);
+        expect(child.stderr).toBe('');
+        expect(Buffer.byteLength(child.stdout, 'utf-8')).toBeGreaterThan(65_536);
+        const payload = JSON.parse(child.stdout) as { records: unknown[]; invalid_lines: number };
+        expect(payload.invalid_lines).toBe(0);
+        expect(payload.records).toHaveLength(80);
+        expect(payload.records).toEqual(records.map(record => ({ ...record, relates: null })));
+        reference ??= child.stdout;
+        expect(child.stdout).toBe(reference);
+      }
+    }
   }, 20000);
 
   it('mints ids in the canonical form and records both kinds', async () => {

@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { PAGE_START_ERROR, validPageStart } from '../api/pagination.js';
 import { optionalBudgetInt, optionalBudgetNumber } from '@nullius/shared';
 
 // ── Entity enum (shared across tools) ────────────────────────────────────────
@@ -6,6 +7,20 @@ import { optionalBudgetInt, optionalBudgetNumber } from '@nullius/shared';
 export const EntityEnum = z.enum([
   'works', 'authors', 'sources', 'institutions', 'topics', 'publishers', 'funders',
 ]);
+
+const pagination = {
+  per_page: optionalBudgetInt({ min: 1, max: 200 }).default(25)
+    .describe('Results per page (max 200)'),
+  page: optionalBudgetInt({ min: 1 }).default(1)
+    .describe('One-based single page. Ignored with a cursor. ' + PAGE_START_ERROR),
+  cursor: z.string().trim().min(1).optional()
+    .describe('Pass the returned cursor unchanged with the same query and per_page, including after a partial page. ' +
+      'Raw upstream continuation cursors are accepted but cannot establish completeness.'),
+  max_results: optionalBudgetInt({ min: 1, max: 100000 })
+    .describe('Total cap for this call. Above per_page, auto-paginates to a JSONL file. Omit for one page.'),
+};
+
+const pageIssue = { message: PAGE_START_ERROR, path: ['page'] };
 
 // ── openalex_search ──────────────────────────────────────────────────────────
 
@@ -16,21 +31,11 @@ export const OpenAlexSearchSchema = z.object({
     .describe('OpenAlex filter expression (e.g., "publication_year:>2020,is_oa:true")'),
   sort: z.string().trim().min(1).optional()
     .describe('Sort field:direction (e.g., "cited_by_count:desc", "publication_date:asc")'),
-  per_page: optionalBudgetInt({ min: 1, max: 200 }).default(25)
-    .describe('Results per page (max 200)'),
-  page: optionalBudgetInt({ min: 1 }).default(1)
-    .describe('Page number (1-indexed). Ignored when cursor is provided.'),
-  cursor: z.string().trim().min(1).optional()
-    .describe('Cursor token from previous response for deep pagination'),
+  ...pagination,
   select: z.string().trim().min(1).optional()
     .describe(
       'Comma-separated fields to return (e.g., "id,title,doi,cited_by_count"). ' +
       'Note: id and doi are always included automatically for works.',
-    ),
-  max_results: optionalBudgetInt({ min: 1, max: 100000 })
-    .describe(
-      'Max total results (auto-paginates via cursor). Writes JSONL to data dir if >200. ' +
-      'Omit for single page.',
     ),
   sample: optionalBudgetInt({ min: 1 })
     .describe('Return random sample of N results'),
@@ -42,7 +47,7 @@ export const OpenAlexSearchSchema = z.object({
 ).refine(
   data => !(data.sample !== undefined && data.max_results !== undefined),
   { message: 'sample and max_results are mutually exclusive', path: ['sample'] },
-);
+).refine(validPageStart, pageIssue);
 
 // ── openalex_semantic_search ─────────────────────────────────────────────────
 
@@ -69,10 +74,10 @@ export const OpenAlexGetSchema = z.object({
     ),
   entity: EntityEnum.optional()
     .describe(
-      'Entity type override (auto-detected from ID format if omitted).',
+      'Expected entity type. Must match the ID format if specified.',
     ),
   select: z.string().trim().min(1).optional()
-    .describe('Comma-separated fields to return'),
+    .describe('Comma-separated fields to return. Identity fields are added for verification.'),
 });
 
 // ── openalex_filter ──────────────────────────────────────────────────────────
@@ -90,17 +95,10 @@ export const OpenAlexFilterSchema = z.object({
     .describe('Optional text search within filtered results'),
   sort: z.string().trim().min(1).optional()
     .describe('Sort field:direction'),
-  per_page: optionalBudgetInt({ min: 1, max: 200 }).default(25)
-    .describe('Results per page (max 200)'),
-  page: optionalBudgetInt({ min: 1 }).default(1)
-    .describe('Page number (1-indexed). Ignored when cursor is provided.'),
-  cursor: z.string().trim().min(1).optional()
-    .describe('Cursor token from previous response for deep pagination'),
+  ...pagination,
   select: z.string().trim().min(1).optional()
     .describe('Comma-separated fields. id is always auto-included.'),
-  max_results: optionalBudgetInt({ min: 1, max: 100000 })
-    .describe('Max total results (auto-paginates via cursor). Writes JSONL to data dir if >200.'),
-});
+}).refine(validPageStart, pageIssue);
 
 // ── openalex_group ───────────────────────────────────────────────────────────
 
@@ -138,17 +136,10 @@ export const OpenAlexCitationsSchema = z.object({
     .describe('Sort field:direction (e.g., "cited_by_count:desc")'),
   filter: z.string().trim().min(1).optional()
     .describe('Filter applied to citing works'),
-  per_page: optionalBudgetInt({ min: 1, max: 200 }).default(25)
-    .describe('Results per page (max 200)'),
-  page: optionalBudgetInt({ min: 1 }).default(1)
-    .describe('Page number (1-indexed). Ignored when cursor is provided.'),
-  cursor: z.string().trim().min(1).optional()
-    .describe('Cursor token from previous response for deep pagination'),
+  ...pagination,
   select: z.string().trim().min(1).optional()
     .describe('Comma-separated fields. id always included.'),
-  max_results: optionalBudgetInt({ min: 1, max: 100000 })
-    .describe('Max total results (auto-paginates via cursor). Writes JSONL if >200.'),
-});
+}).refine(validPageStart, pageIssue);
 
 // ── openalex_batch ───────────────────────────────────────────────────────────
 
@@ -179,7 +170,7 @@ export const OpenAlexContentSchema = z.object({
   type: z.enum(['pdf', 'tei']).default('pdf')
     .describe('Content type: pdf (full-text PDF) or tei (structured TEI-XML)'),
   out_dir: z.string().trim().min(1).optional()
-    .describe('Output directory for downloaded file. Defaults to OPENALEX_DATA_DIR/content/.'),
+    .describe('Output directory within the active OpenAlex data root. Defaults to its content/ subdirectory.'),
   _confirm: z.literal(true)
     .describe('Must be true to confirm disk write (destructive tool).'),
   max_size_mb: optionalBudgetNumber({ min: 1, max: 200 }).default(100)
