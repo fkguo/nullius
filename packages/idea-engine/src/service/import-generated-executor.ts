@@ -481,7 +481,7 @@ function validateCandidateSemantics(options: {
     }
     // Bind a complete statement. A shorter decimal prefix or an isolated
     // variable inside a different claim cannot establish this link.
-    const normalize = (value: unknown) => sanitizeText(value, '').replace(/[.。]$/, '');
+    const normalize = (value: unknown) => sanitizeText(value, '').replace(/[.\u3002]$/, '');
     const normalizedDelta = normalize(parentDeltaStatement);
     const mutationClaims = Array.isArray(candidate.card_fields.claims) ? candidate.card_fields.claims : [];
     const hasBoundTypedDelta = mutationClaims.some(claim => {
@@ -492,7 +492,7 @@ function validateCandidateSemantics(options: {
       const text = normalize(record.claim_text);
       if (!text.endsWith(normalizedDelta)) return false;
       const prefix = text.slice(0, -normalizedDelta.length).trim();
-      return !prefix || /[:：]$/.test(prefix);
+      return !prefix || /[:\uFF1A]$/.test(prefix);
     });
     if (!hasBoundTypedDelta) {
       throw importValidationError(

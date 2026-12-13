@@ -100,7 +100,7 @@ def _collect_notebook_sections(notebook_text: str) -> tuple[list[str], list[str]
                 title = heading[2].strip()
                 label = re.sub(r"^\d+[.)]\s*", "", title.strip("*_` "))
                 in_references = bool(re.fullmatch(
-                    r"(?:references|参考文献)(?:\s*\([^()]*\))?", label.strip("*_`:： "), re.I))
+                    r"(?:references|参考文献)(?:\s*\([^()]*\))?", label.strip("*_`:： "), re.I))  # CONTRACT-EXEMPT: LANG-01 Match the literal Chinese heading.
                 if not in_references:
                     headings.append(title)
             continue

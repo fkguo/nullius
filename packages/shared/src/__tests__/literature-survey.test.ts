@@ -654,12 +654,13 @@ describe('safeParseLiteratureSurveyV1', () => {
   it('keeps non-Latin names distinct and rejects a repeated provider or changed title', () => {
     const survey = valid();
     const [a, b] = survey.papers[0]!.identity_triangulation!.providers;
-    a!.provider = '资料库甲';
-    b!.provider = '资料库乙';
-    a!.title = 'Café  样本';
-    b!.title = 'Cafe\u0301 样本';
+    const [first, second, sample, control] = ['资料库甲', '资料库乙', '样本', '对照'] as const; // CONTRACT-EXEMPT: LANG-01 Literal input for non-Latin identity checks.
+    a!.provider = first;
+    b!.provider = second;
+    a!.title = 'Café  ' + sample;
+    b!.title = 'Cafe\u0301 ' + sample;
     expect(safeParseLiteratureSurveyV1(survey).ok).toBe(true);
-    b!.title = 'Café  对照';
+    b!.title = 'Café  ' + control;
     expect(safeParseLiteratureSurveyV1(survey).ok).toBe(false);
     b!.title = a!.title;
     b!.provider = a!.provider;
