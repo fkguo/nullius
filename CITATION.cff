@@ -1,5 +1,5 @@
 cff-version: 1.2.0
-message: "If Nullius contributed to your work, please cite it using the metadata below. Each GitHub release is archived on Zenodo; prefer the DOI of the exact version you used."
+message: "If Nullius contributed to your work, please cite the version you used. Prefer its version DOI once Zenodo has archived the release."
 type: software
 title: "Nullius: an evidence-first harness for agent-assisted research"
 authors:
@@ -17,8 +17,9 @@ keywords:
   - verification
   - scientific computing
 abstract: >-
-  Nullius is an evidence-first harness for agent-assisted research. It gives AI
-  coding agents a lifecycle and control plane for external research projects,
-  together with checked-in skills that admit a durable result only after
-  independent re-derivation, numerical convergence checks, source-grounded
-  citation verification, and cross-model adversarial review.
+  Nullius helps researchers use coding agents to investigate new questions
+  and verify results. It records inputs, outputs and verification attempts,
+  including failed or inconclusive work. Researchers can review a specific
+  conclusion against its supporting evidence and stated limitations. Available
+  checks include independent derivation, numerical convergence, citation
+  verification and cross-model review.
