@@ -143,6 +143,17 @@ G0 comes first because it sets how far every later check is run.
   Estimate the change in each quantity at its required accuracy and include the residual in G0.
   Two solvers using the same truncated input or extrapolated exterior cannot measure this error.
   A boundary prescribed by the scientific problem stays fixed when testing numerical convergence.
+  **Check local resolution wherever a narrow contribution moves.** Locate it independently of
+  the samples, including inside nested evaluations. Compare its width or distance to the path
+  with the actual local spacing. Several refinements can miss the same contribution. If it
+  can affect the required accuracy, isolate it analytically, resolve it locally, or use an
+  equivalent path with all boundary and crossing terms accounted for. Vary the local spacing
+  and alignment independently of the domain and any regulator. Check both sides of a transition
+  and a regular point against a resolved reference. Show that omitting or reversing the
+  correction fails at the required scale. A small residual of the sampled equations alone
+  cannot bound the missing term. Compare a well-conditioned intermediate before inversion
+  or cancellation and propagate its error to every reported quantity. An unsupported point
+  remains unresolved. See [Local resolution](references/local-resolution.md).
   For **sensitive**
   quantities also escalate floating-point precision and check the residual / backward error / condition
   number (or use interval / arbitrary-precision arithmetic) — a grid-refined value can still be wrong from

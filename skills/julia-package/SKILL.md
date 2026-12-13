@@ -62,6 +62,11 @@ change merely to satisfy a checklist.
   converged result. Propagate termination reason, residual/error estimate and
   applicability flags where the calculation requires them; ensure printing,
   serialization, tables and plots preserve those distinctions.
+  For moving narrow features include an off-grid case, a near-contact case and a regular
+  control against an independently resolved reference. Exercise the corrected contribution
+  through assembly and final readout, including alternative solver and workspace paths.
+  Reject unsupported contacts and out-of-range evaluation by default. If extrapolation is
+  intentional, expose the rule and distinguish it in returned values and reports.
 - **Thread configuration through every route.** New tolerance, convention,
   precision, backend or workspace choices must reach direct, batched, cached and
   fallback paths. Test non-default choices. Cache identity includes every input
