@@ -376,6 +376,11 @@ G0 comes first because it sets how far every later check is run.
   separately by changing pivot order or using an independent solve. Evaluate the original
   equations and requested quantities. A shift can improve the conditioning of a different
   problem while concealing a structural degeneracy. Use it as a negative control when relevant.
+  When a constraint changes the equations used to determine the solution, list the trial
+  directions and the independent tests before and after elimination. Identify any omitted
+  equations and measure their effect on the requested quantity. A condition insensitive
+  to overall scale cannot establish an amplitude. Use a check sensitive to that scale
+  and report the range actually tested. See [Constrained solutions](references/constrained-solutions.md).
 - **G8 — Reference-number reproduction (a claimed match is computed, not asserted).** When a result is
   reported as *reproducing / matching / agreeing with* a **published reference value**, the gate is to
   **compute the claimed observable on a comparable state / regime / configuration and compare to the
