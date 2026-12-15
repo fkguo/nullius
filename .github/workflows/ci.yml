@@ -5,13 +5,80 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  release:
+    types: [published]
+  workflow_dispatch:
+
+# New pushes supersede older pushes to the same branch or PR. Never interrupt
+# release checks, manual full runs or a deliberate rerun of an earlier commit.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.run_attempt == 1 && (github.event_name == 'push' || github.event_name == 'pull_request') && github.ref || github.run_id }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
 
 jobs:
-  build-and-test:
+  scope:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      kind: ${{ steps.plan.outputs.kind }}
+      target: ${{ steps.plan.outputs.target }}
+      nodes: ${{ steps.plan.outputs.nodes }}
+      skills: ${{ steps.plan.outputs.skills }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          filter: blob:none
+
+      # A push may have cancelled its predecessor. Diff against the last
+      # successful main push, not just the immediately preceding commit.
+      - name: Find last successful push
+        if: github.event_name == 'push' && !github.event.forced
+        id: baseline
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          base=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=1" \
+            --jq '.workflow_runs[0].head_sha // empty') || base=''
+          echo "sha=$base" >> "$GITHUB_OUTPUT"
+
+      - name: Select checks
+        id: plan
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || steps.baseline.outputs.sha }}
+        run: node scripts/ci-scope.mjs "$BASE"
+
+      - uses: pnpm/action-setup@v5
+        if: steps.plan.outputs.kind == 'citation'
+      - uses: actions/setup-node@v6
+        if: steps.plan.outputs.kind == 'citation'
+        with:
+          node-version: 22
+      - name: Check citations without building the workspace
+        if: steps.plan.outputs.kind == 'citation'
+        run: |
+          pnpm install --ignore-workspace --frozen-lockfile --ignore-scripts
+          bash meta/scripts/check_version_sync.sh
+          node scripts/check-version-consistency.mjs
+          node --test scripts/tests/check-version-consistency.test.mjs
+          node scripts/check-portable-paths-anti-drift.mjs
+          node scripts/check-shell-boundary-anti-drift.mjs
+
+  build-and-test:
+    needs: scope
+    if: needs.scope.outputs.kind != 'citation'
+    runs-on: ubuntu-latest
+    env:
+      SCOPE: ${{ needs.scope.outputs.kind }}
+      TARGET: ${{ needs.scope.outputs.target }}
     strategy:
       matrix:
-        node-version: [20, 22]
+        node-version: ${{ fromJSON(needs.scope.outputs.nodes) }}
     steps:
       - uses: actions/checkout@v6
 
@@ -23,6 +90,7 @@ jobs:
           cache: pnpm
 
       - name: Install uv + pinned Python codegen tools
+        if: env.SCOPE == 'full'
         run: |
           python3 -m pip install uv
           python3 -m pip install -r meta/scripts/codegen-requirements.txt
@@ -30,6 +98,7 @@ jobs:
       - run: pnpm install --frozen-lockfile
 
       - name: Install PDF tools for project MCP integration tests
+        if: env.SCOPE == 'full' || env.SCOPE == 'package'
         run: |
           sudo apt-get update
           sudo apt-get install -y poppler-utils
@@ -177,29 +246,99 @@ jobs:
           node --test scripts/tests/check-source-language-anti-drift.test.mjs
           node scripts/check-source-language-anti-drift.mjs
 
+      - name: Test CI routing
+        if: matrix.node-version == 22
+        run: node --test scripts/tests/ci-scope.test.mjs
+
       - name: Check codegen drift (meta/schemas ↔ generated)
-        if: ${{ matrix.node-version == 22 }}
+        if: matrix.node-version == 22 && env.SCOPE == 'full'
         run: make codegen-check
 
-      - run: pnpm -r build
+      - name: Build workspace artifacts for integration tests
+        if: env.SCOPE == 'full' || env.SCOPE == 'package'
+        run: pnpm -r build
 
       - name: Check MCP startup and tool inventories over stdio
+        if: env.SCOPE == 'full' || env.SCOPE == 'package'
         run: |
           node --test scripts/tests/hep-smoke.test.mjs
           make smoke
           HEP_ENABLE_ZOTERO=false make smoke
 
-      - run: pnpm --filter @nullius/hep-mcp docs:tool-counts:check
+      - name: Check generated documentation counts
+        if: env.SCOPE == 'full' || env.SCOPE == 'package'
+        run: pnpm --filter @nullius/hep-mcp docs:tool-counts:check
 
-      - run: pnpm -r lint
+      - name: Lint workspace
+        if: env.SCOPE == 'full'
+        run: pnpm -r lint
 
       - name: Check local CLI links and test scripts
+        if: env.SCOPE == 'full' || env.SCOPE == 'package'
         run: node --test scripts/tests/workspace-commands.test.mjs
 
       - name: Vitest suites including cross-component contracts
+        if: env.SCOPE == 'full'
         run: make test-workspace
 
+      - name: Check documentation against the CLI and tool catalogs
+        if: env.SCOPE == 'docs' || env.SCOPE == 'skill'
+        run: |
+          pnpm --filter '@nullius/hep-mcp...' build
+          pnpm --filter @nullius/hep-mcp docs:tool-counts:check
+          pnpm --filter @nullius/hep-mcp exec vitest run tests/docs/docToolDrift.test.ts
+          pnpm --filter @nullius/idea-engine exec vitest run tests/node-revise-card-contract-drift.test.ts
+          pnpm --filter @nullius/orchestrator exec vitest run tests/nullius-cli.test.ts \
+            tests/workflow-acceptance-docs.test.ts tests/notebook-review-guidance.test.ts \
+            tests/orchestrator-mcp-tools-spec.test.ts
+
+      - uses: actions/setup-python@v6
+        if: env.SCOPE == 'skill' || env.SCOPE == 'contracts' || (env.SCOPE == 'package' && matrix.node-version == 22)
+        with:
+          python-version: '3.11'
+      - name: Check Python project contracts
+        if: env.SCOPE == 'contracts'
+        run: |
+          python -m pip install pytest pyyaml pydantic
+          python -m pytest packages/project-contracts/tests meta/tests/test_generated_verification_bindings.py -q
+
+      - uses: julia-actions/setup-julia@v2
+        if: env.SCOPE == 'skill' && startsWith(env.TARGET, 'julia-')
+        with:
+          version: '1'
+      - name: Run the selected skill's tests
+        if: env.SCOPE == 'skill'
+        run: |
+          python -m pip install pytest pyyaml pydantic
+          if [[ "$TARGET" == derivation-verify ]]; then python -m pip install sympy; fi
+          bash scripts/test-ci-skill.sh "$TARGET"
+          case "$TARGET" in
+            research-harness)
+              pnpm --filter @nullius/orchestrator exec vitest run tests/task-brief-navigation.test.ts tests/run-retry-preservation.test.ts ;;
+            idea-allocation)
+              pnpm --filter @nullius/idea-engine exec vitest run tests/import-generated.test.ts ;;
+          esac
+
+      - name: Check the changed package and its transitive dependents
+        if: env.SCOPE == 'package'
+        run: |
+          pnpm --filter "...@nullius/$TARGET" --fail-if-no-match lint
+          pnpm --filter "...@nullius/$TARGET" --fail-if-no-match test
+
+      - name: Check Python consumers outside the pnpm dependency graph
+        if: env.SCOPE == 'package' && matrix.node-version == 22
+        run: |
+          case "$TARGET" in
+            idea-engine) skills=(idea-generation idea-allocation idea-pairwise-match idea-posterior) ;;
+            arxiv-mcp|openalex-mcp|literature-workflows) skills=(research-team) ;;
+            *) exit 0 ;;
+          esac
+          python -m pip install pytest pyyaml pydantic
+          for skill in "${skills[@]}"; do bash scripts/test-ci-skill.sh "$skill"; done
+
   python-contracts-test:
+    needs: scope
+    if: needs.scope.outputs.kind == 'full'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -276,7 +415,21 @@ jobs:
       - name: Python tests (review-swarm skill suite)
         run: python -m pytest skills/review-swarm/tests -q
 
+      - uses: julia-actions/setup-julia@v2
+        if: contains(needs.scope.outputs.skills, 'julia-')
+        with:
+          version: '1'
+      - name: Include changed skills outside the standard suites
+        if: needs.scope.outputs.skills != ''
+        env:
+          SKILLS: ${{ needs.scope.outputs.skills }}
+        run: |
+          read -ra names <<< "$SKILLS"
+          for skill in "${names[@]}"; do bash scripts/test-ci-skill.sh "$skill" --supplement; done
+
   skills-market-checks:
+    needs: scope
+    if: contains(fromJSON('["full", "market", "skill"]'), needs.scope.outputs.kind)
     runs-on: ubuntu-latest
     defaults:
       run:
