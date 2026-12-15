@@ -38,9 +38,15 @@ Supported platforms:
 
 For computational Julia libraries, the catalog includes
 [`julia-package`](../../skills/julia-package/SKILL.md) for public interfaces,
-numerical contracts and lifecycle checks, and
+numerical contracts and lifecycle checks,
+[`julia-debug`](../../skills/julia-debug/SKILL.md) for reproduction, test
+selection and state-dependent failures, and
 [`julia-perf`](../../skills/julia-perf/SKILL.md) for kernel discipline and
-performance measurements. Both support standalone use.
+performance measurements. Use [`julia-runtime`](../../skills/julia-runtime/SKILL.md)
+for process ownership, parallel edits and independent replay. Its `doctor`
+reports Julia tool sources and its explicit `prepare` command provisions an
+isolated diagnostic package directory. These skills
+work outside managed research projects.
 
 Use the runner’s `--check-client` option without a prompt for an offline check of the selected executable and its interface. CLI runners use the executable selected on PATH or through the runner’s explicit override. When a client rejects a required option, the diagnostic identifies the executable and suggests checking the client installation. When a structured response uses an unfamiliar format, check for a compatible Nullius runner update. Authentication and service failures have separate diagnostics.
 

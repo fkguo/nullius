@@ -305,8 +305,14 @@ hep-mcp 不提供草稿渲染、项目导出或论文打包工具；稿件在项
 
 开发 Julia 计算程序包时，使用 [`julia-package`](../skills/julia-package/SKILL.md)
 检查接口、依赖、数值状态、测试和文档，并为计算内核组合
-[`julia-perf`](../skills/julia-perf/SKILL.md)。两者可以独立于研究状态系统使用。
+[`julia-perf`](../skills/julia-perf/SKILL.md)。遇到异常、漏测或结果随调用顺序变化时，
+使用 [`julia-debug`](../skills/julia-debug/SKILL.md) 复现并缩小失败案例。需要反复执行时，用 [`julia-runtime`](../skills/julia-runtime/SKILL.md) 为每个任务分配独立进程，并在新进程中复核。四者均可独立于研究状态系统使用。
 已有外部项目的常驻指令不会随模板自动更新；需要时显式添加这条路由。
+
+在陌生的 Julia 环境中，将 `RT` 设为 `julia-runtime/scripts/runtime.py` 的绝对路径，
+在目标项目中执行 `python3 "$RT" doctor --project .`。它只读检查依赖和工具来源。
+没有可用的 Kaimon 会话时可用日志和本地复现，未配置 JuliaDaemon 时可直接开新进程。
+如果确实需要 JET、JuliaInterpreter 或 TestRunner，见[独立工具配置](../skills/julia-runtime/references/sessions.md#prepare-diagnostic-tools)。
 
 - 若提示 `output_dir requires project_root`：同时传入已初始化项目的绝对 `project_root`。
 - 若提示输出文件已存在（`already exists`）：工具从不覆盖已有输出；换一个新的 `output_dir`（或新的文件名）再调用，旧结果保持原样。调用失败时会撤回本次已发布的文件；若清理失败，错误会写明残留：已发布的文件删不掉时，错误为 UNSAFE_FS，写明输出不完整并在 `files_left` 中列出它们（残留的暂存文件列在 `staging_left`）；只有暂存文件删不掉时，保留原错误并附 `staging_left`；无法识别的暂存文件在 `staging_path` 中给出；删除之后若无法刷盘，错误为 UNSAFE_FS，说明清理可能经不起崩溃，并在 `unflushed_directories` 中列出相应目录。只有在发布途中服务进程崩溃，才可能留下未被报告的不完整文件。这两种情况下，删除这些文件或换新的 `output_dir` 即可。

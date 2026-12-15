@@ -40,6 +40,24 @@ Scratch for disposable managed caches when appropriate. Important user output
 belongs at a caller-selected path. Builds, tests and importing a package should
 not modify installed package source.
 
+## Focused checks
+
+- For vector indexing by a vector, verify both the result axes promised by
+  the indexing interface and the mapping from each result index through the
+  index vector. Exercise a nontrivial permutation, duplicates, an empty
+  selection and offset axes if supported. Check a view separately from a
+  copy. For joint loops, establish compatible axes before using unchecked
+  access. Run the failing case again with `--check-bounds=yes`.
+- Test task coordination with a channel, event or handshake. Force the
+  consumer to wait until the producer reaches a known point, inject a
+  producer failure, and assert that the failure reaches the caller. Join
+  spawned work. A fixed sleep cannot demonstrate readiness.
+- During iteration, rerun the smallest failing unit and an unaffected
+  neighboring case. Check the package path using `pathof` and the test-only
+  imports. Confirm the intended assertions executed. Use the real package
+  test command with its test dependencies as the final check. Verify changed
+  doctests using the docs environment, including their setup and output.
+
 ## Tests and CI
 
 Create focused regressions through public entrypoints; verify a numerical change

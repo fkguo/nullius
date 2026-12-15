@@ -19,6 +19,8 @@ Read the section relevant to the current operation. Commands and script paths ar
 - If a compute environment, tool build, or documented invocation is new, rebuilt, or reconfigured, pass the three-layer readiness validation (see [compute readiness](compute-readiness.md)) before routing real work onto it.
 - If the task is Markdown formatting, Markdown math escaping, generated TOC LaTeX cleanup, link/citation clickability, or pre-handoff note hygiene, invoke `markdown-hygiene` first, then rerun the relevant project gate.
 - If developing or auditing a Julia computational package, use [`julia-package`](../../julia-package/SKILL.md) for its API, numerical contracts and package lifecycle; combine with `julia-perf` for kernels and performance claims.
+- For Julia session reuse, parallel tasks, cache isolation or fresh execution, use [`julia-runtime`](../../julia-runtime/SKILL.md). Use its read-only `doctor` when the environment is unknown or tools are missing. Verify live sessions through the host.
+- For Julia exceptions, missed tests or unexpected numerical differences, use [`julia-debug`](../../julia-debug/SKILL.md) to reproduce the failure and check the repair.
 - For scientific sources, use the available original-file access and the relevant
   provider capabilities. `hep-mcp` supplies physics metadata, sources and citation
   graphs. Route fixed-source reading, reference resolution and literature surveys

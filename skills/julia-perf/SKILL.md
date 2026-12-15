@@ -11,10 +11,21 @@ Use this skill as the default performance guardrail for Julia numerical coding.
 It applies performance-first coding discipline continuously, and it can escalate to evidence-first benchmark gating when you need to prove speedup or detect regressions.
 
 For package interfaces, dependency policy, concurrency, tests and documentation,
-also use [`julia-package`](../julia-package/SKILL.md). Concrete hot storage and
+also use `julia-package`. Concrete hot storage and
 generic public arguments are compatible: abstract signatures normally specialize
 for concrete calls. Performance does not justify silently narrowing supported
 precision, array axes or mathematical scope.
+If an optimized path fails, diverges from the reference or depends on execution
+order, use [`julia-debug`](../julia-debug/SKILL.md) to isolate a counterexample.
+Recheck equivalence and benchmark outside the debugger after correction.
+
+For an unfamiliar Julia environment, check `julia-runtime` `doctor` before
+profiling. Keep diagnostic tools outside the benchmark environment.
+For repeated profiling use [julia-runtime](../julia-runtime/SKILL.md) with
+one process per task. Separate compilation, warm execution and allocation
+sampling. See [headless profiles](references/profiling.md) for a concrete
+driver. Measure cold loads and invalidations in independent processes
+without Revise. Do not time the session manager as a kernel benchmark.
 
 ## When to use
 
@@ -125,8 +136,10 @@ suites, benchmark execution failure, deadline exhaustion and a violated declared
 regression limit. Usage/configuration errors use `exit 3`.
 
 `exit 0` means `BASELINE_CREATED` or a declared-threshold `PASS`; inspect the
-verdict. Missing thresholds or a missing resolved environment leave the comparison
-`UNVERIFIED` (`exit 2`). A threshold pass covers only the descriptive measurement
+verdict. A manifest present on only one side makes the baseline incomparable.
+For otherwise matching runs, missing thresholds or no resolved manifest on
+either side leave the comparison `UNVERIFIED` (`exit 2`) unless a declared
+threshold fails. A threshold pass covers only the descriptive measurement
 limits. The script always reports `claim_verified=false`: inference diagnosis,
 numerical equivalence and suitable uncertainty evidence are external obligations.
 
@@ -234,7 +247,7 @@ Parallel writers:
   compressed actions, original-norm checks and memory-aware scaling.
 - `references/performance-tips-map.md`:
   Julia manual tip-to-check mapping schema and required starter entries.
-- [`julia-package/references/ecosystem-patterns.md`](../julia-package/references/ecosystem-patterns.md):
+- `julia-package/references/ecosystem-patterns.md`:
   Source-derived checks for workspace reuse, output costs, adapters,
   specialization and bounded precompilation.
 - `references/structured-and-device-work.md`:

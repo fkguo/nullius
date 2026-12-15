@@ -114,12 +114,18 @@ HEP 包的[本地开发评测](../packages/hep-mcp/tests/eval/RESEARCH_QUALITY_P
 ### Julia 包的验证范围
 
 Julia 包的接口与生命周期规范见 [`julia-package`](../skills/julia-package/SKILL.md)，
+异常定位、局部测试和状态复用检查见 [`julia-debug`](../skills/julia-debug/SKILL.md)，
 性能测量见 [`julia-perf`](../skills/julia-perf/SKILL.md)。包测试、数值结果验收和
 性能声明分别核验；benchmark 执行成功或阈值通过不单独构成速度声明的完整证据。
 
-性能测量工具的定向回归可运行：
+调试工具的测试需要 Python 3.11 或更高版本和 Julia。若设置 `JULIA_DEBUG_TEST_TOOLS`
+指向兼容的 TestRunner、JET 和 JuliaInterpreter 环境，还会运行对应的集成测试。
+[运行时管理](../skills/julia-runtime/SKILL.md) 的常驻会话测试还需要预先配置 JuliaDaemon 并设置 `NULLIUS_TEST_JLD=1`。
+将 `NULLIUS_TEST_JETLS_ARCHIVE` 指向[固定版本的源码归档](../skills/julia-runtime/references/sessions.md#prepare-diagnostic-tools)，
+可在临时目录测试离线安装、并行准备、重复使用和文件损坏后的拒绝行为。测试不会自行下载归档。
 
 ```bash
+python3 -m pytest -q skills/julia-runtime/tests skills/julia-debug/tests
 julia --startup-file=no --project=skills/julia-perf/scripts skills/julia-perf/tests/runtests.jl
 ```
 

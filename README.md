@@ -117,7 +117,8 @@ Within project-local truth, `research_plan.md#Current Status` is the human statu
 Skill source and distribution are separate surfaces:
 
 - `skills/` holds checked-in skill source and manuals.
-- For Julia computational libraries, [`julia-package`](skills/julia-package/SKILL.md) covers APIs, numerical contracts and package lifecycle; [`julia-perf`](skills/julia-perf/SKILL.md) covers kernel discipline and reproducible performance evidence.
+- Use [`julia-runtime`](skills/julia-runtime/SKILL.md) for isolated Julia sessions and fresh replay. For Julia computational libraries, [`julia-package`](skills/julia-package/SKILL.md) covers APIs, numerical contracts and package lifecycle. Use [`julia-debug`](skills/julia-debug/SKILL.md) for exceptions, missed tests and numerical discrepancies. [`julia-perf`](skills/julia-perf/SKILL.md) covers kernel discipline and reproducible performance evidence.
+  The runtime skill's `doctor` checks tool availability without installing packages. Its explicit `prepare` command keeps optional diagnostics outside the research project.
 - [`cursor-runner`](skills/cursor-runner/SKILL.md) runs a single file-based prompt through a model selected from the local Cursor account.
 - `packages/skills-market` is the installer/distribution control plane; it does not mean those skills are preinstalled in a client runtime.
 - `research-harness` is the market-listed thin entry skill for external research projects. Its market entry declares `research-team`, `markdown-hygiene` and other skill packs in `depends_on` (installed with it unless `--no-deps` is passed) and `hep-mcp` as a non-skill dependency that the installer only reports as a preflight warning (a hard failure only with `--strict-deps`); `hep-mcp` itself remains a separate capability that the host client provides or installs independently.

@@ -29,7 +29,7 @@ execute JET, inspect these patterns, or verify numerical equivalence automatical
 | Task granularity | Include scheduling, placement, useful parallel work and final retrieval. | More tasks and copied fixed cutoffs are not evidence of better throughput. |
 
 For supported types, aliasing, cache invalidation and concurrency contracts, read
-[julia-package](../../julia-package/SKILL.md). For result-bearing numerical
-acceptance, use [numerical-reliability-gate](../../numerical-reliability-gate/SKILL.md).
+`julia-package`. For result-bearing numerical
+acceptance, use `numerical-reliability-gate`.
 Performance findings block when they violate correctness, an agreed resource
 budget or a measured regression, not because a regex found a stylistic pattern.

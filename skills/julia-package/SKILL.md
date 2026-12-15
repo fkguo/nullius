@@ -114,6 +114,19 @@ for the corresponding correctness and measurement boundaries.
 
 ## Verification proportional to the change
 
+- Start with the reporter's Julia version, checkout, test environment and
+  input. Distinguish a defect, a documented limitation and an unreproduced
+  report before editing. Use [julia-runtime](../julia-runtime/SKILL.md)
+  `doctor` for unknown tool availability. Keep diagnostic packages outside
+  the target project. Use a dedicated process to
+  iterate on a focused driver. Check the actual imported file and dispatch.
+  Rerun the package's native test entry in a fresh process before acceptance.
+- For an indexing change, check the axes of the index object as well as the
+  source. For concurrency, synchronize on an observable event, including
+  failure, with a bounded wait. See [focused checks](references/lifecycle.md#focused-checks).
+- For a failing or unexpectedly skipped test, exception or state-dependent
+  result, use [`julia-debug`](../julia-debug/SKILL.md) to isolate the triggering
+  call history. Preserve the failing case as a package regression.
 - A bug fix needs a regression that fails on the defective behavior, preferably
   through the public entrypoint. Cover boundaries and non-default configurations
   touched by the change, rather than reproducing the implementation in a test.
@@ -150,9 +163,9 @@ invented test passes or timings. Do not auto-apply broad project changes during
 an audit or publish/release merely because the package is ready.
 
 For research results, use available specialist gates only at their relevant
-boundary: [`numerical-reliability-gate`](../numerical-reliability-gate/SKILL.md) for
-result-bearing numbers, [`derivation-verify`](../derivation-verify/SKILL.md) for
-load-bearing formula changes, and [`research-integrity`](../research-integrity/SKILL.md)
+boundary: `numerical-reliability-gate` for
+result-bearing numbers, `derivation-verify` for
+load-bearing formula changes, and `research-integrity`
 before promoting conclusions. If a required specialist is unavailable, retain
 the evidence and state the limitation. Ordinary package maintenance remains
 usable without a shared control plane.

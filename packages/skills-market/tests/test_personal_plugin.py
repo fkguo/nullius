@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -54,6 +55,28 @@ def packed(tmp_path):
     return source, output, manifest
 
 
+def test_julia_links_resolve_in_individual_installations(packed):
+    source, output, _ = packed
+    catalog = load_packages(source / "packages/skills-market")
+    root = (output / "skills").resolve()
+
+    def closure(name, ancestors=()):
+        assert name not in ancestors, (*ancestors, name)
+        result = {name}
+        for dep in catalog[name].get("depends_on", {}):
+            result.update(closure(dep, (*ancestors, name)))
+        return result
+
+    for name in ("julia-package", "julia-perf", "julia-debug", "julia-runtime"):
+        available = closure(name)
+        for doc in (root / name).rglob("*.md"):
+            for link in re.findall(r"\]\((\.\./[^)# ]+)", doc.read_text()):
+                target = (doc.parent / link).resolve()
+                assert target.is_file() and target.relative_to(root).parts[0] in available, (doc, link)
+    assert "julia-runtime" in closure("julia-debug")
+    assert (root / "julia-runtime/scripts/module_sources.jl").is_file()
+
+
 def test_complete_source_payload_and_manifests(packed):
     source, output, manifest = packed
     expected_skills = sorted(
@@ -61,7 +84,7 @@ def test_complete_source_payload_and_manifests(packed):
         if package["package_type"] == "skill-pack"
     )
     assert manifest["skill_ids"] == expected_skills
-    assert "julia-package" in expected_skills
+    assert {"julia-package", "julia-debug", "julia-perf", "julia-runtime"} <= set(expected_skills)
     assert sorted(p.name for p in (output / "skills").iterdir()) == manifest["skill_ids"]
     assert manifest["source_dirty"] is True
     assert set(manifest) == {"format", "format_version", "source_commit", "source_dirty", "skill_ids", "files"}
@@ -80,7 +103,17 @@ def test_complete_source_payload_and_manifests(packed):
                      "research-harness/scripts/check_launch_authorization.py",
                      "research-harness/scripts/compute_job_probe.py",
                      "research-harness/scripts/independent_reproduction_check.py",
-                     "research-team/FULL_VALIDATION_CONTRACT.md"]:
+                     "research-team/FULL_VALIDATION_CONTRACT.md",
+                     "julia-runtime/scripts/runtime.py",
+                     "julia-runtime/scripts/capabilities.py",
+                     "julia-runtime/scripts/doctor.jl",
+                     "julia-runtime/scripts/observe.jl",
+                     "julia-runtime/scripts/module_sources.jl",
+                     "julia-debug/scripts/run_debug.py",
+                     "julia-debug/scripts/probe.jl",
+                     "julia-debug/scripts/check_state.jl",
+                     "julia-debug/scripts/check_modules.jl",
+                     "julia-debug/references/live.md"]:
         assert (output / "skills" / required).is_file()
     for host in ("codex", "claude"):
         config = json.loads((output / f".{host}-plugin/plugin.json").read_text())

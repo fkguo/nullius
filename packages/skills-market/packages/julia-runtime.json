@@ -1,0 +1,47 @@
+{
+  "package_id": "julia-runtime",
+  "package_type": "skill-pack",
+  "repo": "nullius/skills-market",
+  "channel": "dev",
+  "version": "0.1.0",
+  "summary": "Manage Julia process ownership, runtime identity, cache isolation and fresh replay.",
+  "platforms": [
+    "claude_code",
+    "codex",
+    "kimi_code",
+    "opencode"
+  ],
+  "source_path": "skills/julia-runtime/SKILL.md",
+  "install": {
+    "claude_code": "Link into ~/.claude/skills or install via marketplace when available.",
+    "codex": "Link into ~/.codex/skills for Codex native discovery.",
+    "kimi_code": "Link into ~/.kimi-code/skills for Kimi Code discovery.",
+    "opencode": "Link into ~/.config/opencode/skills for OpenCode discovery."
+  },
+  "source": {
+    "repo": "nullius/skills",
+    "ref": "main",
+    "subpath": "skills/julia-runtime",
+    "include": [
+      "SKILL.md",
+      "references/**",
+      "agents/**",
+      "scripts/**"
+    ],
+    "exclude": [
+      "**/tests/**",
+      "**/test/**",
+      "**/tmp/**",
+      "**/.pytest_cache/**",
+      "**/__pycache__/**",
+      "**/*.pyc",
+      "**/.DS_Store",
+      "team/*",
+      "team/**/*",
+      "process/*",
+      "process/**/*",
+      ".tmp*/*",
+      ".tmp*/**/*"
+    ]
+  }
+}

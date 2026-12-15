@@ -1,0 +1,4 @@
+interface:
+  display_name: "Julia Debug"
+  short_description: "Reproduce Julia failures and isolate numerical errors"
+  default_prompt: "Use $julia-debug to isolate this Julia failure and verify the correction with the original entry point."

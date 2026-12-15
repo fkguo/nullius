@@ -1,6 +1,6 @@
 {
-  "index_version": "1.4.0",
-  "updated_at": "2026-11-16T00:00:00Z",
+  "index_version": "1.6.0",
+  "updated_at": "2026-12-15T00:00:00Z",
   "packages": [
     "citation-triangulation.json",
     "claim-grounding.json",
@@ -19,8 +19,10 @@
     "idea-generation.json",
     "idea-pairwise-match.json",
     "idea-posterior.json",
+    "julia-debug.json",
     "julia-package.json",
     "julia-perf.json",
+    "julia-runtime.json",
     "kimi-cli-runner.json",
     "literature-graph-builder.json",
     "literature-to-package.json",

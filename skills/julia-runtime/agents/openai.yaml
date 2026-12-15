@@ -1,0 +1,4 @@
+interface:
+  display_name: "Julia Runtime"
+  short_description: "Manage isolated Julia sessions and fresh runs"
+  default_prompt: "Use $julia-runtime to run this Julia task with explicit session ownership and verify it in a fresh process."

@@ -2,7 +2,7 @@
 
 Apply these checks only when the implementation exposes the corresponding
 optimization. The source examples are summarized in
-[julia-package sources](../../julia-package/references/sources.md); they do not
+`julia-package/references/sources.md`; they do not
 require adopting a symbolic framework, accelerator or task scheduler.
 
 ## Symbolic transformations and generated kernels

@@ -138,6 +138,16 @@
         "research-team": ">=0.1.3 <0.2.0"
       }
     },
+    "julia-debug": {
+      "type": "skill-pack",
+      "repo": "nullius/skills-market",
+      "channel": "dev",
+      "version": "0.1.0",
+      "source_path": "skills/julia-debug/SKILL.md",
+      "depends_on": {
+        "julia-runtime": ">=0.1.0 <0.2.0"
+      }
+    },
     "julia-package": {
       "type": "skill-pack",
       "repo": "nullius/skills-market",
@@ -153,7 +163,18 @@
       "repo": "nullius/skills-market",
       "channel": "dev",
       "version": "0.1.0",
-      "source_path": "skills/julia-perf/SKILL.md"
+      "source_path": "skills/julia-perf/SKILL.md",
+      "depends_on": {
+        "julia-debug": ">=0.1.0 <0.2.0",
+        "numerical-reliability-gate": ">=0.1.0 <0.2.0"
+      }
+    },
+    "julia-runtime": {
+      "type": "skill-pack",
+      "repo": "nullius/skills-market",
+      "channel": "dev",
+      "version": "0.1.0",
+      "source_path": "skills/julia-runtime/SKILL.md"
     },
     "kimi-cli-runner": {
       "type": "skill-pack",

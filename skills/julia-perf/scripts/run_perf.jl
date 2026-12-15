@@ -1,4 +1,38 @@
 #!/usr/bin/env julia
+function selected_manifest(project)
+    # Ask the actual Julia loader: this honors explicit manifest paths,
+    # version-specific names/precedence, and shared workspace-root manifests.
+    isdefined(Base, :project_file_manifest_path) || error("This Julia runtime has no read-only loader manifest selector; comparison unavailable")
+    return project === nothing ? nothing : Base.project_file_manifest_path(project)
+end
+
+function manifest_records(doc, manifest_path)
+    declared_format = haskey(doc, "manifest_format")
+    records = declared_format ? get(doc, "deps", Dict()) : doc
+    records isa AbstractDict || error("Invalid Julia manifest $(repr(manifest_path)) at key \"deps\". Expected a [deps] table.")
+    for (name, entries) in records
+        if !(entries isa AbstractVector && !isempty(entries) && all(entry -> entry isa AbstractDict, entries))
+            key = declared_format ? "deps.$name" : name
+            expected = declared_format ? "Expected [[deps.PackageName]] tables." :
+                "Without manifest_format, each top-level key must define one or more [[PackageName]] tables."
+            error("Invalid Julia manifest $(repr(manifest_path)) at key $(repr(key)). $expected Restore the manifest or regenerate it with Julia Pkg.")
+        end
+    end
+    return records
+end
+
+# Even loading a standard library can fail on a malformed manifest.
+# Check the CLI environment using Julia's loader before importing packages.
+if abspath(PROGRAM_FILE) == abspath(@__FILE__) && isdefined(Base, :parsed_toml)
+    try
+        path = selected_manifest(Base.active_project())
+        path === nothing || manifest_records(Base.parsed_toml(path), path)
+    catch err
+        println(stderr, "ERROR: ", sprint(showerror, err))
+        exit(3)
+    end
+end
+
 using Dates, SHA, TOML, Statistics, LinearAlgebra
 using BenchmarkTools, JSON3
 
@@ -169,22 +203,35 @@ end
 function file_hashes(base, paths)
     paths isa AbstractVector || error("input_files/source_files must be arrays")
     entries = Pair{String,String}[]
+    ancestors = Set{String}()
+    function visit(path)
+        key = relpath(path, base)
+        if isdir(path)
+            target = realpath(path)
+            target in ancestors && error("directory cycle in fingerprint: $path")
+            push!(ancestors, target)
+            islink(path) && push!(entries, key * "/" => hash_json([readlink(path), target]))
+            for name in readdir(path)
+                name == ".git" && continue
+                visit(joinpath(path, name))
+            end
+            delete!(ancestors, target)
+        elseif isfile(path)
+            digest = sha256_file(path)
+            push!(entries, key => (islink(path) ? hash_json([readlink(path), realpath(path), digest]) : digest))
+        else
+            error("missing or unsupported fingerprint input: $path")
+        end
+    end
     for relative in paths
         path = resolve_path(base, relative)
         path === nothing && error("empty path in file list")
-        if isdir(path)
-            for (directory, subdirs, files) in walkdir(path)
-                filter!(x -> x != ".git", subdirs)
-                for filename in files
-                    file = joinpath(directory, filename)
-                    push!(entries, relpath(file, base) => sha256_file(file))
-                end
-            end
-        elseif isfile(path)
-            push!(entries, relpath(path, base) => sha256_file(path))
-        else
-            error("fingerprinted path does not exist: $path")
-        end
+        # A declared input can cross a directory link before the first
+        # traversed file. Compare its resolved location relative to the base.
+        logical = relpath(path, base)
+        resolved = relpath(realpath(path), realpath(base))
+        logical == resolved || push!(entries, logical * "/." => hash_json(resolved))
+        visit(path)
     end
     sort!(entries; by=first)
     return Dict(entries)
@@ -218,13 +265,10 @@ function runtime_fingerprint(source_root=nothing; project=Base.active_project())
     opts = Base.JLOptions()
     image_pointer = opts.image_file
     image_path = image_pointer == C_NULL ? nothing : unsafe_string(image_pointer)
-    # Ask the actual Julia loader: this honors explicit manifest paths,
-    # version-specific names/precedence, and shared workspace-root manifests.
-    isdefined(Base, :project_file_manifest_path) || error("This Julia runtime has no read-only loader manifest selector; comparison unavailable")
-    manifest_path = project === nothing ? nothing : Base.project_file_manifest_path(project)
+    manifest_path = selected_manifest(project)
     deps = Dict{String,Any}()
-    records = manifest_path === nothing ? Dict() : get(TOML.parsefile(manifest_path), "deps", Dict())
-    for (name, entries) in records
+    doc = manifest_path === nothing ? Dict() : TOML.parsefile(manifest_path)
+    for (name, entries) in manifest_records(doc, manifest_path)
         dep_records = Any[]
         for info in entries
             source_hash = nothing
@@ -236,7 +280,14 @@ function runtime_fingerprint(source_root=nothing; project=Base.active_project())
                     # Extensions, build scripts, generated/native libraries,
                     # and other loaded files can live outside src. Conservatively
                     # fingerprint the entire path dependency except .git.
-                    source_hash = hash_json(file_hashes(source, ["."]))
+                    files = if isfile(source)
+                        file_hashes(dirname(source), [basename(source)])
+                    else
+                        paths = ["."]
+                        haskey(info, "entryfile") && push!(paths, info["entryfile"])
+                        file_hashes(source, paths)
+                    end
+                    source_hash = hash_json(Dict("root" => realpath(source), "files" => files))
                 end
             end
             push!(dep_records, Dict("uuid" => get(info, "uuid", nothing), "version" => get(info, "version", nothing),
@@ -263,12 +314,20 @@ end
 function make_manifest(cfg, config_path, suite_path, cases, protocol, out_dir)
     base = dirname(config_path)
     source_root = resolve_path(base, nested(cfg, ["target", "source_root"], "."))
-    source_files = nested(cfg, ["target", "source_files"], [p for p in ("src", "Project.toml", "Manifest.toml") if ispath(joinpath(source_root, p))])
+    source_root !== nothing && isdir(source_root) || error("target.source_root must be a directory")
+    defaults = [p for p in ("src", "Project.toml", "Manifest.toml") if ispath(joinpath(source_root, p))]
+    # A standalone suite can itself define the kernel. Record it explicitly
+    # when no separate target was requested and there is no package source.
+    if !haskey(cfg, "target") && !("src" in defaults)
+        push!(defaults, relpath(suite_path, source_root))
+    end
+    hashes = file_hashes(source_root, nested(cfg, ["target", "source_files"], defaults))
+    require_source_files(hashes)
     return Dict{String,Any}(
         "schema_version" => 2, "tool" => "julia-perf", "timestamp_utc" => utcnow(),
         "config_sha256" => sha256_file(config_path), "suite_sha256" => sha256_file(suite_path),
         "runner_sha256" => sha256_file(@__FILE__), "source_root" => source_root,
-        "source_files" => file_hashes(source_root, source_files), "git" => git_evidence(source_root),
+        "source_files" => hashes, "git" => git_evidence(source_root),
         "runtime" => runtime_fingerprint(source_root), "protocol" => protocol,
         "case_evals" => Dict(name => case_evals(workload, protocol) for (name, workload) in cases),
         "input_files" => file_hashes(base, nested(cfg, ["benchmark", "input_files"], String[])),
@@ -291,6 +350,12 @@ function validate_hash_map(value, label)
     end
 end
 
+function require_source_files(hashes)
+    # Entries for linked directories record location only.
+    any(k -> !endswith(k, "/") && !endswith(k, "/."), keys(hashes)) ||
+        error("target.source_files must identify at least one file")
+end
+
 function validate_baseline_manifest(manifest)
     manifest isa AbstractDict || error("baseline manifest is missing")
     required = ("schema_version", "tool", "timestamp_utc", "config_sha256", "suite_sha256",
@@ -309,6 +374,7 @@ function validate_baseline_manifest(manifest)
         manifest[key] isa AbstractString && !isempty(strip(manifest[key])) || error("invalid baseline $key")
     end
     validate_hash_map(manifest["source_files"], "source_files")
+    require_source_files(manifest["source_files"])
     validate_hash_map(manifest["input_files"], "input_files")
     git = manifest["git"]
     git isa AbstractDict && haskey(git, "revision") && haskey(git, "dirty") || error("invalid baseline git evidence")
@@ -473,11 +539,16 @@ function main(args)
         # ARGS. Public parse_args never accepts a supervisor-bypass flag.
         child_code = "include(" * repr(abspath(@__FILE__)) * "); cfg=TOML.parsefile(ARGS[1]); exit(worker_main(Dict(\"save_baseline\"=>ARGS[3]==\"true\"), cfg, ARGS[1], ARGS[2]))"
         # julia_cmd preserves compiler options, but does not propagate -t.
-        thread_pools = "$(Threads.nthreads(:default)),$(Threads.nthreads(:interactive))"
+        # Julia 1.10 rejects an explicit zero-sized second pool.
+        interactive = Threads.nthreads(:interactive)
+        thread_pools = string(Threads.nthreads(:default))
+        interactive > 0 && (thread_pools *= ",$interactive")
         options = Base.JLOptions()
         # Zero is the runtime's automatic-GC sentinel, not a valid CLI count.
         gc_args = options.nmarkthreads > 0 ? ["--gcthreads=$(options.nmarkthreads),$(options.nsweepthreads)"] : String[]
-        child = run(`$(Base.julia_cmd()) $project_arg --threads=$thread_pools $gc_args --startup-file=no -e $child_code $child_args`; wait=false)
+        cmd = `$(Base.julia_cmd()) $project_arg --threads=$thread_pools $gc_args --startup-file=no -e $child_code $child_args`
+        # A stacked environment can shadow the exact UUID in the benchmark manifest.
+        child = run(addenv(cmd, "JULIA_LOAD_PATH" => (Sys.iswindows() ? "@;@stdlib" : "@:@stdlib")); wait=false)
         done = timedwait(() -> process_exited(child), deadline; pollint=0.05)
         if done == :timed_out
             kill(child, Base.SIGKILL)

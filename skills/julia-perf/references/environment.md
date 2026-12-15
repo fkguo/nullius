@@ -25,6 +25,11 @@ Use the environment that actually loads the candidate package and benchmark
 dependencies. Instantiate before running measurements; the runner does not add,
 resolve, or mutate dependencies. For a package-specific benchmark environment,
 declare `BenchmarkTools` and `JSON3` there and use `--project` for that environment.
+The worker starts with the active project and standard library on `LOAD_PATH`.
+Declare benchmark dependencies there, including any local package under test.
+Local dependencies outside the candidate are fingerprinted through directory
+links. A broken link or directory cycle prevents a comparison. Create a new
+baseline when the runner changes.
 
 ## Diagnostic boundary
 

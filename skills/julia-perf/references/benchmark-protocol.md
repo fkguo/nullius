@@ -54,7 +54,8 @@ parameter and size types in the intended use. Measure fresh-process first calls
 separately when latency matters, including any extension loading required by
 the consumer. Precompile directives do not establish lower latency by themselves.
 This runner supplies warmed trials only; cold/precompile measurements need a
-separate protocol. See [ecosystem-patterns.md](../../julia-package/references/ecosystem-patterns.md).
+separate protocol. For additional examples see the optional `julia-package`
+skill's `references/ecosystem-patterns.md`.
 
 For asynchronous/device/task workloads, a benchmarkable operation must wait for
 the claimed work to complete. Include transfers and result materialization when
@@ -89,6 +90,12 @@ The embedded manifest must retain well-formed schema/tool, timestamp, config,
 source-root/file hashes, Git evidence, output and limitation fields as well as
 the comparison signature. Source/config hashes can differ between reference
 and candidate; their absence is not a supported way to make a comparison pass.
+Set `target.source_root` to the actual candidate package directory when it
+is a path dependency. Other path dependencies stay fixed. Declare all
+implementation files in `target.source_files`. An empty source record is
+rejected. For a standalone suite without a target section or a local `src`
+directory the runner records the suite itself as source. Declare a target
+explicitly if any implementation is defined elsewhere.
 Format checks do not authenticate a caller-supplied record or prove undeclared
 inputs were captured.
 Historical arrays lacking provenance remain readable as historical evidence;
