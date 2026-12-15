@@ -66,6 +66,9 @@ jobs:
           bash meta/scripts/check_version_sync.sh
           node scripts/check-version-consistency.mjs
           node --test scripts/tests/check-version-consistency.test.mjs
+
+      - name: Check source privacy, portable paths and shell boundaries for every scope
+        run: |
           node scripts/check-portable-paths-anti-drift.mjs
           node scripts/check-shell-boundary-anti-drift.mjs
 
@@ -109,10 +112,6 @@ jobs:
           node --test scripts/tests/instruction-documents.test.mjs
           node scripts/check-instruction-documents-anti-drift.mjs
 
-      - name: Check shell boundary anti-drift
-        if: ${{ matrix.node-version == 22 }}
-        run: node scripts/check-shell-boundary-anti-drift.mjs
-
       - name: Check atomic-write anti-drift (ART-03)
         if: ${{ matrix.node-version == 22 }}
         run: node scripts/check-atomic-write-anti-drift.mjs
@@ -140,11 +139,9 @@ jobs:
           node scripts/check-version-consistency.mjs
           node --test scripts/tests/check-version-consistency.test.mjs
 
-      - name: Check source privacy and portable paths anti-drift
+      - name: Test source privacy and portable paths checker
         if: ${{ matrix.node-version == 22 }}
-        run: |
-          node --test scripts/tests/check-portable-paths-anti-drift.test.mjs
-          node scripts/check-portable-paths-anti-drift.mjs
+        run: node --test scripts/tests/check-portable-paths-anti-drift.test.mjs
 
       - name: Check per-run test temporary root (wiring + cleanup behavior)
         if: ${{ matrix.node-version == 22 }}

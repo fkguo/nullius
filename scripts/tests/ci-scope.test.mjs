@@ -116,6 +116,9 @@ test('workflow binds cumulative baselines, full release checks, and scoped downs
   const citation = scope.find(s => s.run?.includes('check-version-consistency.mjs'));
   assert.match(citation.if, /'citation'/);
   assert.doesNotMatch(citation.run, /make test|pnpm -r/);
+  for (const guard of ['portable-paths', 'shell-boundary']) {
+    assert.ok(scope.some(s => !s.if && s.run?.includes('node scripts/check-' + guard + '-anti-drift.mjs')));
+  }
   for (const name of ['build-and-test', 'python-contracts-test', 'skills-market-checks']) {
     assert.equal(jobs[name].needs, 'scope');
     assert.ok(jobs[name].if);
