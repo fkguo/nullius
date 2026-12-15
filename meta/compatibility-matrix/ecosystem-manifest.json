@@ -95,7 +95,7 @@
       "type": "tool-pack",
       "repo": "nullius/nullius",
       "channel": "beta",
-      "version": "0.7.0"
+      "version": "0.7.1"
     },
     "hep-mcp-usage": {
       "type": "skill-pack",

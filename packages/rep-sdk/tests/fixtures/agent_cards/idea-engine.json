@@ -3,7 +3,7 @@
   "agent_id": "idea-engine",
   "name": "Idea Engine",
   "description": "Stable idea/campaign agent surface aligned to the TS idea-engine contract.",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "cost_tier": "medium",
   "capabilities": [
     {

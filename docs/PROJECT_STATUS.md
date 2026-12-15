@@ -1,6 +1,6 @@
 # Project Status Report (front-door rebaseline)
 
-**Date**: 2026-12-13
+**Date**: 2026-12-15
 **Status**: Active local-first, evidence-first harness for agent-assisted research (one pnpm workspace)
 **Root framing**: Domain-neutral substrate + control plane; HEP is the current most mature provider family, not the root identity
 
@@ -13,7 +13,7 @@ Fresh workspace links in `hep-mcp` and `project-mcp` require a completed build. 
 
 ## QA snapshot
 
-Current version: **0.7.0**. Research continuity
+Current development version: **0.7.1**. Research continuity
 uses the existing task brief and status front door; the main host agent advances
 the current question with native tools, useful bounded delegation and the
 applicable scientific checks, then answers within scope and records the next step.

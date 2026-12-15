@@ -10,6 +10,23 @@ the version to cite.
 
 ## [Unreleased]
 
+### Julia tools for 0.7.1
+
+- Use `julia-runtime` to check available tools, prepare a separate diagnostic
+  environment and assign each parallel task its own Julia process. Replay a
+  change in a fresh process before accepting it.
+- Use `julia-debug` to reproduce exceptions, narrow a failing test and check
+  which package sources were loaded. Native diagnostics work without an MCP
+  server. An existing Kaimon session can preserve a paused calculation.
+- Package guidance covers focused regression tests and optional extensions.
+  Performance comparisons track path dependencies, workspace manifests and
+  compiler settings, and report malformed manifest entries before benchmarking.
+
+### Numerical verification
+
+- Check equations displaced by constraints and distinguish amplified input
+  errors from quadrature defects when assessing a computed result.
+
 ## [0.7.0] - 2026-12-13
 
 Nullius 0.7.0 lets a researcher approve a specific conclusion against its
