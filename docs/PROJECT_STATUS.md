@@ -13,7 +13,7 @@ Fresh workspace links in `hep-mcp` and `project-mcp` require a completed build. 
 
 ## QA snapshot
 
-Current development version: **0.7.1**. Research continuity
+Current version: **0.7.1**. Research continuity
 uses the existing task brief and status front door; the main host agent advances
 the current question with native tools, useful bounded delegation and the
 applicable scientific checks, then answers within scope and records the next step.

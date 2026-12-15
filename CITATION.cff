@@ -6,6 +6,7 @@ authors:
   - family-names: Guo
     given-names: Feng-Kun
 version: 0.7.1
+date-released: 2026-12-15
 url: "https://github.com/fkguo/nullius/releases/tag/v0.7.1"
 repository-code: "https://github.com/fkguo/nullius"
 license: MIT

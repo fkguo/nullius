@@ -375,7 +375,7 @@ run、通用生命周期与审批仍归 orchestrator。`hep-mcp` 不提供项目
 
 ## 引用
 
-Nullius 0.7.1 尚在开发中。使用开发版时，请注明实际使用的提交号。[`CITATION.cff`](../CITATION.cff) 列出了[预定的发布地址](https://github.com/fkguo/nullius/releases/tag/v0.7.1)。引用已发布版本时，请使用对应的 Zenodo 版本 DOI。[概念 DOI](https://doi.org/10.5281/zenodo.23436002) 指向最新归档版本。
+请引用实际使用的 Nullius 版本。[`CITATION.cff`](../CITATION.cff) 对应 [Nullius 0.7.1](https://github.com/fkguo/nullius/releases/tag/v0.7.1)。Zenodo 在归档每个 GitHub Release 时分配独立的版本 DOI。[概念 DOI](https://doi.org/10.5281/zenodo.23436002) 指向最新归档版本。
 
 ```bibtex
 @software{nullius,

@@ -10,7 +10,12 @@ the version to cite.
 
 ## [Unreleased]
 
-### Julia tools for 0.7.1
+## [0.7.1] - 2026-12-15
+
+Nullius 0.7.1 adds isolated Julia sessions and diagnostic tools for
+research software, with checks for stale code and mismatched package sources.
+
+### Julia tools
 
 - Use `julia-runtime` to check available tools, prepare a separate diagnostic
   environment and assign each parallel task its own Julia process. Replay a
