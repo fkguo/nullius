@@ -12,7 +12,9 @@
 | `node --test --test-concurrency=1 scripts/tests/*.test.mjs` | Node 脚本、两处包内命令及引用版本。用包内路径测试，不能用全局同名命令替代 |
 | `make test-skills` | Python 论文修订、运行器监督、选题比较、分配和后验。缺可选依赖的跳过项另列 |
 
-`make test` 依次运行工作区、Node、Python 项目契约及上述技能测试。其余 Python 套件、生成文件检查、隔离安装与服务握手详见 CI。检查引用时执行 `bash meta/scripts/check_version_sync.sh`（Python 3.11 及以上）及 `node scripts/check-version-consistency.mjs`。普通检查不确认归档或发行授权。
+`make test` 依次运行工作区、Node、Python 项目契约及上述技能测试。其余 Python 套件、生成文件检查、隔离安装与服务握手详见 CI。检查引用时执行 `bash meta/scripts/check_version_sync.sh`（Python 3.11 及以上）及 `node scripts/check-version-consistency.mjs`。后者校验 `CITATION.cff`、中英文 README 与 BibTeX 中固定的[概念 DOI](https://doi.org/10.5281/zenodo.23436002)、当前版本和发布链接。运行 `node --test scripts/tests/check-version-consistency.test.mjs` 可单独检查跨版本引用和归档记录的反例。
+
+普通检查不确认归档或发行授权。发布前用 `--tag` 核对获准的版本和标签。正式发布后，使用同一组 `RELEASE_VERSION` 和 `RELEASE_TAG` 运行 `node scripts/check-version-consistency.mjs --release <Zenodo 版本记录 JSON 路径>`。版本 DOI 由 Zenodo 自动分配，无需写回引用文件。归档元数据和文件的核验步骤见 [REL-01](../meta/ECOSYSTEM_DEV_CONTRACT.md#rel-01-发布偏差防护)。
 
 ## 选题比较
 

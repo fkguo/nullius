@@ -1,5 +1,5 @@
 cff-version: 1.2.0
-message: "If Nullius contributed to your work, please cite the version you used. Prefer its version DOI once Zenodo has archived the release."
+message: "Cite Nullius with its concept DOI and the version you used. For exact reproduction, cite the Zenodo DOI of that release."
 type: software
 title: "Nullius: an evidence-first harness for agent-assisted research"
 authors:
@@ -7,6 +7,11 @@ authors:
     given-names: Feng-Kun
 version: 0.7.1
 date-released: 2026-12-15
+doi: 10.5281/zenodo.23436002
+identifiers:
+  - type: doi
+    value: 10.5281/zenodo.23436002
+    description: "Concept DOI for all versions of Nullius"
 url: "https://github.com/fkguo/nullius/releases/tag/v0.7.1"
 repository-code: "https://github.com/fkguo/nullius"
 license: MIT

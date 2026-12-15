@@ -56,47 +56,87 @@ for (const name of readdirSync(pkgsDir)) {
   }
 }
 
-// The archive's concept DOI can stay constant across releases. A version
-// DOI must be independently supplied for a release, never inferred from a tag.
+// The concept identifies Nullius across releases. Pin it independently so
+// even a coordinated change in every citation cannot substitute a version DOI.
+const conceptId = '23436002';
+const conceptDoi = '10.5281/zenodo.' + conceptId;
+const repository = 'https://github.com/fkguo/nullius';
+const tag = `v${canonical}`;
+const tagUrl = `${repository}/releases/tag/${tag}`;
 const args = process.argv.slice(2);
-if (args.length > 1 || (args.length && !['--tag', '--release'].includes(args[0]))) {
-  fail('usage: check-version-consistency.mjs [--tag | --release]');
+const [mode, recordPath] = args;
+if (args.length && !(mode === '--tag' && args.length === 1) &&
+    !(mode === '--release' && args.length === 2 && recordPath && !recordPath.startsWith('-'))) {
+  fail('usage: check-version-consistency.mjs [--tag | --release <zenodo-record.json>]');
 }
+
 const metadata = yaml.load(readFileSync(join(repoRoot, 'CITATION.cff'), 'utf8'));
-if (metadata?.version !== canonical) fail(`CITATION.cff version must match ${canonical}`);
-const doi = metadata.doi;
-const tagUrl = `https://github.com/fkguo/nullius/releases/tag/v${canonical}`;
-const archived = doi !== undefined;
-const identifiers = Array.isArray(metadata.identifiers) ? metadata.identifiers : [];
-if (archived) {
-  if (typeof doi !== 'string' || !/^10\.\d{4,9}\/[^\s]+$/u.test(doi)) fail('invalid version DOI');
-  const matched = identifiers.filter(item => item?.type === 'doi' && item.value === doi);
-  if (matched.length !== 1 || !String(matched[0].description).includes(` ${canonical} (this version)`)) {
-    fail('CITATION.cff must identify its version DOI separately from the concept DOI');
-  }
-} else if (metadata.url !== tagUrl || identifiers.some(item => item?.type === 'doi')) {
-  fail('before archiving, cite the exact GitHub release without a DOI');
+if (metadata?.version !== canonical || metadata.url !== tagUrl) {
+  fail('CITATION.cff must give the current version and its exact GitHub release URL');
 }
+const dois = Array.isArray(metadata.identifiers) ? metadata.identifiers.filter(item => item?.type === 'doi') : [];
+if ('preferred-citation' in metadata || metadata.doi !== conceptDoi ||
+    dois.length !== 1 || dois[0].value !== conceptDoi ||
+    !/^Concept DOI\b/iu.test(dois[0].description ?? '')) {
+  fail('CITATION.cff must identify the Nullius concept DOI for all versions');
+}
+
 for (const file of ['README.md', 'docs/README_zh.md']) {
   const text = readFileSync(join(repoRoot, file), 'utf8');
-  const link = archived ? `https://doi.org/${doi}` : tagUrl;
-  const citationLine = text.split('\n').find(line => line.includes('CITATION.cff') && line.includes(`(${link})`));
-  if (!citationLine?.split(link)[0].includes(canonical)) fail(`${file} version link differs from CITATION.cff`);
-  const entry = text.match(/@software\{nullius,([^`]*)\n\}/u)?.[1] ?? '';
-  if (entry.match(/^\s*version\s*=\s*\{([^}]+)\}/mu)?.[1] !== canonical ||
-      entry.match(/^\s*doi\s*=\s*\{([^}]+)\}/mu)?.[1] !== doi ||
-      (!archived && entry.match(/^\s*url\s*=\s*\{([^}]+)\}/mu)?.[1] !== tagUrl)) fail(`${file} citation differs from CITATION.cff`);
-}
-if (args[0] === '--tag') {
-  const { RELEASE_VERSION, RELEASE_TAG, RELEASE_DOI } = process.env;
-  if (archived || RELEASE_DOI || canonical !== RELEASE_VERSION || RELEASE_TAG !== `v${canonical}`) {
-    fail('supply the approved RELEASE_VERSION and RELEASE_TAG without a DOI before archiving');
+  const citation = text.split('\n').find(line => line.includes('CITATION.cff'));
+  const doiLinks = citation?.match(/https:\/\/doi\.org\/[^)\s]+/gu) ?? [];
+  if (!citation?.includes(`[Nullius ${canonical}](${tagUrl})`) ||
+      doiLinks.length !== 1 || doiLinks[0] !== 'https://doi.org/' + conceptDoi) {
+    fail(file + ' must link the concept DOI and the exact GitHub release');
+  }
+  const entries = [...text.matchAll(/@software\{nullius,([\s\S]*?)^\}/gmu)];
+  if (entries.length !== 1) fail(file + ' must have one Nullius BibTeX entry');
+  const body = entries[0][1].trimEnd();
+  const fields = [...body.matchAll(/^\s*(version|doi|url)\s*=\s*(.*)$/gimu)];
+  for (const [key, expected] of Object.entries({ version: canonical, doi: conceptDoi, url: tagUrl })) {
+    const matches = fields.filter(m => m[1].toLowerCase() === key);
+    const value = matches[0]?.[2].trim();
+    const last = matches[0] && matches[0].index + matches[0][0].length === body.length;
+    if (matches.length !== 1 || (value !== `{${expected}},` && !(last && value === `{${expected}}`))) {
+      fail(file + ' BibTeX ' + key + ' differs from CITATION.cff');
+    }
   }
 }
-if (args[0] === '--release') {
-  const { RELEASE_VERSION, RELEASE_DOI } = process.env;
-  if (!RELEASE_VERSION || !RELEASE_DOI) fail('pending approval: supply RELEASE_VERSION and RELEASE_DOI from the confirmed archive record');
-  if (canonical !== RELEASE_VERSION || doi !== RELEASE_DOI) fail('package version or citation differs from the approved archive record');
+
+if (mode) {
+  const { RELEASE_VERSION, RELEASE_TAG, RELEASE_DOI } = process.env;
+  if (RELEASE_VERSION !== canonical || RELEASE_TAG !== tag || RELEASE_DOI) {
+    fail('supply the approved RELEASE_VERSION and RELEASE_TAG only, without RELEASE_DOI');
+  }
 }
-console.log(`[version-consistency] ok — ${pkgFiles.length} package manifests, VERSION constants and citations at ${canonical}, ${doi ?? tagUrl}`);
-if (!args.length) console.log('[version-consistency] local consistency only, release approval not checked');
+if (mode === '--release') {
+  // Check an independently downloaded Zenodo API record. A correct citation
+  // alone cannot establish that this tag has been archived.
+  let record;
+  try {
+    record = JSON.parse(readFileSync(recordPath, 'utf8'));
+  } catch {
+    fail('cannot read Zenodo record JSON');
+  }
+  const meta = record?.metadata;
+  if (record?.status !== 'published' || record.submitted !== true ||
+      record.conceptdoi !== conceptDoi || record.conceptrecid !== conceptId || meta?.version !== tag ||
+      meta.resource_type?.type !== 'software' ||
+      !Array.isArray(meta.related_identifiers) ||
+      !meta.related_identifiers.some(item => item?.relation === 'isSupplementTo' &&
+        item.identifier === repository + '/tree/' + tag)) {
+    fail('Zenodo record does not identify the published Nullius release');
+  }
+  if (!Number.isSafeInteger(record.id) || record.id <= 0 || record.doi !== '10.5281/zenodo.' + record.id ||
+      record.doi === conceptDoi || meta.doi !== record.doi) {
+    fail('Zenodo version DOI must identify the specific record and differ from the concept DOI');
+  }
+  const zip = `fkguo/nullius-${tag}.zip`;
+  if (!Array.isArray(record.files) || !record.files.some(file =>
+    file?.key === zip && Number.isSafeInteger(file.size) && file.size > 0)) {
+    fail('Zenodo record must include a nonempty ' + zip);
+  }
+  console.log('[version-consistency] Zenodo record for ' + tag + ' has version DOI ' + record.doi);
+}
+console.log('[version-consistency] ok — ' + pkgFiles.length + ' package manifests, VERSION constants and citations at ' + canonical + ', concept DOI ' + conceptDoi);
+if (!mode) console.log('[version-consistency] local consistency only, release approval not checked');

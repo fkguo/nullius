@@ -375,7 +375,9 @@ run、通用生命周期与审批仍归 orchestrator。`hep-mcp` 不提供项目
 
 ## 引用
 
-请引用实际使用的 Nullius 版本。[`CITATION.cff`](../CITATION.cff) 对应 [Nullius 0.7.1](https://github.com/fkguo/nullius/releases/tag/v0.7.1)。Zenodo 在归档每个 GitHub Release 时分配独立的版本 DOI。[概念 DOI](https://doi.org/10.5281/zenodo.23436002) 指向最新归档版本。
+引用 Nullius 项目时，请使用各版本共用的[概念 DOI](https://doi.org/10.5281/zenodo.23436002)。[`CITATION.cff`](../CITATION.cff) 和下方示例同时注明 [Nullius 0.7.1](https://github.com/fkguo/nullius/releases/tag/v0.7.1) 的版本号和发布链接。
+
+Zenodo 自动归档每次正式发布的 GitHub Release。概念 DOI 默认打开最新归档。需要复现计算时，请在 Zenodo 选择实际使用的版本，引用该版本专属的 DOI。
 
 ```bibtex
 @software{nullius,
@@ -383,6 +385,7 @@ run、通用生命周期与审批仍归 orchestrator。`hep-mcp` 不提供项目
   title   = {Nullius: an evidence-first harness for agent-assisted research},
   year    = {2026},
   version = {0.7.1},
+  doi     = {10.5281/zenodo.23436002},
   url     = {https://github.com/fkguo/nullius/releases/tag/v0.7.1}
 }
 ```

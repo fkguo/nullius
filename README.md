@@ -416,7 +416,9 @@ For front-door drift, start with:
 
 ## Citation
 
-Please cite the version of Nullius you used. [`CITATION.cff`](./CITATION.cff) identifies [Nullius 0.7.1](https://github.com/fkguo/nullius/releases/tag/v0.7.1). Each GitHub release receives a version DOI when Zenodo archives it. The [concept DOI](https://doi.org/10.5281/zenodo.23436002) points to the latest archived version.
+Use the [concept DOI](https://doi.org/10.5281/zenodo.23436002) to cite Nullius across versions. [`CITATION.cff`](./CITATION.cff) and the example below identify [Nullius 0.7.1](https://github.com/fkguo/nullius/releases/tag/v0.7.1) by version and release URL.
+
+Zenodo automatically archives each published GitHub release. For reproducible work, follow the concept DOI to Zenodo, select the version you used and cite that release’s DOI. The concept DOI always opens the latest archive.
 
 ```bibtex
 @software{nullius,
@@ -424,6 +426,7 @@ Please cite the version of Nullius you used. [`CITATION.cff`](./CITATION.cff) id
   title   = {Nullius: an evidence-first harness for agent-assisted research},
   year    = {2026},
   version = {0.7.1},
+  doi     = {10.5281/zenodo.23436002},
   url     = {https://github.com/fkguo/nullius/releases/tag/v0.7.1}
 }
 ```

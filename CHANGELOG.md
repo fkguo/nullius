@@ -5,8 +5,9 @@ Notable changes to nullius. The format follows
 workspace packages move in lockstep on a single `0.x` version, breaking changes may
 occur in any `0.x` release, and there is no API-stability promise yet. The first release
 archived on Zenodo is 0.6.0 (0.3.0 and 0.4.0 carry git tags only; 0.5.0 was never
-tagged); `CITATION.cff` names
-the version to cite.
+tagged). Starting with the 0.7.1 citation update, `CITATION.cff` uses the
+same concept DOI across releases and identifies the specific release by version
+and URL. Each Zenodo archive retains its own DOI for reproducibility.
 
 ## [Unreleased]
 
