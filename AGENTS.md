@@ -76,8 +76,8 @@
 
 - 按受影响源码与调用链评估职责边界、依赖及数据/控制流是否可追踪、关键不变量与失败路径是否可测试。文件行数只提供规模和变更上下文，不设硬上限、自动豁免或强制拆分；拆分应有降低耦合、澄清职责或改善测试的具体收益。行数报告成功不构成代码或科研验收。
 - 对 substantive implementation lane，默认分配一个 source-grounded reviewer 与一个 verifier 作为独立质量保障；docs-only、纯机械改名、或显然微小且可由本地验证充分覆盖的改动除外。主实现责任仍由当前主 agent 持有，不得把判断与整合外包给 reviewer/verifier。
-- 高风险 cross-package 或不可逆 public-surface 变更，推荐使用 `Opus`、`Gemini(auto)`、`OpenCode(zhipuai-coding-plan/glm-5.1)` 做独立 formal review；若某 reviewer 失败，先做 same-model rerun，再判断是否需要 fallback。
-- `Gemini(auto)` 是 reviewer seat 名称；默认模型选择器保持 `auto`，不要静默换成旧 alias。
+- 高风险 cross-package 或不可逆 public-surface 变更，优先按 [agents.json](docs/AGENTS_FILE.md) 选用可用的独立模型家族。派发前先核对用户禁用项，显式选型、重试、直接 runner 和 fallback 均不得绕过用户禁用项。模型名称取自当前配置，不照搬示例中的版本。
+- 单席 review_one.py 使用配置中的 family 选择器时需加 `--use-project-config`，先核对项目覆盖与用户配置。仅对可恢复故障在预算内同模型重试。指定模型不可用时如实报告，不静默替换。
 - `OpenCode workspace` 适合做 discovery；若需要可归档 gate verdict，可在 discovery 之后补 same-model embedded-source rerun。
 - formal review packet 若触及 public/package/CLI/workflow/default-entry surface，必须带 front-door surface audit，并覆盖仍在陈述该 truth 的 live docs / locks / acceptance tests。
 
