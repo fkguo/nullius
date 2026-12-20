@@ -98,6 +98,23 @@ def test_reject_misleading_success(change):
         check(rows)
 
 
+class FixtureEnv(dict):
+    """Keep synthetic client controls beside the fake executable, outside the child environment."""
+    def __init__(self, path, values):
+        self.path = path
+        super().__init__()
+        self.update(values)
+
+    def __setitem__(self, key, value):
+        super().__setitem__(key, value)
+        if key.startswith("FAKE_"):
+            self.path.write_text(json.dumps({k: v for k, v in self.items() if k.startswith("FAKE_")}))
+
+    def update(self, values=None, **kwargs):
+        for key, value in dict(values or {}, **kwargs).items():
+            self[key] = value
+
+
 @pytest.fixture
 def dispatch(tmp_path):
     resources = tmp_path / "Harness.app/Contents/Resources"
@@ -125,23 +142,34 @@ ELECTRON_RUN_AS_NODE=1 exec "$resources/../MacOS/DeepSeek Harness" --expose-inte
     executable.write_text("#!" + sys.executable + "\n" + r'''
 import json,os,sys,time,signal
 from pathlib import Path
-mode=os.environ.get("FAKE_DSH_CASE","complete")
+fixture=json.loads(Path(sys.argv[0]).with_name("fixture.json").read_text())
+mode=fixture.get("FAKE_DSH_CASE","complete")
 assert sys.argv[1] == "--expose-internals"
 assert sys.argv[2].endswith("app.asar/dsh/node_modules/@deepseek-ai/dsh-desktop-host/lib/cli.js")
 assert os.environ["ELECTRON_RUN_AS_NODE"] == "1"
 args=sys.argv[3:]
+assert "UNRELATED_SECRET" not in os.environ
+assert Path(os.environ["HOME"]) == Path(os.environ["DSH_HOME"]) == Path.cwd().parent / "home"
+if "--version" in args or any(a.startswith("--dump-") for a in args):
+    assert "TEST_MODEL_KEY" not in os.environ
+else:
+    assert os.environ["TEST_MODEL_KEY"] == "do-not-record-this-secret"
 if args == ["--version"]:
     if mode == "slow-preflight": time.sleep(.6)
     if mode == "probe-child":
         import subprocess
         subprocess.Popen([sys.executable, "-c",
-            "import time; from pathlib import Path; time.sleep(1.8); Path("+repr(os.environ["FAKE_MARKER"])+").touch()"])
-        Path(os.environ["FAKE_PID_FILE"]).touch()
+            "import time; from pathlib import Path; time.sleep(1.8); Path("+repr(fixture["FAKE_MARKER"])+").touch()"])
+        Path(fixture["FAKE_PID_FILE"]).touch()
         time.sleep(4)
-    print(os.environ.get("FAKE_DSH_VERSION", "0.2.1-rc.2"))
+    print(fixture.get("FAKE_DSH_VERSION", "0.2.1-rc.2"))
     raise SystemExit(0)
 if "--dump-config-schema" in args:
-    ids=os.environ["FAKE_DSH_IDS"].split()
+    if "FAKE_SCHEMA" in fixture:
+        print(fixture["FAKE_SCHEMA"])
+        sys.stderr.write(fixture["FAKE_DIAGNOSTIC"])
+        raise SystemExit(int(fixture["FAKE_CODE"]))
+    ids=fixture["FAKE_DSH_IDS"].split()
     if mode == "missing-isolation": ids.remove("agent-instructions")
     if mode == "unknown-plugin": ids.append("future-executable-extension")
     aliases = {"timer":"@deepseek-ai/cordis-plugin-timer","subprocess":"@deepseek-ai/dsh-subprocess-local",
@@ -162,13 +190,13 @@ if "--dump-config-schema" in args:
     print(json.dumps({"$defs":defs, "x-cordis":{"profile":"headless","complete":True,"entries":entries}}))
     raise SystemExit(0)
 if "--dump-default-config" in args:
-    print("\n".join("- id: "+i+"\n  name: '@deepseek-ai/dsh-"+i+"'" for i in os.environ["FAKE_DSH_IDS"].split()))
+    print("\n".join("- id: "+i+"\n  name: '@deepseek-ai/dsh-"+i+"'" for i in fixture["FAKE_DSH_IDS"].split()))
     raise SystemExit(0)
 if mode in ("timeout", "cancel"):
     print("usable partial output", flush=True)
     if mode == "cancel":
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
-        Path(os.environ["FAKE_PID_FILE"]).write_text(str(os.getpid()))
+        Path(fixture["FAKE_PID_FILE"]).write_text(str(os.getpid()))
     time.sleep(15)
 patch=json.loads(Path(args[args.index("--patch")+1]).read_text())
 def row(i):
@@ -180,8 +208,30 @@ assert row("agent-instructions")["disabled"]
 assert row("skill-filesystem")["disabled"]
 assert row("llm-deepseek")["disabled"]
 assert row("llm-deepseek-account")["disabled"]
-assert all(r["disabled"] for r in patch if r["id"].startswith("tool-") and r["id"] != "tool-executor-native")
-if mode == "separate-executor":
+if "FAKE_SCHEMA" in fixture:
+    entries=json.loads(fixture["FAKE_SCHEMA"])["x-cordis"]["entries"]
+    merged={e["id"]: {"name": e["name"]} for e in entries}
+    for r in patch: merged[r["id"]].update(r)
+    if mode=="ignored-disable": merged["upstream-skills"]["disabled"]=False
+    if mode=="ignored-allow": merged["tool-registry-native"].pop("config",None)
+    if mode=="injected-route": merged["llm-pi-ai"]["config"]["providers"]["other"]={}
+    if "--dump-config" in args:
+        merged["headless-runner"].update(inject=["headlessStartup"], config={
+            k: "ctx.headlessStartup."+k for k in ("task","sessionId","json")})
+        print(json.dumps(list(merged.values())).replace('"ctx.headlessStartup.', '!!js "ctx.headlessStartup.'))
+        if mode=="config-noise": print("warning",file=sys.stderr)
+        raise SystemExit(0)
+    assert not merged["tool-registry-native"]["disabled"]
+    assert merged["tool-registry-native"]["config"]=={"allow":[]}
+    assert not merged["session-data-persisted"]["disabled"]
+    assert all(merged[k]["disabled"] for k in ("llm-retry","tool-registry-ptc","upstream-skills","working-directory-context","deepseek-auth"))
+    assert not (Path.cwd().parent/"home/sessions").exists()
+    assert row("llm-pi-ai")["config"]["providers"]["chosen-route"]["retryPolicy"]=={"mode":"normal","maxRetries":0}
+else:
+    assert all(r["disabled"] for r in patch if r["id"].startswith("tool-") and r["id"] != "tool-executor-native")
+if "FAKE_SCHEMA" in fixture:
+    assert "config" not in row("tools")
+elif mode == "separate-executor":
     assert not row("tool-executor-native")["disabled"] and "config" not in row("tools")
 else:
     assert row("tools")["config"] == {"mode":"native"}
@@ -193,8 +243,15 @@ assert Path.cwd().name == "workspace"
 assert os.environ["DSH_TELEMETRY_DISABLED"] == "1"
 assert "DSH_TOOLS_MODE" not in os.environ
 assert args[-1].startswith("Task:\n")
-rows=json.loads(os.environ["FAKE_EVENTS"])
+rows=json.loads(fixture["FAKE_EVENTS"])
 rows[0]["cwd"] = str(Path.cwd())
+if "FAKE_SCHEMA" in fixture:
+    rows[0]["createdAt"]=int(time.time()*1000)
+    for r in rows:
+        if "seq" in r:r["time"]=rows[0]["createdAt"]
+        if r["type"]=="user/message" and mode!="substitute":r["data"]["content"][0]["text"]=args[-1]
+        if r["type"]=="agent/inbox/spliced" and r["data"]["inserted"]:
+            r["data"]["inserted"][0]["content"][0]["text"]=args[-1]
 if mode == "wrong-cwd": rows[0]["cwd"] = "/unrelated/workspace"
 if mode == "length": rows[-1]["data"]["reason"]["kind"]="max-tokens"
 if mode == "route": rows[2]["data"]["header"]["config"]["model"]="other-model"
@@ -202,16 +259,17 @@ if mode == "old-session": rows[0]["version"] = 0
 root=Path(os.environ["DSH_HOME"])/"sessions/ws/session-fake"
 root.mkdir(parents=True)
 (root/("session.jsonl" if mode=="old-filename" else "session.v4.jsonl")).write_text("".join(json.dumps(r)+"\n" for r in rows))
+if mode=="another-session":(root/"session.v4.jsonl.zst").touch()
 if mode in ("mutate-launcher", "mutate-archive"):
     resources=Path(sys.argv[2].split("/app.asar/")[0])
     changed=resources / ("runtime/cli/bin/dsh" if mode=="mutate-launcher" else "app.asar")
     changed.write_text(changed.read_text()+"\nmutation")
 if mode == "mutate-provider-config":
-    Path(os.environ["FAKE_PROVIDER_FILE"]).write_text(json.dumps({"apiKeyEnv":"CHANGED_CONFIG_KEY", "models":[{"id":"unselected-model"}]}))
+    Path(fixture["FAKE_PROVIDER_FILE"]).write_text(json.dumps({"apiKeyEnv":"CHANGED_CONFIG_KEY", "models":[{"id":"unselected-model"}]}))
 if mode == "lingering-child":
     import subprocess
     subprocess.Popen([sys.executable, "-c",
-        "import time; from pathlib import Path; time.sleep(4.1); Path("+repr(os.environ["FAKE_MARKER"])+").touch()"])
+        "import time; from pathlib import Path; time.sleep(4.1); Path("+repr(fixture["FAKE_MARKER"])+").touch()"])
 print("wrong stdout" if mode == "mismatch" else "complete result")
 sys.exit(1 if mode == "exit-failure" else 0)
 ''')
@@ -223,7 +281,7 @@ sys.exit(1 if mode == "exit-failure" else 0)
     profile = tmp_path / "provider.json"
     profile.write_text(json.dumps({"apiKeyEnv": "TEST_MODEL_KEY", "models": [{"id": "chosen-model", "reasoningEfforts": {"low": "low"}}]}))
     out = tmp_path / "result.txt"
-    env = os.environ | {"TEST_MODEL_KEY": "do-not-record-this-secret", "FAKE_EVENTS": json.dumps(events()), "FAKE_DSH_IDS": ids, "DSH_TOOLS_MODE": "code", "DSH_HOME": str(tmp_path / "user-home")}
+    env = FixtureEnv(executable.with_name("fixture.json"), os.environ | {"UNRELATED_SECRET":"do-not-inherit", "TEST_MODEL_KEY": "do-not-record-this-secret", "FAKE_EVENTS": json.dumps(events()), "FAKE_DSH_IDS": ids, "DSH_TOOLS_MODE": "code", "DSH_HOME": str(tmp_path / "user-home")})
     cmd = [sys.executable, str(SCRIPT), "--cli-entry", str(launcher), "--provider", "chosen-route", "--model", "chosen-model", "--provider-config-file", str(profile), "--prompt-file", str(prompt), "--out", str(out), "--max-tokens", "2048", "--reasoning", "low", "--timeout-secs", "4"]
     return cmd, env, out, tmp_path
 
@@ -303,11 +361,11 @@ def test_dispatch_wait_charges_launch_time_and_retains_partial(dispatch, monkeyp
         now += timeout
         return False
 
-    monkeypatch.setattr(runner, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(runner, "time", SimpleNamespace(monotonic=lambda: now, time_ns=time.time_ns))
     monkeypatch.setattr(runner, "runtime", lambda *args: (["fake-cli"], [], {"tool_profile":"fake"}))
     monkeypatch.setattr(runner, "overlay", lambda *args: [])
     monkeypatch.setattr(processes, "time", runner.time)
-    monkeypatch.setattr(processes, "subprocess", SimpleNamespace(Popen=launch))
+    monkeypatch.setattr(processes, "subprocess", SimpleNamespace(Popen=launch, DEVNULL=subprocess.DEVNULL))
     monkeypatch.setattr(processes, "child_exited", observe)
     monkeypatch.setattr(processes, "terminate", lambda proc, exited: stopped.append(exited))
     assert runner.main(cmd[2:]) == 1
@@ -695,3 +753,387 @@ def test_receipt_failure_cannot_erase_someone_elses_replacement(tmp_path, monkey
         runner.publish_output(out, b"candidate", completion=(tmp_path/"receipt.json", {"status":"completed"}))
     assert out.read_bytes() == b"separate writer"
     assert list(tmp_path.iterdir()) == [out]
+
+
+WARNING = "config/skillsUrls/items: transform callback validation and normalization are not executed or projected"
+
+
+def registry_schema(ids):
+    names = {"timer": "@deepseek-ai/cordis-plugin-timer", "session": "@deepseek-ai/dsh-session-store",
+             "subprocess": "@deepseek-ai/dsh-subprocess-local", "headless-startup": "@deepseek-ai/dsh-headless/startup",
+             "headless-runner": "@deepseek-ai/dsh-headless"}
+    string = {"type": "string"}
+    boolean = {"type": "boolean"}
+    provider = {"properties": {
+        "baseURL": string, "api": {"const":"openai-completions"},
+        "compat": {"properties":{"supportsFinishReason":boolean}},
+        "apiKeyEnv": {"x-cordis": {"role": "credential-ref"}, **string},
+        "models": {"type": "array", "items": {"properties": {"id": string, "maxTokens": {"type": "integer"},
+                                                             "reasoningEfforts": {}}}},
+        "reasoning": string,
+        "retryPolicy": {"properties": {"mode": {"const": "normal"}, "maxRetries": {"type": "integer", "minimum": 0}}},
+    }}
+    props = {
+        "tools": {"mode": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/loaderExpression"}]}},
+        "system-prompt": {"includeHarnessIdentity": boolean, "includeRuntimeContext": boolean,
+                          "personaPrefix": string, "personaSuffix": string},
+        "agent-default-model": {"provider": string, "model": string},
+        "session-persistence-jsonl": {"root": string, "compression": {"const": "none"}},
+        "llm-pi-ai": {"providers": {"additionalProperties": provider}},
+        "headless-runner": {"task":string, "sessionId":string, "json":boolean},
+        "tool-registry-native": {"allow": {"type": "array", "items": string, "default": []}},
+        "upstream-skills": {"skillsUrls": {"type": "array", "items": {
+            "x-cordis": {"type": "transform", "limitations": [WARNING]}}}},
+    }
+    defs = {key: {"properties": values} for key, values in props.items()}
+    defs["unknownConfig"] = {}
+    entries = []
+    for index, name in enumerate(ids.split() + ["session-data-persisted", "working-directory-context", "deepseek-auth",
+                                               "tool-registry-native", "tool-registry-ptc", "upstream-skills"]):
+        entries.append({"id": name, "path": f"/{index}", "name": names.get(name, "@deepseek-ai/dsh-" + name),
+                        "configRef": "#/$defs/" + (name if name in props else "unknownConfig"),
+                        "status": "schema" if name in props else "absent"})
+    entries[-1]["status"] = "partial"
+    diagnostic = {"level": "warning", "path": entries[-1]["path"], "message": WARNING}
+    return {"$defs": defs, "x-cordis": {"profile": "headless", "complete": False, "entries": entries, "diagnostics": [diagnostic]}}
+
+
+def registry_events():
+    rows = events()
+    route = {"provider": "chosen-route", "model": "chosen-model"}
+    step = {"turn": 1, "step": 1}
+    rows[2]["data"]["reason"] = "initial"
+    rows[3]["data"]["message"]["source"]["replayState"]["blocks"]=[{"type":"text"}]
+    rows[3]["data"]["message"]["source"]["replayState"]["response"]["responseModel"] = "chosen-model"
+    usage = {"inputTokens": 5, "outputTokens": 7, "cacheReadTokens": 2, "totalTokens": 14}
+    rows[3]["data"]["usage"] = usage
+    rows[3]["data"]["stream"].insert(-1, {"type": "chunk", "time": 1792563270195, "chunk": {"type": "usage", "usage": usage}})
+    def event(kind, data):
+        return {"type": kind, "data": data}
+    user = {"role": "user", "id": "user-id", "source": {"kind": "user"}, "content": [{"type": "text", "text": "other"}]}
+    rows = [rows[0], event("agent/inbox/spliced", {"target":"next-turn","start":0,"inserted":[user]}),
+            rows[1], event("agent/inbox/spliced", {"target":"next-turn","start":0,"inserted":[],"removedCount":1}),
+            event("step/start", step),
+            event("system/message", {**step, "message": {"role": "system", "content": [], "source": {"kind": "system-prompt"}}}),
+            event("user/message", user),
+            rows[2], event("request/context", route), rows[3], event("step/end", step), rows[4]]
+    for index, row in enumerate(rows[1:]):
+        row["seq"] = index
+        row["time"] = rows[0]["createdAt"] + index
+        if row["type"].endswith("/message"):
+            row["surfaceOp"] = "append"
+            row["data"].get("message",row["data"])["id"] = row["type"]+"-id"
+    return json.loads(json.dumps(rows))
+
+
+def use_registry(dispatch):
+    cmd, env, _, _ = dispatch
+    entry = Path(cmd[cmd.index("--cli-entry") + 1])
+    original = entry.read_text()
+    entry.write_text(original.replace('ELECTRON_RUN_AS_NODE=1 exec "$resources/../MacOS/DeepSeek Harness"', '''case "$(uname -s)" in
+  Linux) executable="$resources/../deepseek-harness" ;;
+  *) executable="$resources/../MacOS/DeepSeek Harness" ;;
+esac
+ELECTRON_RUN_AS_NODE=1 exec "$executable"'''))
+    if sys.platform.startswith("linux"):
+        contents = entry.parents[4]
+        (contents / "deepseek-harness").symlink_to(contents / "MacOS/DeepSeek Harness")
+        (contents / "fixture.json").symlink_to(env.path)
+    schema = registry_schema(env["FAKE_DSH_IDS"])
+    path = schema["x-cordis"]["diagnostics"][0]["path"]
+    env.update(FAKE_DSH_VERSION="0.3.0-rc.4", FAKE_SCHEMA=json.dumps(schema), FAKE_CODE="1",
+               FAKE_DIAGNOSTIC=f"dsh: warning: [{path}] {WARNING}\n", FAKE_EVENTS=json.dumps(registry_events()))
+    return schema
+
+
+def test_registry_dispatch(dispatch):
+    cmd, env, out, _ = dispatch
+    use_registry(dispatch)
+    result = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=8)
+    assert result.returncode == 0, result.stderr
+    receipt = json.loads(next(Path(str(out)+".attempts").glob("run.*/receipt.json")).read_text())
+    assert receipt["runtime"]["tool_profile"] == "native_registry"
+    assert receipt["runtime"]["schema_diagnostics"][0]["message"] == WARNING
+    assert receipt["runtime"]["composed_profile_sha256"]
+    assert receipt["evidence"]["usage"]["cacheReadTokens"] == 2
+    assert receipt["evidence"]["tools_exposed"] == []
+    assert receipt["evidence"]["request_count"] == 1
+    assert receipt["evidence"]["response_metadata"][0]["responseModel"] == "chosen-model"
+
+
+@pytest.mark.parametrize("change", ["other-exit", "silent", "extra-warning", "extra-diagnostic", "different-path", "false-complete",
+                                   "other-package", "ref", "missing-limit", "partial-active", "wrong-session", "unknown-registry",
+                                   "allow", "missing-ptc", "retry", "key-ref", "max-tokens", "expression", "ignored-disable",
+                                   "ignored-allow", "injected-route", "config-noise", "substitute", "another-session"])
+def test_registry_refusals(dispatch, change):
+    cmd, env, out, root = dispatch
+    schema = use_registry(dispatch)
+    catalog = schema["x-cordis"]
+    entries = {e["id"]: e for e in catalog["entries"]}
+    props = {k: d.get("properties") for k,d in schema["$defs"].items()}
+    provider = props["llm-pi-ai"]["providers"]["additionalProperties"]["properties"]
+    if change == "other-exit":
+        env["FAKE_CODE"] = "2"
+    elif change == "silent":
+        env["FAKE_DIAGNOSTIC"] = ""
+    elif change == "extra-warning":
+        env["FAKE_DIAGNOSTIC"] += "dsh: warning: another issue\n"
+    elif change == "extra-diagnostic":
+        catalog["diagnostics"] *= 2
+    elif change == "different-path":
+        catalog["diagnostics"][0]["path"] = entries["llm-pi-ai"]["path"]
+    elif change == "false-complete":
+        catalog["complete"] = True
+    elif change == "other-package":
+        entries["upstream-skills"]["name"] += "-other"
+    elif change == "ref":
+        entries["tools"]["configRef"] = entries["upstream-skills"]["configRef"]
+    elif change == "missing-limit":
+        props["upstream-skills"]["skillsUrls"]["items"]["x-cordis"]["limitations"] = []
+    elif change == "partial-active":
+        entries["llm-pi-ai"]["status"] = "partial"
+    elif change == "wrong-session":
+        entries["session"]["name"] = "@deepseek-ai/dsh-session"
+    elif change == "unknown-registry":
+        entries["tool-registry-native"]["name"] += "-other"
+    elif change == "allow":
+        props["tool-registry-native"]["allow"] = {"type": "boolean"}
+    elif change == "missing-ptc":
+        entries["tool-registry-ptc"]["id"] = "other"
+    elif change == "retry":
+        del provider["retryPolicy"]["properties"]["maxRetries"]
+    elif change == "key-ref":
+        del provider["apiKeyEnv"]["x-cordis"]
+    elif change == "max-tokens":
+        del provider["models"]["items"]["properties"]["maxTokens"]
+    elif change == "expression":
+        f = root / "provider.json"
+        f.write_text(json.dumps(json.loads(f.read_text()) | {"baseURL": {"__jsExpr": "process.env.TEST_MODEL_KEY"}}))
+    else:
+        env["FAKE_DSH_CASE"] = change
+    env["FAKE_SCHEMA"] = json.dumps(schema)
+    result = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=8)
+    assert result.returncode == 1 and not out.exists(), result.stderr
+    assert "Traceback" not in result.stderr
+    if change not in ("substitute", "another-session"):
+        assert not list(Path(str(out)+".attempts").glob("run.*/stdout.txt"))
+
+
+@pytest.mark.parametrize("mutation", ["wrong-context", "wrong-response", "parent", "additional-step", "other-turn", "retry-started",
+                                     "title", "tool-result", "finish-first", "usage", "cap", "delta-kind", "late-header", "unknown"])
+def test_registry_integrity(mutation):
+    rows = registry_events()
+    message = rows[-3]["data"]
+    if mutation == "wrong-context":
+        rows[-4]["data"]["model"] = "other"
+    elif mutation == "wrong-response":
+        for replay in (message["message"]["source"], message["stream"][-1]["chunk"]):
+            replay["replayState"]["response"]["responseModel"] = "other"
+    elif mutation == "parent":
+        rows[0]["parentSession"] = "old-session"
+    elif mutation == "other-turn":
+        message["turn"] += 1
+    elif mutation == "finish-first":
+        message["stream"].insert(0, message["stream"].pop())
+    elif mutation == "usage":
+        message["usage"]["outputTokens"] += 1
+    elif mutation == "cap":
+        for row in [message, message["stream"][-2]["chunk"]]:
+            row["usage"].update(outputTokens=2049,totalTokens=2056)
+    elif mutation == "delta-kind":
+        message["stream"][1]["type"] = "reasoning-chunks"
+    elif mutation == "late-header":
+        rows.insert(-2,rows.pop(-5))
+    else:
+        kind = {"retry-started":"llm/retry-started","additional-step":"step/start","title":"session/title-llm-request",
+                "tool-result":"tool/result","unknown":"unrecognized/event"}[mutation]
+        rows.insert(-2,{"type":kind,"data":{"turn":1, "step":2}})
+    for i,e in enumerate(rows[1:]):
+        e["seq"] = i
+    with pytest.raises(runner.RunError):
+        runner.check_events(rows, "chosen-route", "chosen-model", 2048, "low", task="other")
+
+
+def test_launcher_marker_cannot_hide_other_commands(dispatch):
+    cmd, env, out, _ = dispatch
+    launcher = Path(cmd[cmd.index("--cli-entry")+1])
+    launcher.write_text(launcher.read_text().replace("set -e", "set -e\nexport INJECTED=yes"))
+    result = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=8)
+    assert result.returncode == 1 and "installation layout" in result.stderr
+    assert not out.exists()
+
+
+@pytest.mark.parametrize("override", [{"apiKeyEnv":"NODE_OPTIONS"}, {"apiKeyEnv":"PATH"}, {"apiKeyEnv":"DSH_HOME"},
+                                      {"baseURL":"https://secret@host/v1"}, {"baseURL":"https://host/?token=secret"},
+                                      {"transport":{"__jsExpr":"secret"}}, {"secret":"secret"}])
+def test_unsafe_profile_never_written(dispatch, override):
+    cmd, env, out, root = dispatch
+    profile = root / "provider.json"
+    profile.write_text(json.dumps(json.loads(profile.read_text()) | override))
+    result = subprocess.run(cmd + ["--dry-run"], env=env, capture_output=True, text=True, timeout=8)
+    assert result.returncode == 1 and "secret" not in result.stderr
+    assert not Path(str(out)+".attempts").exists()
+
+
+@pytest.mark.parametrize("schema", [b'{"a": 1, "a": 2}', b'{"a": NaN}', b'{"a": 1e999}'])
+def test_ambiguous_json_rejected(schema):
+    with pytest.raises(runner.RunError):
+        runner.strict_json(schema)
+
+
+def test_registry_check_client_without_key(dispatch):
+    cmd, env, out, _ = dispatch
+    use_registry(dispatch)
+    env.pop("TEST_MODEL_KEY")
+    result = subprocess.run(cmd[:4]+["--check-client"], env=env, capture_output=True, text=True, timeout=8)
+    assert result.returncode == 0 and "native_registry" in result.stdout, result.stderr
+    assert "upstream-skills" in result.stdout and not out.exists()
+
+
+@pytest.mark.parametrize("target", ["route", "model", "overrides", "retry", "template", "nested-key"])
+def test_unverifiable_transport_never_dispatched(dispatch, target):
+    cmd, env, out, root = dispatch
+    use_registry(dispatch)
+    path = root / "provider.json"
+    config = json.loads(path.read_text())
+    if target == "overrides":
+        config["modelOverrides"] = {"chosen-model": {"maxTokens": 4096}}
+    elif target == "retry":
+        config["maxRetries"] = 3
+    elif target == "template":
+        system = root / "system.txt"
+        system.write_text("You are {{model}}")
+        cmd.extend(["--system-prompt-file", str(system)])
+    elif target == "nested-key":
+        config["models"][0]["apiKeyEnv"] = "OTHER_API_KEY"
+    else:
+        item = config if target == "route" else config["models"][0]
+        item["compat"] = {"supportsFinishReason": False}
+    path.write_text(json.dumps(config))
+    result = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=8)
+    assert result.returncode == 1 and not out.exists()
+    assert not list(Path(str(out)+".attempts").glob("run.*/stdout.txt"))
+
+
+@pytest.mark.parametrize("field", ["task", "json", "sessionId", "supportsFinishReason"])
+def test_registry_rejects_missing_task_and_transport_bindings(dispatch, field):
+    cmd, env, out, _ = dispatch
+    schema = use_registry(dispatch)
+    defs = schema["$defs"]
+    if field == "supportsFinishReason":
+        fields = defs["llm-pi-ai"]["properties"]["providers"]["additionalProperties"]["properties"]
+        del fields["compat"]["properties"][field]
+    else:
+        del defs["headless-runner"]["properties"][field]
+    env["FAKE_SCHEMA"] = json.dumps(schema)
+    result = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=8)
+    assert result.returncode == 1 and not list(Path(str(out)+".attempts").glob("run.*/stdout.txt"))
+
+
+@pytest.mark.parametrize("mutation", ["missing-blocks", "tool-block", "redacted", "response-id", "override", "cancelled",
+                                      "missing-input", "title", "other-stop", "altered-defaults", "wrong-splice"])
+def test_registry_rejects_inconsistent_evidence(mutation):
+    rows = registry_events()
+    assistant = rows[-3]["data"]
+    request = rows[-5]["data"]["header"]
+    if mutation == "override":
+        request["config"]["apiKey"] = "should not enter receipt"
+    elif mutation == "other-stop":
+        request["config"]["stop"] = ["x"]
+    elif mutation == "altered-defaults":
+        request["adapterDefaults"] = {"maxTokens": False}
+    elif mutation == "cancelled":
+        rows[3]["data"]["outcome"] = "canceled"
+    elif mutation == "wrong-splice":
+        rows[1]["data"]["target"] = "next-step"
+    elif mutation == "missing-input":
+        rows = [r for r in rows if r["type"] != "agent/inbox/spliced"]
+    elif mutation == "title":
+        rows.insert(-1, {"type": "session/title", "data": {}})
+    else:
+        for item in (assistant["message"]["source"], assistant["stream"][-1]["chunk"]):
+            replay = item["replayState"]
+            if mutation == "response-id":
+                replay["response"]["responseId"] = {}
+            elif mutation == "missing-blocks":
+                replay.pop("blocks")
+            elif mutation == "tool-block":
+                replay["blocks"] = [{"type": "tool-call"}]
+            else:
+                replay["blocks"][0]["redacted"] = "yes"
+    for i, event in enumerate(rows[1:]):
+        event["seq"] = i
+    with pytest.raises(runner.RunError):
+        runner.check_events(rows, "chosen-route", "chosen-model", 2048, "low", task="other")
+
+
+@pytest.mark.parametrize("change", ["seed", "missing-time", "missing-id", "replace", "false-error", "false-step"])
+def test_registry_v4_envelopes(change):
+    rows = registry_events()
+    if change == "seed":
+        rows[0]["seedLength"] = 1
+    elif change == "missing-time":
+        del rows[-5]["time"]
+    elif change == "missing-id":
+        del rows[-3]["data"]["message"]["id"]
+    elif change == "replace":
+        rows[-6]["surfaceOp"] = {"op":"replace","startSeq":3,"endSeq":3}
+    elif change == "false-step":
+        rows[-2]["data"]["reason"] = {"kind":"error"}
+    else:
+        assistant = rows[-3]["data"]
+        for item in (assistant["message"]["source"], assistant["stream"][-1]["chunk"]):
+            item["replayState"]["response"]["errorMessage"] = "inconsistent"
+    with pytest.raises(runner.RunError):
+        runner.check_events(rows, "chosen-route", "chosen-model", 2048, "low", task="other")
+
+
+def test_registry_physical_log_binds_task_and_usage():
+    text, evidence = runner.check_events(registry_events(), "chosen-route", "chosen-model", 2048, "low", task="other")
+    assert text == "complete result" and evidence["usage"]["totalTokens"] == 14
+
+
+@pytest.mark.parametrize("mutation", ["interrupted", "missing-time", "time-float", "extra-key", "timing-overflow"])
+def test_interrupted_or_malformed_record_refused(mutation):
+    rows = registry_events()
+    data = rows[-3]["data"]
+    stream = data["stream"]
+    if mutation == "interrupted":
+        data["interrupted"] = True
+    elif mutation == "missing-time":
+        stream[1].pop("time0")
+    elif mutation == "time-float":
+        stream[0]["time"] = 1.25
+    elif mutation == "extra-key":
+        stream[0]["ignored"] = True
+    else:
+        stream[1].update(time0=2**53-1, dt=[1], texts=["complete ", "result"])
+    with pytest.raises(runner.RunError):
+        runner.check_events(rows, "chosen-route", "chosen-model", 2048, "low", task="other")
+
+
+@pytest.mark.parametrize("metered", [False, True])
+def test_missing_or_zero_usage_is_not_a_zero_cost_report(metered):
+    rows = registry_events()
+    data = rows[-3]["data"]
+    if metered:
+        for u in (data["usage"],data["stream"][-2]["chunk"]["usage"]):
+            u.update({key:0 for key in u})
+    else:
+        data.pop("usage")
+        data["stream"].pop(-2)
+    _, evidence = runner.check_events(rows, "chosen-route", "chosen-model", 2048, "low", task="other")
+    assert evidence["usage"] is None
+
+
+@pytest.mark.parametrize("api", ["openai-completions", "openai-responses", "anthropic-messages", None])
+def test_finish_switch_matches_protocol(tmp_path, api):
+    profile = {"apiKeyEnv":"PROVIDER_KEY", "models":[{"id":"model"}]}
+    if api:
+        profile["api"] = api
+    rows = runner.overlay([], tmp_path, profile, "provider", "model", "", "native_registry")
+    provider = next(row["config"] for row in rows if row["id"]=="llm-pi-ai")["providers"]["provider"]
+    if api == "openai-completions":
+        assert provider["compat"]["supportsFinishReason"] is True
+    else:
+        assert "compat" not in provider

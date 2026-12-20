@@ -16,15 +16,21 @@ installed macOS `dsh` launcher. Resolve `dsh` on PATH, or select that executable
 with `--cli-entry`. The runner checks the public version/profile schema in a
 fresh `DSH_HOME` and binds the launcher, application archive, Electron executable
 and runtime metadata by hash. Run `run_dsh.sh --check-client` to check the installed
-launcher and its headless profile offline. Compatible builds expose a complete
-profile schema for the isolated tool-free request and a v4 session log. Desktop
-0.2.1-rc.2 selects native mode on the tools row. Desktop 0.2.2-rc.3 registers a
-separate native executor and disables the PTC executor and every model tool.
-Selection follows the actual schema. The runner checks session evidence when a
-task runs. Update an older DSH client if it lacks the required profile; when an
-updated client exposes an unfamiliar protocol, update the Nullius runner. `--node-bin` is no longer an input: the desktop
-launcher supplies its own execution runtime. A source checkout is not an installed
-runtime.
+launcher and its headless profile offline.
+
+The runner selects the tool interface from the installed schema. Desktop
+0.2.1-rc.2 uses native mode and 0.2.2-rc.3 uses a separate native executor.
+Desktop 0.3.0-rc.4 uses a native tool registry with an explicit empty allowlist
+and a persisted session data service. This interface also requires PyYAML
+(`python3 -m pip install PyYAML`) to read the composed profile without evaluating
+loader expressions.
+
+The registry check admits one specific incomplete projection. DSH can report a
+transform on `upstream-skills` at `skillsUrls/items` and exit 1. The diagnostic,
+plugin, field and schema limitation must agree, and the composed profile must
+disable that plugin. Other incomplete schemas, additional warnings and unknown
+tool interfaces stop the call. Update an older client if it lacks the required
+profile. For an unfamiliar protocol on a newer client, check for a runner update.
 
 Before dispatch, fix the task scope, acceptance criteria, time budget and output
 budget. Put the question and relevant source in a UTF-8 prompt file; for independent
@@ -44,8 +50,13 @@ route whose model needs no overrides can use:
 ```
 
 Export the referenced credential in the calling environment without printing it.
-Only credential references belong in files; inline credentials and headers are
-unsupported. This runner never reads or copies the user's managed credential
+Use a plain endpoint without credentials, query parameters or fragments.
+Keep credentials out of configuration files. Inline keys, headers and loader
+expressions are unsupported. Use the explicit `models` list alone. The runner
+rejects `modelOverrides`, custom chat template arguments, and overrides that
+disable finish reasons. For an explicit `"api": "openai-completions"`
+the registry configuration forces `supportsFinishReason` on. If you omit
+`api`, the installed catalog determines the protocol and its defaults. This runner never reads or copies the user's managed credential
 store. An authorized caller may resolve exactly the selected reference outside
 the runner. Do not copy all credentials or send inputs to an unrequested provider.
 
@@ -63,7 +74,9 @@ bash /path/to/dsh-cli-runner/scripts/run_dsh.sh \
 The deadline above is an example; choose it for the actual task. It must be finite
 and positive. `--system-prompt-file` is optional. `--dry-run` checks inputs and writes
 the dispatch configuration and receipt without a model request or requiring a key.
-It invokes DSH only for version and profile-schema probes.
+The probes run without credentials. On registry builds they also check
+`--dump-config` against the generated patch, including the provider, retry
+policy, prompts, session path and enabled plugins.
 It does not establish provider availability. Output paths must be fresh; previous
 deliveries are never overwritten.
 
@@ -75,12 +88,16 @@ task; it has no prompt-file flag. The wrapper reads the file and supplies it as 
 argument with a `Task:` prefix. If argv/environment exceed the platform budget,
 it refuses before dispatch. Split the task explicitly; never trim source silently.
 
-Each call has a fresh working directory and `DSH_HOME`, under
+Each call has a fresh working directory and a private home for both `HOME` and
+`DSH_HOME` under
 `OUT.attempts/run.*` (or `--trace-dir DIR`). Only an explicit infrastructure allowlist remains enabled. Model tools,
 ambient instruction/skill loaders, settings/credential stores, auxiliary title
-generation, telemetry and unknown profile rows are disabled. Task inputs must be embedded in the prompt. The host may still add its runtime
-snapshot of the fresh empty working directory; this is recorded in the raw session,
-not represented as supplied research evidence.
+generation, telemetry and unknown profile rows are disabled. Only the dispatch
+receives the selected credential alongside the isolated environment. Embed all
+inputs in the prompt. Registry builds also disable working-directory context and
+require the recorded system and user messages to match the explicit inputs.
+Use literal system text without DSH template variables. Earlier clients may
+record a runtime snapshot of the empty directory.
 Workspace tools, file-writing tasks, custom plugins and automatic continuation
 are outside this runner's interface. Tool isolation is not an OS sandbox.
 
@@ -96,8 +113,12 @@ and no exposed tools, one normal completed turn, current provider replay metadat
 and a matching normal stream finish, one nonblank committed final assistant message,
 and stdout equal to that entire final text. Failed attempts or retry records are
 refused. Runtime bytes are rechecked and the deadline is checked again before
-atomic output publication. Earlier committed messages and streaming chunks remain
-in the raw log; `--out` is the final message, not a concatenated transcript.
+atomic output publication. On registry builds the log must show one step and
+matching request context. A reported `responseModel` must equal the selected
+model. The receipt includes the request count, tool exposure and usage when
+available. Missing usage or zero reported output tokens on a nonempty response
+produce `null` usage. The session log preserves the raw counters. The raw log retains streaming
+chunks and `--out` contains the complete final text.
 The receipt's configured route/response ID are transport observations, not an
 independent attestation of upstream model weights. Completed execution does not
 establish the substantive correctness of a review or calculation.

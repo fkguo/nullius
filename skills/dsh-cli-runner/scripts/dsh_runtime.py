@@ -3,6 +3,7 @@ from __future__ import annotations
 from contextlib import closing
 import hashlib
 import json
+import math
 import os
 import re
 from pathlib import Path
@@ -12,85 +13,7 @@ import signal
 import subprocess
 import time
 
-# Only the infrastructure needed for a single text request remains active.
-# Unknown/new profile rows are disabled, never implicitly admitted.
-ALLOWED_IDS = frozenset('timer llm session session-title user-questions agent agent-default-model llm-retry llm-pi-ai session-persistence-jsonl attachment-local working-directory session-projection storage storage-json storage-domain session-projection-cache subprocess tools system-prompt agent-loop headless-startup headless-runner'.split())
-REQUIRED_IDS = frozenset('agent-instructions skill-filesystem plan-mode settings authorization credentials deepseek-account llm-deepseek llm-deepseek-account session-title-llm llm-pi-ai agent-default-model session-persistence-jsonl system-prompt tools agent-loop headless-startup headless-runner'.split())
-
-class RunError(Exception):
-    pass
-
-PROFILE_FIELDS = {
-    "tools": {"mode"}, "system-prompt": {"includeHarnessIdentity", "includeRuntimeContext", "personaPrefix", "personaSuffix"},
-    "llm-pi-ai": {"providers"}, "agent-default-model": {"provider", "model"},
-    "session-persistence-jsonl": {"root", "compression"},
-}
-PLUGIN_NAMES = {"timer": "@deepseek-ai/cordis-plugin-timer", "subprocess": "@deepseek-ai/dsh-subprocess-local",
-                "headless-startup": "@deepseek-ai/dsh-headless/startup", "headless-runner": "@deepseek-ai/dsh-headless"}
-
-
-def incompatible(version, detail):
-    # The first tested desktop build is used only to suggest the direction
-    # of an update. Matching the version never grants admission.
-    release = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)(?:-rc\.(\d+))?(?:\+[a-zA-Z0-9.-]+)?", version)
-    older = release and (tuple(map(int, release.groups()[:3])), int(release[4]) if release[4] else float('inf')) < ((0, 2, 1), 2)
-    update = "update the DSH client" if older else "update Nullius for this DSH protocol"
-    return RunError(f"DSH {version}: {detail}; {update}")
-
-
-def alternatives(schema):
-    if isinstance(schema, dict):
-        yield schema
-        branches = schema.get("anyOf")
-        if isinstance(branches, list):
-            for branch in branches:
-                yield from alternatives(branch)
-
-
-def profile_entries(schema, version):
-    catalog = schema.get("x-cordis", {}) if isinstance(schema, dict) else {}
-    entries = catalog.get("entries") if isinstance(catalog, dict) else None
-    if not isinstance(entries, list) or catalog.get("complete") is not True or catalog.get("profile") != "headless":
-        raise incompatible(version, "missing complete headless profile schema")
-    ids = [item.get("id") if isinstance(item, dict) else None for item in entries]
-    if any(not isinstance(i, str) or not i for i in ids) or len(set(ids)) != len(ids):
-        raise incompatible(version, "malformed or repeated headless profile IDs")
-    missing = (REQUIRED_IDS | ALLOWED_IDS) - set(ids)
-    if missing:
-        raise incompatible(version, "isolation contract missing profile row(s): " + ", ".join(sorted(missing)))
-    definitions = schema.get("$defs")
-    if not isinstance(definitions, dict):
-        raise incompatible(version, "missing headless configuration schema definitions")
-    mode = None
-    for entry in entries:
-        name = entry["id"]
-        if name in ALLOWED_IDS and entry.get("name") != PLUGIN_NAMES.get(name, "@deepseek-ai/dsh-" + name):
-            raise incompatible(version, f"unrecognized package for enabled row {name}")
-        if name not in PROFILE_FIELDS:
-            continue
-        ref = entry.get("configRef", "")
-        definition = definitions.get(ref[8:]) if isinstance(ref, str) and ref.startswith("#/$defs/") else None
-        # Cordis exposes the object schema alongside its loader expression.
-        properties = next((b["properties"] for b in alternatives(definition)
-                           if isinstance(b.get("properties"), dict)), {})
-        missing_fields = PROFILE_FIELDS[name] - properties.keys()
-        if missing_fields:
-            raise incompatible(version, f"missing headless configuration fields for {name}: " + ", ".join(sorted(missing_fields)))
-        if name == "tools":
-            mode = properties["mode"]
-    if not isinstance(mode, dict):
-        raise incompatible(version, "missing schema for tools.mode")
-    if mode.get("default") == "native" and any(b.get("const") == "native" for b in alternatives(mode)):
-        tools_profile = "native_mode"
-    elif mode.get("anyOf") == [{"type": "null"}, {"$ref": "#/$defs/loaderExpression"}] and {
-            "tool-executor-native", "tool-executor-ptc"} <= set(ids):
-        implementation = next(e for e in entries if e["id"] == "tool-executor-native")
-        if implementation.get("name") != "@deepseek-ai/dsh-tool-executor-native":
-            raise incompatible(version, "unrecognized native executor package")
-        tools_profile = "separate_executors"
-    else:
-        raise incompatible(version, "unknown tools.mode or tool executor isolation protocol")
-    return entries, tools_profile
+from dsh_profile import RunError, incompatible, profile_entries, verify_composed
 
 
 def hash_file(path: Path) -> str:
@@ -161,7 +84,7 @@ def run_bounded(cmd, cwd, env, stdout, stderr, deadline: float) -> int:
     try:
         if cancelled or time.monotonic() >= deadline:
             raise ProcessInterrupted("deadline exhausted or cancelled before launch")
-        proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=stdout, stderr=stderr, start_new_session=True)
+        proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr, start_new_session=True)
         exited = reaped_elsewhere = False
         try:
             while not cancelled and (left := deadline - time.monotonic()) > 0:
@@ -190,47 +113,114 @@ def runtime(entry: str | None, run: Path, env: dict, deadline: float) -> tuple[l
     if not os.access(launcher, os.X_OK) or len(launcher.parents) < 4:
         raise RunError('DSH launcher must be an installed executable')
     resources = launcher.parents[3]
-    marker = 'ELECTRON_RUN_AS_NODE=1 exec "$resources/../MacOS/DeepSeek Harness" --expose-internals "$resources/app.asar/dsh/node_modules/@deepseek-ai/dsh-desktop-host/lib/cli.js" "$@"'
-    if launcher.relative_to(resources).as_posix() != 'runtime/cli/bin/dsh' or marker not in launcher.read_text(encoding='utf-8'):
-        raise RunError('unsupported DSH installation layout; this runner requires the current desktop launcher')
-    files = [launcher, resources / 'app.asar', resources.parent / 'MacOS/DeepSeek Harness', resources / 'runtime/versions.json']
+    executable = launcher_executable(launcher, resources)
+    files = [launcher, resources / 'app.asar', executable, resources / 'runtime/versions.json']
     identity = {'installation': 'desktop', 'entry': str(launcher),
                 'files': [{'path': str(p), 'sha256': hash_file(p)} for p in files]}
     command = [str(launcher)]
-    def probe(arguments: list[str], name: str) -> str:
-        stdout = run / f'{name}.txt'
-        stderr = run / f'{name}.stderr'
-        try:
-            with stdout.open("wb") as sout, stderr.open("wb") as serr:
-                code = run_bounded(command + arguments, run / 'workspace', env, sout, serr, deadline)
-        except ProcessInterrupted as exc:
-            raise RunError('deadline exhausted during DSH runtime preflight or probe cancelled') from exc
-        if code or stdout.stat().st_size > 8_000_000:
-            raise RunError('DSH runtime metadata probe failed; inspect retained probe diagnostics')
-        return stdout.read_bytes().decode('utf-8')
-    version = probe(['--version'], 'runtime-version').strip()
+    _, version, _ = probe(command + ['--version'], 'runtime-version', run, env, deadline)
+    version = version.strip()
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:[-+][a-zA-Z0-9.+-]+)?", version):
         raise incompatible(repr(version)[:100], "unrecognized client version output")
     identity['version'] = version
     try:
-        schema_text = probe(['--profile', 'headless', '--dump-config-schema'], 'runtime-schema')
-        schema = json.loads(schema_text)
+        code, schema_text, stderr = probe(command + ['--profile', 'headless', '--dump-config-schema'],
+                                          'runtime-schema', run, env, deadline)
+        schema = strict_json(schema_text)
     except (ValueError, RunError) as exc:
         raise incompatible(version, f"cannot read headless --dump-config-schema ({exc})") from exc
-    entries, tools_profile = profile_entries(schema, version)
+    entries, tools_profile = profile_entries(schema, version, code, stderr)
+    identity["schema_exit_code"] = code
+    identity["schema_diagnostics"] = schema["x-cordis"].get("diagnostics", [])
     identity["tool_profile"] = tools_profile
     identity['profile_schema_sha256'] = hashlib.sha256(schema_text.encode()).hexdigest()
     return command, entries, identity
 
-def overlay(entries: list[dict], run: Path, profile: dict, provider: str, model: str, persona: str, tools_profile: str) -> list[dict]:
-    enabled = ALLOWED_IDS | ({'tool-executor-native'} if tools_profile == 'separate_executors' else set())
-    rows = [{'id': item['id'], 'disabled': item['id'] not in enabled} for item in entries]
-    if tools_profile == 'native_mode':
-        rows.append({'id': 'tools', 'config': {'mode': 'native'}})
-    rows += [
-        {'id': 'system-prompt', 'config': {'personaPrefix': persona, 'personaSuffix': '', 'includeHarnessIdentity': False, 'includeRuntimeContext': False}},
-        {'id': 'llm-pi-ai', 'config': {'providers': {provider: profile}}},
-        {'id': 'agent-default-model', 'config': {'provider': provider, 'model': model}},
-        {'id': 'session-persistence-jsonl', 'config': {'root': str(run / 'home/sessions'), 'compression': 'none'}},
-    ]
-    return rows
+def strict_json(raw):
+    def unique(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise RunError("duplicate JSON keys in input or runtime evidence")
+        return obj
+
+    def invalid(_):
+        raise RunError("nonfinite JSON number")
+
+    def finite(raw_number):
+        value = float(raw_number)
+        if not math.isfinite(value):
+            raise RunError("nonfinite JSON number")
+        return value
+
+    return json.loads(raw, object_pairs_hook=unique, parse_constant=invalid, parse_float=finite)
+
+
+def launcher_executable(launcher, resources):
+    # Match the whole launcher, including the executable selection. The child
+    # uses only the system PATH for uname, dirname and readlink.
+    prefix = '''#!/bin/sh
+set -e
+launcher=$0
+while [ -L "$launcher" ]; do
+  directory=$(CDPATH= cd -- "$(dirname -- "$launcher")" && pwd -P)
+  target=$(readlink "$launcher")
+  case "$target" in
+    /*) launcher=$target ;;
+    *) launcher=$directory/$target ;;
+  esac
+done
+resources=$(CDPATH= cd -- "$(dirname -- "$launcher")/../../.." && pwd -P)
+'''
+    selection = '''case "$(uname -s)" in
+  Linux) executable="$resources/../deepseek-harness" ;;
+  *) executable="$resources/../MacOS/DeepSeek Harness" ;;
+esac
+'''
+    suffix = ' --expose-internals "$resources/app.asar/dsh/node_modules/@deepseek-ai/dsh-desktop-host/lib/cli.js" "$@"\n'
+    direct = 'ELECTRON_RUN_AS_NODE=1 exec "$resources/../MacOS/DeepSeek Harness"'
+    selected = 'ELECTRON_RUN_AS_NODE=1 exec "$executable"'
+    comment = '# Run the installed CLI without changing the invoking shell or working directory.\n'
+    body = launcher.read_bytes().decode("utf-8")
+    if body.startswith("#!/bin/sh\n" + comment):
+        body = body.replace(comment, "", 1)
+    if launcher.relative_to(resources).as_posix() == 'runtime/cli/bin/dsh':
+        if body == prefix + direct + suffix:
+            return resources.parent / 'MacOS/DeepSeek Harness'
+        if body == prefix + selection + selected + suffix:
+            if os.uname().sysname == "Linux":
+                return resources.parent / 'deepseek-harness'
+            if os.uname().sysname == "Darwin":
+                return resources.parent / 'MacOS/DeepSeek Harness'
+    raise RunError('unsupported DSH installation layout; this runner requires the current desktop launcher')
+
+
+def isolated_env(run):
+    home = str(run / "home")
+    return {"HOME": home, "DSH_HOME": home, "PATH": "/usr/bin:/bin", "DSH_TELEMETRY_DISABLED": "1"}
+
+
+def probe(command, name, run, env, deadline):
+    stdout = run / f'{name}.txt'
+    stderr = run / f'{name}.stderr'
+    try:
+        with stdout.open("wb") as sout, stderr.open("wb") as serr:
+            code = run_bounded(command, run / 'workspace', env, sout, serr, deadline)
+    except ProcessInterrupted as exc:
+        raise RunError('deadline exhausted during DSH runtime preflight or probe cancelled') from exc
+    if (stdout.stat().st_size > 8_000_000 or stderr.stat().st_size > 16_384
+            or (name != "runtime-schema" and (code or stderr.stat().st_size))):
+        raise RunError('DSH runtime metadata probe failed; inspect retained probe diagnostics')
+    return code, stdout.read_bytes().decode('utf-8'), stderr.read_bytes().decode('utf-8')
+
+
+def verify_patch(command, entries, identity, patch, rows, run, env, deadline):
+    if identity["tool_profile"] == "native_registry":
+        _, composed, _ = probe(command + ["--profile", "headless", "--patch", str(patch), "--dump-config"],
+                               "runtime-composed", run, env, deadline)
+        verify_composed(composed, entries, rows)
+        identity["composed_profile_sha256"] = hashlib.sha256(composed.encode()).hexdigest()
+        if strict_json(patch.read_bytes()) != rows:
+            raise RunError("DSH patch changed during preflight")
+        check_runtime_identity(identity)
+    if (run / "home/sessions").exists() or any((run / "workspace").iterdir()):
+        raise RunError("preflight did not leave a fresh isolated workspace and session root")
