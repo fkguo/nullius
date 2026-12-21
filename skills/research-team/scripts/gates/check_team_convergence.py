@@ -9,7 +9,8 @@ Exit codes:
 
 This is intentionally heuristic but deterministic, based on the enforced
 output contract in the system prompts:
-- "Comparison: match/mismatch"
+- "Comparison: match/mismatch" in packet reviews
+- "Comparison: unavailable" and "Blind results" in formal blind reports
 - Reproduction Summary table rows: pass/fail
 - Verdict: ready for next milestone / needs revision
 - Step verdict: CONFIRMED/CHALLENGED/UNVERIFIABLE [leader/asymmetric modes]
@@ -40,7 +41,8 @@ from convergence_schema import (
     emit_convergence_result,
     validate_convergence_result,
 )
-from team_config import get_language_tokens, load_strict_team_config, TeamConfig  # type: ignore
+from team_config import get_language_tokens, load_strict_team_config, review_config_identity, TeamConfig  # type: ignore
+from reproduction_comparison import current_inputs
 
 # Controlled vocabulary for nontriviality reasons
 NONTRIVIALITY_REASONS = frozenset({
@@ -148,7 +150,8 @@ def _parse_comparison(section_text: str) -> str | None:
     return "unknown"
 
 
-def _replication_status(text: str, heading: str, pass_tokens: tuple[str, ...], fail_tokens: tuple[str, ...]) -> str:
+def _replication_status(text: str, heading: str, pass_tokens: tuple[str, ...], fail_tokens: tuple[str, ...],
+                        *, blind: bool = False) -> str:
     sections = _sections(text, heading)
     summaries = _sections(text, "Reproduction Summary")
     if len(sections) > 1 or len(summaries) > 1:
@@ -159,6 +162,11 @@ def _replication_status(text: str, heading: str, pass_tokens: tuple[str, ...], f
     if table == "pass" and (not summaries or not _parse_pass_fail_from_table(summaries[0], heading, pass_tokens, fail_tokens)):
         table = None
     body = _parse_comparison(sections[0]) if sections else None
+    # In blind reports the summary evaluates the member's own work. It can
+    # never supply a candidate comparison. Keep negative findings binding.
+    if (blind and body == "unknown"
+            and _outcome_values(sections[0], "comparison") == ["unavailable"]):
+        return table or "unknown"
     checks = [status for status in (table, body) if status is not None]
     if "fail" in checks:
         return "fail"
@@ -310,8 +318,9 @@ def _parse_report(path: Path, cfg: TeamConfig | None = None) -> ReportStatus:
     cfg = cfg if cfg is not None else load_strict_team_config(path)
     pass_tokens, fail_tokens, ready_tokens, needs_tokens = get_language_tokens(cfg)
 
-    derivation = _replication_status(text, "Derivation Replication", pass_tokens, fail_tokens)
-    computation = _replication_status(text, "Computation Replication", pass_tokens, fail_tokens)
+    blind = cfg.data.get("review_access_mode") == "full_access"
+    derivation = _replication_status(text, "Derivation Replication", pass_tokens, fail_tokens, blind=blind)
+    computation = _replication_status(text, "Computation Replication", pass_tokens, fail_tokens, blind=blind)
     verdict = _parse_verdict(text, ready_tokens, needs_tokens)
     sweep_semantics = _parse_sweep_semantics(text)
 
@@ -526,6 +535,36 @@ def _emit_result_or_fallback(
     emit_convergence_result(result, out_json=out_json)
     return exit_code
 
+
+def _sealed_comparison(args, cfg, reports: dict[str, ReportStatus]) -> dict:
+    """Open the candidate only after validating both actual producer reports."""
+    from member_evidence import validate_original_transport
+
+    root = args.project_root.resolve()
+    materials, transports, report_refs = {}, [], {}
+    for member, report in reports.items():
+        path = getattr(args, f"{member}_evidence")
+        evidence = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(evidence, dict):
+            raise ValueError("missing original member evidence")
+        original = validate_original_transport(evidence, root)
+        transport = evidence["original_transport"]
+        ref = transport["stages"]["final"]["output"]
+        if (evidence.get("member_id") != member or evidence.get("mode") != "full_access"
+                or report.path.resolve() not in {(root / relative).resolve() for relative in original["report_paths"]}
+                or report.source_sha256 != ref["sha256"]
+                or hashlib.sha256(report.path.read_bytes()).hexdigest() != ref["sha256"]):
+            raise ValueError("consumer report is not the original executed member report")
+        transports.append(transport)
+        materials[member] = original["material"]
+        report_refs[member] = ref
+    plan, question = current_inputs(root, cfg.data.get("independent_reproduction", {}), transports)
+    if any(not material["final.system"].endswith(plan.instructions()) for material in materials.values()):
+        raise ValueError("member system lacks original frozen comparison criteria")
+    result = plan.compare({member: material["final.output"] for member, material in materials.items()})
+    return {**result, "question": question, "reports": report_refs}
+
+
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--member-a", type=Path, required=True, help="Member A report path (md/txt).")
@@ -565,6 +604,7 @@ def main() -> int:
     p.add_argument("--notes", type=Path)
     p.add_argument("--tag")
     p.add_argument("--project-root", type=Path)
+    p.add_argument("--expected-review-config", help="Strict review configuration identity captured before dispatch.")
     p.add_argument("--member-a-evidence", type=Path)
     p.add_argument("--member-b-evidence", type=Path)
     p.add_argument("--assessor-model", default=None)
@@ -580,6 +620,7 @@ def main() -> int:
     base_meta = build_gate_meta("team_convergence")
     base_meta["workflow_mode"] = mode
     base_meta["require_sweep"] = require_sweep
+    base_meta.update(independent_confirmations=0, confirmation_refs=[], verification_scope="report_consistency_only")
 
     missing_reasons: list[str] = []
     if not args.member_a.is_file():
@@ -602,13 +643,19 @@ def main() -> int:
     try:
         cfg = load_strict_team_config(args.notes or args.project_root or args.member_a,
                                       project_root=args.project_root)
-    except (ValueError, OSError, UnicodeError) as error:
+        identity = review_config_identity(cfg)
+        if args.expected_review_config is not None and args.expected_review_config != identity:
+            raise ValueError("review configuration changed after dispatch")
+    except (ValueError, OSError, UnicodeError, RuntimeError) as error:
         return _emit_result_or_fallback(
             status="parse_error", exit_code=2,
             reasons=[f"review configuration unavailable: {error}"],
             report_status={"member_a": default_member_status(args.member_a), "member_b": default_member_status(args.member_b)},
             meta=base_meta, out_json=args.out_json,
         )
+    full_access = cfg.data.get("review_access_mode") == "full_access"
+    if full_access:
+        base_meta["candidate_comparison"] = {"status": "unavailable"}
     member_a = _parse_report(args.member_a, cfg)
     member_b = _parse_report(args.member_b, cfg)
 
@@ -619,6 +666,9 @@ def main() -> int:
         "member_a": _summarize_member(member_a, parse_errors_a),
         "member_b": _summarize_member(member_b, parse_errors_b),
     }
+    if full_access:
+        for summary in report_status.values():
+            summary["blind_completion"] = "unavailable"
 
     parse_errors = [*parse_errors_a, *parse_errors_b]
     if parse_errors:
@@ -633,29 +683,25 @@ def main() -> int:
 
     rc = check_convergence(member_a, member_b, mode, require_sweep)
     independence_errors = []
-    base_meta["independent_confirmations"] = 0
-    base_meta["confirmation_refs"] = []
-    base_meta["verification_scope"] = "report_consistency_only"
-    if rc == 0 and str(cfg.data.get("review_access_mode", "packet_only")) == "full_access":
+    if rc == 0 and full_access:
         if not cfg.feature_enabled("independent_reproduction_gate", default=False):
             independence_errors = ["independent_reproduction_gate disabled; full_access convergence requires current independent reproduction assessment"]
         elif not all((args.notes, args.tag, args.project_root, args.member_a_evidence, args.member_b_evidence)):
             independence_errors = ["independent reproduction evidence/assessment is required; nonempty derivation prose is not confirmation"]
         else:
-            from member_evidence import validate_original_transport
             from check_independent_reproduction import _safe_tag
+            reports = {"member_a": member_a, "member_b": member_b}
             try:
                 reproduction_result = args.project_root.resolve() / (
                     f"artifacts/runs/{_safe_tag(args.tag)}/research_team/independent_reproduction_gate.json"
                 )
-                for report, evidence_path in ((args.member_a, args.member_a_evidence), (args.member_b, args.member_b_evidence)):
-                    evidence = json.loads(evidence_path.read_text(encoding="utf-8"))
-                    original = validate_original_transport(evidence, args.project_root.resolve())
-                    ref = evidence["original_transport"]["stages"]["final"]["output"]
-                    if (report.resolve() not in {(args.project_root / relative).resolve() for relative in original["report_paths"]}
-                            or hashlib.sha256(report.read_bytes()).hexdigest() != ref["sha256"]):
-                        raise ValueError("consumer report is not the original executed member report")
-            except (KeyError, TypeError, ValueError, OSError, UnicodeError) as error:
+                comparison = _sealed_comparison(args, cfg, reports)
+                base_meta["candidate_comparison"] = comparison
+                for summary in report_status.values():
+                    summary["blind_completion"] = "complete"
+                if comparison["status"] != "match":
+                    independence_errors = ["sealed blind results mismatch the frozen candidate"]
+            except (KeyError, TypeError, ValueError, OSError, UnicodeError, RuntimeError) as error:
                 independence_errors = [f"original member report binding unavailable: {error}"]
             # This is the cycle's sole source-assessor invocation. Persist the
             # diagnostic verdict, but accept only this subprocess's current
@@ -685,10 +731,20 @@ def main() -> int:
                 independence_errors = independence_errors or ["independent reproduction assessment unavailable/rejected/stale"]
                 if checked:
                     independence_errors.extend(receipt_errors or receipt.get("reasons", []))
-            else:
-                base_meta["independent_confirmations"] = meta["independent_confirmations"]
-                base_meta["confirmation_refs"] = meta["confirmation_refs"]
-                base_meta["verification_scope"] = "independent_reproduction"
+            if checked is not None:
+                try:
+                    current = load_strict_team_config(args.notes, project_root=args.project_root)
+                    if review_config_identity(current) != identity or _sealed_comparison(args, current, reports) != comparison:
+                        raise ValueError("configuration or original comparison changed during assessment")
+                except (KeyError, TypeError, ValueError, OSError, UnicodeError, RuntimeError) as error:
+                    base_meta["candidate_comparison"] = {"status": "unavailable"}
+                    for summary in report_status.values():
+                        summary["blind_completion"] = "unavailable"
+                    independence_errors.append(f"stale comparison after assessment: {error}")
+                if not independence_errors:
+                    base_meta["independent_confirmations"] = meta["independent_confirmations"]
+                    base_meta["confirmation_refs"] = meta["confirmation_refs"]
+                    base_meta["verification_scope"] = "independent_reproduction"
         if independence_errors:
             rc = 1
     if rc == 0:

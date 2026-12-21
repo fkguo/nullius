@@ -64,6 +64,7 @@ CRITICAL_STEPS=""
 # RT-05: collaboration phases (comma-separated list of phase numbers)
 # Default "1" = Phase 1 only (backward compatible).
 COLLABORATION_PHASES="1"
+ALLOWED_MEMBRANE_URL=""
 COLLABORATION_PHASES_FROM_CLI=0
 method_landscape_path=""       # RT-05: initialized early so set -u doesn't fail at packet-build
 MAX_STEP_RETRIES=3
@@ -84,8 +85,10 @@ attempt_logs_dir=""
 member_a_attempt_prefix=""
 member_b_attempt_prefix=""
 member_artifacts_root=""
+generated_candidate=""
 
 cleanup() {
+  if [[ -n "${generated_candidate}" ]]; then rm -f "${generated_candidate}"; fi
   rm -f "${tmp_gemini_prompt:-}" "${tmp_gemini_prompt_c:-}" >/dev/null 2>&1 || true
   if declare -p sidecar_tmp_prompts >/dev/null 2>&1; then
     if [[ ${#sidecar_tmp_prompts[@]} -gt 0 ]]; then
@@ -123,31 +126,6 @@ restore_isolated_output_permissions() {
   if [[ -n "${member_artifacts_root:-}" && -d "${member_artifacts_root:-}" ]]; then
     chmod -R u+rwX "${member_artifacts_root}/member_a" "${member_artifacts_root}/member_b" >/dev/null 2>&1 || true
   fi
-}
-
-gemini_cli_healthy() {
-  # Known environment issue: gemini CLI may exit 0 but return JSON with empty "response".
-  # Health check must therefore validate the response is non-empty.
-  if ! command -v gemini >/dev/null 2>&1; then
-    return 1
-  fi
-
-  local resp=""
-  local code=0
-  set +e
-  resp="$(
-    gemini --output-format json --prompt "Hello" 2>/dev/null | \
-      python3 -c 'import json,sys; print(json.load(sys.stdin).get("response",""))' 2>/dev/null
-  )"
-  code=$?
-  set -e
-  if [[ ${code} -ne 0 ]]; then
-    return 1
-  fi
-  if [[ -z "${resp//[[:space:]]/}" ]]; then
-    return 1
-  fi
-  return 0
 }
 
 member_report_healthy() {
@@ -705,8 +683,9 @@ Options:
                               If omitted, pointer lint auto-detects from env var / environment.yml / .venv.
   --preflight-only            Optional. Run all deterministic preflight gates + build/patch the packet,
                               then exit 0 BEFORE calling any external LLM runners.
-  --resume                   Optional. If member report files already exist under the resolved run directory,
-                              reuse them and skip rerunning the corresponding external LLM(s).
+  --resume                    Reuse healthy reports for the same review inputs under this tag.
+  --collaboration-phases LIST Comma-separated phases (default 1). Phases 0, 2 and 5 use the membrane.
+  --allow-membrane-url URL    Explicitly approve the exact MEMBRANE_API_BASE_URL for those phases.
   --sidecar                  Optional. Force-enable the numerics-only sidecar reviewer.
   --no-sidecar               Optional. Disable the numerics-only sidecar reviewer.
   --sidecar-timeout SECS     Optional. Override `sidecar_review.timeout_secs` / `sidecar_reviews[].timeout_secs` (0 disables timeout).
@@ -752,6 +731,7 @@ while [[ $# -gt 0 ]]; do
     --workflow-mode) WORKFLOW_MODE="${2:-}"; WORKFLOW_MODE_FROM_CLI=1; shift 2 ;;
     --blind-numerics) BLIND_NUMERICS=1; shift ;;
     --critical-steps) CRITICAL_STEPS="${2:-}"; shift 2 ;;
+    --allow-membrane-url) ALLOWED_MEMBRANE_URL="${2:-}"; shift 2 ;;
     --collaboration-phases) COLLABORATION_PHASES="${2:-1}"; COLLABORATION_PHASES_FROM_CLI=1; shift 2 ;;
     --max-step-retries) MAX_STEP_RETRIES="${2:-3}"; shift 2 ;;
     --require-sweep) REQUIRE_SWEEP=1; shift ;;
@@ -945,9 +925,6 @@ MEMBRANE_API_KEY_ENV="${MEMBRANE_API_KEY_ENV:-}"
 MEMBRANE_API_BASE_URL="${MEMBRANE_API_BASE_URL:-}"
 MEMBRANE_MODEL="${MEMBRANE_MODEL:-}"
 export MEMBRANE_API_KEY_ENV MEMBRANE_API_BASE_URL MEMBRANE_MODEL
-if [ -z "${MEMBRANE_API_KEY_ENV}" ] || [ -z "${MEMBRANE_API_BASE_URL}" ] || [ -z "${MEMBRANE_MODEL}" ]; then
-  echo "warning: Information Membrane is not configured (set MEMBRANE_API_KEY_ENV / MEMBRANE_API_BASE_URL / MEMBRANE_MODEL to an OpenAI-compatible endpoint; a local model works) — clean-room phases that need it will ABORT until configured." >&2
-fi
 
 # A membrane helper that exits 3 means the membrane could not classify (unconfigured /
 # auth / unreachable) and blocked everything as a fail-safe. The clean-room cycle must
@@ -1189,9 +1166,9 @@ if [[ -f "${REVIEW_SETTINGS_SCRIPT}" ]]; then
     echo "ERROR: review configuration is unavailable; cannot select a confirmation route." >&2
     exit 1
   fi
-  read -r REVIEW_ACCESS_MODE ISOLATION_STRATEGY CONFIG_WORKFLOW_MODE <<<"${REVIEW_SETTINGS_VALUE}"
+  read -r REVIEW_ACCESS_MODE ISOLATION_STRATEGY CONFIG_WORKFLOW_MODE REVIEW_CONFIG_IDENTITY <<<"${REVIEW_SETTINGS_VALUE}"
   # RT-01: resolve workflow_mode from config if not set via CLI and --blind-numerics didn't force asymmetric
-  if [[ ${WORKFLOW_MODE_FROM_CLI} -eq 0 && ${BLIND_NUMERICS} -eq 0 && -n "${CONFIG_WORKFLOW_MODE}" ]]; then
+  if [[ ${WORKFLOW_MODE_FROM_CLI} -eq 0 && ${BLIND_NUMERICS} -eq 0 && "${CONFIG_WORKFLOW_MODE}" != "-" ]]; then
     WORKFLOW_MODE="${CONFIG_WORKFLOW_MODE}"
   fi
 fi
@@ -1229,7 +1206,8 @@ CONFIG_MEMBER_B_CLAUDE_SYSTEM=""
 CONFIG_MEMBER_A_REASONING_EFFORT="high"
 CONFIG_MEMBER_B_REASONING_EFFORT="high"
 if [[ -f "${MEMBER_B_SETTINGS_SCRIPT}" ]]; then
-  IFS=$'\t' read -r CONFIG_MEMBER_A_KIND CONFIG_MEMBER_B_KIND CONFIG_MEMBER_B_CLAUDE_SYSTEM CONFIG_MEMBER_A_REASONING_EFFORT CONFIG_MEMBER_B_REASONING_EFFORT <<<"$(python3 "${MEMBER_B_SETTINGS_SCRIPT}" --notes "${NOTEBOOK_PATH}" 2>/dev/null || printf 'host_native\thost_native\t\thigh\thigh')"
+  member_settings="$(python3 "${MEMBER_B_SETTINGS_SCRIPT}" --notes "${NOTEBOOK_PATH}")"
+  IFS=$'\037' read -r CONFIG_MEMBER_A_KIND CONFIG_MEMBER_B_KIND CONFIG_MEMBER_B_CLAUDE_SYSTEM CONFIG_MEMBER_A_REASONING_EFFORT CONFIG_MEMBER_B_REASONING_EFFORT <<<"${member_settings}"
 fi
 if [[ ${MEMBER_A_RUNNER_KIND_FROM_CLI} -ne 1 ]]; then
   MEMBER_A_RUNNER_KIND="${CONFIG_MEMBER_A_KIND:-host_native}"
@@ -1779,9 +1757,39 @@ if [[ -f "${CLAIM_TRAJ_LINK_GATE_SCRIPT}" ]]; then
   fi
 fi
 
+packet_for_run="${run_dir}/team_packet_${safe_tag}.txt"
+packet_origin="${run_dir}/reproduction_packet_${safe_tag}.txt.origin.json"
+if [[ -e "${packet_origin}" || -L "${packet_origin}" ]]; then
+  if [[ "${REVIEW_ACCESS_MODE}" != "full_access" || ! -f "${packet_for_run}" || -L "${packet_for_run}" ]]; then
+    echo "ERROR: sealed packet history must remain intact. Use a fresh run." >&2
+    exit 2
+  fi
+fi
+packet_binding="${run_dir}/packet_review.json"
+has_packet_review=0
+if [[ -e "${packet_binding}" || -L "${packet_binding}" ]]; then
+  if [[ "${REVIEW_ACCESS_MODE}" != packet_only || ! -f "${packet_for_run}" || -L "${packet_for_run}" || -L "${packet_binding}" ]]; then
+    echo "ERROR: packet review history must remain intact. Use a fresh run." >&2
+    exit 2
+  fi
+  if [[ "${RESUME}" -ne 1 && "${PREFLIGHT_ONLY}" -ne 1 ]]; then
+    echo "ERROR: a packet review exists. Use --resume for the same inputs or choose a fresh tag." >&2
+    exit 2
+  fi
+  has_packet_review=1
+elif [[ "${REVIEW_ACCESS_MODE}" == packet_only ]]; then
+  for prior in "${run_dir}/${safe_tag}_member_a.md" "${run_dir}/${safe_tag}_member_b.md"; do
+    if [[ -e "${prior}" || -L "${prior}" ]]; then
+      echo "ERROR: existing reports lack packet binding. Preserve the originals and use a fresh tag." >&2
+      exit 2
+    fi
+  done
+fi
 if [[ -z "${PACKET}" ]]; then
   mkdir -p "${run_dir}"
-  PACKET="${run_dir}/team_packet_${safe_tag}.txt"
+  # Build away from any prior packet. Publish only after patching and comparison.
+  generated_candidate="$(mktemp "${run_dir}/.packet.XXXXXXXX")"
+  PACKET="${generated_candidate}"
   build_args=( --tag "${RESOLVED_TAG}" --notes "${NOTEBOOK_PATH}" --out "${PACKET}" )
   if [[ -n "${POINTER_IMPORT_CMD}" ]]; then
     build_args+=( --pointer-import-cmd "${POINTER_IMPORT_CMD}" )
@@ -1803,8 +1811,6 @@ if [[ -z "${PACKET}" ]]; then
   if [[ -n "${EXPORT_LEADS_TO}" ]]; then
     build_args+=( --export-leads-to "${EXPORT_LEADS_TO}" )
   fi
-  # NOTE: RT-05 method landscape is injected AFTER Phase 0 completes (via cat append)
-  # rather than here — method_landscape_path is still empty at packet-build time.
   python3 "${PACKET_BUILD_SCRIPT}" "${build_args[@]}"
 fi
 
@@ -2158,9 +2164,11 @@ finalize_all_sidecars() {
 # Patch a copy of the packet for traceability:
 # - Tag line is updated to RESOLVED_TAG
 # - If present, the pointer-lint preflight section is refreshed
-packet_for_run="${PACKET}"
-packet_for_run="${run_dir}/team_packet_${safe_tag}.txt"
-python3 "${PATCH_PACKET_SCRIPT}" --src "${PACKET}" --dst "${packet_for_run}" --tag "${RESOLVED_TAG}" --pointer-lint-report "${pointer_lint_report}"
+patch_args=( --src "${PACKET}" --dst "${packet_for_run}" --tag "${RESOLVED_TAG}" --pointer-lint-report "${pointer_lint_report}" )
+if [[ "${REVIEW_ACCESS_MODE}" == "full_access" || "${has_packet_review}" -eq 1 ]]; then patch_args+=( --freeze ); fi
+if [[ -n "${generated_candidate}" ]]; then patch_args+=( --generated ); fi
+python3 "${PATCH_PACKET_SCRIPT}" "${patch_args[@]}"
+if [[ -n "${generated_candidate}" ]]; then PACKET="${packet_for_run}"; fi
 
 if [[ -f "${TRAJ_SCRIPT}" ]]; then
   python3 "${TRAJ_SCRIPT}" --notes "${NOTEBOOK_PATH}" --out-dir "${TEAM_DIR}" --tag "${RESOLVED_TAG}" --stage "preflight_ok" --packet "${packet_for_run}" --gate "preflight_ok" >/dev/null 2>&1 || true
@@ -2170,6 +2178,78 @@ if [[ -f "${PROJECT_INDEX_UPDATE_SCRIPT}" ]]; then
   python3 "${PROJECT_INDEX_UPDATE_SCRIPT}" --notes "${NOTEBOOK_PATH}" --team-dir "${TEAM_DIR}" --tag "${RESOLVED_TAG}" --status "preflight_ok" --run-dir "${run_dir_abs}" >/dev/null 2>&1 || true
 fi
 cycle_state_update "preflight_ok" "done" "running" ""
+
+# Validate every route and freeze blind inputs before health probes or reviews.
+dispatch_ready=1
+route_args=( --root "${PROJECT_ROOT}" --member "${MEMBER_A_RUNNER_KIND_RESOLVED}" "${MEMBER_A_MODEL}"
+  --member "${MEMBER_B_RUNNER_KIND_RESOLVED}" "${MEMBER_B_MODEL}" )
+if { has_phase 0 && [[ "${has_packet_review}" -eq 0 ]]; } || has_phase 2 || has_phase 5; then
+  route_args+=( --membrane "${MEMBRANE_MODEL}" --allow-membrane-url "${ALLOWED_MEMBRANE_URL}" )
+fi
+if [[ "${PREFLIGHT_ONLY}" -eq 1 ]]; then
+  for role in A B; do
+    if [[ "$role" == A ]]; then
+      kind="$MEMBER_A_RUNNER_KIND_RESOLVED"; runner="$MEMBER_A_RUNNER"; custom="$MEMBER_A_RUNNER_PATH"
+    else
+      kind="$MEMBER_B_RUNNER_KIND_RESOLVED"; runner="$MEMBER_B_RUNNER"; custom="$MEMBER_B_RUNNER_PATH"
+    fi
+    if [[ ! -f "$runner" ]] || { [[ -z "$custom" ]] && ! command -v "$kind" >/dev/null; }; then
+      echo "[unavailable] Member $role requires an installed $kind runner or explicit runner path" >&2
+      dispatch_ready=0
+    fi
+  done
+fi
+if [[ "$(python3 "${REVIEW_SETTINGS_SCRIPT}" --notes "${NOTEBOOK_PATH}")" != "${REVIEW_SETTINGS_VALUE}" ]]; then
+  echo "[unavailable] review settings changed before dispatch" >&2
+  dispatch_ready=0
+fi
+RUN_MEMBER_REVIEW_SCRIPT="${SCRIPT_DIR}/run_member_review.py"
+member_packet_for_run="${packet_for_run}"
+member_a_system_for_run="${MEMBER_A_SYSTEM}"
+member_b_system_for_run="${MEMBER_B_SYSTEM_EFFECTIVE}"
+if [[ "${REVIEW_ACCESS_MODE}" == "full_access" ]]; then
+  if [[ ! -f "${RUN_MEMBER_REVIEW_SCRIPT}" ]]; then
+    echo "ERROR: missing full_access member runner: ${RUN_MEMBER_REVIEW_SCRIPT}" >&2
+    exit 2
+  fi
+
+  _reproduction_packet_args=( --notes "${NOTEBOOK_PATH}" --project-root "${PROJECT_ROOT}"
+    --original-packet "${PACKET}" --packet "${packet_for_run}" --out "${run_dir}/reproduction_packet_${safe_tag}.txt"
+    --system-a "${MEMBER_A_SYSTEM}" --system-b "${MEMBER_B_SYSTEM_EFFECTIVE}"
+    --system-a-out "${run_dir}/reproduction_member_a_system.txt" --system-b-out "${run_dir}/reproduction_member_b_system.txt" )
+  if [[ -n "${REPRODUCTION_PACKET}" ]]; then
+    _reproduction_packet_args+=( --source "${REPRODUCTION_PACKET}" )
+  fi
+  if ! member_packet_for_run="$(python3 "${SCRIPT_DIR}/team_cycle_prepare_reproduction_packet.py" "${_reproduction_packet_args[@]}")" || [[ "${member_packet_for_run}" == "${packet_for_run}" ]]; then
+    echo "[unavailable] full_access requires a sealed problem and comparison plan" >&2
+    dispatch_ready=0
+  fi
+  if [[ "${member_packet_for_run}" != "${packet_for_run}" ]]; then
+    member_a_system_for_run="${run_dir}/reproduction_member_a_system.txt"
+    member_b_system_for_run="${run_dir}/reproduction_member_b_system.txt"
+  fi
+
+  route_args+=( --assessor "${INDEPENDENCE_ASSESSOR_SPEC:-}" )
+fi
+sidecar_lines=""
+if [[ "${SIDECAR_MODE}" != "force_off" ]]; then
+  if ! sidecar_lines="$(SIDECAR_FORCE="${SIDECAR_MODE}" SIDECAR_MODE="${SIDECAR_MODE}" python3 "${SIDECAR_PROBE_SCRIPT}" --notes "${NOTEBOOK_PATH}")"; then
+    dispatch_ready=0
+  fi
+fi
+if ! python3 "${SCRIPT_DIR}/authorize_review_routes.py" "${route_args[@]}" <<<"${sidecar_lines}"; then
+  dispatch_ready=0
+fi
+if [[ "${dispatch_ready}" -eq 0 ]]; then
+  echo "[unavailable] reviewer dispatch is not ready" >&2
+  cycle_state_update "dispatch" "unavailable" "running" "reviewer dispatch is not ready"
+  if [[ "${PREFLIGHT_ONLY}" -ne 1 ]]; then exit 2; fi
+  CYCLE_FINAL_STATUS="preflight_only_dispatch_unavailable"
+  cycle_state_update "preflight_only" "done" "${CYCLE_FINAL_STATUS}" ""
+  echo "[preflight-only] deterministic checks finished; dispatch unavailable. Packet: ${packet_for_run}"
+  exit 0
+fi
+cycle_state_update "dispatch" "ready" "running" ""
 
 if [[ "${PREFLIGHT_ONLY}" -eq 1 ]]; then
   CYCLE_FINAL_STATUS="preflight_only"
@@ -2182,35 +2262,10 @@ if [[ "${PREFLIGHT_ONLY}" -eq 1 ]]; then
   exit 0
 fi
 
-# Validate runner kind only when we are about to run external runners.
-# (preflight-only must remain independent of local LLM CLI availability.)
 MEMBER_B_MODEL_EFFECTIVE="${MEMBER_B_MODEL:-}"
-
-if [[ "${MEMBER_A_RUNNER_KIND}" == "host_native" || "${MEMBER_A_RUNNER_KIND}" == "auto" ]]; then
-  MEMBER_A_RUNNER_KIND_RESOLVED="host_native"
-  fail_host_native_shell_runner "member-a"
-elif [[ "${MEMBER_A_RUNNER_KIND}" == "codex" ]]; then
-  MEMBER_A_RUNNER_KIND_RESOLVED="codex"
-else
-  MEMBER_A_RUNNER_KIND_RESOLVED="claude"
-fi
-
-if [[ "${MEMBER_B_RUNNER_KIND}" == "claude" ]]; then
-  MEMBER_B_RUNNER_KIND_RESOLVED="claude"
-elif [[ "${MEMBER_B_RUNNER_KIND}" == "codex" ]]; then
-  MEMBER_B_RUNNER_KIND_RESOLVED="codex"
-elif [[ "${MEMBER_B_RUNNER_KIND}" == "host_native" || "${MEMBER_B_RUNNER_KIND}" == "auto" ]]; then
-  MEMBER_B_RUNNER_KIND_RESOLVED="host_native"
-  fail_host_native_shell_runner "member-b"
-else
-  # gemini (explicit)
-  MEMBER_B_RUNNER_KIND_RESOLVED="gemini"
-  if [[ -z "${MEMBER_B_RUNNER_PATH}" ]]; then
-    if ! gemini_cli_healthy; then
-      echo "ERROR: gemini appears unavailable or returned an empty/invalid JSON response. research-team will not switch providers automatically; rerun with an explicit --member-b-runner-kind if you want another provider." >&2
-      exit 2
-    fi
-  fi
+if [[ "${MEMBER_B_RUNNER_KIND_RESOLVED}" == "gemini" && -z "${MEMBER_B_RUNNER_PATH}" ]] && ! command -v gemini >/dev/null; then
+  echo "ERROR: requested Member B executable is unavailable" >&2
+  exit 2
 fi
 
 # If Member B uses claude and no explicit --member-b-runner was provided, switch runner path accordingly.
@@ -2228,6 +2283,12 @@ fi
 
 # A stale project Claude runner copy was swapped for the shared runner (see the resolver); warn, or refuse
 # when a Claude member through that copy has an API endpoint/key option the shared runner rejects.
+if [[ "${REVIEW_ACCESS_MODE}" == "packet_only" && "${MEMBER_A_RUNNER_KIND_RESOLVED}" != "claude" && -n "${MEMBER_A_API_BASE_URL}${MEMBER_A_API_KEY_ENV}" ]]; then
+  echo "[warn] Member A API overrides apply only to the local Claude adapter." >&2
+fi
+if [[ "${REVIEW_ACCESS_MODE}" == "packet_only" && "${MEMBER_B_RUNNER_KIND_RESOLVED}" != "claude" && -n "${MEMBER_B_API_BASE_URL}${MEMBER_B_API_KEY_ENV}" ]]; then
+  echo "[warn] Member B API overrides apply only to the local Claude adapter." >&2
+fi
 _a_uses_local_claude=0; _b_uses_local_claude=0; _local_claude_api_set=0
 if [[ "${MEMBER_A_RUNNER_KIND_RESOLVED}" == "claude" && -z "${MEMBER_A_RUNNER_PATH}" ]]; then
   _a_uses_local_claude=1
@@ -2272,13 +2333,149 @@ echo "[info] member-b runner-kind=${MEMBER_B_RUNNER_KIND_RESOLVED} runner=${MEMB
 member_a_evidence="${run_dir}/member_a_evidence.json"
 member_b_evidence="${run_dir}/member_b_evidence.json"
 
+# ---------------------------------------------------------------------------
+# RT-05: Phase 0 — Method Alignment (if enabled)
+# ---------------------------------------------------------------------------
+method_landscape_path=""
+if has_phase 0 && [[ "${has_packet_review}" -eq 1 ]]; then
+  method_landscape_path="${run_dir}/phase_0/method_landscape.md"
+elif has_phase 0; then
+  echo "[RT-05] Phase 0: Method Alignment (collaboration-phases=${COLLABORATION_PHASES})"
+  cycle_state_update "phase_0" "running" "running" ""
+  phase0_dir="${run_dir}/phase_0"
+  mkdir -p "${phase0_dir}"
+  method_a_phase0="${phase0_dir}/method_a.md"
+  method_b_phase0="${phase0_dir}/method_b.md"
+
+  # Run Member A Phase 0 (alignment — no computation)
+  echo "[RT-05]   Running Member A Phase 0 alignment..."
+  if [[ -f "${MEMBER_A_RUNNER}" ]]; then
+    _p0_a_args=(
+      --system-prompt-file "${SYSTEM_ALIGNMENT}"
+      --prompt-file "${member_packet_for_run}"
+      --out "${method_a_phase0}"
+    )
+    [[ -n "${MEMBER_A_MODEL:-}" ]] && _p0_a_args+=( --model "${MEMBER_A_MODEL}" )
+    if [[ "${MEMBER_A_RUNNER_KIND_RESOLVED}" == "codex" && -n "${MEMBER_A_REASONING_EFFORT:-}" ]]; then
+      _p0_a_args+=( --reasoning-effort "${MEMBER_A_REASONING_EFFORT}" )
+    fi
+    if [[ "${MEMBER_A_RUNNER_KIND_RESOLVED}" == "claude" && ( -f "${LOCAL_CLAUDE_RUNNER}" || -n "${MEMBER_A_RUNNER_PATH}" ) ]]; then
+      [[ -n "${MEMBER_A_API_BASE_URL:-}" ]] && _p0_a_args+=( --api-base-url "${MEMBER_A_API_BASE_URL}" )
+      [[ -n "${MEMBER_A_API_KEY_ENV:-}" ]]  && _p0_a_args+=( --api-key-env  "${MEMBER_A_API_KEY_ENV}" )
+    fi
+    bash "${MEMBER_A_RUNNER}" "${_p0_a_args[@]}" || {
+      echo "[RT-05]   WARNING: Member A Phase 0 failed (non-fatal; continuing without A's alignment)" >&2
+      touch "${method_a_phase0}"
+    }
+  else
+    echo "[RT-05]   WARNING: Member A runner not available for Phase 0" >&2
+    touch "${method_a_phase0}"
+  fi
+
+  # Run Member B Phase 0 (alignment — no computation)
+  echo "[RT-05]   Running Member B Phase 0 alignment..."
+  if [[ -f "${MEMBER_B_RUNNER}" ]]; then
+    if [[ "${MEMBER_B_RUNNER_KIND_RESOLVED}" == "gemini" ]]; then
+      # Gemini: concatenate system + prompt into single temp file (no --system-prompt-file support)
+      _p0_b_tmp="$(mktemp)"
+      {
+        echo "SYSTEM (follow strictly):"
+        cat "${SYSTEM_ALIGNMENT}"
+        echo
+        echo "USER TEAM PACKET:"
+        cat "${member_packet_for_run}"
+      } > "${_p0_b_tmp}"
+      _p0_b_args=( --prompt-file "${_p0_b_tmp}" --out "${method_b_phase0}" )
+      [[ -n "${MEMBER_B_MODEL_EFFECTIVE:-}" ]] && _p0_b_args+=( --model "${MEMBER_B_MODEL_EFFECTIVE}" )
+      [[ -n "${MEMBER_B_API_BASE_URL:-}" ]] && _p0_b_args+=( --api-base-url "${MEMBER_B_API_BASE_URL}" )
+      [[ -n "${MEMBER_B_API_KEY_ENV:-}" ]]  && _p0_b_args+=( --api-key-env  "${MEMBER_B_API_KEY_ENV}" )
+      bash "${MEMBER_B_RUNNER}" "${_p0_b_args[@]}" || {
+        echo "[RT-05]   WARNING: Member B Phase 0 failed (non-fatal; continuing without B's alignment)" >&2
+        touch "${method_b_phase0}"
+      }
+      rm -f "${_p0_b_tmp}" 2>/dev/null || true
+    else
+      # Claude/Codex: standard flags
+      _p0_b_args=(
+        --system-prompt-file "${SYSTEM_ALIGNMENT}"
+        --prompt-file "${member_packet_for_run}"
+        --out "${method_b_phase0}"
+      )
+      [[ -n "${MEMBER_B_MODEL_EFFECTIVE:-}" ]] && _p0_b_args+=( --model "${MEMBER_B_MODEL_EFFECTIVE}" )
+      if [[ "${MEMBER_B_RUNNER_KIND_RESOLVED}" == "codex" && -n "${MEMBER_B_REASONING_EFFORT:-}" ]]; then
+        _p0_b_args+=( --reasoning-effort "${MEMBER_B_REASONING_EFFORT}" )
+      fi
+      if [[ "${MEMBER_B_RUNNER_KIND_RESOLVED}" == "claude" && ( -f "${LOCAL_CLAUDE_RUNNER}" || -n "${MEMBER_B_RUNNER_PATH}" ) ]]; then
+        [[ -n "${MEMBER_B_API_BASE_URL:-}" ]] && _p0_b_args+=( --api-base-url "${MEMBER_B_API_BASE_URL}" )
+        [[ -n "${MEMBER_B_API_KEY_ENV:-}" ]]  && _p0_b_args+=( --api-key-env  "${MEMBER_B_API_KEY_ENV}" )
+      fi
+      bash "${MEMBER_B_RUNNER}" "${_p0_b_args[@]}" || {
+        echo "[RT-05]   WARNING: Member B Phase 0 failed (non-fatal; continuing without B's alignment)" >&2
+        touch "${method_b_phase0}"
+      }
+    fi
+  else
+    echo "[RT-05]   WARNING: Member B runner not available for Phase 0" >&2
+    touch "${method_b_phase0}"
+  fi
+
+  # Compile Method Landscape (with Membrane filtering)
+  method_landscape_path="${phase0_dir}/method_landscape.md"
+  membrane_audit_dir="${run_dir}/membrane_audit"
+  echo "[RT-05]   Compiling Method Landscape..."
+  _mb_rc=0
+  python3 "${COMPILE_LANDSCAPE_SCRIPT}" \
+    --member-a "${method_a_phase0}" \
+    --member-b "${method_b_phase0}" \
+    --output "${method_landscape_path}" \
+    --audit-dir "${membrane_audit_dir}" \
+    --membrane-api-key-env "${MEMBRANE_API_KEY_ENV}" \
+    --membrane-api-base-url "${MEMBRANE_API_BASE_URL}" \
+    --membrane-model "${MEMBRANE_MODEL}" || _mb_rc=$?
+  _membrane_abort_if_unavailable "${_mb_rc}"
+  if [ "${_mb_rc}" -ne 0 ]; then
+    echo "ERROR: could not prepare the requested Method Landscape" >&2
+    exit 2
+  fi
+
+  cycle_state_update "phase_0" "done" "running" ""
+fi
+
+if [[ "${REVIEW_ACCESS_MODE}" == packet_only ]]; then
+  # Preflight both seats' resume state BEFORE launching either background
+  # runner: a guard exit after member A has been launched would orphan A's
+  # background job mid-write (the EXIT trap neither kills nor waits member
+  # jobs).
+  if [[ "${RESUME}" -eq 1 ]]; then
+    if [[ -s "${member_a_out}" || -L "${member_a_out}" ]]; then
+      guard_unreadable_report "member-a" "${member_a_out}"
+      if ! member_report_healthy "${member_a_out}"; then
+        move_aside_unhealthy_report "member-a" "${member_a_out}"
+      fi
+    fi
+    if [[ -s "${member_b_out}" || -L "${member_b_out}" ]]; then
+      guard_unreadable_report "member-b" "${member_b_out}"
+      if ! member_report_healthy "${member_b_out}"; then
+        move_aside_unhealthy_report "member-b" "${member_b_out}"
+      fi
+    fi
+  fi
+  packet_review=( python3 "${SCRIPT_DIR}/team_cycle_packet_review.py"
+    --packet "${packet_for_run}" --system "${MEMBER_A_SYSTEM}" "${MEMBER_B_SYSTEM_EFFECTIVE}"
+    --report "${member_a_out}" "${member_b_out}" )
+  if [[ -n "${method_landscape_path}" ]]; then
+    packet_review+=( --landscape "${method_landscape_path}" )
+  fi
+  member_packet_for_run="$("${packet_review[@]}" prepare)"
+fi
+
 member_a_args=()
 member_b_args=()
 if [[ "${REVIEW_ACCESS_MODE}" != "full_access" ]]; then
   echo "[member-a] tag=${RESOLVED_TAG} -> ${member_a_out}"
   member_a_args=(
     --system-prompt-file "${MEMBER_A_SYSTEM}"
-    --prompt-file "${packet_for_run}"
+    --prompt-file "${member_packet_for_run}"
     --out "${member_a_out}"
   )
   if [[ -n "${MEMBER_A_MODEL}" ]]; then
@@ -2290,18 +2487,16 @@ if [[ "${REVIEW_ACCESS_MODE}" != "full_access" ]]; then
   if [[ "${MEMBER_A_RUNNER_KIND_RESOLVED}" == "claude" && -n "${MEMBER_A_TOOLS}" ]]; then
     member_a_args=( --tools "${MEMBER_A_TOOLS}" "${member_a_args[@]}" )
   fi
-  if [[ -n "${MEMBER_A_API_BASE_URL}" ]]; then
-    member_a_args+=( --api-base-url "${MEMBER_A_API_BASE_URL}" )
-  fi
-  if [[ -n "${MEMBER_A_API_KEY_ENV}" ]]; then
-    member_a_args+=( --api-key-env "${MEMBER_A_API_KEY_ENV}" )
+  if [[ "${MEMBER_A_RUNNER_KIND_RESOLVED}" == "claude" && ( -f "${LOCAL_CLAUDE_RUNNER}" || -n "${MEMBER_A_RUNNER_PATH}" ) ]]; then
+    [[ -n "${MEMBER_A_API_BASE_URL}" ]] && member_a_args+=( --api-base-url "${MEMBER_A_API_BASE_URL}" )
+    [[ -n "${MEMBER_A_API_KEY_ENV}" ]] && member_a_args+=( --api-key-env "${MEMBER_A_API_KEY_ENV}" )
   fi
 
 	  if [[ "${MEMBER_B_RUNNER_KIND_RESOLVED}" == "claude" || "${MEMBER_B_RUNNER_KIND_RESOLVED}" == "codex" ]]; then
 	    echo "[member-b] tag=${RESOLVED_TAG} -> ${member_b_out} (runner-kind=${MEMBER_B_RUNNER_KIND_RESOLVED})"
 	    member_b_args=(
 	      --system-prompt-file "${MEMBER_B_SYSTEM_EFFECTIVE}"
-	      --prompt-file "${packet_for_run}"
+	      --prompt-file "${member_packet_for_run}"
 	      --out "${member_b_out}"
 	    )
 	    if [[ -n "${MEMBER_B_MODEL_EFFECTIVE}" ]]; then
@@ -2329,7 +2524,7 @@ if [[ "${REVIEW_ACCESS_MODE}" != "full_access" ]]; then
       cat "${MEMBER_B_SYSTEM}"
       echo
       echo "USER TEAM PACKET:"
-      cat "${packet_for_run}"
+      cat "${member_packet_for_run}"
     } >"${tmp_gemini_prompt}"
 
     echo "[member-b] tag=${RESOLVED_TAG} -> ${member_b_out} (runner-kind=gemini)"
@@ -2353,21 +2548,6 @@ else
   echo "[member-b] tag=${RESOLVED_TAG} -> ${member_b_out} (full_access; evidence=${member_b_evidence})"
 fi
 
-# Optional sidecar reviews (non-blocking).
-sidecar_lines=""
-if [[ "${SIDECAR_MODE}" != "force_off" ]]; then
-  sidecar_probe_code=0
-  set +e
-  sidecar_lines="$(
-    SIDECAR_FORCE="${SIDECAR_MODE}" SIDECAR_MODE="${SIDECAR_MODE}" python3 "${SIDECAR_PROBE_SCRIPT}" --notes "${NOTEBOOK_PATH}"
-  )"
-  sidecar_probe_code=$?
-  set -e
-  if [[ ${sidecar_probe_code} -ne 0 ]]; then
-    echo "[warn] sidecar config probe failed (exit=${sidecar_probe_code}); disabling sidecar for this run." >&2
-    sidecar_lines=""
-  fi
-fi
 if [[ -n "${sidecar_lines}" ]]; then
   while IFS= read -r sidecar_line; do
     [[ -z "${sidecar_line}" ]] && continue
@@ -2422,50 +2602,12 @@ if [[ -n "${sidecar_lines}" ]]; then
       member_c_timeout_secs="${sc_timeout_secs}"
     fi
 
-    model_attempts=()
-    if [[ -n "${sc_model}" ]]; then
-      cand_models=( "${sc_model}" )
-      if [[ "${sc_runner}" != "gemini" ]]; then
-        if [[ "${sc_model}" == *sonnet* && "${sc_model}" != "sonnet" ]]; then
-          cand_models+=( "sonnet" )
-        fi
-        if [[ "${sc_model}" == *opus* && "${sc_model}" != "opus" ]]; then
-          cand_models+=( "opus" )
-        fi
-        if [[ "${sc_model}" == *haiku* && "${sc_model}" != "haiku" ]]; then
-          cand_models+=( "haiku" )
-        fi
-        if [[ "${sc_model}" == *-* ]]; then
-          prefix="${sc_model%%-*}"
-          if [[ "${prefix}" == "sonnet" || "${prefix}" == "opus" || "${prefix}" == "haiku" ]]; then
-            cand_models+=( "${prefix}" )
-          fi
-        fi
-      fi
-
-      for m in "${cand_models[@]}"; do
-        [[ -z "${m}" ]] && continue
-        seen=0
-        # bash 3.2 + set -u: expanding an empty array like "${arr[@]}" can raise "unbound variable".
-        if [[ ${#model_attempts[@]} -gt 0 ]]; then
-          for mm in "${model_attempts[@]}"; do
-            if [[ "${mm}" == "${m}" ]]; then
-              seen=1
-              break
-            fi
-          done
-        fi
-        if [[ ${seen} -eq 0 ]]; then
-          model_attempts+=( "${m}" )
-        fi
-      done
-    fi
-
     member_c_runner=""
     member_c_base_args=()
     tmp_gemini_prompt_c=""
     if [[ "${sc_runner}" == "gemini" ]]; then
-      member_c_runner="${MEMBER_B_RUNNER}"
+      member_c_runner="${SKILL_ROOT}/assets/run_gemini.sh"
+      if [[ -f "${LOCAL_GEMINI_RUNNER}" ]]; then member_c_runner="${LOCAL_GEMINI_RUNNER}"; fi
       tmp_gemini_prompt_c="$(mktemp)"
       sidecar_tmp_prompts+=( "${tmp_gemini_prompt_c}" )
       {
@@ -2487,16 +2629,6 @@ if [[ -n "${sidecar_lines}" ]]; then
         else
           member_c_runner="${SKILL_ROOT}/assets/run_codex.sh"
         fi
-      elif [[ "${sc_runner}" == "host_native" || "${sc_runner}" == "subagent" ]]; then
-        if [[ -n "${MEMBER_A_RUNNER_PATH}" ]]; then
-          member_c_runner="${MEMBER_A_RUNNER}"
-        elif [[ -f "${LOCAL_CODEX_RUNNER}" ]]; then
-          member_c_runner="${LOCAL_CODEX_RUNNER}"
-        else
-          member_c_runner="${SKILL_ROOT}/assets/run_codex.sh"
-        fi
-      elif [[ -n "${MEMBER_A_RUNNER_PATH}" ]]; then
-        member_c_runner="${MEMBER_A_RUNNER}"
       elif [[ -f "${LOCAL_CLAUDE_RUNNER}" ]]; then
         member_c_runner="${LOCAL_CLAUDE_RUNNER}"
       else
@@ -2522,30 +2654,8 @@ if [[ -n "${sidecar_lines}" ]]; then
     else
     (
       set +e
-      code_c=0
-      if [[ ${#model_attempts[@]} -gt 0 ]]; then
-        for m in "${model_attempts[@]}"; do
-          # Fail-fast for explicit model aliases: invalid models (e.g. 404) are deterministic and
-          # should not burn long exponential backoff retries. Sidecars are non-blocking.
-          #
-          # Guard: only pass retry-control flags to runners that clearly support them (avoid breaking
-          # custom runner scripts). Our shipped Claude runner and scaffolded project runner both do.
-          if [[ "${sc_runner}" != "gemini" ]] && grep -q -- "--max-retries" "${member_c_runner}" 2>/dev/null; then
-            RESEARCH_TEAM_ATTEMPT_LOG_DIR="${attempt_logs_dir}" \
-            RESEARCH_TEAM_ATTEMPT_LOG_PREFIX="${sidecar_attempt_prefix}" \
-            bash "${member_c_runner}" --max-retries 2 --sleep-secs 1 --model "${m}" "${member_c_base_args[@]}"
-          else
-            RESEARCH_TEAM_ATTEMPT_LOG_DIR="${attempt_logs_dir}" \
-            RESEARCH_TEAM_ATTEMPT_LOG_PREFIX="${sidecar_attempt_prefix}" \
-            bash "${member_c_runner}" --model "${m}" "${member_c_base_args[@]}"
-          fi
-          code_c=$?
-          if [[ ${code_c} -eq 0 ]]; then
-            exit 0
-          fi
-          echo "[warn] sidecar attempt failed (${sc_suffix:-member_c}, model=${m}, exit=${code_c})." >&2
-        done
-        echo "[warn] sidecar using runner default model (${sc_suffix:-member_c}; omit --model)." >&2
+      if [[ -n "${sc_model}" ]]; then
+        member_c_base_args+=( --model "${sc_model}" )
       fi
       RESEARCH_TEAM_ATTEMPT_LOG_DIR="${attempt_logs_dir}" \
       RESEARCH_TEAM_ATTEMPT_LOG_PREFIX="${sidecar_attempt_prefix}" \
@@ -2564,147 +2674,13 @@ if [[ -n "${sidecar_lines}" ]]; then
   done <<<"${sidecar_lines}"
 fi
 
-# ---------------------------------------------------------------------------
-# RT-05: Phase 0 — Method Alignment (if enabled)
-# ---------------------------------------------------------------------------
-method_landscape_path=""
-if has_phase 0; then
-  echo "[RT-05] Phase 0: Method Alignment (collaboration-phases=${COLLABORATION_PHASES})"
-  cycle_state_update "phase_0" "running" "running" ""
-  phase0_dir="${run_dir}/phase_0"
-  mkdir -p "${phase0_dir}"
-  method_a_phase0="${phase0_dir}/method_a.md"
-  method_b_phase0="${phase0_dir}/method_b.md"
-
-  # Run Member A Phase 0 (alignment — no computation)
-  echo "[RT-05]   Running Member A Phase 0 alignment..."
-  if [[ -f "${MEMBER_A_RUNNER}" ]]; then
-    _p0_a_args=(
-      --system-prompt-file "${SYSTEM_ALIGNMENT}"
-      --prompt-file "${packet_for_run}"
-      --out "${method_a_phase0}"
-    )
-    [[ -n "${MEMBER_A_MODEL:-}" ]] && _p0_a_args+=( --model "${MEMBER_A_MODEL}" )
-    if [[ "${MEMBER_A_RUNNER_KIND_RESOLVED}" == "codex" && -n "${MEMBER_A_REASONING_EFFORT:-}" ]]; then
-      _p0_a_args+=( --reasoning-effort "${MEMBER_A_REASONING_EFFORT}" )
-    fi
-    if [[ "${MEMBER_A_RUNNER_KIND_RESOLVED}" == "claude" && ( -f "${LOCAL_CLAUDE_RUNNER}" || -n "${MEMBER_A_RUNNER_PATH}" ) ]]; then
-      [[ -n "${MEMBER_A_API_BASE_URL:-}" ]] && _p0_a_args+=( --api-base-url "${MEMBER_A_API_BASE_URL}" )
-      [[ -n "${MEMBER_A_API_KEY_ENV:-}" ]]  && _p0_a_args+=( --api-key-env  "${MEMBER_A_API_KEY_ENV}" )
-    fi
-    bash "${MEMBER_A_RUNNER}" "${_p0_a_args[@]}" || {
-      echo "[RT-05]   WARNING: Member A Phase 0 failed (non-fatal; continuing without A's alignment)" >&2
-      touch "${method_a_phase0}"
-    }
-  else
-    echo "[RT-05]   WARNING: Member A runner not available for Phase 0" >&2
-    touch "${method_a_phase0}"
-  fi
-
-  # Run Member B Phase 0 (alignment — no computation)
-  echo "[RT-05]   Running Member B Phase 0 alignment..."
-  if [[ -f "${MEMBER_B_RUNNER}" ]]; then
-    if [[ "${MEMBER_B_RUNNER_KIND_RESOLVED}" == "gemini" ]]; then
-      # Gemini: concatenate system + prompt into single temp file (no --system-prompt-file support)
-      _p0_b_tmp="$(mktemp)"
-      {
-        echo "SYSTEM (follow strictly):"
-        cat "${SYSTEM_ALIGNMENT}"
-        echo
-        echo "USER TEAM PACKET:"
-        cat "${packet_for_run}"
-      } > "${_p0_b_tmp}"
-      _p0_b_args=( --prompt-file "${_p0_b_tmp}" --out "${method_b_phase0}" )
-      [[ -n "${MEMBER_B_MODEL_EFFECTIVE:-}" ]] && _p0_b_args+=( --model "${MEMBER_B_MODEL_EFFECTIVE}" )
-      [[ -n "${MEMBER_B_API_BASE_URL:-}" ]] && _p0_b_args+=( --api-base-url "${MEMBER_B_API_BASE_URL}" )
-      [[ -n "${MEMBER_B_API_KEY_ENV:-}" ]]  && _p0_b_args+=( --api-key-env  "${MEMBER_B_API_KEY_ENV}" )
-      bash "${MEMBER_B_RUNNER}" "${_p0_b_args[@]}" || {
-        echo "[RT-05]   WARNING: Member B Phase 0 failed (non-fatal; continuing without B's alignment)" >&2
-        touch "${method_b_phase0}"
-      }
-      rm -f "${_p0_b_tmp}" 2>/dev/null || true
-    else
-      # Claude/Codex: standard flags
-      _p0_b_args=(
-        --system-prompt-file "${SYSTEM_ALIGNMENT}"
-        --prompt-file "${packet_for_run}"
-        --out "${method_b_phase0}"
-      )
-      [[ -n "${MEMBER_B_MODEL_EFFECTIVE:-}" ]] && _p0_b_args+=( --model "${MEMBER_B_MODEL_EFFECTIVE}" )
-      if [[ "${MEMBER_B_RUNNER_KIND_RESOLVED}" == "codex" && -n "${MEMBER_B_REASONING_EFFORT:-}" ]]; then
-        _p0_b_args+=( --reasoning-effort "${MEMBER_B_REASONING_EFFORT}" )
-      fi
-      if [[ "${MEMBER_B_RUNNER_KIND_RESOLVED}" == "claude" && ( -f "${LOCAL_CLAUDE_RUNNER}" || -n "${MEMBER_B_RUNNER_PATH}" ) ]]; then
-        [[ -n "${MEMBER_B_API_BASE_URL:-}" ]] && _p0_b_args+=( --api-base-url "${MEMBER_B_API_BASE_URL}" )
-        [[ -n "${MEMBER_B_API_KEY_ENV:-}" ]]  && _p0_b_args+=( --api-key-env  "${MEMBER_B_API_KEY_ENV}" )
-      fi
-      bash "${MEMBER_B_RUNNER}" "${_p0_b_args[@]}" || {
-        echo "[RT-05]   WARNING: Member B Phase 0 failed (non-fatal; continuing without B's alignment)" >&2
-        touch "${method_b_phase0}"
-      }
-    fi
-  else
-    echo "[RT-05]   WARNING: Member B runner not available for Phase 0" >&2
-    touch "${method_b_phase0}"
-  fi
-
-  # Compile Method Landscape (with Membrane filtering)
-  method_landscape_path="${phase0_dir}/method_landscape.md"
-  membrane_audit_dir="${run_dir}/membrane_audit"
-  echo "[RT-05]   Compiling Method Landscape..."
-  _mb_rc=0
-  python3 "${COMPILE_LANDSCAPE_SCRIPT}" \
-    --member-a "${method_a_phase0}" \
-    --member-b "${method_b_phase0}" \
-    --output "${method_landscape_path}" \
-    --audit-dir "${membrane_audit_dir}" \
-    --membrane-api-key-env "${MEMBRANE_API_KEY_ENV}" \
-    --membrane-api-base-url "${MEMBRANE_API_BASE_URL}" \
-    --membrane-model "${MEMBRANE_MODEL}" || _mb_rc=$?
-  _membrane_abort_if_unavailable "${_mb_rc}"
-  if [ "${_mb_rc}" -ne 0 ]; then
-    echo "[RT-05]   WARNING: Method Landscape compilation failed (continuing without)" >&2
-    method_landscape_path=""
-  fi
-
-  # Append Method Landscape to the team packet so Phase 1 members can see it
-  if [[ -n "${method_landscape_path}" && -f "${method_landscape_path}" ]]; then
-    echo "" >> "${packet_for_run}"
-    cat "${method_landscape_path}" >> "${packet_for_run}"
-    echo "[RT-05]   Method Landscape injected into team packet."
-  fi
-  cycle_state_update "phase_0" "done" "running" ""
-fi
-
 # Run Member A + Member B.
 pid_a=""
 pid_b=""
 code_a=0
 code_b=0
 
-RUN_MEMBER_REVIEW_SCRIPT="${SCRIPT_DIR}/run_member_review.py"
-member_packet_for_run="${packet_for_run}"
-member_a_system_for_run="${MEMBER_A_SYSTEM}"
-member_b_system_for_run="${MEMBER_B_SYSTEM_EFFECTIVE}"
 if [[ "${REVIEW_ACCESS_MODE}" == "full_access" ]]; then
-  if [[ ! -f "${RUN_MEMBER_REVIEW_SCRIPT}" ]]; then
-    echo "ERROR: missing full_access member runner: ${RUN_MEMBER_REVIEW_SCRIPT}" >&2
-    exit 2
-  fi
-
-  _reproduction_packet_args=( --notes "${NOTEBOOK_PATH}" --project-root "${PROJECT_ROOT}"
-    --packet "${packet_for_run}" --out "${run_dir}/reproduction_packet_${safe_tag}.txt"
-    --system-a "${MEMBER_A_SYSTEM}" --system-b "${MEMBER_B_SYSTEM_EFFECTIVE}"
-    --system-a-out "${run_dir}/reproduction_member_a_system.txt" --system-b-out "${run_dir}/reproduction_member_b_system.txt" )
-  if [[ -n "${REPRODUCTION_PACKET}" ]]; then
-    _reproduction_packet_args+=( --source "${REPRODUCTION_PACKET}" )
-  fi
-  member_packet_for_run="$(python3 "${SCRIPT_DIR}/team_cycle_prepare_reproduction_packet.py" "${_reproduction_packet_args[@]}")"
-  if [[ "${member_packet_for_run}" != "${packet_for_run}" ]]; then
-    member_a_system_for_run="${run_dir}/reproduction_member_a_system.txt"
-    member_b_system_for_run="${run_dir}/reproduction_member_b_system.txt"
-  fi
-
   # Build optional API arg arrays for full_access invocations.
   _api_args_a=()
   [[ -n "${MEMBER_A_API_BASE_URL}" ]] && _api_args_a+=( --api-base-url "${MEMBER_A_API_BASE_URL}" )
@@ -2879,24 +2855,6 @@ except Exception:
   restore_outputs
 else
   # packet_only: run Member A + Member B in parallel (independent runners).
-  # Preflight both seats' resume state BEFORE launching either background
-  # runner: a guard exit after member A has been launched would orphan A's
-  # background job mid-write (the EXIT trap neither kills nor waits member
-  # jobs).
-  if [[ "${RESUME}" -eq 1 ]]; then
-    if [[ -s "${member_a_out}" || -L "${member_a_out}" ]]; then
-      guard_unreadable_report "member-a" "${member_a_out}"
-      if ! member_report_healthy "${member_a_out}"; then
-        move_aside_unhealthy_report "member-a" "${member_a_out}"
-      fi
-    fi
-    if [[ -s "${member_b_out}" || -L "${member_b_out}" ]]; then
-      guard_unreadable_report "member-b" "${member_b_out}"
-      if ! member_report_healthy "${member_b_out}"; then
-        move_aside_unhealthy_report "member-b" "${member_b_out}"
-      fi
-    fi
-  fi
   if [[ "${RESUME}" -eq 1 && -s "${member_a_out}" ]] && member_report_healthy "${member_a_out}"; then
     echo "[resume] member-a: using existing report: ${member_a_out}"
     cycle_state_update "member_a" "skipped" "running" ""
@@ -2929,12 +2887,27 @@ else
     code_b=$?
   fi
   set -e
+  # Bind only healthy reports. Preserve unsuccessful bytes for inspection.
+  if [[ "${code_a}" -eq 0 ]] && ! member_report_healthy "${member_a_out}"; then code_a=2; fi
+  if [[ "${code_b}" -eq 0 ]] && ! member_report_healthy "${member_b_out}"; then code_b=2; fi
+  if ! "${packet_review[@]}" record --exits "${code_a}" "${code_b}"; then
+    finalize_all_sidecars "${RESOLVED_TAG}" "1" || true
+    exit 2
+  fi
   if [[ -n "${pid_a}" ]]; then
-    cycle_state_update "member_a" "done" "running" ""
+    if [[ "${code_a}" -eq 0 ]]; then
+      cycle_state_update "member_a" "done" "running" ""
+    else
+      cycle_state_update "member_a" "failed" "running" "member-a=${code_a}"
+    fi
   fi
   if [[ -n "${pid_b}" ]]; then
-    cycle_state_update "member_b" "done" "running" ""
-	fi
+    if [[ "${code_b}" -eq 0 ]]; then
+      cycle_state_update "member_b" "done" "running" ""
+    else
+      cycle_state_update "member_b" "failed" "running" "member-b=${code_b}"
+    fi
+  fi
 fi
 
 # If Member B ran via Gemini and failed (or produced an unhealthy report), fail closed.
@@ -3114,7 +3087,7 @@ with open(sys.argv[2], 'w') as f:
             --out "${raw_response}"
           )
           [[ -n "${MEMBER_A_MODEL:-}" ]] && _p2_a_args+=( --model "${MEMBER_A_MODEL}" )
-          if [[ -f "${LOCAL_CLAUDE_RUNNER}" ]] || [[ -n "${MEMBER_A_RUNNER_PATH}" ]]; then
+          if [[ "${MEMBER_A_RUNNER_KIND_RESOLVED}" == "claude" && ( -f "${LOCAL_CLAUDE_RUNNER}" || -n "${MEMBER_A_RUNNER_PATH}" ) ]]; then
             [[ -n "${MEMBER_A_API_BASE_URL:-}" ]] && _p2_a_args+=( --api-base-url "${MEMBER_A_API_BASE_URL}" )
             [[ -n "${MEMBER_A_API_KEY_ENV:-}" ]]  && _p2_a_args+=( --api-key-env  "${MEMBER_A_API_KEY_ENV}" )
           fi
@@ -3150,7 +3123,7 @@ with open(sys.argv[2], 'w') as f:
               --out "${raw_response}"
             )
             [[ -n "${MEMBER_B_MODEL_EFFECTIVE:-}" ]] && _p2_b_args+=( --model "${MEMBER_B_MODEL_EFFECTIVE}" )
-            if [[ -f "${LOCAL_CLAUDE_RUNNER}" ]] || [[ -n "${MEMBER_B_RUNNER_PATH}" ]]; then
+            if [[ "${MEMBER_B_RUNNER_KIND_RESOLVED}" == "claude" && ( -f "${LOCAL_CLAUDE_RUNNER}" || -n "${MEMBER_B_RUNNER_PATH}" ) ]]; then
               [[ -n "${MEMBER_B_API_BASE_URL:-}" ]] && _p2_b_args+=( --api-base-url "${MEMBER_B_API_BASE_URL}" )
               [[ -n "${MEMBER_B_API_KEY_ENV:-}" ]]  && _p2_b_args+=( --api-key-env  "${MEMBER_B_API_KEY_ENV}" )
             fi
@@ -3183,27 +3156,7 @@ with open(sys.argv[2], 'w') as f:
       fi
     done
     echo "[RT-05]   Phase 2 consultation complete."
-    # Inject filtered consultation responses into the team packet so convergence
-    # gate and any subsequent re-runs (next tag) can see them.
-    _p2_responses_injected=0
-    for _p2_resp in "${phase2_dir}"/response_*_filtered.md; do
-      if [[ -s "${_p2_resp}" ]]; then
-        if [[ ${_p2_responses_injected} -eq 0 ]]; then
-          echo "" >> "${packet_for_run}"
-          echo "## Phase 2 Consultation Responses (membrane-filtered)" >> "${packet_for_run}"
-          echo "" >> "${packet_for_run}"
-          _p2_responses_injected=1
-        fi
-        _p2_resp_label="$(basename "${_p2_resp}" .md)"
-        echo "### ${_p2_resp_label}" >> "${packet_for_run}"
-        echo "" >> "${packet_for_run}"
-        cat "${_p2_resp}" >> "${packet_for_run}"
-        echo "" >> "${packet_for_run}"
-      fi
-    done
-    if [[ ${_p2_responses_injected} -eq 1 ]]; then
-      echo "[RT-05]   Consultation responses injected into team packet."
-    fi
+    # Keep later consultation in phase_2, separate from both original inputs.
     cycle_state_update "phase_2" "done" "running" ""
   else
     echo "[RT-05]   WARNING: Flag extraction failed (exit ${extract_code}); skipping Phase 2." >&2
@@ -3211,6 +3164,12 @@ with open(sys.argv[2], 'w') as f:
   fi
 fi
 
+if [[ "${REVIEW_ACCESS_MODE}" == packet_only ]]; then
+  if ! "${packet_review[@]}" verify; then
+    finalize_all_sidecars "${RESOLVED_TAG}" "1" || true
+    exit 2
+  fi
+fi
 # Record member reports.
 if [[ -f "${TRAJ_SCRIPT}" ]]; then
   python3 "${TRAJ_SCRIPT}" --notes "${NOTEBOOK_PATH}" --out-dir "${TEAM_DIR}" --tag "${RESOLVED_TAG}" --stage "member_reports" --packet "${packet_for_run}" --member-a "${member_a_out}" --member-b "${member_b_out}" >/dev/null 2>&1 || true
@@ -3228,7 +3187,6 @@ if [[ -f "${GATE_SCRIPT}" ]]; then
   if [[ ${REQUIRE_SWEEP} -eq 0 ]]; then
     gate_sweep_flag="--no-require-sweep"
   fi
-  set +e
   # Build optional RT-05 context flags (array for safe quoting)
   declare -a gate_rt05_flags=()
   if [[ -n "${method_landscape_path}" && -f "${method_landscape_path}" ]]; then
@@ -3245,60 +3203,21 @@ if [[ -f "${GATE_SCRIPT}" ]]; then
     --workflow-mode "${WORKFLOW_MODE}"
     --notes "${NOTEBOOK_PATH}" --tag "${RESOLVED_TAG}" --project-root "${PROJECT_ROOT}"
     --member-a-evidence "${member_a_evidence}" --member-b-evidence "${member_b_evidence}"
-    --assessor-model "${INDEPENDENCE_ASSESSOR_SPEC:-claude/opus}"
     "${independence_assessor_capacity_flags[@]}"
     "${gate_sweep_flag}"
   )
+  if [[ "${REVIEW_ACCESS_MODE}" == "full_access" ]]; then
+    gate_cmd+=( --assessor-model "${INDEPENDENCE_ASSESSOR_SPEC}" )
+  fi
   if ((${#gate_rt05_flags[@]} > 0)); then
     gate_cmd+=( "${gate_rt05_flags[@]}" )
   fi
-  gate_cmd+=( --out-json "${gate_json}" )
-  "${gate_cmd[@]}"
-  gate_code=$?
-  set -e
-  gate_status=""
-  gate_exit_code_json=""
-  if [[ -f "${gate_json}" ]]; then
-    gate_fields=()
-    while IFS= read -r line; do
-      gate_fields+=("${line}")
-    done < <(python3 - "${gate_json}" <<'PY'
-import json
-import sys
-
-try:
-    with open(sys.argv[1], "r", encoding="utf-8") as _src:
-        data = json.loads(_src.read())
-except Exception:
-    print("")
-    print("")
-    raise SystemExit(0)
-
-status = data.get("status", "")
-exit_code = data.get("exit_code", "")
-print(status if isinstance(status, str) else "")
-print(exit_code if isinstance(exit_code, int) else "")
-PY
-)
-    gate_status="${gate_fields[0]:-}"
-    gate_exit_code_json="${gate_fields[1]:-}"
-  fi
-
-  if [[ -z "${gate_status}" || -z "${gate_exit_code_json}" ]]; then
-    echo "[gate] ERROR: missing/invalid structured gate result: ${gate_json}" >&2
-    gate_status="parse_error"
-    gate_code=2
-  elif [[ "${gate_exit_code_json}" != "${gate_code}" ]]; then
-    echo "[gate] ERROR: gate exit mismatch (process=${gate_code}, json=${gate_exit_code_json}); forcing parse_error." >&2
-    gate_status="parse_error"
-    gate_code=2
-  fi
-
-  if [[ "${gate_status}" != "converged" && "${gate_status}" != "not_converged" && "${gate_status}" != "early_stop" && "${gate_status}" != "parse_error" ]]; then
-    echo "[gate] ERROR: unknown gate status '${gate_status}' in ${gate_json}; forcing parse_error." >&2
-    gate_status="parse_error"
-    gate_code=2
-  fi
+  gate_raw="$(mktemp "${run_dir}/.convergence.XXXXXXXX")"
+  gate_cmd+=( --expected-review-config "${REVIEW_CONFIG_IDENTITY}" --out-json "${gate_raw}" )
+  gate_code=0
+  "${gate_cmd[@]}" || gate_code=$?
+  gate_status="$(python3 "${SCRIPT_DIR}/team_cycle_publish_verdict.py" \
+    "${gate_raw}" "${gate_json}" "${REVIEW_ACCESS_MODE}" "${gate_code}")" || gate_status="parse_error"
 
   if [[ "${gate_status}" == "early_stop" ]]; then
     # Leader early stop: >=2 CHALLENGED steps

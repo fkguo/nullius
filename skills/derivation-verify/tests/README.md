@@ -1,62 +1,33 @@
 # derivation-verify — tests
 
-## Smoke test (Executor 1, Claude/Workflow-native)
+## Offline acceptance
 
-[`smoke_args.json`](smoke_args.json) is a minimal 2-claim input (trivial arithmetic/calculus, no domain
-knowledge) that exercises the full gate end-to-end: blind derivation ×2 per claim → comparator → (no
-iteration needed). Run it from Claude Code with the Workflow tool:
-
-```
-Workflow({
-  scriptPath: "<repo>/skills/derivation-verify/workflows/derivation_verify.js",
-  args: <contents of smoke_args.json>     # object OR JSON string both accepted
-})
-```
-
-**Expected result** (re-verified 2026-06-17 on the current executor, run `wf_1cb78385-168`):
-
-```json
-{ "total_claims": 2, "converged": 2, "unconverged": [], "clean_first_pass": 2,
-  "needed_iteration": [],
-  "matrix": [
-    { "claim": "T1_sum",  "converged": true, "independent_confirmations": 2, "agreed_answer": "42",     "outliers": "none" },
-    { "claim": "T2_deriv","converged": true, "independent_confirmations": 2, "agreed_answer": "3*x^2",  "outliers": "none" }
-  ] }
-```
-
-### Regression guard this catches
-
-Passing `args` as a JSON **string** (the Workflow tool serializes complex args to a string in some
-environments) previously yielded `total_claims: 0` with **no agents spawned** — the gate silently did
-nothing. The executor now parses a string `args`; this smoke test fails (0 claims) if that regresses.
-
-## Executor 2 (CLI multi-backend) — offline unit suite
-
-[`test_run_multi_backend.py`](test_run_multi_backend.py) exercises the gate's PURE logic + orchestration
-with an **injected mock runner** — NO real CLI backends are spawned, so it is fast, deterministic, and
-CI-safe. CI runs the whole offline suite in this directory (the CAS-path tests need `sympy`):
-
-```
+```bash
 python3 -m pytest skills/derivation-verify/tests -q
 node --test skills/derivation-verify/tests/test_native_workflow_transport.mjs
 ```
 
-It locks: source-grounded independent confirmation (with family diversity reported separately), adjudicator veto (R2), diversity-first tie-break (R3), robust
-JSON extraction from noisy CLI text (incl. Gemini startup noise + JSON-in-prose), and "a dead comparator
-degrades the claim to unconverged, never crashes the matrix".
+Install SymPy for the algebra checks. These tests use injected hosts and
+local synthetic clients. No live model call is needed. The native protocol
+test provides a prompt-only callback and also tests a host without that
+capability. A host offering only a generic agent returns unavailable.
 
-### Real cross-model smoke (manual; needs authed CLIs, slow/costly — not in CI)
+[`test_blind_runner.py`](test_blind_runner.py) exercises authorization,
+non-browsing delivery and exact family attribution. Its integration case uses
+the real review-swarm launcher and a sibling CLI runner with a synthetic
+client. It mutates original questions, requests, responses and captures
+to check that the matrix withdraws credit for every affected claim. The
+Native test covers mutations of host objects during the same run.
+[`test_verified_inputs.py`](test_verified_inputs.py) supplies a
+minimal example of the [verified inputs contract](../references/contract.md#verified-inputs)
+and checks evidence drift, exclusions, invalid controls, copies of examiner
+evidence, selective disclosure, contradictory reviews and assessment coverage.
 
-```
-python3 skills/derivation-verify/scripts/run_multi_backend.py \
-  --claims skills/derivation-verify/tests/smoke_args.json \
-  --backends claude/default,codex/default,gemini/default,opencode/default \
-  --comparator codex/default --out /tmp/dv2_matrix.json
-```
-
-Expect `2/2 converged` with each row showing `independent_confirmations >= 2`. The mechanical
-subprocess/arg/output-parsing path (everything the unit mock stubs) is validated against a fake runner;
-a real run additionally validates the live model behaviour.
+[`smoke_args.json`](smoke_args.json) contains two neutral claims for a
+separately authorized live check. Use the [CLI invocation](../SKILL.md#the-blind-derivation-contract-and-execution)
+with this file, approved available families and a durable output outside
+the checkout. Inspect each original request, its assessment and confirmation
+counts. A completed command alone cannot establish scientific acceptance.
 
 Derivation comparator requests preserve every original lane and use `--context-bytes` and `--context-tokens` in the Python CLI, or `context_bytes` and `context_tokens` in Native args. The default token window is 200000 with separate protocol/output reserves. Python CLI comparisons require the current successful capture observation, exact request/report/cwd, and observed usage or a conservative bound; detected compaction refuses. Native and injected host protocols enforce conservative complete-input/output bounds and explicitly report provider token usage, authenticated CLI capture and compaction witnesses unavailable. A configured window is not provider capability introspection.
 

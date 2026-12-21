@@ -852,6 +852,8 @@ def test_method_risk_evidence_must_anchor_actual_derivation_bodies():
 
 def test_each_actual_runner_call_uses_fresh_durable_directory(monkeypatch, tmp_path):
     from types import SimpleNamespace
+    monkeypatch.setenv('HOME', str(tmp_path))
+    monkeypatch.chdir(tmp_path)
     def invoke(cmd, **kwargs):
         assert cmd[cmd.index('--timeout-secs') + 1] == '10'
         assert kwargs.get('timeout') is None
@@ -861,28 +863,29 @@ def test_each_actual_runner_call_uses_fresh_durable_directory(monkeypatch, tmp_p
         return SimpleNamespace(returncode=0, stdout='', stderr='')
     monkeypatch.setattr(mb.subprocess, 'run', invoke)
     adapter = mb.MultiTaskRunner(runner_path=tmp_path / 'runner.py', work_dir=tmp_path, timeout=10, tools=False, config=None)
-    first = mb._execute_derivation(adapter.run, 'claude/opus', 'neutral system', 'raw input', 'same-tag')
-    first_dir = Path(first['transport']['invocation']['work_dir'])
-    second = mb._execute_derivation(adapter.run, 'claude/opus', 'neutral system', 'raw input', 'same-tag')
-    second_dir = Path(second['transport']['invocation']['work_dir'])
+    # A generic assessor call exercises storage without claiming a blind observation.
+    def call():
+        assert adapter.run("fixture/model", "neutral system", "raw input", "same-tag")
+        return Path(adapter.invocations["same-tag"]["work_dir"])
+    first_dir, second_dir = call(), call()
     assert first_dir != second_dir and first_dir.is_dir() and second_dir.is_dir()
-    assert all(Path(ref['path']).is_file() for ref in first['transport']['artifact_refs'])
-    assert any(Path(ref['path']).name == 'meta.json' for ref in second['transport']['artifact_refs'])
-    assert mb.valid_derivation_transport(first) and mb.valid_derivation_transport(second)
+    for directory in (first_dir, second_dir):
+        assert all((directory / name).is_file() for name in ("system.txt", "prompt.txt", "out.txt", "meta.json"))
 
 
 def test_cli_default_records_persist_beside_requested_output(monkeypatch, tmp_path):
     claims = tmp_path / 'claims.json'
     claims.write_text('{"claims":[]}', encoding='utf-8')
     output = tmp_path / 'matrix.json'
-    monkeypatch.setattr(mb, 'load_agents_file', lambda _: (None, 'none', None))
+    monkeypatch.setenv('HOME', str(tmp_path))
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(mb, '_resolve_runner', lambda _: tmp_path / 'runner.py')
     seen = []
     def gate(spec, **kwargs):
         work = kwargs['run'].__self__.work_dir
         work.joinpath('original-receipt.txt').write_text('unchanged invocation', encoding='utf-8')
         seen.append(work)
-        return {'converged':0, 'total_claims':0}
+        return {'converged':0, 'total_claims':0, 'matrix':[]}
     monkeypatch.setattr(mb, 'run_gate', gate)
     assert mb.main(['--claims', str(claims), '--out', str(output), '--backends', 'claude/opus']) == 0
     assert seen == [tmp_path / 'matrix.json.derivation-records']

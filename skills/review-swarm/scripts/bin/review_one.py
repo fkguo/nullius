@@ -88,7 +88,7 @@ different verdict line or section format.
 
 
 def _read_text_payload(raw: str, *, label: str) -> tuple[Path, str, str, int]:
-    p = Path(raw).expanduser().resolve()
+    p = Path(raw).expanduser().absolute()
     if not p.is_file():
         raise ValueError(f"{label} file not found: {p}")
     data = p.read_bytes()
@@ -96,7 +96,10 @@ def _read_text_payload(raw: str, *, label: str) -> tuple[Path, str, str, int]:
 
 
 def _read_review_artifact(raw: str) -> tuple[Path, str, str, int]:
-    return _read_text_payload(raw, label="--artifact")
+    payload = _read_text_payload(raw, label="--artifact")
+    if not payload[1].strip():
+        raise ValueError(f"--artifact is empty: {payload[0]}")
+    return payload
 
 
 def _embedded_text_sha256(text: str) -> str:
@@ -114,7 +117,7 @@ def _packet_delimiter_newline_added(text: str) -> bool:
 
 def _read_primary_source(raw: str, *, flag: str = "--source") -> tuple[Path, str, str, int]:
     """Read an exact text source suitable for literal comparison."""
-    p = Path(raw).expanduser().resolve()
+    p = Path(raw).expanduser().absolute()
     if not p.is_file():
         raise ValueError(f"{flag} file not found: {p}")
     data = p.read_bytes()
@@ -923,7 +926,7 @@ def _review_input_manifest(
     add("additional_context", contexts)
     add("persisted_review_input", persisted_review_inputs)
     for raw in getattr(args, "locator", []) or []:
-        locator = Path(raw).expanduser().resolve()
+        locator = Path(raw).expanduser().absolute()
         data = locator.read_bytes()
         file_inputs.append({"kind": "opaque_locator", "path": str(locator),
                             "sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data)})
@@ -950,28 +953,13 @@ def _review_input_manifest(
     return manifest
 
 
-def _record_post_review_freshness(*, out_dir: Path) -> dict:
-    report, manifest_path = verify_review_freshness.verify_review_dir(out_dir)
-    report["manifest_path"] = str(manifest_path)
-    report_path = out_dir / verify_review_freshness.REPORT_FILENAME
-    run_multi_task._atomic_write_text(
-        report_path,
-        json.dumps(report, indent=2, sort_keys=True) + "\n",
-    )
-
-    meta_path = out_dir / "meta.json"
-    if meta_path.is_file():
-        with contextlib.suppress(OSError, UnicodeError, json.JSONDecodeError):
-            meta = json.loads(meta_path.read_text(encoding="utf-8"))
-            meta["review_input_freshness"] = {
-                "status": report["status"],
-                "report": str(report_path),
-                "manifest": str(manifest_path),
-            }
-            run_multi_task._atomic_write_text(
-                meta_path,
-                json.dumps(meta, indent=2, sort_keys=True) + "\n",
-            )
+def _record_post_review_freshness(*, out_dir: Path, expected_digest: str) -> dict:
+    """Check the launcher's receipt against the manifest frozen by this wrapper."""
+    report = json.loads((out_dir / verify_review_freshness.REPORT_FILENAME).read_text(encoding="utf-8"))
+    if not isinstance(report, dict) or report.get("status") not in ("FRESH", "STALE"):
+        raise ValueError("missing or unverifiable review input freshness report")
+    if report.get("manifest_sha256") != expected_digest:
+        raise ValueError("review input manifest changed during dispatch")
     return report
 
 
@@ -1062,7 +1050,7 @@ def _validate_model(args: argparse.Namespace) -> None:
     if not model or "," in model:
         raise ValueError("--model takes exactly one model spec (no commas, no default)")
     backend, _ = run_multi_task._classify_model(model)
-    if str(args.host_family or "").strip().lower() == backend:
+    if not model.startswith("family:") and str(args.host_family or "").strip().lower() == backend:
         raise ValueError(
             f"--model {model} uses route '{backend}', matching your declared host label; this conservative route guard refuses it. "
             "Review your own family in-host — a native child-agent/sub-agent primitive if your "
@@ -1077,6 +1065,13 @@ def _delegate(args: argparse.Namespace, *, out_dir: Path, system_path: Path, pac
             # Notebook closeout has one execution and no automatic retry.
             # Other roles retain the existing empty-output recovery policy.
             "--retry-empty-output", "0" if args.role in ("notebook", "notebook-batch", "notebook-crosscheck") else "1"]
+    argv += ["--assembled-review", "--fallback-mode", "off", "--max-prompt-overflow", "fail"]
+    if args.max_prompt_bytes is not None:
+        argv += ["--max-prompt-bytes", str(args.max_prompt_bytes)]
+    if args.max_prompt_chars is not None:
+        argv += ["--max-prompt-chars", str(args.max_prompt_chars)]
+    if args.host_family:
+        argv += ["--host-family", args.host_family]
     if args.timeout_secs is not None:
         argv += ["--timeout-secs", str(args.timeout_secs)]
     if args.context_tokens is not None:
@@ -1219,6 +1214,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     args = _parse_args(argv)
     try:
         _validate_model(args)
+        if args.diff is not None and not args.diff.strip():
+            raise ValueError("--diff requires a nonempty revision range")
         _validate_source_review_inputs(args)
         if args.locator and args.role not in ("notebook", "notebook-batch", "notebook-crosscheck"):
             raise ValueError("--locator is only valid for notebook review with a frozen coverage inventory")
@@ -1233,6 +1230,8 @@ def main(argv: Optional[list[str]] = None) -> int:
 
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         out_dir = (args.out_dir or Path(f"review-one-{stamp}")).expanduser().resolve()
+        if any(os.path.lexists(out_dir / item) for item in run_multi_task.REVIEW_RECEIPTS + ("inputs",)):
+            raise ValueError("a review already exists here. Use a fresh --out-dir.")
         inputs_dir = out_dir / "inputs"
         system_path, packet_path = inputs_dir / "system.md", inputs_dir / "packet.md"
 
@@ -1364,7 +1363,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         return STALE_ACCEPTANCE_EXIT_CODE
     rc = _delegate(args, out_dir=out_dir, system_path=system_path, packet_path=packet_path)
     try:
-        freshness = _record_post_review_freshness(out_dir=out_dir)
+        freshness = _record_post_review_freshness(out_dir=out_dir, expected_digest=pre["manifest_sha256"])
     except (ValueError, OSError) as exc:
         print(f"ERROR: review freshness could not be verified: {exc}", file=sys.stderr)
         _print_summary(

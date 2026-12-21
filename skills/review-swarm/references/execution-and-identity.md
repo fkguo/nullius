@@ -15,7 +15,7 @@ Core capabilities:
 - Retry empty-output runs and report unreachable backends (`unavailable_backends`) so
   a degraded run reads as a backend outage, never as review disagreement.
 - Record deterministic artifacts (`trace.jsonl`, `meta.json`, outputs).
-- Gate on convergence (optional Jaccard similarity).
+- Report panel completeness, family quorum, explicit verdict agreement and diagnostic word overlap.
 
 ## Canonical entrypoint
 
@@ -71,18 +71,19 @@ through the file. `meta.json` separates machine roster availability from complet
 participation. Only a successful, contract-checked, uncontaminated delivery with exact identity evidence
 counts toward the completed quorum; failed, partial, contract-invalid and unchecked deliveries do not.
 A missing file still permits explicit model specs, but leaves their family evidence unknown.
+The [model selection rules](model-selection.md) apply even when optional project prompts are disabled.
 
 The launcher records availability and participation separately; the degradation decision is yours
 (the agent driving this skill):
 
 - If the file declares fewer usable families than its cross-family minimum, or a `family:` request
   fails because that family is declared unavailable or its runner executable is absent, do NOT
-  substitute another family and do NOT silently shrink the review. Follow the file's policy value
-  (native subagents): run the review as a panel of your host's own subagents — multiple instances
-  with distinct review perspectives (correctness, numerics, portability, ...).
+  substitute another family and do NOT silently shrink the review. Record the requested family
+  as unavailable. Where authorized by the task and policy, a separate native panel may cover
+  complementary questions. Retain the original unavailability and the actual family count.
 - Label the outcome honestly in whatever you hand back: state the independence level (single-family)
   and list the absent families, so a degraded round is never mistaken for a cross-family one.
-  Single-model agreement is the floor; cross-family agreement is the ceiling.
+  A report on the author's own reasoning cannot supply an independent seat.
 - A family configured with a native runner runs in-host and stays outside this launcher's aggregation
   (see Host-aware execution above).
 

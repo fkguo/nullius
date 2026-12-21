@@ -402,7 +402,7 @@ MIT
 
 历史 `team/runs/<run_id>/` 仍可读取、索引、引用和导出，保留原路径与有效性记录；新运行只写 `artifacts/runs/<run_id>/`。历史编号不能用于新执行。同名目录报告歧义，导出可用 `--run-root team/runs` 指定原位置。不可读历史目录报告为不可用，不阻断无关的可读记录。
 
-科研结果采用时，engine 与 file 模式都须重写 notebook 中受影响的正文，保留假设、推导步骤、解释和局限，并直接链接已登记的结果文件。完成编辑并刷新自动块后，运行 `nullius notebook review --model claude/opus`，以重复的 `--dependency <project-relative-path>` 声明必要依赖，再运行 `nullius notebook check --json`。检查分别报告 `structure`（`result_links`）与 `content_review`；只有结构通过且当前全篇正文审查 accepted 才成功。`--result` 只缩小链接范围，正文始终审查全文；`--structure-only` 的成功只证明导航。
+科研结果采用时，engine 与 file 模式都须重写 notebook 中受影响的正文，保留假设、推导步骤、解释和局限，并直接链接已登记的结果文件。完成正文编辑后，运行 `nullius notebook review --model <authorized-model-spec>`，以重复的 `--dependency <project-relative-path>` 声明必要依赖，再运行 `nullius notebook check --json`。检查分别报告 `structure`（`result_links`）与 `content_review`；只有结构通过且当前全篇正文审查 accepted 才成功。`--result` 只缩小链接范围，正文始终审查全文；`--structure-only` 的成功只证明导航。
 
 正文审查实际调用 reviewer，默认总硬超时 1200 秒、最多 64 次有界调用、每次一次尝试且不自动重试。输入冻结完整 UTF-8 notebook（包括自动块）与依赖的实际字节 SHA-256，涵盖未提交编辑；字节变化使旧报告 stale，历史报告仍可读取。逐节全文覆盖与源锚定理由须检查推导完整性、逻辑、符号、定义、假设和约定。缺失、部分、失败、unavailable、invalid 或 stale 均不能通过。链接、自动表、公式数量、勾选项和作者自评不能替代正文判定。`current` 与 `status` 的 `notebook.content_review` 只读报告，不自动启动 reviewer，也不妨碍普通状态和历史读取。语义审查不证明科学真理，单 reviewer 的独立性局限须明确保留；具体结论仍须对应的推导、数值或文献验证。详见[笔记检查范围](../packages/orchestrator/README.md#human-notebook-integration)。
 
@@ -417,6 +417,8 @@ MIT
 大材料逐个原文区间审读，附相邻原文；随后联合审读接收完整 notebook 与所有文本依赖，检查跨章符号、定义、假设、约定和推理。所有区间与联合审读均完整且 fresh 才可接受，不能用精选引文或摘要代替原文。默认总执行预算 1200 秒、64 次调用（`--timeout-secs`、`--max-batches`），每次只有一次尝试，无自动重试。预算不足报告完整冻结量、待审区间、联合审读欠缺、原因及续审命令；材料枚举未完成时只报告已发现量，并明确闭包不完整。`--resume <run-id>` 新建运行并复核旧收据及原材料身份，保留显式依赖与存储预算，不改旧证据。完整联合原文若超出可用后端窗口，须提高实际可用容量或保持 incomplete。目前仅接受 tool mode `none`；多个批次仍是一次语义审查，不构成多份独立验证或跨家族 quorum。
 
 启用 full-access 独立复现门时，须用 `--reproduction-packet <中性输入文件>` 或 `research_team_config.json` 中的 `independent_reproduction.blind_packet` 提供中性问题、约定与完整原始输入，不携带作者答案或待检实现。两个成员阶段都使用其冻结原文和复现指令；完整候选材料供协调者及其他审读步骤使用。成员通过受审计的 `files_written` 请求写入完整源码，再请求实际执行。新调用的 source assessor 检查实际读取、命令输入、源码构建、执行与方法适用性；输入路由或数值遮蔽本身不证明盲性。同一／相似可靠方法、同一模型家族的两份真正独立构建可以计数，方法与家族多样性另列。作者勾选、导入评语、受污染输入、原实现重跑或相关方法缺陷均不能提供当前确认；至少两份有效独立证据的门槛不变。
+
+配置 `independent_reproduction.comparison` 指向预先确定的候选结果与逐项判据，并显式指定 `INDEPENDENCE_ASSESSOR_SPEC`。两席提交原始盲算结果后，协调者按冻结判据逐项比对。缺件、超差或来源审核未完成均不能通过。
 
 容量证据必须附带本机运行时对实际成功调用的来源记录，即使请求满足保守字节上界也一样。该记录绑定完整原始请求、报告、实际工作目录与捕获内容，重算项目摘要不能伪造运行来源。这项验证信任本机运行时及操作系统账户，不证明外部服务或科学结论的正确性。历史未签发记录仍可读取，但不能支持新的容量验收，也不得补签。
 

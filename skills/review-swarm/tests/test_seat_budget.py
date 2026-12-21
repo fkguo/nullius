@@ -64,7 +64,8 @@ def run(launcher, monkeypatch, tmp_path, primary, *, extra=(), fallback=None):
     monkeypatch.setattr(sys, 'argv', argv + list(extra))
     code = launcher.main()
     meta = json.loads((out / 'meta.json').read_text())
-    calls = [json.loads(line) for line in (tmp_path / 'calls.jsonl').read_text().splitlines()]
+    log = tmp_path / 'calls.jsonl'
+    calls = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
     return code, meta, calls
 
 
@@ -74,7 +75,8 @@ def test_empty_retries_share_total_two_call_budget(launcher, monkeypatch, tmp_pa
                             extra=['--max-attempts', '2', '--retry-empty-output', '8'])
     assert code == 2
     assert len(calls) == 2
-    assert meta['agents'][0]['failure_reason'] == 'attempt_budget_exhausted'
+    assert meta['agents'][0]['failure_reason'] == 'empty_output'
+    assert meta['agents'][0]['retry_denied'] == 'attempt_budget_exhausted'
     assert meta['agents'][0]['seat_budget']['runner_invocations'] == 2
     assert meta['agents'][0]['empty_output_retries'] == 1
     assert meta['unavailable_backends']
@@ -111,9 +113,9 @@ def test_two_phase_uses_one_seat_budget(launcher, monkeypatch, tmp_path):
     code, meta, calls = run(launcher, monkeypatch, tmp_path, primary,
                             extra=['--max-attempts', '1', '--two-phase'])
     assert code == 2
-    assert len(calls) == 1
-    assert meta['agents'][0]['failure_reason'] == 'attempt_budget_exhausted'
-    assert meta['agents'][0]['two_phase']['criteria_ok'] is True
+    assert calls == []
+    assert meta['status'] == 'input_error'
+    assert 'at least two attempts' in meta['error']
 
 
 @pytest.mark.parametrize('two_phase', [False, True])
@@ -200,3 +202,30 @@ def test_outer_deadline_allows_real_wrapper_to_stop_cli_descendants(launcher, mo
     assert len(log.read_text().splitlines()) == 1
     time.sleep(2.1)
     assert not marker.exists()
+
+
+@pytest.mark.parametrize("retry", [False, True])
+def test_trace_directory_preserved_for_fallback_or_empty_retry(launcher, monkeypatch, tmp_path, retry):
+    monkeypatch.setattr(launcher.runtime_capture_observation, "_authority_dir", lambda: tmp_path / "authority")
+    primary = runner(tmp_path, 'opencode', 'ready')
+    script = tmp_path / 'opencode.py'
+    script.write_text(script.read_text().replace('time.sleep(0)', """
+attempts = Path(str(out) + '.attempts')
+if not attempts.exists():
+    attempts.mkdir()
+    (attempts / 'first').write_text('original trace')
+    out.write_text('')
+    sys.exit(0 if """ + str(retry) + """ else 3)
+"""))
+    extra = ['--models', 'provider/fixture', '--opencode-runner', str(primary), '--max-attempts', '2']
+    if retry:
+        extra += ['--retry-empty-output', '1']
+    else:
+        extra += ['--fallback-mode', 'auto', '--fallback-target-backends', 'opencode', '--fallback-order', 'codex']
+    code, meta, calls = run(launcher, monkeypatch, tmp_path, runner(tmp_path, 'codex', 'ready'), extra=extra)
+    assert [c['backend'] for c in calls] == ['opencode', 'opencode' if retry else 'codex'], meta
+    first, second = [Path(c['args'][c['args'].index('--out') + 1]) for c in calls]
+    assert (first == second) is retry
+    assert (Path(str(first) + '.attempts') / 'first').read_text() == 'original trace'
+    assert second.read_text() == 'VERDICT: READY\n'
+    assert code == 0 and Path(meta['agents'][0]['out']) == second

@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-SOURCE = Path(__file__).resolve().parents[1] / "scripts/lib/request_capacity.py"
+SOURCE = Path(__file__).resolve().parents[2] / "review-swarm/scripts/bin/request_capacity.py"
 spec = importlib.util.spec_from_file_location("source_request_capacity", SOURCE)
 capacity = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(capacity)

@@ -61,9 +61,11 @@ from convergence_schema import (  # type: ignore
     validate_convergence_result,
 )
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "derivation-verify" / "scripts"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "review-swarm" / "scripts" / "bin"))
 from independence import assessed_indices, independence_record, method_risk_passes, occurs_in
 
-from team_config import load_strict_team_config as load_team_config  # type: ignore
+from team_config import load_strict_team_config as load_team_config, review_config_identity  # type: ignore
+from reproduction_comparison import current_inputs
 from member_evidence import validate_original_transport, original_source_origin
 from source_inputs import local_source_closure
 
@@ -598,19 +600,48 @@ def _packet_digest(packet: dict) -> str:
     return hashlib.sha256(json.dumps(packet, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
 
 
-def _external_source_locators(derivations: list[dict]) -> list[str]:
+def _external_source_locators(derivations: list[dict]) -> dict[str, tuple[dict, str]]:
     """Every executed external project source needs its own risk disposition."""
-    return sorted({f"{d['execution_id']} executes external project source '{rel}'"
-                   for d in derivations for rel, role in d.get("source_roles", {}).items()
-                   if role == "external_to_member_construction"})
+    return {f"{d['execution_id']} executes external project source '{rel}'": (d, rel)
+            for d in derivations for rel, role in d.get("source_roles", {}).items()
+            if role == "external_to_member_construction"}
+
+
+def _prompt_reference(text: str, prompt: str) -> dict | None:
+    """Identify a complete duplicate in the actual visible prompt, including trailing whitespace."""
+    if len(text) < 256:
+        return None
+    body = text.rstrip()
+    if len(body) < 256:
+        return None
+    start = prompt.find(body)
+    if start < 0:
+        return None
+    return {"in": "transport.final.prompt", "start": start, "end": start + len(body),
+            "suffix": text[len(body):], "sha256": hashlib.sha256(text.encode("utf-8")).hexdigest()}
+
+
+def assessment_request(packet: dict) -> dict:
+    """Keep originals for local validation. Send identical spans once per member."""
+    lanes = []
+    for lane in packet["derivations"]:
+        transport = lane["transport"]
+        prompt = transport["final.prompt"]
+        visible = {key: value if key == "final.prompt" else _prompt_reference(value, prompt) or value
+                   for key, value in transport.items()}
+        lanes.append({**lane, "transport": visible})
+    return {**packet, "derivations": lanes}
 
 
 def assessment_packet(ms: dict, evidence_paths: dict, project_root: Path, cfg: Any = None) -> dict:
     """Close actual source, raw input, output and execution-log dependencies; never truncate."""
-    sources, derivations = {}, []
+    sources, derivations, transports = {}, [], []
     for member in MEMBERS:
         ev = _load(evidence_paths[member])
+        if not isinstance(ev, dict) or ev.get("member_id") != member or ev.get("mode") != "full_access":
+            raise ValueError(f"missing or foreign full_access evidence for {member}")
         original = validate_original_transport(ev, project_root)
+        transports.append(ev["original_transport"])
         pending = [*ms[member].files, evidence_paths[member]]
         body_paths = {p.resolve() for p in ms[member].files}
         body_paths.add((project_root / original["report_path"]).resolve())
@@ -632,6 +663,7 @@ def assessment_packet(ms: dict, evidence_paths: dict, project_root: Path, cfg: A
         # closure frozen before execution. Current helper/data bytes without a
         # matching executed-input receipt are unavailable, never new evidence.
         command_sources: set[Path] = set()
+        input_slots = {}
         for item in ev.get("commands_run", []):
             cwd = Path(item.get("cwd", "."))
             cwd = cwd if cwd.is_absolute() else project_root / cwd
@@ -640,13 +672,14 @@ def assessment_packet(ms: dict, evidence_paths: dict, project_root: Path, cfg: A
             if not isinstance(recorded, list):
                 raise ValueError("unavailable missing actual command input closure")
             frozen: dict[Path, str] = {}
-            for ref in recorded:
+            for j, ref in enumerate(recorded):
                 if not isinstance(ref, dict) or not isinstance(ref.get("path"), str) or not isinstance(ref.get("sha256"), str):
                     raise ValueError("unavailable invalid actual command input")
                 path = (project_root / ref["path"]).resolve()
                 if path in frozen or not path.is_relative_to(project_root):
                     raise ValueError("unavailable duplicate/outside-root command input")
                 frozen[path] = ref["sha256"]
+                input_slots[path] = f"command_input[{item['request_index']},{j}]"
             seeds = list(frozen)
             for token in shlex.split(item.get("command", ""))[1:]:
                 p = (cwd / token).resolve()
@@ -692,8 +725,14 @@ def assessment_packet(ms: dict, evidence_paths: dict, project_root: Path, cfg: A
                 source_roles[rel] = "external_to_member_construction"
             else:
                 source_roles[rel] = "original_input_output_or_report"
+            if rel in sources and sources[rel] != digest:
+                raise ValueError(f"dependency changed across observed members: {rel}")
             sources[rel] = digest
-            chunks.append(f"{rel}:\n{text}")
+            ref = _prompt_reference(text, original["material"]["final.prompt"])
+            if ref:
+                chunks.append(f"{rel} (exact copy):\n{json.dumps(ref, ensure_ascii=False)}")
+            else:
+                chunks.append(f"{rel}:\n{text}")
             if p in body_paths or p.suffix in _K1_SCAN_EXTS:
                 bodies.append(f"{rel}:\n{text}")
             if p.suffix in _K1_SCAN_EXTS and p in body_paths:
@@ -701,14 +740,19 @@ def assessment_packet(ms: dict, evidence_paths: dict, project_root: Path, cfg: A
                     raise ValueError(f"unavailable assessed member computation source was not frozen for execution: {p}")
         # Evidence identity binds actual request/execution logs; labels alone never approve.
         derivations.append({"execution_id": member, "method": "assessed from source",
+                            "configured_family": ev["environment"].get("configured_family", "unknown"),
                             "derivation": "\n".join(sorted(bodies)),
                             "derivation_summary": "\n".join(sorted(chunks)),
                             "transport": original["material"], "construction_origins": construction_origins,
+                            "external_source_inputs": {rel: input_slots[project_root / rel]
+                                for rel, role in source_roles.items() if role == "external_to_member_construction"},
                             "construction_body": "\n".join(sorted(constructed_bodies)), "source_roles": source_roles})
     cfg = cfg if cfg is not None else load_team_config(project_root)
     requirement = cfg.data.get("independent_reproduction", {})
     if not isinstance(requirement, dict):
         raise ValueError("invalid independent reproduction requirements")
+    if requirement.get("comparison") is not None or any("comparison" in t for t in transports):
+        current_inputs(project_root, requirement, transports)
     if "requires_method_diversity" in requirement and type(requirement["requires_method_diversity"]) is not bool:
         raise ValueError("invalid project method-risk requirement")
     if "method_diversity_risk" in requirement and not isinstance(requirement["method_diversity_risk"], str):
@@ -717,7 +761,7 @@ def assessment_packet(ms: dict, evidence_paths: dict, project_root: Path, cfg: A
     allowed_roots = _allowed_local_roots(cfg, kernels)
     shared_locators = [issue.message.split(" — ", 1)[0].replace("SHARED_KERNEL_INHERITANCE: ", "")
                        for issue in _scan_shared_kernel(ms["member_a"], ms["member_b"], project_root, allowed_roots)]
-    shared_locators = sorted(set(shared_locators + _external_source_locators(derivations)))
+    shared_locators = sorted(set(shared_locators).union(_external_source_locators(derivations)))
     packet = {"sources": dict(sorted(sources.items())), "derivations": derivations,
         "shared_source_locators": shared_locators,
         "requirements": {"requires_method_diversity": requirement.get("requires_method_diversity", False),
@@ -811,7 +855,7 @@ def validate_transport(packet: dict, assessment: dict, assessment_path: Path, pr
         if actual_capacity != capacity:
             raise ValueError("original request capacity differs from current exact capture")
         request = json.loads(artifacts["prompt"])
-        if request != packet or transport.get("input_sha256") != packet["input_sha256"]:
+        if request != assessment_request(packet) or transport.get("input_sha256") != packet["input_sha256"]:
             raise ValueError("assessor request differs from current exact packet")
         raw = comparison_object(artifacts["output"])
         parsed = {k: v for k, v in assessment.items() if k not in ("input_sha256", "assessor_role", "transport_ref")}
@@ -840,6 +884,7 @@ def evaluate_assessment(packet: dict, assessment: dict) -> tuple[list[int], list
     indices = assessed_indices(packet["derivations"], assessment.get("independence_assessments", []))
     locators = packet.get("shared_source_locators", [])
     if locators:
+        dependencies = _external_source_locators(packet["derivations"])
         dispositions = assessment.get("shared_source_assessments", [])
         if not isinstance(dispositions, list):
             dispositions = []
@@ -850,6 +895,18 @@ def evaluate_assessment(packet: dict, assessment: dict) -> tuple[list[int], list
             record = records[0]
             if not _has_reason(record.get("reason")):
                 return [], ["UNVERIFIABLE_INDEPENDENCE: shared-source disposition lacks substantive reasoning"]
+            if locator in dependencies:
+                lane, source = dependencies[locator]
+                slot = lane["external_source_inputs"][source]
+                body = lane["transport"][slot]
+                review = record.get("dependency_verification")
+                if (not isinstance(review, dict) or review.get("outside_target") is not True
+                        or review.get("unresolved_defects") != []
+                        or review.get("source_sha256") != packet["sources"][source]
+                        or not occurs_in(review.get("source_span"), body)
+                        or (body.strip() and not review["source_span"].strip())
+                        or not all(_has_reason(review.get(key)) for key in ("verification", "scope", "shared_risk"))):
+                    return [], [f"UNVERIFIABLE_INDEPENDENCE: missing or stale task-specific shared source verification for {source}"]
             covered = set()
             for item in record.get("evidence", []) if isinstance(record.get("evidence"), list) else []:
                 if not isinstance(item, dict) or type(item.get("index")) is not int or item["index"] not in indices:
@@ -1070,6 +1127,12 @@ def _run(args: argparse.Namespace, base_meta: dict[str, Any], _input_error: Any)
         else:
             try:
                 assessment, assessment_path, observation = _invoke_assessor(args, packet, project_root, st)
+                latest = load_team_config(args.notes, project_root=project_root)
+                if review_config_identity(latest) != review_config_identity(cfg):
+                    raise ValueError("review configuration changed during assessment")
+                current = assessment_packet(ms, {"member_a": args.member_a, "member_b": args.member_b}, project_root, latest)
+                if current["input_sha256"] != packet["input_sha256"]:
+                    raise ValueError("original assessment inputs changed during execution")
                 eligible, assessment_errors = evaluate_assessment(packet, assessment)
                 transport_errors = validate_transport(packet, assessment, assessment_path, project_root, observation)
                 if transport_errors:
@@ -1111,6 +1174,7 @@ def _run(args: argparse.Namespace, base_meta: dict[str, Any], _input_error: Any)
         scan_notes.append(f"Missing or invalid assessor {field} list. Group descriptions unavailable.")
         return []
 
+    families = [d["configured_family"] for d in packet["derivations"]]
     meta = {
         **base_meta,
         "tag": tag,
@@ -1118,7 +1182,9 @@ def _run(args: argparse.Namespace, base_meta: dict[str, Any], _input_error: Any)
         "allowed_local_import_roots": sorted(allowed_roots),
         "confirmation_refs": [{"path": str(observation.path), "sha256": observation.sha256}] if current else [],
         "independent_confirmations": len(eligible),
-        "independence": {**independence_record(packet["derivations"], descriptions("families"), eligible),
+        "verification_scope": "independent_construction_only",
+        "independence": {**independence_record(packet["derivations"], families, eligible),
+                         "assessor_family_descriptions": descriptions("families"),
                          "method_diversity": descriptions("methods")},
     }
 
@@ -1134,8 +1200,8 @@ def _run(args: argparse.Namespace, base_meta: dict[str, Any], _input_error: Any)
         )
         report_status = {
             m: _member_summary(
-                "needs_revision" if member_errors[m] else "ready",
-                "not_independent" if not_independent[m] else ("independent" if not member_errors[m] else "unknown"),
+                "ready" if MEMBERS.index(m) in eligible else "needs_revision",
+                "not_independent" if not_independent[m] else ("independent" if MEMBERS.index(m) in eligible else "unknown"),
                 member_errors[m],
             )
             for m in MEMBERS

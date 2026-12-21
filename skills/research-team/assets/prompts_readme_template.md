@@ -15,7 +15,7 @@ Team cycle (theory+computation cross-check):
 Scientific notebook closeout:
 - Member packets may contain short excerpts or deltas for selected-claim review;
   their verdicts do not establish whole-notebook acceptance.
-- In file and engine mode, execute `nullius notebook review --model claude/opus` with
+- In file and engine mode, execute `nullius notebook review --model <authorized-model-spec>` with
   required supporting files declared by repeated `--dependency`, then run
   unscoped `nullius notebook check --json`. It requires structural navigation and an accepted
   full-text review bound to SHA-256 of the current complete UTF-8 notebook

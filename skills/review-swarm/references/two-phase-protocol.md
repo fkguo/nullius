@@ -53,11 +53,12 @@ and two-phase rejects fallback — recovery is that manual same-model rerun.
 
 ```bash
 python3 scripts/bin/run_multi_task.py \
-  --out-dir /tmp/formal_review \
+  --out-dir /path/to/formal_review \
   --system /path/to/reviewer_system.md \
   --scope-prompt /path/to/scope_packet.md \
   --prompt /path/to/diff_packet.md \
-  --models codex/default,gemini/default,zhipuai-coding-plan/glm-5.2 \
+  --models "${REVIEW_MODELS:?}" \
+  --review-target /path/to/artifact \
   --two-phase \
   --check-review-contract
 ```
@@ -76,5 +77,9 @@ Notes:
   carries a `[<category>]` tag counts as a finding. Code examples cannot revise criteria, and
   column-0 prose other than a no-blocker placeholder is flagged as unstructured content.
 - Phase transcripts stay auditable: composite prompts live under `{out-dir}/two_phase/`,
-  phase-1 outputs sit next to the final outputs with a `.phase1` suffix (both paths are
-  cleared of stale files from previous runs at the start of a two-phase run).
+  phase-1 outputs sit next to the final outputs with a `.phase1` suffix.
+  Existing outputs block dispatch and remain intact.
+- Allow at least two attempts per seat. An empty phase-2 response can use a
+  remaining attempt under `--retry-empty-output` with the frozen phase-2
+  prompt and original criteria. A denied retry preserves the observed
+  failure and records the denial separately in `retry_denied`.

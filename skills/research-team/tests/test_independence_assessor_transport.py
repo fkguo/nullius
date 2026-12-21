@@ -7,13 +7,15 @@ from pathlib import Path
 
 import pytest
 
-from reproduction_assessment_fixture import create_assessment
+from reproduction_assessment_fixture import create_assessment, blind_report, prepare_comparison
 from test_independent_reproduction_gate import _make_project, _seed_member, _run_gate, _member_dir, _write, TAG
 from test_convergence_gate_json import _team_report, TEAM_GATE
 
 
 def setup(proj, *, structured_reports=False):
-    report_text = _team_report() if structured_reports else None
+    if structured_reports:
+        prepare_comparison(proj)
+    report_text = blind_report() if structured_reports else None
     a, b = _seed_member(proj, "member_a", report_text=report_text), _seed_member(proj, "member_b", report_text=report_text)
     proc, assessment = create_assessment(proj, TAG, a, b)
     assert proc.returncode == 0, proc.stderr
@@ -363,3 +365,83 @@ def test_ambiguous_assessor_cannot_certify_a_member(tmp_path, model):
     assert executed.returncode == 1 and not receipt.exists()
     proc, payload = _run_gate(proj, a, b, assess=False)
     assert proc.returncode != 0 and payload["meta"]["independent_confirmations"] == 0
+
+
+def test_verified_dependency_usable_only_for_the_observed_source_and_scope(tmp_path):
+    from check_independent_reproduction import assessment_packet, _collect_member_sources, evaluate_assessment
+    proj = _make_project(tmp_path)
+    helper = _write(proj / "identity.py", "def preserve(x):\n    return x\n")
+    output = f"artifacts/runs/{TAG}/research_team/member_a/independent/result.json"
+    source = ('import json, pathlib, sys\n'
+              'sys.path.insert(0, str(pathlib.Path.cwd()))\nimport identity\n'
+              'data = json.loads(pathlib.Path("raw_inputs.json").read_text())\n'
+              'answer = sum(identity.preserve(v) for v in data["values"])\nprint(answer)\n'
+              'pathlib.Path(' + repr(output) + ').write_text(json.dumps({"value": answer})+"\\n")\n')
+    a = _seed_member(proj, "member_a", construction_source=source)
+    b = _seed_member(proj, "member_b")
+    lanes = {m: _collect_member_sources(m, _member_dir(proj, m)) for m in ("member_a", "member_b")}
+    packet = assessment_packet(lanes, {"member_a": a, "member_b": b}, proj)
+    proc, assessment_path = create_assessment(proj, TAG, a, b)
+    assert proc.returncode == 0, proc.stderr
+    data = json.loads(assessment_path.read_text())
+    locator, = packet["shared_source_locators"]
+    verification = {"outside_target": True, "unresolved_defects": [],
+        "source_sha256": hashlib.sha256(helper.read_bytes()).hexdigest(), "source_span": "return x",
+        "verification": "This function always returns its argument unchanged.",
+        "scope": "Each integer operand passes through once before the requested aggregation.",
+        "shared_risk": "The helper performs no arithmetic and cannot implement the target computation."}
+    data["shared_source_assessments"] = [{"locator": locator, "independence_preserved": True,
+        "reason": "The external identity operation never aggregates the inputs.",
+        "dependency_verification": verification,
+        "evidence": [{"index": i, "source_span": d["construction_body"],
+                      "reason": "The body performs the aggregation from the neutral raw inputs."}
+                      for i, d in enumerate(packet["derivations"])]}]
+    # Unit check of the assessment contract alone. Imported assessments cannot
+    # supply a runtime observation or a gate decision.
+    assert evaluate_assessment(packet, data)[0] == [0, 1]
+    for key, value in (("source_sha256", "0"*64), ("source_span", "not in the helper"),
+                       ("scope", ""), ("verification", "ok"), ("shared_risk", ""),
+                       ("outside_target", False), ("unresolved_defects", ["pending"])):
+        data["shared_source_assessments"][0]["dependency_verification"] = {**verification, key: value}
+        assert evaluate_assessment(packet, data)[0] == []
+
+
+def test_complete_assessor_references_fit_full_ascii_read_and_command_budgets():
+    from check_independent_reproduction import assessment_request, _prompt_reference
+    lanes = []
+    for index in range(2):
+        chunks = {f"read[{i}]": str(i) * 19998 + "\r\n" for i in range(8)}
+        chunks.update({f"command[{i}]": chr(65 + i) * 12000 for i in range(6)})
+        visible = "Δ\n" + "\n".join(value.rstrip() for value in chunks.values())
+        lanes.append({"execution_id": index, "transport": {**chunks, "proxy_input": visible, "final.prompt": visible},
+                      "derivation_summary": json.dumps([_prompt_reference(text, visible) for text in chunks.values()])})
+    compact = assessment_request({"derivations": lanes})
+    assert len(json.dumps(compact, ensure_ascii=False).encode()) < 800000
+    for lane, original in zip(compact["derivations"], lanes):
+        prompt = lane["transport"]["final.prompt"]
+        for key, ref in lane["transport"].items():
+            if key == "final.prompt":
+                continue
+            text = prompt[ref["start"]:ref["end"]] + ref["suffix"]
+            assert text == original["transport"][key]
+            assert hashlib.sha256(text.encode()).hexdigest() == ref["sha256"]
+    assert _prompt_reference("a" * 500 + "x", "a" * 500 + "y") is None
+
+
+def test_historical_recheck_requires_current_request_representation_without_rewriting_evidence(tmp_path, monkeypatch):
+    import check_independent_reproduction as gate
+    project = _make_project(tmp_path)
+    a, b, assessment = setup(project)
+    sources = {m: gate._collect_member_sources(m, _member_dir(project, m)) for m in ("member_a", "member_b")}
+    packet = gate.assessment_packet(sources, {"member_a": a, "member_b": b}, project)
+    saved = assessment.read_bytes()
+    record = json.loads(saved)
+    args = (packet, record, assessment, project)
+    assert gate.validate_transport(*args, historical=True) == []
+    assert gate.validate_transport(*args)  # No live execution authority.
+    assert gate.assessment_request(packet) != packet
+    # A different request encoding cannot inherit a prior transport receipt.
+    monkeypatch.setattr(gate, "assessment_request", lambda p: p)
+    errors = gate.validate_transport(*args, historical=True)
+    assert any("assessor request differs" in error for error in errors)
+    assert assessment.read_bytes() == saved

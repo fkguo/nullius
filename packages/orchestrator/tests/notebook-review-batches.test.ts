@@ -106,6 +106,8 @@ beforeEach(async () => {
   write('research_notebook.md', '# Anonymous notebook\n\nDefinitions and complete steps are supplied.\n');
   execFileSync('git', ['init', '-q'], { cwd: root }); execFileSync('git', ['config', 'user.name', 'Test'], { cwd: root }); execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: root }); execFileSync('git', ['add', '.'], { cwd: root });
   write('test-bin/claude', transport); fs.chmodSync(path.join(root, 'test-bin/claude'), 0o755);
+  // Fixture routes never inherit personal review policy or credentials.
+  vi.stubEnv('HOME', path.join(root, 'test-bin', 'home'));
   vi.stubEnv('PATH', path.join(root, 'test-bin') + path.delimiter + process.env.PATH); vi.stubEnv('BATCH_TEST_ROOT', root);
 }, 30000);
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); fs.rmSync(root, { recursive: true, force: true }); });
@@ -133,6 +135,21 @@ describe('complete materials with bounded individual requests', () => {
     const result = await review(['--context-bytes', '20000']);
     expect(result.code, result.stdout + result.stderr).toBe(0);
     expect(fs.existsSync(path.join(root, 'artifacts/runs', result.value.run_id, 'batch_execution.json'))).toBe(true);
+  }, 60000);
+
+  it('refuses to accept resumed batches when the same selector changed models', async () => {
+    const roster = (model: string) => write('.nullius/agents.json', JSON.stringify({version: 1, families: {
+      fixture: {runner: 'claude-cli', models: {default: model}},
+    }}));
+    roster('transport');
+    write('research_notebook.md', '# Notebook\n\n' + block.repeat(25));
+    const args = ['notebook', 'review', '--model', 'family:fixture', '--context-tokens', '3000000', '--json'];
+    const first = await cli([...args, '--context-bytes', '20000']);
+    expect(first.code, first.stdout + first.stderr).toBe(0);
+    roster('changed');
+    const resumed = await cli([...args, '--context-bytes', '2000000', '--resume', first.value.run_id]);
+    expect(resumed.code).not.toBe(0);
+    expect(checkNotebookContentReview(root).status).not.toBe('accepted');
   }, 60000);
 
   it('binds referenced run state to every batch and refuses stale receipt reuse without invalidating unrelated events', async () => {

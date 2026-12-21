@@ -205,7 +205,7 @@ python3 scripts/bin/research_writer_learn_discussion_logic.py \
   --mask-cites
 ```
 
-### Optional model analysis (Claude + Gemini example)
+### Optional model analysis
 
 ```bash
 python3 scripts/bin/research_writer_learn_discussion_logic.py \
@@ -217,7 +217,7 @@ python3 scripts/bin/research_writer_learn_discussion_logic.py \
   --out-dir "<discussion_logic_out_dir>" \
   --mask-math \
   --mask-cites \
-  --run-models
+  --models opencode --opencode-model "${REVIEW_MODEL:?set the authorized model or family selector}"
 ```
 
 Repeat in batches (e.g., 5× for 50 packs). Track progress in `<out-dir>/PROGRESS.md` (updated each run).
@@ -238,7 +238,7 @@ python3 scripts/bin/research_writer_learn_discussion_logic.py \
   --mode repair \
   --n 10 \
   --resume \
-  --models gemini \
+  --models opencode --opencode-model "${REVIEW_MODEL:?select the same authorized model}" \
   --mask-math \
   --mask-cites
 ```
@@ -250,12 +250,7 @@ Progress tracking (recommended):
 Offline testing helper:
 - For pipeline testing without calling any external LLM CLIs, use `--stub-models` (writes deterministic stub `claude.md`/`gemini.md`).
 
-Prereqs for `--run-models`:
-- `claude` and `gemini` CLIs available in `PATH`
-- Runner skills installed under your agent skills home (e.g. `~/.claude`, `~/.codex`, `~/.config/opencode`, `~/.kimi-code`):
-  - `claude-cli-runner`
-  - `gemini-cli-runner`
-
+Select authorized runner families explicitly with `--models` and supply `--<runner>-model` for each live destination. Selectors resolve at the corpus. The input, working and output directories must all permit the resolved model. Keep each set of resolved models in its own output directory. Preserve older directories without recorded model identities as history and start a new directory for further runs. A live `--run-models` call requires that selection too. Install the corresponding CLI and runner. The generated repair and continuation commands preserve local, stub or live mode, including model and masking options. Use separate output directories for simulated and live requests.
 
 ### Synthesize from the sources
 

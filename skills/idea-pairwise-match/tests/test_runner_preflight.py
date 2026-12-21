@@ -92,6 +92,7 @@ def test_single_install_lists_missing_siblings_and_collects_native(panel, tmp_pa
 
 
 @pytest.mark.parametrize("missing", [
+    "review-swarm/scripts/bin/verify_review_freshness.py",
     "review-swarm/scripts/bin/opencode_capture.py",
     "codex-cli-runner/scripts/client_compat.py",
     "claude-cli-runner/scripts/complete_assistant_text.py",

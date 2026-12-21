@@ -33,7 +33,7 @@ Scientific notebook closeout boundary:
 - Before scientific notebook closeout, in file or engine mode, require
   `notebook.content_review` to be accepted for the current complete UTF-8 notebook
   and necessary dependencies. The coordinator obtains it by executing
-  `nullius notebook review --model claude/opus` with required `--dependency` inputs,
+  `nullius notebook review --model <authorized-model-spec>` with required `--dependency` inputs,
   then checks structural navigation and content separately with
   `nullius notebook check --json` without a selector. `--result` scopes links alone; `--structure-only`
   establishes navigation alone.

@@ -100,7 +100,7 @@ def test_invalid_original_contract_remains_invalid_without_byte_rewrite(tmp_path
 
 
 def test_native_launcher_publishes_observed_capture_to_capacity_consumer(tmp_path, monkeypatch):
-    sys.path.insert(0, str(BIN.parents[2] / 'research-team/scripts/lib'))
+    sys.path.insert(0, str(BIN.parents[2] / 'review-swarm/scripts/bin'))
     from request_capacity import request_budgets, validate_request_capacity
     shell = BIN.parents[2] / 'kimi-cli-runner/scripts/run_kimi.sh'
     cli = tmp_path / 'kimi'

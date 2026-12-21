@@ -7,13 +7,10 @@
 """
 run_multi_task.py
 
-Run clean-room multi-agent passes for the same task/prompt.
-Supports OpenCode models plus explicit codex/ and gemini/ model routing.
-
-Examples:
-    python run_multi_task.py --out-dir ./results --system system.txt --prompt task.txt --agents 3
-    python run_multi_task.py --out-dir ./results --system system.txt --prompt task.txt --models minimax/MiniMax-M2.5,qwen-cp/qwen3-coder-plus,zhipuglm/glm-5
-    python run_multi_task.py --out-dir ./results --system system.txt --prompt task.txt --model default
+Run multiple reviewers using permitted family selectors or explicit model routes.
+Choose a fresh output directory. Example with configured family selectors:
+    python run_multi_task.py --out-dir ./review --system system.txt --prompt task.txt
+        --models "$REVIEW_MODELS" --review-target artifact.txt --check-review-contract --check-convergence
 """
 
 from __future__ import annotations
@@ -88,6 +85,7 @@ if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
 
 import runtime_capture_observation
+from verify_review_freshness import MANIFEST_RELATIVE_PATH, PanelInputs
 from review_contract import (
     check_review_contract_file,
     parse_review_report,
@@ -228,6 +226,13 @@ def _kimi_runner() -> Path:
 def _require_file(p: Path, *, label: str) -> None:
     if not p.is_file():
         raise FileNotFoundError(f"{label} not found: {p}")
+
+
+def _require_prompt(path: Path, *, label: str) -> None:
+    _require_file(path, label=label)
+    with path.open(encoding="utf-8", errors="replace") as stream:
+        if not any(chunk.strip() for chunk in iter(lambda: stream.read(65536), "")):
+            raise ValueError(f"{label} is empty: {path}")
 
 
 def _sha256_file(path: Path, *, chunk_size: int = 1024 * 1024) -> str:
@@ -569,7 +574,7 @@ def _expand_backend_prompt_json_entries(values: list[str]) -> tuple[list[str], l
         _require_file(json_path, label="backend prompt JSON config")
 
         try:
-            payload = json.loads(json_path.read_text(encoding="utf-8"))
+            payload = json.loads(json_path.read_text(encoding="utf-8"), object_pairs_hook=_unique_config_keys)
         except Exception as exc:
             raise ValueError(f"Failed to parse backend prompt JSON config {json_path}: {exc}") from exc
         if not isinstance(payload, dict):
@@ -602,9 +607,41 @@ def _expand_backend_prompt_json_entries(values: list[str]) -> tuple[list[str], l
 
 def _resolve_output_override_path(raw: str, *, out_dir: Path) -> Path:
     p = Path(raw).expanduser()
-    if p.is_absolute():
-        return p.resolve()
-    return (out_dir / p).resolve()
+    return (out_dir / p).absolute()
+
+
+REVIEW_RECEIPTS = ("trace.jsonl", "meta.json", "pre_review_freshness.json", "post_review_freshness.json")
+_OUTPUT_SUFFIXES = ("", ".runtime-observation.json", ".attempts", ".partial", ".redacted-view.txt", ".unverified")
+_OUTPUT_FAILURES = {"output_collision", "output_changed"}
+
+
+def _require_fresh_outputs(outputs: list[Path], protected: set[Path | None]) -> None:
+    """Reserve derived names too. Resolving a dangling symlink loses its existence."""
+    claimed = {path.resolve() for path in protected if path is not None}
+    for path in outputs:
+        for suffix in _OUTPUT_SUFFIXES:
+            item = Path(str(path) + suffix)
+            resolved = item.resolve()
+            if resolved in claimed:
+                raise ValueError("each review output must be distinct from other outputs, inputs and receipts")
+            if os.path.lexists(item):
+                raise ValueError(f"review output already exists: {item}. Use a fresh output path.")
+            claimed.add(resolved)
+
+
+def _output_collision(path: Path, *, retry_empty: bool) -> bool:
+    """Recheck immediately before dispatch in case another seat created an output."""
+    for suffix in _OUTPUT_SUFFIXES:
+        item = Path(str(path) + suffix)
+        if not os.path.lexists(item):
+            continue
+        if retry_empty and not item.is_symlink():
+            if suffix == ".attempts" and item.is_dir():
+                continue
+            if not suffix and item.is_file() and item.stat().st_nlink == 1 and _is_blank_file(item):
+                continue
+        return True
+    return False
 
 
 def _resolve_backend_tool_mode(backend: str, overrides: dict[str, str]) -> Optional[str]:
@@ -733,13 +770,12 @@ def _classify_model(model: str) -> tuple[str, Optional[str]]:
 
 
 def _select_models(args: argparse.Namespace) -> list[str]:
-    if args.models:
-        models = [m.strip() for m in args.models.split(",") if m.strip()]
-    elif args.model:
-        if args.model == "default":
-            models = ["default"]
-        else:
-            models = [args.model.strip()]
+    if args.models is not None:
+        models = [m.strip() for m in args.models.split(",")]
+        if not all(models):
+            raise ValueError("--models requires a nonempty selector for each seat")
+    elif args.model is not None:
+        models = [args.model.strip()]
     else:
         if args.agents <= 0:
             raise ValueError("--agents must be a positive integer")
@@ -1147,8 +1183,11 @@ def _run_with_timeout(cmd: list[str], *, timeout_secs: float, context_tokens: Op
             # a same-group descendant that inherited stdout or stderr holds
             # the pipes open until it is stopped.
             stdout, stderr = _stop_and_collect(proc, reader)
-            runtime_capture_observation._finish(observation, proc)
+            observed = runtime_capture_observation._finish(observation, proc)
+            session = ((observed or {}).get("capture") or {}).get("session_id")
             return {
+                "observation": observed,
+                "observed_sessions": [(backend, session)] if session else [],
                 "timed_out": False,
                 "exit_code": proc.returncode,
                 "stdout": stdout,
@@ -1176,6 +1215,48 @@ def _run_with_timeout(cmd: list[str], *, timeout_secs: float, context_tokens: Op
             _ACTIVE_PROCESSES.discard(proc)
 
 
+def _output_hashes(out: Path, proc: dict[str, Any]) -> dict[str, str | None]:
+    """Bind the actual report and, when recorded, its original capture at runner exit."""
+    if proc["exit_code"] != 0 or proc["timed_out"]:
+        return {}
+    observation = proc.get("observation")
+    if not observation:
+        # A runner without a supported capture may lack a signed observation.
+        # Pin even absence so a later seat cannot supply the missing answer.
+        return {str(out): sha256(out.read_bytes()).hexdigest() if out.is_file() else None}
+    sidecar = Path(str(out) + ".runtime-observation.json")
+    raw = sidecar.read_bytes()
+    if json.loads(raw)["payload"] != observation:
+        raise ValueError("review runtime observation changed before collection")
+    hashes = {str(out): observation["report"]["sha256"], str(sidecar): sha256(raw).hexdigest()}
+    capture = observation.get("capture")
+    if capture:
+        budget = out.parent / capture["budget_relative"]
+        receipt = budget.read_bytes()
+        if json.loads(receipt).get("runtime_observation") != json.loads(raw):
+            raise ValueError("review capture changed before collection")
+        hashes[str(budget)] = sha256(receipt).hexdigest()
+        hashes.update({str(budget.parent / name): entry["sha256"] for name, entry in capture["files"].items()})
+    return hashes
+
+
+def _check_outputs(result: dict[str, Any]) -> bool:
+    """A changed or missing original invalidates the seat, including earlier phases."""
+    for name, expected in result.get("output_sha256", {}).items():
+        path = Path(name)
+        try:
+            if expected is None and not os.path.lexists(path):
+                continue
+            if not path.is_symlink() and path.is_file() and sha256(path.read_bytes()).hexdigest() == expected:
+                continue
+        except OSError:
+            pass
+        result.update(success=False, runner_failure_reason="output_changed", failure_reason="output_changed",
+                      failure_class="integrity", contract_ok=False, verdict=None, changed_output=name)
+        return False
+    return True
+
+
 def _run_one(
     *,
     plan: AgentPlan,
@@ -1194,8 +1275,15 @@ def _run_one(
     output_path: Optional[Path] = None,
     trace_phase: Optional[str] = None,
     seat_budget: Optional[SeatBudget] = None,
+    retry_empty: bool = False,
 ) -> dict[str, Any]:
     out_path = output_path or (out_dir / f"{output_prefix}_{plan.index + 1}_{_model_slug(plan.requested_model)}.txt")
+    # A same-seat retry may inherit its empty regular file. Never consume
+    # an existing report, write through a link, or replace a prior observation.
+    if _output_collision(out_path, retry_empty=retry_empty):
+        return {"index": plan.index, "backend": plan.backend, "model": plan.requested_model,
+                "runner_model": plan.runner_model, "exit_code": None, "timed_out": False,
+                "success": False, "runner_failure_reason": "output_collision", "out": str(out_path)}
     out_path.parent.mkdir(parents=True, exist_ok=True)
     budget = seat_budget or SeatBudget(_DEFAULT_MAX_ATTEMPTS, timeout_secs)
     budget_failure, remaining = budget.reserve()
@@ -1268,6 +1356,8 @@ def _run_one(
             "backend": plan.backend,
             "model": plan.requested_model,
             "runner_model": plan.runner_model,
+            "output_sha256": _output_hashes(out_path, proc),
+            "observed_sessions": proc.get("observed_sessions", []),
             "exit_code": proc["exit_code"],
             "timed_out": bool(proc["timed_out"]),
             "success": bool((not proc["timed_out"]) and proc["exit_code"] == 0),
@@ -1294,8 +1384,13 @@ def _run_one(
                         result["capture_receipt"] = str(receipt_path)
         if result.get("runner_failure_reason") == "hard_budget_exhausted":
             result["timed_out"] = True
-        if plan.backend == "opencode" and not proc["timed_out"] and proc["exit_code"] == 15:
-            result["runner_failure_reason"] = "response_token_limit"
+        if plan.backend == "opencode" and not proc["timed_out"]:
+            if proc["exit_code"] == 15:
+                result["runner_failure_reason"] = "response_token_limit"
+            elif proc["exit_code"] == 124:
+                result.update(runner_failure_reason="hard_budget_exhausted", timed_out=True)
+            elif proc["exit_code"] == 125:
+                result["runner_failure_reason"] = "attempt_budget_exhausted"
         # The Claude runner rejects a lane that loaded the operator's memory (exit 78). That is a
         # configuration fault of this machine, not a backend outage and not review content.
         if not result.get("success") and "claude lane rejected" in proc.get("stderr", "").lower():
@@ -1323,7 +1418,7 @@ def _run_one(
             "backend": plan.backend,
             "model": plan.requested_model,
             "exit_code": proc["exit_code"],
-            "timed_out": bool(proc["timed_out"]),
+            "timed_out": result["timed_out"],
         }
         if trace_phase is not None:
             event["phase"] = trace_phase
@@ -1483,6 +1578,7 @@ def _run_two_phase_one(
     output_path: Optional[Path] = None,
     scope_prompt: Path,
     seat_budget: Optional[SeatBudget] = None,
+    panel_inputs: Optional[PanelInputs] = None,
 ) -> dict[str, Any]:
     """Run one reviewer through the two-phase commit-then-review protocol.
 
@@ -1530,6 +1626,8 @@ def _run_two_phase_one(
     )
 
     def _phase_failure(base: dict[str, Any], failure: str) -> dict[str, Any]:
+        if base.get("runner_failure_reason") in _OUTPUT_FAILURES:
+            failure = base["runner_failure_reason"]
         info["failure"] = base.get("budget_failure") or failure
         result = dict(base)
         result["out"] = str(final_out)
@@ -1537,15 +1635,10 @@ def _run_two_phase_one(
         result["two_phase"] = info
         return result
 
-    # Fresh-run hygiene for the two output files this protocol owns: a reused
-    # out-dir must not let a stale phase-2 output from a previous run leak into
-    # verdict/contract fields when this run's phase 2 is skipped.
-    for stale in (phase1_out, final_out):
-        with contextlib.suppress(FileNotFoundError):
-            stale.unlink()
-
     scope_text = scope_prompt.read_text(encoding="utf-8", errors="replace")
     _atomic_write_text(phase1_prompt_path, _TWO_PHASE_PHASE1_INSTRUCTIONS + scope_text)
+    if panel_inputs is not None:
+        panel_inputs.bind("phase1_prompt", phase1_prompt_path, index=plan.index)
 
     r1 = _run_one(prompt=phase1_prompt_path, output_path=phase1_out, trace_phase="phase1", **common)
     info["phase1_exit_code"] = r1.get("exit_code")
@@ -1553,6 +1646,8 @@ def _run_two_phase_one(
 
     if not r1.get("success"):
         return _phase_failure(r1, "phase1_command_failed")
+    if not _check_outputs(r1):
+        return _phase_failure(r1, "output_changed")
     if _is_blank_file(phase1_out):
         return _phase_failure(r1, "phase1_empty_output")
 
@@ -1579,8 +1674,13 @@ def _run_two_phase_one(
         + diff_text,
     )
     info["phase2_prompt"] = str(phase2_prompt_path)
+    if panel_inputs is not None:
+        panel_inputs.bind("phase1_criteria", phase1_out, index=plan.index)
+        panel_inputs.bind("phase2_prompt", phase2_prompt_path, index=plan.index)
 
     r2 = _run_one(prompt=phase2_prompt_path, output_path=final_out, trace_phase="phase2", **common)
+    r2["output_sha256"] = {**r1.get("output_sha256", {}), **r2.get("output_sha256", {})}
+    r2["observed_sessions"] = r1.get("observed_sessions", []) + r2.get("observed_sessions", [])
     r2["two_phase"] = info
     return r2
 
@@ -1656,8 +1756,10 @@ def _classify_failure(failure_reason: Optional[str]) -> Optional[str]:
     if failure_reason is None:
         return None
     reason = str(failure_reason)
-    if reason == "not_hermetic":
+    if reason in {"not_hermetic", "output_collision"}:
         return "configuration"
+    if reason == "output_changed":
+        return "integrity"
     if reason == "response_token_limit":
         return "capacity"
     if reason in _INFRASTRUCTURE_FAILURE_REASONS or reason.startswith(("exit_code_", "deterministic_")) or reason in {
@@ -1712,18 +1814,24 @@ def _postprocess_result(
     out_path = Path(str(result.get("out", "")))
     backend = str(result.get("resolved", {}).get("backend") or result.get("backend") or "")
 
+    if not _check_outputs(result):
+        return result
+    command_success = bool(result.get("command_success", result.get("success", False)))
+    # A failed launch has no observed final report. A file at that path may
+    # belong to a different seat or contain a partial answer from this one.
+    delivered = command_success and result.get("runner_failure_reason") not in _OUTPUT_FAILURES
     # Keep the exact observed output immutable. Normalization is an in-memory
     # contract view; result['out'] continues to identify the original report.
     try:
-        view = out_path.read_text(encoding="utf-8") if out_path.is_file() else None
-        unreadable = f"missing file: {out_path}"
+        view = out_path.read_text(encoding="utf-8") if delivered and out_path.is_file() else None
+        unreadable = f"missing file: {out_path}" if delivered else "runner did not deliver a report"
     except UnicodeDecodeError:
         view = None
         unreadable = "review is not valid UTF-8"
     if check_review_contract and view is not None:
         view = sanitize_gemini_text(view) if backend == "gemini" else sanitize_contract_text(view)
 
-    blank_output = _is_blank_file(out_path)
+    blank_output = _is_blank_file(out_path) if delivered else None
     result["blank_output"] = blank_output
     result["verdict"], errors = parse_review_report(view) if view is not None else (None, [unreadable])
 
@@ -1747,7 +1855,6 @@ def _postprocess_result(
     else:
         result.pop("contract_remedy", None)
 
-    command_success = bool(result.get("command_success", result.get("success", False)))
     failure_reason: Optional[str] = None
     if result.get("budget_failure"):
         failure_reason = str(result["budget_failure"])
@@ -1948,15 +2055,10 @@ def _validate_agents_roster(obj: Any, *, source: Any) -> dict[str, Any]:
 
 
 def _find_agents_file(start: Path | None = None) -> tuple[Path | None, str]:
-    """Auto-discover the agents file: project level <git-root>/.nullius/agents.json
-    (same upward walk as review-swarm.json) first, then user level
-    ~/.nullius/agents.json. Disabled when REVIEW_SWARM_NO_AUTO_CONFIG=1 (an
-    explicit --agents-file bypasses this switch entirely)."""
-    if os.environ.get("REVIEW_SWARM_NO_AUTO_CONFIG"):
-        return None, "none"
+    """Identity and authorization remain active when optional review settings are off."""
     cur = (start or Path.cwd()).resolve()
     while True:
-        if (cur / ".git").exists():
+        if (cur / ".git").exists() or (cur / ".nullius/HARNESS").exists() or (cur / ".nullius/agents.json").is_file():
             candidate = cur / ".nullius" / _AGENTS_FILENAME
             if candidate.is_file():
                 return candidate, "project"
@@ -1971,7 +2073,16 @@ def _find_agents_file(start: Path | None = None) -> tuple[Path | None, str]:
     return None, "none"
 
 
-def _load_agents_file(explicit: str | None) -> tuple[dict[str, Any] | None, str, Path | None]:
+def _unique_config_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"duplicate configuration key {key!r}")
+        obj[key] = value
+    return obj
+
+
+def _load_agents_file(explicit: str | None, *, start: Path | None = None) -> tuple[dict[str, Any] | None, str, Path | None]:
     """Load the agents file. Returns (roster or None, source, path or None).
 
     A missing file (no explicit path, nothing discovered) is the pure-native
@@ -1982,12 +2093,12 @@ def _load_agents_file(explicit: str | None) -> tuple[dict[str, Any] | None, str,
         p = Path(explicit).expanduser().resolve()
         if not p.is_file():
             raise FileNotFoundError(f"--agents-file not found: {p}")
-        roster = _validate_agents_roster(json.loads(p.read_text(encoding="utf-8")), source=p)
+        roster = _validate_agents_roster(json.loads(p.read_text(encoding="utf-8"), object_pairs_hook=_unique_config_keys), source=p)
         return roster, "explicit", p
-    found, source = _find_agents_file()
+    found, source = _find_agents_file(start)
     if found is None:
         return None, "none", None
-    roster = _validate_agents_roster(json.loads(found.read_text(encoding="utf-8")), source=found)
+    roster = _validate_agents_roster(json.loads(found.read_text(encoding="utf-8"), object_pairs_hook=_unique_config_keys), source=found)
     return roster, source, found
 
 
@@ -2073,6 +2184,53 @@ def _roster_family(backend: str, model: str, roster: dict[str, Any] | None) -> s
     return hits[0] if len(hits) == 1 else "unknown"
 
 
+def authorize_model(spec: str, *, start: Path | None = None, agents_file: str | None = None,
+                    host_family: str | None = None) -> str:
+    """Resolve one destination and enforce restrictions from every applicable file.
+
+    Conservative matches only *deny* a route. They never grant family credit.
+    """
+    spec = spec.strip()
+    if not spec or "," in spec:
+        raise ValueError("expected one nonempty model spec")
+    roster, _, selected = _load_agents_file(agents_file, start=start)
+    layers = [roster] if roster else []
+    discovered, _ = _find_agents_file(start)
+    for path in {discovered, Path.home() / ".nullius" / _AGENTS_FILENAME}:
+        if path and path != selected and path.is_file():
+            layers.append(_load_agents_file(str(path))[0])
+    selector = spec.startswith(_FAMILY_SPEC_PREFIX)
+    resolved = _resolve_family_spec(spec, roster) if selector else spec
+    if "," in resolved:
+        raise ValueError("a family tier must select exactly one model")
+    backend, model = _classify_model(resolved)
+    host = (host_family or "").strip().lower()
+    blocked = {name for layer in layers for name, fam in layer["families"].items()
+               if fam.get("available") is False}
+    names = {backend}
+    if selector:
+        names.add(spec.split(":")[1].strip().lower())
+    parts = (model or "").lower().split("/")
+    for layer in layers:
+        for name, fam in layer["families"].items():
+            route = _AGENTS_RUNNER_BACKEND.get(fam["runner"])
+            configured = {v.strip().lower() for v in fam.get("models", {}).values()}
+            # A dedicated runner cannot serve several independent families.
+            if ((route == backend and backend != "opencode")
+                    or resolved.lower() in configured
+                    or (model and model.lower() in configured)
+                    or any(v.rsplit("/", 1)[-1] == parts[-1] for v in configured)):
+                names.add(name)
+    for label in blocked | ({host} if host else set()):
+        if any(re.match(re.escape(label) + r"(?:$|[-_.:])", part) for part in parts):
+            names.add(label)
+    if blocked & names:
+        raise ValueError(f"model {spec!r} routes to an unavailable family: {sorted(blocked & names)}")
+    if host in names:
+        raise ValueError(f"model {spec!r} matches the declared host family {host!r}")
+    return resolved
+
+
 def _agents_runner_available(runner: str) -> bool:
     if runner == "native":
         return True
@@ -2140,12 +2298,12 @@ def _lane_exclusion_reason(
       backend's default): family unattested, ``model_unattributed``;
     - the resolved tool mode is ``workspace`` (writable working copy —
       discovery-grade, violates the reviewer read-only rule).
-    Sealed derivation lanes have a stricter contract (no repo access at all):
-    launch them only on backends whose modeled tool mode is explicitly a
-    no-repo-access mode. The per-result ``execution_tool_mode`` field records
-    the modeled mode; ``null`` means the backend is unmodeled and attests
-    nothing.
+    Sealed derivation requires an enforced boundary around frozen inputs,
+    including any verified upstream dependencies. A tool-mode label alone
+    cannot establish what was visible to the reviewer.
     """
+    if result.get("input_freshness", "FRESH") != "FRESH":
+        return "input_freshness:" + str(result["input_freshness"])
     if result.get("contract_ok") is False:
         return "contract_invalid"
     if result.get("partial"):
@@ -2247,11 +2405,20 @@ def _independence_summary(
     """
     non_independent: list[dict[str, Any]] = []
     independent_families: set[str] = set()
-    for r in results:
+    # Repeated attempts within one seat remain a single execution. No seat
+    # sharing an observed session with another can count as independent.
+    owners: dict[tuple[str, str], set[int]] = {}
+    for seat, r in enumerate(results):
+        for backend, session in r.get("observed_sessions", []):
+            owners.setdefault((backend, session), set()).add(seat)
+    reused = {seat for seats in owners.values() if len(seats) > 1 for seat in seats}
+    for seat, r in enumerate(results):
         family = _resolved_family(r, roster)
         spec = _execution_spec(r)
         reason = ("not_completed" if not r.get("success") else
                   _lane_exclusion_reason(r, backend_tool_modes, contaminated_indices))
+        if reason is None and seat in reused:
+            reason = "shared_session"
         if reason is None and r.get("contract_ok") is not True:
             reason = "contract_unchecked"
         if reason is None and family == "unknown":
@@ -2264,6 +2431,8 @@ def _independence_summary(
         }
         r["independence_evidence"] = {
             "model_family": r["family_evidence"],
+            "session": ("shared" if seat in reused else
+                        "no_observed_reuse" if r.get("observed_sessions") else "unobserved"),
             "tool_exposure": _recorded_tool_mode(_execution_backend(r), backend_tool_modes or {}),
             "input_framing": "contaminated" if contaminated_indices and int(r.get("index", -1)) in contaminated_indices else "not_machine_verified",
             "method": "not_machine_verified",
@@ -2352,16 +2521,16 @@ _CONFIG_SIMPLE_KEYS: dict[str, str] = {
 
 def _find_project_config(start: Path | None = None) -> Path | None:
     """Find review-swarm.json by walking up from *start* (default: CWD)
-    to find the git root, then checking:
+    to find the nearest managed project or git root, then checking:
       1. .nullius/review-swarm.json  (research project managed by nullius)
     Disabled when REVIEW_SWARM_NO_AUTO_CONFIG=1 (e.g. in tests)."""
     if os.environ.get("REVIEW_SWARM_NO_AUTO_CONFIG"):
         return None
     cur = (start or Path.cwd()).resolve()
     while True:
-        if (cur / ".git").exists():
+        if (cur / ".git").exists() or (cur / ".nullius").is_dir():
             candidate = cur / ".nullius" / _CONFIG_FILENAME
-            if candidate.is_file():
+            if os.path.lexists(candidate):
                 return candidate
             return None
         parent = cur.parent
@@ -2372,44 +2541,44 @@ def _find_project_config(start: Path | None = None) -> Path | None:
 
 
 def _load_project_config(explicit_path: str | None) -> dict[str, Any]:
-    """Load project config from explicit path or auto-discovered file.
-    Returns empty dict if nothing found."""
-    if explicit_path:
-        p = Path(explicit_path).expanduser().resolve()
-        if not p.is_file():
-            raise FileNotFoundError(f"--config file not found: {p}")
-        cfg = json.loads(p.read_text(encoding="utf-8"))
-        if not isinstance(cfg, dict):
-            raise ValueError(f"--config must be a JSON object, got {type(cfg).__name__}")
-        print(f"review-swarm: loaded config from {p}", file=sys.stderr)
-        return cfg
-    auto = _find_project_config()
-    if auto:
-        cfg = json.loads(auto.read_text(encoding="utf-8"))
-        if not isinstance(cfg, dict):
-            raise ValueError(f"{auto}: expected JSON object, got {type(cfg).__name__}")
-        print(f"review-swarm: loaded project config from {auto}", file=sys.stderr)
-        return cfg
-    return {}
+    """Read the resolved path also recorded in the trace and final metadata."""
+    if explicit_path is None:
+        return {}
+    p = Path(explicit_path)
+    if not p.is_file():
+        raise FileNotFoundError(f"--config file not found: {p}")
+    cfg = json.loads(p.read_text(encoding="utf-8"), object_pairs_hook=_unique_config_keys)
+    if not isinstance(cfg, dict):
+        raise ValueError(f"--config must be a JSON object, got {type(cfg).__name__}")
+    print(f"review-swarm: loaded config from {p}", file=sys.stderr)
+    return cfg
 
 
-def _apply_config_defaults(args: argparse.Namespace, cfg: dict[str, Any]) -> None:
+def _apply_config_defaults(args: argparse.Namespace, cfg: dict[str, Any], parser: argparse.ArgumentParser) -> None:
     """Merge project config into args where CLI didn't explicitly set a value.
     CLI args always win over config file values."""
     if not cfg:
         return
+    explicit = {arg.split("=", 1)[0] for arg in sys.argv[1:] if arg.startswith("--")}
+    # A choice on the command line replaces its entire mutually exclusive
+    # group, including options expressed in a different unit.
+    for group in ({"--model", "--models", "--agents"}, {"--max-prompt-bytes", "--max-prompt-chars"}):
+        if explicit & group:
+            explicit.update(group)
+        elif len({flag[2:].replace("-", "_") for flag in group} & cfg.keys()) > 1:
+            parser.error(f"mutually exclusive configuration options: {', '.join(sorted(group))}")
+    actions = {action.dest: action for action in parser._actions}
     for cfg_key, attr in _CONFIG_SIMPLE_KEYS.items():
-        if cfg_key not in cfg:
+        flag = "--" + attr.replace("_", "-")
+        if cfg_key not in cfg or flag in explicit:
             continue
-        val = cfg[cfg_key]
-        current = getattr(args, attr, None)
-        # Detect "unset" CLI values: empty string, None, or argparse default False for store_true.
-        if isinstance(current, str) and current == "":
-            setattr(args, attr, str(val))
-        elif current is None:
-            setattr(args, attr, val)
-        elif isinstance(current, bool) and not current and isinstance(val, bool) and val:
-            setattr(args, attr, True)
+        action = actions[attr]
+        value = cfg[cfg_key]
+        expected = action.type or (bool if isinstance(action.default, bool) else str)
+        if (type(value) is not expected and not (expected is float and type(value) is int)
+                or (action.choices is not None and value not in action.choices)):
+            parser.error(f"invalid configured {cfg_key}: expected {expected.__name__} within CLI constraints")
+        setattr(args, attr, value)
     # Dict-valued: backend_system, backend_prompt, backend_output
     for dict_key, attr in [
         ("backend_system", "backend_system"),
@@ -2421,7 +2590,7 @@ def _apply_config_defaults(args: argparse.Namespace, cfg: dict[str, Any]) -> Non
             continue
         mapping = cfg[dict_key]
         if not isinstance(mapping, dict):
-            continue
+            parser.error(f"{dict_key} must be an object")
         existing = getattr(args, attr, []) or []
         # Only inject config entries that aren't already set by CLI.
         existing_backends = set()
@@ -2430,11 +2599,15 @@ def _apply_config_defaults(args: argparse.Namespace, cfg: dict[str, Any]) -> Non
                 existing_backends.add(entry.split("=", 1)[0].strip().lower())
         for backend, value in mapping.items():
             if backend.lower() not in existing_backends:
+                if value is None and dict_key == "backend_system":
+                    value = "none"
+                if not isinstance(value, str) or not value.strip():
+                    parser.error(f"invalid {dict_key} for {backend}")
                 existing.append(f"{backend}={value}")
         setattr(args, attr, existing)
 
 def _parse_args() -> argparse.Namespace:
-    ap = argparse.ArgumentParser(description=__doc__)
+    ap = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     ap.add_argument("--out-dir", required=True, type=Path, help="Output directory for outputs + trace.")
     ap.add_argument(
         "--contaminated",
@@ -2454,9 +2627,10 @@ def _parse_args() -> argparse.Namespace:
         default=None,
         help=(
             "Path to project config JSON file. "
-            "If omitted, auto-discovers .nullius/review-swarm.json from git root."
+            "If omitted, auto-discovers .nullius/review-swarm.json at the nearest managed project or git root."
         ),
     )
+    ap.add_argument("--host-family", help="Refuse this family on primary and fallback routes.")
     ap.add_argument(
         "--agents-file",
         default=None,
@@ -2465,7 +2639,7 @@ def _parse_args() -> argparse.Namespace:
             "see docs/AGENTS_FILE.md). If omitted, auto-discovers "
             ".nullius/agents.json from the git root, then ~/.nullius/agents.json; "
             "a missing file is the pure-native configuration, never an error. "
-            "REVIEW_SWARM_NO_AUTO_CONFIG=1 disables the auto-discovery only."
+            "REVIEW_SWARM_NO_AUTO_CONFIG only suppresses optional review settings."
         ),
     )
     ap.add_argument(
@@ -2500,6 +2674,9 @@ def _parse_args() -> argparse.Namespace:
     )
     ap.add_argument("--system", required=True, type=Path, help="System prompt file.")
     ap.add_argument("--prompt", required=True, type=Path, help="User prompt file.")
+    ap.add_argument("--review-target", type=Path, action="append", default=[], metavar="FILE",
+                    help="Track a target file's bytes for freshness. Repeatable. Does not send the file to reviewers.")
+    ap.add_argument("--assembled-review", action="store_true", help=argparse.SUPPRESS)
 
     model_group = ap.add_mutually_exclusive_group()
     model_group.add_argument(
@@ -2510,7 +2687,7 @@ def _parse_args() -> argparse.Namespace:
     )
     model_group.add_argument(
         "--models",
-        default="",
+        default=None,
         help=(
             "Comma-separated model specs. "
             "OpenCode: provider/model or default. "
@@ -2518,9 +2695,9 @@ def _parse_args() -> argparse.Namespace:
             "Overrides --agents."
         ),
     )
-    ap.add_argument(
+    model_group.add_argument(
         "--model",
-        default="",
+        default=None,
         help="Single OpenCode model for one agent. Use 'default' (or omit) to use OpenCode CLI default.",
     )
     ap.add_argument("--output-prefix", default="agent", help="Output filename prefix (default: agent).")
@@ -2632,7 +2809,7 @@ def _parse_args() -> argparse.Namespace:
         "--convergence-threshold",
         type=float,
         default=0.7,
-        help="Jaccard similarity threshold for convergence (default: 0.7).",
+        help="Diagnostic Jaccard threshold only (default: 0.7). Does not affect verdicts or convergence.",
     )
     ap.add_argument(
         "--check-review-contract",
@@ -2705,8 +2882,15 @@ def _parse_args() -> argparse.Namespace:
     args = ap.parse_args()
 
     # Load project config and apply as defaults (CLI args always win).
-    cfg = _load_project_config(args.config)
-    _apply_config_defaults(args, cfg)
+    if args.config is not None and not args.config.strip():
+        ap.error("--config requires a file")
+    source = Path(args.config).expanduser() if args.config else _find_project_config()
+    args.config = str(source.absolute()) if source else None
+    try:
+        cfg = _load_project_config(args.config)
+    except (ValueError, OSError) as exc:
+        ap.error(str(exc))
+    _apply_config_defaults(args, cfg, ap)
 
     return args
 
@@ -2754,6 +2938,18 @@ def _main(home_stack: contextlib.ExitStack) -> int:
 
     out_dir = args.out_dir.expanduser().resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
+    # review_one owns the preflight receipt and may have logged prompt
+    # limits before entering this launcher. Its other outputs must be fresh.
+    trace = out_dir / "trace.jsonl"
+    if (any(os.path.lexists(out_dir / name) for name in REVIEW_RECEIPTS
+            if not args.assembled_review or name not in ("pre_review_freshness.json", "trace.jsonl"))
+            or (args.assembled_review and os.path.lexists(trace)
+                and (trace.is_symlink() or not trace.is_file() or trace.stat().st_nlink != 1))
+            or (not args.assembled_review and (os.path.lexists(out_dir / MANIFEST_RELATIVE_PATH)
+                                              or (out_dir / "inputs").is_symlink()))
+            or (args.two_phase and os.path.lexists(out_dir / _TWO_PHASE_DIR_NAME))):
+        print("ERROR: a review already exists here. Use a fresh --out-dir.", file=sys.stderr)
+        return 2
     trace_path = out_dir / "trace.jsonl"
     meta_path = out_dir / "meta.json"
 
@@ -2763,8 +2959,8 @@ def _main(home_stack: contextlib.ExitStack) -> int:
     gemini_runner = args.gemini_runner.expanduser().resolve() if args.gemini_runner else _gemini_runner()
     kimi_runner = args.kimi_runner.expanduser().resolve() if args.kimi_runner else _kimi_runner()
 
-    system_prompt = args.system.expanduser().resolve()
-    user_prompt = args.prompt.expanduser().resolve()
+    system_prompt = args.system.expanduser().absolute()
+    user_prompt = args.prompt.expanduser().absolute()
     explicit_gemini_cli_home = None
     if str(args.gemini_cli_home).strip():
         explicit_gemini_cli_home = str(Path(str(args.gemini_cli_home)).expanduser().resolve())
@@ -2810,6 +3006,8 @@ def _main(home_stack: contextlib.ExitStack) -> int:
             raise ValueError(f"Unknown fallback target backend(s): {','.join(unknown_targets)}")
 
         if args.two_phase:
+            if args.max_attempts < 2:
+                raise ValueError("--two-phase requires at least two attempts per seat")
             if not str(args.scope_prompt or "").strip():
                 raise ValueError("--two-phase requires --scope-prompt (scope packet without the diff)")
             if args.fallback_mode != "off":
@@ -2817,8 +3015,8 @@ def _main(home_stack: contextlib.ExitStack) -> int:
                     "--two-phase does not support --fallback-mode ask/auto; "
                     "rerun the failed reviewer same-model instead"
                 )
-            scope_prompt = Path(str(args.scope_prompt)).expanduser().resolve()
-            _require_file(scope_prompt, label="Scope prompt")
+            scope_prompt = Path(str(args.scope_prompt)).expanduser().absolute()
+            _require_prompt(scope_prompt, label="Scope prompt")
         elif str(args.scope_prompt or "").strip():
             raise ValueError("--scope-prompt requires --two-phase")
 
@@ -2857,8 +3055,8 @@ def _main(home_stack: contextlib.ExitStack) -> int:
         )
 
         for backend, raw in raw_backend_prompt_overrides.items():
-            p = Path(str(raw)).expanduser().resolve()
-            _require_file(p, label=f"{backend} backend prompt override")
+            p = Path(str(raw)).expanduser().absolute()
+            _require_prompt(p, label=f"{backend} backend prompt override")
             backend_prompt_overrides[backend] = p
 
         for backend, raw in raw_backend_system_overrides.items():
@@ -2867,8 +3065,8 @@ def _main(home_stack: contextlib.ExitStack) -> int:
                     raise ValueError("--backend-system claude=none is not supported")
                 backend_system_overrides[backend] = None
                 continue
-            p = Path(str(raw)).expanduser().resolve()
-            _require_file(p, label=f"{backend} backend system override")
+            p = Path(str(raw)).expanduser().absolute()
+            _require_prompt(p, label=f"{backend} backend system override")
             backend_system_overrides[backend] = p
 
         for backend, raw in raw_backend_output_overrides.items():
@@ -2883,8 +3081,10 @@ def _main(home_stack: contextlib.ExitStack) -> int:
                 )
             backend_tool_modes[backend] = mode
 
-        _require_file(system_prompt, label="System prompt")
-        _require_file(user_prompt, label="User prompt")
+        _require_prompt(system_prompt, label="System prompt")
+        _require_prompt(user_prompt, label="User prompt")
+        for target in args.review_target:
+            _require_file(target.expanduser(), label="Review target")
 
         agents_roster, agents_source, agents_path = _load_agents_file(args.agents_file)
         models = _select_models(args)
@@ -2892,9 +3092,7 @@ def _main(home_stack: contextlib.ExitStack) -> int:
         for i, m in enumerate(models):
             if m.startswith(_FAMILY_SPEC_PREFIX):
                 family_spec_by_index[i] = m
-                resolved_models.append(_resolve_family_spec(m, agents_roster))
-            else:
-                resolved_models.append(m)
+            resolved_models.append(authorize_model(m, agents_file=args.agents_file, host_family=args.host_family))
         models = resolved_models
         plans = _build_plans(
             models,
@@ -2905,6 +3103,14 @@ def _main(home_stack: contextlib.ExitStack) -> int:
             kimi_runner=kimi_runner,
         )
         backend_counts: dict[str, int] = {}
+        if args.assembled_review:
+            if (len(plans) != 1 or args.review_target or args.two_phase or args.fallback_mode != "off"
+                    or not (out_dir / MANIFEST_RELATIVE_PATH).is_file()
+                    or system_prompt != out_dir / "inputs" / "system.md"
+                    or user_prompt != out_dir / "inputs" / "packet.md"):
+                raise ValueError("assembled review requires the original single-seat packet and manifest")
+            if backend_output_overrides or backend_prompt_overrides or backend_system_overrides or args.max_prompt_overflow != "fail":
+                raise ValueError("assembled review cannot replace or truncate its system prompt or packet, or redirect output")
         for plan in plans:
             backend_counts[plan.backend] = backend_counts.get(plan.backend, 0) + 1
         colliding = sorted([b for b, c in backend_counts.items() if c > 1 and b in backend_output_overrides])
@@ -2913,6 +3119,24 @@ def _main(home_stack: contextlib.ExitStack) -> int:
                 "--backend-output does not support repeated backend assignments in one run: "
                 + ",".join(colliding)
             )
+        outputs = [_effective_output_path(plan=plan, out_dir=out_dir, output_prefix=args.output_prefix,
+                                          output_overrides=backend_output_overrides).absolute()
+                   for plan in plans]
+        if args.two_phase:
+            outputs += [_phase1_output_path(path) for path in outputs]
+        if args.fallback_mode == "auto":
+            outputs += [path.with_name(f"{path.stem}.fallback-{i + 1}-{backend}{path.suffix}")
+                        for path in outputs for i, backend in enumerate(fallback_order)]
+        if args.two_phase and any((out_dir / _TWO_PHASE_DIR_NAME) in path.resolve().parents for path in outputs):
+            raise ValueError("review output collides with the two-phase prompt directory")
+        if args.agent and _resolve_backend_tool_mode("opencode", backend_tool_modes) != "workspace" and (
+                "opencode" in backend_counts or (args.fallback_mode == "auto" and "opencode" in fallback_order)):
+            raise ValueError("--agent requires explicit OpenCode workspace mode")
+        protected = {system_prompt, user_prompt, scope_prompt, *backend_prompt_overrides.values(),
+                     *backend_system_overrides.values(), *(p.expanduser().resolve() for p in args.review_target),
+                     meta_path, trace_path, out_dir / MANIFEST_RELATIVE_PATH,
+                     out_dir / "pre_review_freshness.json", out_dir / "post_review_freshness.json"}
+        _require_fresh_outputs(outputs, protected)
         _validate_runners(plans)
         contaminated_lane_indices = (
             _resolve_contaminated_selectors(
@@ -2933,6 +3157,9 @@ def _main(home_stack: contextlib.ExitStack) -> int:
                 "kimi": (kimi_runner, "Kimi runner"),
             }
             for b in fallback_order:
+                fallback_model = {"codex": fallback_codex_model, "claude": fallback_claude_model}.get(b)
+                fallback_spec = "default" if b == "opencode" else f"{b}/{fallback_model or 'default'}"
+                authorize_model(fallback_spec, agents_file=args.agents_file, host_family=args.host_family)
                 p, label = runner_checks[b]
                 _require_file(p, label=label)
     except Exception as exc:
@@ -3043,9 +3270,35 @@ def _main(home_stack: contextlib.ExitStack) -> int:
             )
         )
 
+    # review_one owns the richer source/diff manifest for its assembled packet.
+    panel_inputs = PanelInputs(out_dir, _atomic_write_text)
+    if args.assembled_review:
+        try:
+            pre = json.loads((out_dir / "pre_review_freshness.json").read_text(encoding="utf-8"))
+            if pre["status"] != "FRESH" or not pre["manifest_sha256"]:
+                raise ValueError("missing fresh assembled packet")
+            panel_inputs.digest = pre["manifest_sha256"]
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            print(f"ERROR: invalid assembled review preflight: {exc}", file=sys.stderr)
+            return 86
+    else:
+        for target in args.review_target:
+            panel_inputs.bind("declared_target", target.expanduser().absolute())
+        panel_inputs.bind("scope_prompt", scope_prompt)
+        for plan, plan_system, plan_prompt, *_ in run_specs:
+            panel_inputs.bind("system_prompt", plan_system, index=plan.index, backend=plan.backend)
+            panel_inputs.bind("user_prompt", plan_prompt, index=plan.index, backend=plan.backend)
+        pre = panel_inputs.check(before=True)
+        if pre["status"] != "FRESH":
+            _write_meta_json(meta_path, {"schema_version": 1, "status": "input_error",
+                                        "review_input_freshness": pre, "agents": []})
+            print(f"ERROR: review input freshness: {pre}", file=sys.stderr)
+            return 86
+
     config_event: dict[str, Any] = {
         "ts": _utc_now(),
         "event": "config",
+        "config_path": args.config,
         "n_agents": len(plans),
         "models": [p.requested_model for p in plans],
         "backends": [p.backend for p in plans],
@@ -3086,7 +3339,7 @@ def _main(home_stack: contextlib.ExitStack) -> int:
     # Two-phase mode swaps the per-agent entrypoint; the single-phase call is
     # byte-for-byte identical to the historical behavior (empty extra kwargs).
     agent_fn = _run_two_phase_one if args.two_phase else _run_one
-    two_phase_extra: dict[str, Any] = {"scope_prompt": scope_prompt} if args.two_phase else {}
+    two_phase_extra = {"scope_prompt": scope_prompt, "panel_inputs": panel_inputs} if args.two_phase else {}
     progress_policy = {"live_capture": bool(args.claude_live_capture), "expected_secs": args.expected_secs,
                        "inactivity_secs": args.inactivity_secs, "inactivity_grace_secs": args.inactivity_grace_secs}
     seat_budgets = {plan.index: SeatBudget(int(args.max_attempts), int(args.timeout_secs), progress_policy, args.context_tokens) for plan in plans}
@@ -3213,12 +3466,15 @@ def _main(home_stack: contextlib.ExitStack) -> int:
                         "max_attempts": int(args.retry_empty_output),
                     },
                 )
-                rerun = agent_fn(
+                # An empty phase 2 must reuse the exact frozen criteria and prompt.
+                # Re-running phase 1 could change the basis of the comparison.
+                retry_prompt = Path(r["two_phase"]["phase2_prompt"]) if args.two_phase else plan_prompt
+                rerun = _run_one(
                     plan=plan,
                     out_dir=out_dir,
                     output_prefix=args.output_prefix,
                     system=plan_system,
-                    prompt=plan_prompt,
+                    prompt=retry_prompt,
                     trace_path=trace_path,
                     opencode_agent=args.agent or None,
                     opencode_variant=args.variant or None,
@@ -3229,19 +3485,22 @@ def _main(home_stack: contextlib.ExitStack) -> int:
                     timeout_secs=int(args.timeout_secs),
                     seat_budget=seat_budgets[plan.index],
                     output_path=plan_out,
-                    **two_phase_extra,
+                    retry_empty=True,
+                    **({"trace_phase": "phase2"} if args.two_phase else {}),
                 )
                 if rerun.get("budget_failure"):
                     attempts -= 1  # a denied launch is not a consumed retry
+                    r["retry_denied"] = rerun["budget_failure"]
+                    break
+                r.setdefault("output_sha256", {}).update(rerun.get("output_sha256", {}))
+                r.setdefault("observed_sessions", []).extend(rerun.get("observed_sessions", []))
                 for field in ("reported_model", "progress", "runner_failure_reason", "capture_receipt"):
                     r[field] = rerun.get(field)
                 r["command_success"] = bool(rerun.get("success", False))
                 r["exit_code"] = rerun.get("exit_code")
                 r["timed_out"] = bool(rerun.get("timed_out"))
-                if rerun.get("budget_failure"):
-                    r["budget_failure"] = rerun["budget_failure"]
-                else:
-                    r.pop("budget_failure", None)
+                if "error" in rerun:
+                    r["error"] = rerun["error"]
                 r["out"] = rerun.get("out", r.get("out"))
                 if "two_phase" in rerun:
                     r["two_phase"] = rerun["two_phase"]
@@ -3273,7 +3532,7 @@ def _main(home_stack: contextlib.ExitStack) -> int:
     fallback_candidates = [
         r
         for r in results
-        if r.get("failure_reason")
+        if r.get("failure_reason") and r["failure_reason"] not in _OUTPUT_FAILURES
         and str((r.get("requested") or {}).get("backend")) in fallback_targets
         and int(r.get("index", -1)) not in family_spec_by_index
     ]
@@ -3349,20 +3608,18 @@ def _main(home_stack: contextlib.ExitStack) -> int:
                             "reason": original_reason,
                         },
                     )
+                    fb_system = _effective_system_path(
+                        backend=backend, default_system=system_prompt, system_overrides=backend_system_overrides)
+                    fb_prompt = _effective_prompt_path(
+                        backend=backend, default_prompt=user_prompt, prompt_overrides=backend_prompt_overrides)
+                    panel_inputs.bind("system_prompt", fb_system, index=plan.index, backend=backend)
+                    panel_inputs.bind("user_prompt", fb_prompt, index=plan.index, backend=backend)
                     fb = _run_one(
                         plan=plan,
                         out_dir=out_dir,
                         output_prefix=args.output_prefix,
-                        system=_effective_system_path(
-                            backend=backend,
-                            default_system=system_prompt,
-                            system_overrides=backend_system_overrides,
-                        ),
-                        prompt=_effective_prompt_path(
-                            backend=backend,
-                            default_prompt=user_prompt,
-                            prompt_overrides=backend_prompt_overrides,
-                        ),
+                        system=fb_system,
+                        prompt=fb_prompt,
                         trace_path=trace_path,
                         opencode_agent=args.agent or None,
                         opencode_variant=args.variant or None,
@@ -3390,11 +3647,15 @@ def _main(home_stack: contextlib.ExitStack) -> int:
                     else:
                         r.pop("budget_failure", None)
                     r["runner_failure_reason"] = fb.get("runner_failure_reason")
+                    r.setdefault("output_sha256", {}).update(fb.get("output_sha256", {}))
+                    r.setdefault("observed_sessions", []).extend(fb.get("observed_sessions", []))
                     r["capture_receipt"] = fb.get("capture_receipt")
                     r["reported_model"] = fb.get("reported_model")
                     r["progress"] = fb.get("progress")
                     r["out"] = fb.get("out", r.get("out"))
                     _postprocess_result(r, check_review_contract=bool(args.check_review_contract))
+                    if r.get("failure_reason") in _OUTPUT_FAILURES:
+                        break
                     if r.get("success"):
                         recovered = True
                         break
@@ -3410,12 +3671,16 @@ def _main(home_stack: contextlib.ExitStack) -> int:
                         },
                     )
 
+    freshness = panel_inputs.check(before=False)
+
     # Every result records the tool mode its EXECUTION backend ran under
     # (post-fallback): the command-line mode when one exists, else the
     # metadata-only modeled mode (codex: "review"). None = unmodeled,
     # attests nothing. Credit decisions below use the same resolution.
     for r in results:
         r["seat_budget"] = seat_budgets[int(r["index"])].snapshot()
+        _check_outputs(r)
+        r["input_freshness"] = freshness["status"]
         backend = _execution_backend(r)
         r["execution_tool_mode"] = _recorded_tool_mode(backend, backend_tool_modes)
         # Check the actual post-fallback inputs. A clipped default is irrelevant
@@ -3471,17 +3736,22 @@ def _main(home_stack: contextlib.ExitStack) -> int:
         similarity = _compute_similarity(output_files)
 
         sim_value = similarity.get("similarity", 0)
-        if isinstance(sim_value, str):
-            sim_value = 0.0
-
         quorum_satisfied = len(independence["participating_families"]) >= (independence["cross_family_minimum"] or 1)
         verdicts = {r.get("verdict") for r in credit_results}
-        agreement = len(output_files) >= 2 and len(verdicts) == 1 and None not in verdicts
-        converged = agreement and quorum_satisfied and float(sim_value) >= args.convergence_threshold
+        complete = (len(plans) >= 2 and len(credit_results) == len(plans)
+                    and len(set(output_files)) == len(plans))
+        agreement = complete and len(verdicts) == 1 and None not in verdicts
+        approved = agreement and verdicts == {"VERDICT: READY"}
+        rejected = agreement and verdicts == {"VERDICT: NOT_READY"}
         convergence_info = {
             "threshold": args.convergence_threshold,
             "similarity": similarity,
-            "converged": converged,
+            "lexical_threshold_met": None if isinstance(sim_value, str) else sim_value >= args.convergence_threshold,
+            "panel_complete": complete,
+            "review_consensus": ("incomplete" if not complete else "approved" if approved else
+                                 "rejected" if rejected else "disagreement"),
+            "scientific_acceptance": "not_assessed",
+            "converged": approved and quorum_satisfied,
             "verdict_agreement": agreement,
             "quorum_satisfied": quorum_satisfied,
             "evaluated_outputs": [str(p) for p in output_files],
@@ -3499,6 +3769,7 @@ def _main(home_stack: contextlib.ExitStack) -> int:
         "schema_version": 1,
         "created_at": _utc_now(),
         "progress_policy": progress_policy,
+        "config_path": args.config,
         "hard_budget_secs": int(args.timeout_secs) or None,
         "n_agents": len(plans),
         "success_count": success_count,
@@ -3519,6 +3790,7 @@ def _main(home_stack: contextlib.ExitStack) -> int:
             "outputs": [r.get("out", "") for r in results],
         },
     }
+    meta["review_input_freshness"] = freshness
     if convergence_info is not None:
         meta["convergence"] = convergence_info
     if args.two_phase:
@@ -3542,6 +3814,12 @@ def _main(home_stack: contextlib.ExitStack) -> int:
             if isinstance(b_idx, int):
                 paths["reviewer_b_output"] = results[b_idx].get("out")
 
+    # Similarity and comparison also read files. Never publish an earlier
+    # consensus if an original changed while assembling those views.
+    if any(r.get("success") and not _check_outputs(r) for r in results):
+        _write_meta_json(meta_path, {"schema_version": 1, "status": "output_changed",
+                                    "error": "review evidence changed during aggregation"})
+        return 2
     _write_meta_json(meta_path, meta)
 
     if needs_user_decision:
@@ -3556,6 +3834,9 @@ def _main(home_stack: contextlib.ExitStack) -> int:
         return 2
     if success_count < len(plans):
         return 1
+    if freshness["status"] != "FRESH":
+        print(f"ERROR: review input freshness: {freshness}", file=sys.stderr)
+        return 86
     return 0
 
 

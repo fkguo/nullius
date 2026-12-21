@@ -210,7 +210,11 @@ def local_source_closure(seeds: list[Path], root: Path, *, cwd: Path | None = No
             base = root
             if isinstance(node, ast.Import):
                 names = [a.name for a in node.names]
+                if any(name.split(".")[0] == "ctypes" for name in names):
+                    raise ValueError("unavailable native command dependency")
             elif isinstance(node, ast.ImportFrom):
+                if (node.module or "").split(".")[0] == "ctypes":
+                    raise ValueError("unavailable native command dependency")
                 if node.level:
                     base = path.parent
                     for _ in range(node.level - 1):
@@ -227,6 +231,9 @@ def local_source_closure(seeds: list[Path], root: Path, *, cwd: Path | None = No
                         raise ValueError('unavailable nonliteral dynamic source dependency')
                     names = [value]
                 elif name in ('exec', 'eval', 'getattr', '__getattribute__', 'setattr', 'globals', 'locals', 'vars',
+                              'fork', 'forkpty', 'spawn', 'posix_spawn', 'posix_spawnp',
+                              'execl', 'execle', 'execlp', 'execlpe', 'execv', 'execve', 'execvp', 'execvpe',
+                              'spawnl', 'spawnle', 'spawnlp', 'spawnlpe', 'spawnv', 'spawnve', 'spawnvp', 'spawnvpe',
                               'Popen', 'system', 'popen', 'check_call', 'check_output', 'glob', 'rglob', 'iterdir', 'walk', 'scandir', 'listdir') or name in ('run', 'call') and isinstance(node.func, ast.Attribute):
                     raise ValueError('unavailable dynamically evaluated command source')
                 elif name in ('run_path', 'execfile', 'loadtxt', 'genfromtxt', 'read_csv', 'read_json', 'read_parquet', 'load', 'open', 'read_text', 'read_bytes', 'read', 'readline', 'readlines'):

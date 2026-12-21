@@ -71,7 +71,13 @@ by any fixed count. A small corpus can fit on one page. Check the retrieval
 total and the remaining reference and citation frontier before deciding
 whether the survey is complete.
 
-**Measure saturation as you expand — two integers per round.** Core-set expansion runs in
+**Record each expansion round.** Number `round` consecutively from 1. List the distinct methods actually used in each nonempty `discovery_methods` array alongside both counts. To claim saturation, the history must cover `seed_search`, `backward_references`, `forward_citations` and `critique_specific_search`. A round entry can look like this.
+
+```json
+{"round":1,"discovery_methods":["seed_search","backward_references"],"expansion_candidates_screened":9,"new_core_papers":2}
+```
+
+ Core-set expansion runs in
 rounds: screen the references and citations (the frontier) of the current core set, admit
 what qualifies, repeat on the newly admitted papers' frontier. At the end of every round
 record, in the survey's `coverage.saturation_evidence`, how many expansion candidates you
@@ -290,8 +296,8 @@ vocabulary, makes the note fail the research-team `knowledge_layers` gate.
 - `section_read`: only named sections were read; this can support synthesis but
   is not enough for saturated close-prior core status unless the unread sections
   are nonessential and the gate accepts the limitation.
-- `metadata_only`: only title/abstract/metadata or provider summaries were seen.
-- `unavailable`: full text could not be obtained.
+
+For both statuses record source links and checked `read_locators`. Name the actual `read_sections` for section reads. Core admission also requires consistent identity from at least two providers and a passing source fidelity audit. Record metadata-only and inaccessible candidates outside the core as `metadata_only` and `unavailable` respectively.
 
 `metadata_only` and `unavailable` papers never anchor Gaia likelihoods. For
 `full_text_read`, the minimum checked sections are introduction,
@@ -459,7 +465,7 @@ extraction was completed, correction-search evidence path/hash, status
 is audited: every important paraphrase must be traceable to a quoted span or
 locator, and any unsupported summary sentence is removed or downgraded to
 inference. A core paper requires `source_fidelity_audit.status: pass`; `partial`
-or `fail` keeps the survey at `coverage_incomplete` for posterior admission.
+or `fail` keeps the paper outside the core. Preserve unresolved coverage debt as `coverage_incomplete` for posterior admission.
 
 Subagent literature audits are discovery/synthesis inputs only. The main
 coordinator must verify links, source form, identity triangulation, quoted spans,

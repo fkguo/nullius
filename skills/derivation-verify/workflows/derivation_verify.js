@@ -1,7 +1,7 @@
 // ============================================================================
 // derivation_verify.js — REUSABLE convergence-gate harness for derivation-heavy tasks.
 //
-// For for EACH atomic claim, spawn >=2 INDEPENDENT
+// For each atomic claim, ask a host with a non-browsing agent.blind callback for >=2 independent
 // BLIND re-derivations (independence-assessed), an adversarial comparator detects mathematical
 // (dis)agreement, and a tie-break loop adds fresh independent derivations until >=2 agree —
 // implementing the standing rule "every derivation needs >=2 independent verifications; iterate
@@ -23,7 +23,7 @@
 // Returns { total_claims, converged, unconverged:[ids], clean_first_pass, needed_iteration:[{claim,rounds}], matrix:[...] }.
 // Each matrix row: { claim, converged, independent_confirmations, total_derivations, iterate_rounds,
 //                    agreed_answer, adjudicated_correct, adjudication_reason, outliers }.
-// Derivers MAY run python(sympy/mpmath)/julia via Bash; they are told to SHOW the computation.
+// The host must provide a fresh, prompt-only agent.blind callback. A generic browsing agent cannot substitute.
 // ============================================================================
 export const meta = {
   name: 'derivation-verify',
@@ -59,7 +59,9 @@ let duplicateKey = false
 if (typeof args === 'string') {
   try { A = JSON.parse(args); duplicateKey = repeatedKey(args) } catch { A = {} }
 }
-A = (A && typeof A === 'object') ? A : {}
+const supplied = (A && typeof A === 'object') ? A : {}
+const inputSnapshot = JSON.stringify(supplied)
+A = JSON.parse(inputSnapshot)
 const CTX = String(A.context || '')
 const CLAIMS = Array.isArray(A.claims) ? A.claims : []
 const MAX_ITER = Number.isInteger(A.max_iter) && A.max_iter >= 0 ? A.max_iter : 3 // max_iter:0 disables iteration; negative/non-int -> default 3
@@ -123,7 +125,7 @@ function claimContext(c) {
   return c.decimal_semantics ? `${CTX}\nDecimal literals in this claim are ${c.decimal_semantics}.` : CTX
 }
 function vPrompt(c, method) {
-  return `${claimContext(c)}\nBLIND TASK (do NOT assume the answer; derive it from scratch):\n${c.statement}\n\n${method || ''}\n\nOUTPUT: canonical_answer in EXACTLY this format: ${c.report_format}. Give derivation as the full written derivation, as it would appear in a paper appendix: every mathematical step stated explicitly, with conventions, raw input, method applicability and diagnostic limits; do not abbreviate it. If you used computation, include complete source and actual records, never invent execution. A short derivation_summary may help navigation but is not the evidence. Give confidence.`
+  return `${claimContext(c)}\nBLIND TASK (do NOT assume the answer; derive it from scratch):\n${c.statement}\n\n${method || ''}\n\nOUTPUT: canonical_answer in EXACTLY this format: ${c.report_format}. Give derivation as the full written derivation, as it would appear in a paper appendix: every mathematical step stated explicitly, with conventions, raw input, method applicability and diagnostic limits; do not abbreviate it. Use only the supplied inputs. No browsing, tools, prior sessions or existing implementation reruns. A short derivation_summary may help navigation but is not the evidence. Give confidence.`
 }
 function stringValues(value) {
   if (typeof value === 'string') return [value]
@@ -141,7 +143,14 @@ function sourceMaterial(d) {
 function cmpPrompt(c, ds) {
   return `${claimContext(c)}\nClaim: ${c.statement}\nExpected canonical format: ${c.report_format}\nFULL_DERIVATION_RECORDS_JSON:\n${JSON.stringify(ds)}\n\nRead COMPLETE original derivations, runtime-observed requests/raw outputs and successful call records. A summary alone, a self-filled freshness checkbox or a name is not provenance. Cluster mathematical equivalence and independently recompute. Put the canonical result alone in correct_answer_adjudicated and explain the computation separately in adjudication_reason. When equal, report it in exactly the representation of majority_answer. majority_answer must copy an actual canonical_answer from majority_indices, and majority_size must equal their enumerated cardinality; empty or contradictory clusters are unavailable. For every lane provide independence_assessments for input/execution/construction, applicability, diagnostic power and unresolved defects, plus observed_method grounded in actual steps. Every evidence item quotes an exact source_span with a substantive reason. Construction/applicability/diagnostic MUST anchor the COMPLETE original derivation BODY itself; only input/execution may also anchor the transport record exactly as shown (request, raw_output) or any of its decoded values, or derivation_summary. Missing original steps, failed invocation, contaminated input, copied reasoning, relevant defects or non-diagnostic checks refuse. Same/similar methods, same family and legitimate shared libraries alone do not reject. Explicit method risk required: ${c.requires_method_diversity === true}; declared risk: ${JSON.stringify(c.method_diversity_risk || '')}. When required, copy the declared risk verbatim into risk once per unordered pair and explain the test in method_analysis. Give method_risk_assessments with indices [i,j], addresses_shared_failure and methods_distinct booleans (actual mechanisms, never labels), specific risk and method_analysis, plus evidence [{index,source_span,reason}] from BOTH COMPLETE original derivation BODIES, never metadata. Explain why the shared failure mode is independently tested or avoided; distinct hint names or wording do not establish orthogonality. Unsupported evidence is unavailable.`
 }
-const runtimeObservations = new WeakSet()
+const runtimeObservations = new WeakMap()
+const originalReplies = new Map()
+function snapshotReply(c, value) {
+  const raw = JSON.stringify(value)
+  if (!originalReplies.has(c)) originalReplies.set(c, [])
+  originalReplies.get(c).push({ value, raw })
+  return raw
+}
 
 // Exact quotation with line endings (CRLF, CR, LF) compared as equal; they are not content.
 const sameLineEndings = text => text.replace(/\r\n/g, '\n').replace(/\r/g, '\n')
@@ -150,7 +159,7 @@ function occursIn(span, text) {
 }
 
 function validTransport(d) {
-  if (!runtimeObservations.has(d)) return false
+  if (!runtimeObservations.has(d) || runtimeObservations.get(d) !== JSON.stringify(d.transport)) return false
   const t = d.transport
   if (typeof d.derivation !== 'string' || !d.derivation.trim() || !t || t.exit_code !== 0 || t.execution_id !== d.execution_id) return false
   if (!t.request || typeof t.request.prompt !== 'string' || !t.request.prompt.trim() || typeof t.raw_output !== 'string') return false
@@ -196,6 +205,11 @@ function exactScalar(text, semantics) {
 function equalScalars(a, b) {
   return !!a && !!b && a[0] * b[1] === a[1] * b[0]
 }
+function meaningful(value) {
+  if (typeof value !== 'string') return false
+  const words = value.toLowerCase().replace(/[^\p{L}\p{N}]/gu, '')
+  return words.length > 0 && !['todo','tbd','na','pending','unknown','unavailable','placeholder','待定','待补','待核','未核验','无'].includes(words)
+}
 function accepted(c, ds, cmp) {
   if (cmp.assessment_input !== JSON.stringify(ds)) return []
   const records = Array.isArray(cmp.independence_assessments) ? cmp.independence_assessments : []
@@ -207,6 +221,12 @@ function accepted(c, ds, cmp) {
     if (typeof a.observed_method !== 'string' || !a.observed_method.trim()) continue
     if (['input_independent','execution_independent','construction_independent','method_applicable','diagnostic'].some(k => a[k] !== true)) continue
     if (!Array.isArray(a.unresolved_defects) || a.unresolved_defects.length) continue
+    if (Object.prototype.hasOwnProperty.call(a, 'answer_support')) {
+      const s = a.answer_support
+      if (s?.supports_canonical_answer !== true || !meaningful(s.source_span) || !meaningful(s.reason)
+          || !occursIn(s.source_span, ds[i].derivation)
+          || ('unresolved_defects' in s && (!Array.isArray(s.unresolved_defects) || s.unresolved_defects.length))) continue
+    }
     if (['input','execution','construction','applicability','diagnostic'].every(k => {
       const e = (a.evidence || {})[k]
       return e && typeof e.reason === 'string' && e.reason.trim() && typeof e.source_span === 'string' && e.source_span.trim() && (['input','execution'].includes(k) ? sourceMaterial(ds[i]).some(text => occursIn(e.source_span, text)) : occursIn(e.source_span, ds[i].derivation))
@@ -229,14 +249,15 @@ function accepted(c, ds, cmp) {
 }
 async function derive(c, method, label, stage) {
   const prompt = vPrompt(c, method)
-  const d = await agent(prompt, { label, phase: stage, schema: VERDICT })
-  // Host agent() object=completed invocation / null=terminal failure is the actual API boundary.
+  const d = await agent.blind(prompt, { label, phase: stage, schema: VERDICT })
+  // Host agent.blind() object=completed invocation / null=terminal failure is the actual API boundary.
   // Capture the complete returned object before adding runtime-owned provenance. No author label certifies it.
   if (!d) return null
-  const observed = { ...d, execution_id: label, method_hint: method || 'unspecified', transport: {
-    execution_id: label, exit_code: 0, request: { prompt }, raw_output: JSON.stringify(d),
+  const raw = snapshotReply(c, d)
+  const observed = { ...JSON.parse(raw), execution_id: label, method_hint: method || 'unspecified', transport: {
+    execution_id: label, exit_code: 0, request: { prompt }, raw_output: raw, tool_exposure: 'host_prompt_only',
   } }
-  runtimeObservations.add(observed)
+  runtimeObservations.set(observed, JSON.stringify(observed.transport))
   return observed
 }
 
@@ -260,11 +281,12 @@ async function compare(c, ds, label, stage) {
   if (inputBound + OUTPUT_RESERVE > CONTEXT_TOKENS) return unavailable('Complete original comparator request and output reserve exceed configured token window.')
   const reply = await agent(prompt, { label, phase: stage, schema: COMPARE })
   if (!reply || typeof reply !== 'object' || Array.isArray(reply)) return unavailable('Host comparator returned no complete object.')
-  const outputBound = utf8Bytes(JSON.stringify(reply))
+  const raw = snapshotReply(c, reply)
+  const outputBound = utf8Bytes(raw)
   if (outputBound > OUTPUT_RESERVE || inputBound + outputBound > CONTEXT_TOKENS) return unavailable('Host comparator output exceeds conservative output/window budget.')
   const assessments = Array.isArray(reply.independence_assessments) ? reply.independence_assessments : []
   const duplicates = ds.map((_, i) => i).filter(i => assessments.filter(a => a?.index === i).length > 1)
-  return { ...reply, raw_response: JSON.stringify(reply), assessment_input: JSON.stringify(ds), request_capacity: {
+  return { ...JSON.parse(raw), raw_response: raw, assessment_input: JSON.stringify(ds), request_capacity: {
     ...configured, ...(duplicates.length ? { assessment_rejection: 'duplicate_target', duplicate_indices: duplicates } : {}),
     status: 'completed', conservative_input_bound: inputBound, conservative_output_bound: outputBound,
     capacity_evidence: 'conservative_host_bound', observed_usage: null,
@@ -289,9 +311,9 @@ function unavailableRow(c, reason, derivations = [], rounds = 0) {
     status: 'unavailable',
     converged: false,
     independent_confirmations: 0, cross_family_confirmations: 0,
-    families: derivations.length ? ['host'] : [], verification: 'unavailable',
+    families: derivations.length ? ['unknown'] : [], verification: 'unavailable',
     independence_evidence: { accepted_evidence_indices: [], method_diversity: [], method_hints: [],
-      model_family_diversity: derivations.length ? ['host'] : [], execution_independence: 'unavailable', input_independence: 'unavailable' },
+      model_family_diversity: [], construction_independence: 'unavailable', execution_independence: 'unavailable', input_independence: 'unavailable' },
     method_risk_assessments: [],
     total_derivations: derivations.length,
     derivation_records: derivations,
@@ -307,11 +329,10 @@ const claimIds = new Map()
 for (const c of CLAIMS) {
   if (typeof c?.id === 'string') claimIds.set(c.id.trim(), (claimIds.get(c.id.trim()) || 0) + 1)
 }
-phase('Verify')
-const matrix = await parallel(CLAIMS.map(c => async () => {
+async function verifyClaim(c) {
   if (duplicateKey) return unavailableRow(c, 'Repeated JSON key in supplied claims.')
   if (!c || typeof c !== 'object' || Array.isArray(c)) return unavailableRow(c, 'Expected a claim object.')
-  const invalid = [['requires_method_diversity', 'boolean'], ['method_diversity_risk', 'string']]
+  const invalid = [['requires_method_diversity', 'boolean'], ['method_diversity_risk', 'string'], ['method0', 'string'], ['method1', 'string']]
     .filter(([key, expected]) => Object.prototype.hasOwnProperty.call(c, key) && typeof c[key] !== expected)
     .map(([key]) => key)
   if (c.requires_method_diversity === true && !invalid.length && !c.method_diversity_risk?.trim()) invalid.push('method_diversity_risk')
@@ -319,6 +340,10 @@ const matrix = await parallel(CLAIMS.map(c => async () => {
   if (Object.prototype.hasOwnProperty.call(c, 'decimal_semantics') && !['exact', 'approximate'].includes(c.decimal_semantics)) invalid.push('decimal_semantics')
   if (typeof c.id === 'string' && claimIds.get(c.id.trim()) > 1) invalid.push('duplicate id')
   if (invalid.length) return unavailableRow(c, `Invalid claim controls: ${invalid.join(', ')}`)
+  if ('verified_inputs' in c || 'verified_inputs' in A)
+    return unavailableRow(c, 'Use the CLI executor to freeze and audit verified_inputs.')
+  if (typeof agent.blind !== 'function')
+    return unavailableRow(c, 'Host lacks a fresh prompt-only agent.blind callback. Use the CLI executor.')
   let ds = []
   let rounds = 0
   try {
@@ -341,19 +366,20 @@ const matrix = await parallel(CLAIMS.map(c => async () => {
       return { ...unavailableRow(c, cmp.request_capacity.reason, ds, rounds),
         comparator_diagnostics: { request_capacity: cmp.request_capacity } }
     }
-    const unavailable = cmp.majority_size === 0
+    const unavailable = ds.length < 2
     const observed = (Array.isArray(cmp.independence_assessments) ? cmp.independence_assessments : [])
-      .filter(a => Number.isInteger(a?.index) && a.index >= 0 && a.index < ds.length)
+      .filter(a => Number.isInteger(a?.index) && indices.includes(a.index))
     return {
       claim: c.id, decimal_semantics: c.decimal_semantics ?? null,
-      cross_family_confirmations: indices.length ? 1 : 0, families: ds.length ? ['host'] : [], verification: 'llm',
+      cross_family_confirmations: 0, families: ds.length ? ['unknown'] : [], verification: 'llm',
       status: indices.length >= 2 ? 'converged' : (unavailable ? 'unavailable' : 'unconverged'),
-      failure_reason: unavailable ? 'Comparator returned no majority.' : null,
+      failure_reason: unavailable ? 'Insufficient completed derivations.' : null,
       converged: indices.length >= 2,
       independent_confirmations: indices.length,
       independence_evidence: { accepted_evidence_indices: indices,
         method_diversity: [...new Set(observed.map(a => a.observed_method).filter(m => typeof m === 'string' && m.trim()))],
-        method_hints: ds.map(d => d.method_hint), model_family_diversity: ds.length ? ['host'] : [],
+        method_hints: ds.map(d => d.method_hint), model_family_diversity: [],
+        construction_independence: indices.length ? 'assessed' : 'unavailable',
         execution_independence: indices.length ? 'assessed' : 'unavailable', input_independence: indices.length ? 'assessed' : 'unavailable' },
       method_risk_assessments: cmp.method_risk_assessments || [],
       total_derivations: ds.length,
@@ -371,15 +397,36 @@ const matrix = await parallel(CLAIMS.map(c => async () => {
     // Preserve any completed original evidence; a transport failure supplies no scientific verdict.
     return unavailableRow(c, `Claim execution failed: ${error instanceof Error ? error.message : String(error)}`, ds, rounds)
   }
+}
+
+phase('Verify')
+const snapshots = []
+const matrix = await parallel(CLAIMS.map((c, i) => async () => {
+  const row = await verifyClaim(c)
+  snapshots[i] = JSON.stringify(row)
+  return row
 }))
 
 phase('Synthesize')
 // The host may return null for a failed claim thunk. Preserve the original scope and id at each
 // position: omitted evidence cannot make the surviving subset appear fully converged.
 const returned = Array.isArray(matrix) ? matrix : []
+function unchanged(value, snapshot) {
+  try { return JSON.stringify(value) === snapshot } catch { return false }
+}
+const questionUnchanged = unchanged(supplied, inputSnapshot)
 const rows = CLAIMS.map((c, i) => {
   const row = returned[i]
-  return row && row.claim === (c?.id ?? null) ? row : unavailableRow(c, 'Host returned no complete result for this original claim.')
+  if (!row || row.claim !== (c?.id ?? null) || !snapshots[i])
+    return unavailableRow(c, 'Host returned no complete result for this original claim.')
+  const frozen = JSON.parse(snapshots[i])
+  if (!questionUnchanged || !unchanged(row, snapshots[i])
+      || (originalReplies.get(c) || []).some(entry => !unchanged(entry.value, entry.raw))) {
+    return { ...unavailableRow(c, 'Original question, response or result changed before publication.',
+                               frozen.derivation_records, frozen.iterate_rounds),
+             comparator_diagnostics: frozen.comparator_diagnostics }
+  }
+  return frozen
 })
 const unconverged = rows.filter(m => !m.converged).map(m => m.claim)
 const summary = {

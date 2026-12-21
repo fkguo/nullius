@@ -21,10 +21,10 @@ independence, so the round is a degraded one and is recorded as
 it). The other two axes are then recorded on their own terms, not assumed:
 where the claim admits a candidate-withheld route (`--role source-extraction`
 for a transcription, `derivation-verify` for a derivation, an independent
-reproduction for a number), that route — raw inputs and a neutral question,
-the candidate withheld — is the second seat, with the candidate-visible
-comparison only afterwards, and the input axis is then genuinely independent;
-where it does not (a manuscript, a design, a diff), the second seat is a fresh
+reproduction for a number), use that route for the second seat. Apply the
+[sealed-input rules](reviewer-isolation.md) to the neutral question, raw inputs and any verified
+upstream inputs. Establish actual input independence before opening the candidate for comparison.
+Where that route is unavailable (a manuscript, a design, a diff), the second seat is a fresh
 reader that receives the artifact and the question but not the first seat's
 report, any prior verdict, or the author's framing beyond the artifact, and
 its input axis is recorded as candidate-visible — a review, not a
@@ -40,7 +40,7 @@ the safe default.
 
 ```bash
 python3 scripts/bin/review_one.py \
-  --model codex/default \
+  --model "family:${REVIEW_FAMILY:?}" --use-project-config \
   --artifact /path/to/notes.md \
   --role correctness
 ```

@@ -10,6 +10,7 @@ This script is used by run_team_cycle.sh to implement:
 from __future__ import annotations
 
 import argparse
+from contextlib import nullcontext
 import json
 import os
 import re
@@ -17,6 +18,7 @@ import shlex
 import subprocess
 import uuid
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +26,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
 
 from review_paths import is_forbidden_review_path
 from source_inputs import local_source_closure
+from reproduction_comparison import check_question, comparison_for_member, project_path
 from audit_interceptor import AuditInterceptor  # type: ignore
 from agent_reply import read_answer
 from member_evidence import (  # type: ignore
@@ -49,6 +52,7 @@ from workspace_isolator import (  # type: ignore
     sync_workspace_path,
 )
 import runtime_capture_observation
+from run_multi_task import _classify_model, _load_agents_file, _roster_family, authorize_model
 
 
 def _parse_args() -> argparse.Namespace:
@@ -253,15 +257,21 @@ def _sanitize_env(env: dict[str, str]) -> dict[str, str]:
     return {k: v for k, v in env.items() if not _SECRET_ENV_RE.search(k)}
 
 
-def _run_shell(parts: list[str], cwd: Path, timeout: int, *, episode: object | None = None, operation_index: int = 0) -> tuple[int, bytes]:
+def _run_shell(parts: list[str], cwd: Path, timeout: int, *, episode: object | None = None, operation_index: int = 0, blind: bool = False) -> tuple[int, bytes]:
     """Run *parts* as a subprocess with shell=False (no shell interpolation)."""
     pending = runtime_capture_observation._member_prepare_process(episode, f"command[{operation_index}]", parts, [], cwd=cwd) if episode is not None else None
+    env = _sanitize_env(dict(os.environ))
+    if blind:
+        for key in ("OLDPWD", "CDPATH", "BASH_ENV", "ENV", "RESEARCH_TEAM_CONFIG", "GIT_DIR",
+                    "GIT_WORK_TREE", "PYTHONPATH", "PYTHONSTARTUP", "JULIA_PROJECT"):
+            env.pop(key, None)
+        env.update(PWD=str(cwd), TMPDIR=str(cwd))
     proc = subprocess.Popen(
         parts,
         cwd=str(cwd),
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
-        env=_sanitize_env(dict(os.environ)),
+        env=env,
     )
     if episode is not None:
         runtime_capture_observation._member_bind_process(episode, pending, proc)
@@ -272,6 +282,51 @@ def _run_shell(parts: list[str], cwd: Path, timeout: int, *, episode: object | N
     if episode is not None:
         runtime_capture_observation._member_finish_process(episode, pending, proc, output)
     return proc.returncode, output
+
+
+def _run_blind_script(parts, cwd, timeout, episode, index, workspace, project, snapshots,
+                      constructions, expected, output_prefix):
+    """Stage exact inputs only. The source assessor must still check dynamic access."""
+    if (len(parts) < 2 or parts[0] not in {"python", "python3", "julia", "bash", "sh"}
+            or parts[1].startswith("-") or any(Path(arg).is_absolute() for arg in parts)
+            or (cwd / parts[1]).resolve() not in constructions):
+        raise ValueError("blind commands require a member-authored script and relative arguments")
+    with tempfile.TemporaryDirectory(prefix="nullius-computation-") as tmp:
+        stage = Path(tmp).resolve()
+        if stage.is_relative_to(project) or stage.is_relative_to(workspace):
+            raise ValueError("blind command directory must be outside the project")
+        work = stage / cwd.relative_to(workspace)
+        work.mkdir(parents=True, exist_ok=True)
+        inputs = {}
+        for path, data in snapshots:
+            target = stage / path.relative_to(workspace)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
+            inputs[target] = data
+        outputs = []
+        for name in expected:
+            rel = Path(name)
+            if rel.is_absolute() or ".." in rel.parts or not rel.as_posix().startswith(output_prefix):
+                raise ValueError("expected blind outputs must stay under the independent prefix")
+            target = stage / rel
+            if target in inputs or workspace / rel in constructions:
+                raise ValueError("blind output overlaps an input")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            outputs.append((target, project_path(workspace, workspace / rel)))
+        code, data = _run_shell(parts, cwd=work, timeout=timeout, episode=episode, operation_index=index, blind=True)
+        if code:
+            raise ValueError("blind command failed")
+        if any(project_path(stage, path).read_bytes() != original for path, original in inputs.items()):
+            raise ValueError("blind command modified a staged input")
+        for path, dest in outputs:
+            source = project_path(stage, path)
+            if not source.is_file() or source.stat().st_nlink != 1:
+                raise ValueError("missing or aliased blind output")
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(dir=dest.parent, delete=False) as stream:
+                stream.write(source.read_bytes())
+            Path(stream.name).replace(dest)
+        return code, data
 
 
 def _run_runner(
@@ -310,9 +365,11 @@ def _run_runner(
         if model.strip():
             cmd += ["--model", model.strip()]
         if runner_kind == "claude":
-            cmd += ["--tools", tools if tools != "" else '""']
+            cmd += ["--tools", tools if episode is None and tools else '""']
         if runner_kind == "codex" and reasoning_effort.strip():
             cmd += ["--reasoning-effort", reasoning_effort.strip()]
+        if runner_kind == "codex" and episode is not None:
+            cmd.append("--blind-reproduction")
         cmd += ["--system-prompt-file", str(system), "--prompt-file", str(prompt), "--out", str(out)]
     else:
         if model.strip():
@@ -326,13 +383,26 @@ def _run_runner(
         cmd += ["--api-key-env", api_key_env]
     before = {str(p): sha256_file(p) for p in (system, prompt, runner)}
     out.unlink(missing_ok=True)
-    pending = runtime_capture_observation._member_prepare_process(episode, stage, cmd, [system, prompt, runner], output=out) if episode is not None else None
-    proc = subprocess.Popen(cmd)
-    if episode is not None:
-        runtime_capture_observation._member_bind_process(episode, pending, proc)
-    proc.wait()
-    if episode is not None:
-        runtime_capture_observation._member_finish_process(episode, pending, proc)
+    # Keep repository instructions and sibling outputs out of automatic CLI
+    # discovery. Blind proxy commands separately stage their own inputs.
+    scratch = tempfile.TemporaryDirectory(prefix="nullius-member-") if episode is not None else nullcontext(None)
+    with scratch as directory:
+        cwd = Path(directory).resolve() if directory else None
+        env = None
+        if episode is not None:
+            env = os.environ.copy()
+            for key in ("OLDPWD", "CDPATH", "BASH_ENV", "ENV", "RESEARCH_TEAM_CONFIG", "GIT_DIR", "GIT_WORK_TREE"):
+                env.pop(key, None)
+            env["PWD"] = str(cwd)
+            env["TMPDIR"] = str(cwd)
+            pending = runtime_capture_observation._member_prepare_process(
+                episode, stage, cmd, [system, prompt, runner], output=out, cwd=cwd)
+        proc = subprocess.Popen(cmd, cwd=cwd, env=env)
+        if episode is not None:
+            runtime_capture_observation._member_bind_process(episode, pending, proc)
+        proc.wait()
+        if episode is not None:
+            runtime_capture_observation._member_finish_process(episode, pending, proc)
     if invocation is not None:
         invocation.update(argv=cmd, exit_code=proc.returncode, input_sha256={"system": before[str(system)], "prompt": before[str(prompt)], "runner": before[str(runner)]},
                           inputs_unchanged=all(p.is_file() and sha256_file(p) == before[str(p)] for p in (system, prompt, runner)))
@@ -478,11 +548,25 @@ def main() -> int:
         print(f"ERROR: workspace root not found: {workspace_root}", file=sys.stderr)
         return 2
 
+    requested = args.model.strip()
+    spec = requested if requested.startswith(("family:", "codex/", "claude/", "gemini/", "kimi/")) else (
+        f"{args.runner_kind}/{requested or 'default'}")
+    try:
+        backend, model = _classify_model(authorize_model(spec, start=project_root))
+        roster, _, _ = _load_agents_file(None, start=project_root)
+        if backend != args.runner_kind:
+            raise ValueError(f"selected backend {backend!r} differs from runner kind {args.runner_kind!r}")
+    except (ValueError, OSError) as error:
+        print(f"ERROR: unavailable member model: {error}", file=sys.stderr)
+        return 2
+    args.model = model or ""
+
     evidence = new_member_evidence(member_id=member_id, mode=mode, project_root=project_root)
     env = evidence.get("environment")
     if isinstance(env, dict):
         env["runner_kind"] = args.runner_kind
-        env["requested_model"] = str(args.model or "").strip()
+        env["requested_model"] = requested
+        env["configured_family"] = _roster_family(backend, model or "", roster)
 
     # packet_only: one-shot report (no extra evidence).
     if mode == "packet_only":
@@ -519,6 +603,13 @@ def main() -> int:
             return 2
         return 0
 
+    # Only the host reads the withheld comparison inputs. Freeze their references
+    # before either invocation and bind them to the observed member episode.
+    try:
+        comparison, question = comparison_for_member(project_root, packet, system)
+    except (ValueError, KeyError, TypeError, OSError, RuntimeError) as error:
+        print(f"ERROR: unavailable comparison inputs: {error}", file=sys.stderr)
+        return 2
     # Archive the complete original material actually passed to both invocations.
     member_run_dir.mkdir(parents=True, exist_ok=True)
     originals = member_run_dir / "originals"
@@ -530,6 +621,17 @@ def main() -> int:
     packet, system = originals / "packet.txt", originals / "system.txt"
     evidence["original_transport"] = {"version": 1, "packet": artifact_ref(packet, project_root),
                                       "runner": artifact_ref(originals / "runner.txt", project_root), "stages": {}}
+    if comparison is not None:
+        try:
+            check_question(project_root, question, evidence["original_transport"]["packet"]["sha256"])
+            comparison.check_visible(project_root, system, system.read_bytes())
+            comparison.check_visible(project_root, runner, runner.read_bytes(), screen_values=False)
+        except (ValueError, OSError, RuntimeError) as error:
+            print(f"ERROR: unavailable original reproduction inputs: {error}", file=sys.stderr)
+            return 2
+        evidence["original_transport"]["question"] = question
+        evidence["original_transport"]["withheld_packets"] = list(comparison.packet_refs)
+        evidence["original_transport"]["comparison"] = comparison.refs
     episode = runtime_capture_observation._begin_member_episode(project_root, member_id, [packet, system, originals / "runner.txt"])
     save_evidence(out_evidence, evidence)
     # full_access: requests -> execute -> final report.
@@ -643,11 +745,13 @@ def main() -> int:
     response_lines.append(f"# Full-access proxy results — {member_id}")
     response_lines.append("")
     response_lines.append(f"- Tag: `{tag}`")
-    response_lines.append(f"- Workspace: `{workspace_root}`")
+    response_lines.append("- Workspace: project-relative paths")
     response_lines.append("")
 
     # Materialize only exact member-authored source bytes, before reads/commands.
     evidence["original_transport"]["construction_refs"] = []
+    constructions = set()
+    visible_reads = []
     if writes_req:
         response_lines.append("## Files Written")
         prefix = f"artifacts/runs/{safe_tag}/research_team/{member_id}/independent/"
@@ -671,6 +775,7 @@ def main() -> int:
                     raise ValueError("existing original source differs; refusing overwrite")
                 if workspace_root != project_root:
                     sync_workspace_path(resolved, workspace_root, project_root)
+                constructions.add(resolved)
                 snapshot = originals / f"source_write_{i}.txt"
                 snapshot.write_bytes(data)
                 log_output_produced(evidence, _safe_relpath(snapshot, project_root), sha256_bytes(data), "complete original model source write")
@@ -706,6 +811,9 @@ def main() -> int:
                     response_lines.append(f"- files_read[{i}]: (denied) forbidden path: `{rel}`")
                     continue
                 data = resolved.read_bytes()
+                if comparison is not None:
+                    comparison.check_visible(project_root, project_root / rel, data)
+                    visible_reads.append(resolved)
                 txt = data.decode("utf-8")
                 raw_read = originals / f"file_read_{i}.txt"
                 raw_read.write_bytes(data)
@@ -797,10 +905,10 @@ def main() -> int:
             cwd_s = str(cr.get("cwd", ".")).strip() or "."
             purpose = str(cr.get("purpose", "")).strip()
             timeout = cr.get("timeout_secs", args.request_timeout_secs)
-            try:
-                timeout_i = int(timeout)
-            except Exception:
-                timeout_i = args.request_timeout_secs
+            if type(timeout) is not int or timeout <= 0:
+                response_lines.append(f"- commands_run[{i}]: (denied) timeout_secs must be a positive integer")
+                continue
+            timeout_i = timeout
             expected = cr.get("expected_outputs", [])
             if expected is None:
                 expected = []
@@ -841,7 +949,7 @@ def main() -> int:
             def _arg_escapes_workspace(a: str) -> bool:
                 n = a.replace("\\", "/")
                 # Remove workspace-safe occurrences (trailing-slash and exact-root forms).
-                cleaned = n.replace(_ws_prefix, "").replace(_ws_str, "")
+                cleaned = "" if n == _ws_str else n.replace(_ws_prefix, "")
                 return _proj_str in cleaned or _rdir_str in cleaned
 
             _abs_escape_arg = next((a for a in cmd_parts[1:] if _arg_escapes_workspace(a)), None)
@@ -860,7 +968,7 @@ def main() -> int:
                 continue
 
             command_inputs = []
-            direct_inputs = []
+            direct_inputs = list(visible_reads)
             for token in cmd_parts:
                 candidate = (cwd_abs / token).resolve()
                 try:
@@ -881,11 +989,21 @@ def main() -> int:
                         raise ValueError("declared runtime input is missing or outside workspace")
                     direct_inputs.append(candidate)
                 complete_inputs = local_source_closure(direct_inputs, workspace_root, cwd=cwd_abs)
+                snapshots = []
+                for path in complete_inputs:
+                    data = path.read_bytes()
+                    if comparison is not None:
+                        relative = logical_project_relpath(path, workspace_root, project_root)
+                        comparison.check_visible(project_root, project_root / relative, data,
+                                                 screen_values=path not in constructions)
+                        if path in constructions and any(ref["path"] and ref["path"].encode() in data
+                                for ref in (*comparison.refs.values(), *comparison.packet_refs)):
+                            raise ValueError("blind script references a withheld file")
+                    snapshots.append((path, data))
             except (OSError, ValueError, SyntaxError, UnicodeError) as error:
                 response_lines.append(f"- commands_run[{i}]: (unavailable) complete input closure: {error}")
                 continue
-            for j, candidate in enumerate(complete_inputs):
-                data = candidate.read_bytes()
+            for j, (candidate, data) in enumerate(snapshots):
                 frozen = originals / f"cmd_{i}_input_{j}.txt"
                 frozen.write_bytes(data)
                 log_output_produced(evidence, _safe_relpath(frozen, project_root), sha256_bytes(data), "complete original proxy command input")
@@ -894,8 +1012,20 @@ def main() -> int:
                 runtime_capture_observation._member_files(episode, f"command_input[{i},{j}]", [frozen, candidate])
             out_log = member_run_dir / f"cmd_{i}.log"
             try:
-                exit_code, out_bytes = _run_shell(cmd_parts, cwd=cwd_abs, timeout=timeout_i, episode=episode, operation_index=i)
+                if comparison is None:
+                    exit_code, out_bytes = _run_shell(cmd_parts, cwd=cwd_abs, timeout=timeout_i, episode=episode, operation_index=i)
+                else:
+                    exit_code, out_bytes = _run_blind_script(
+                        cmd_parts, cwd_abs, timeout_i, episode, i, workspace_root, project_root,
+                        snapshots, constructions, expected, f"artifacts/runs/{safe_tag}/research_team/{member_id}/independent/")
+            except (OSError, ValueError) as error:
+                response_lines.append(f"- commands_run[{i}]: (unavailable) {error}")
+                continue
             except subprocess.TimeoutExpired:
+                if comparison is not None:
+                    # No output from a prior command belongs to this invocation.
+                    response_lines.append(f"- commands_run[{i}]: (unavailable) blind command timed out")
+                    continue
                 exit_code = 124
                 out_bytes = b"TIMEOUT\n"
             out_log.parent.mkdir(parents=True, exist_ok=True)
@@ -1008,6 +1138,15 @@ def main() -> int:
 
     final_prompt_path = member_run_dir / f"{safe_tag}_final_prompt.txt"
     _build_prompt_for_runner(args.runner_kind, system, final_user_prompt, final_prompt_path)
+    if comparison is not None:
+        try:
+            comparison.check_visible(project_root, final_prompt_path, final_prompt_path.read_bytes(), screen_values=False)
+            comparison.check_visible(project_root, system, system.read_bytes())
+            check_question(project_root, question, evidence["original_transport"]["packet"]["sha256"])
+        except (ValueError, OSError, RuntimeError) as error:
+            save_evidence(out_evidence, evidence)
+            print(f"ERROR: unavailable final reproduction inputs: {error}", file=sys.stderr)
+            return 2
     # Temporarily restore secret env vars so the final runner call can authenticate.
     os.environ.update(_saved_secrets)
     final_invocation: dict[str, Any] = {}

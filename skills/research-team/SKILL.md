@@ -43,19 +43,20 @@ Choose only the references required by the action below; read them **before** th
 
 Use these steps after selecting a formal cycle. Reuse an existing project's assets and contract; scaffold only when setting up that workflow, then fill its goal, milestone scope and contract with the actual research task before preflight.
 
-> Commands below stay install-location-portable by resolving the skill via `SKILL_DIR`, with a host-neutral fallback that probes known agent skill homes (`~/.claude`, `~/.codex`, `~/.config/opencode`, `~/.kimi-code`). These paths are portable skill-discovery locations across different agent hosts, not a menu of host options — the same skill installs and runs under any of them.
+> Set `SKILL_DIR` to the directory containing this SKILL.md, especially for a plugin install. Run the following commands in the same shell. The first command also checks plugin roots, installed skill directories and the Nullius runtime.
 
 1) Check the deterministic prerequisites. No model CLI is required for preflight:
 
 ```bash
-SKILL_DIR="${SKILL_DIR:-$(for r in "${CLAUDE_CONFIG_DIR:-$HOME/.claude}" "${CODEX_HOME:-$HOME/.codex}" "$HOME/.config/opencode" "$HOME/.kimi-code"; do [ -d "$r/skills/research-team" ] && echo "$r/skills/research-team" && break; done || true)}"
+SKILL_DIR="${SKILL_DIR:-$(for r in "${CLAUDE_PLUGIN_ROOT:-}" "${CODEX_PLUGIN_ROOT:-}" "${CLAUDE_CONFIG_DIR:-$HOME/.claude}" "${CODEX_HOME:-$HOME/.codex}" "$HOME/.config/opencode" "$HOME/.kimi-code"; do if [ -n "$r" ] && [ -f "$r/skills/research-team/SKILL.md" ]; then echo "$r/skills/research-team"; exit 0; fi; done; root="$(nullius runtime path 2>/dev/null)" && echo "$root/skills/research-team" || true)}"
+: "${SKILL_DIR:?Set SKILL_DIR to the research-team skill directory}"
 bash "${SKILL_DIR}/scripts/bin/check_environment.sh"
 ```
 
 2) Scaffold the workflow into a project repo:
 
 ```bash
-SKILL_DIR="${SKILL_DIR:-$(for r in "${CLAUDE_CONFIG_DIR:-$HOME/.claude}" "${CODEX_HOME:-$HOME/.codex}" "$HOME/.config/opencode" "$HOME/.kimi-code"; do [ -d "$r/skills/research-team" ] && echo "$r/skills/research-team" && break; done || true)}"
+: "${SKILL_DIR:?Set SKILL_DIR as in step 1}"
 bash "${SKILL_DIR}/scripts/bin/scaffold_research_workflow.sh" \
   --root /path/to/project \
   --project "My Project" \
@@ -72,7 +73,7 @@ The public scaffold and contract-refresh entrypoints now run in `real_project` m
 ```bash
 cd /path/to/project
 
-SKILL_DIR="${SKILL_DIR:-$(for r in "${CLAUDE_CONFIG_DIR:-$HOME/.claude}" "${CODEX_HOME:-$HOME/.codex}" "$HOME/.config/opencode" "$HOME/.kimi-code"; do [ -d "$r/skills/research-team" ] && echo "$r/skills/research-team" && break; done || true)}"
+: "${SKILL_DIR:?Set SKILL_DIR as in step 1}"
 bash "${SKILL_DIR}/scripts/bin/run_team_cycle.sh" \
   --tag 20260502-m0-r001-topic-r1 \
   --notes research_contract.md \
@@ -90,6 +91,8 @@ must accept the parent origin stamp before cycle work; a missing launcher is
 reported as unstamped. Conflicting origin never silently rebinds the run.
 
 ## Execute and accept the selected cycle
+
+Before dispatch, choose authorized routes, set `INDEPENDENCE_ASSESSOR_SPEC` for full access and supply the neutral problem and private comparison plan. A successful `--preflight-only` exit covers deterministic preparation. Missing dispatch requirements produce `[unavailable]` and `cycle_state.json` status `preflight_only_dispatch_unavailable`. File extensions never opt in a sidecar. Both sealed results must match the frozen candidate under predeclared criteria. Verified upstream material may be reused within its checked scope. Withhold the target, candidate and downstream answers. Record shared dependencies and assess their failure risks.
 
 Choose the execution route that can supply the evidence the project actually requires. The current `full_access` route requires supported CLI runners and runtime-observed member execution; see the [explicit runner example](references/usage_guide.md#execute-a-selected-cycle) and [member transport contract](references/member_transport.md). The shell script cannot spawn host-native subagents. Native Markdown reports alone cannot satisfy this formal gate, and switching a required `full_access` cycle to `packet_only` does not satisfy its acceptance conditions.
 

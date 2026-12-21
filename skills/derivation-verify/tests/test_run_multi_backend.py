@@ -299,8 +299,8 @@ def test_verify_claim_clean_first_pass():
     row = mb.verify_claim(CLAIM, ctx="ctx", pool=POOL, comparators=["codex/default"], max_iter=3, run=run)
     assert row["converged"] is True
     assert row["iterate_rounds"] == 0
-    assert row["cross_family_confirmations"] == 2
-    assert set(row["families"]) == {"claude", "codex"}  # first two distinct families seeded
+    assert row["cross_family_confirmations"] == 0
+    assert row["families"] == ["unknown"]  # undeclared routes confer no family identity
     assert row["judges"] == 1
 
 
@@ -541,14 +541,14 @@ def test_verify_claim_cas_path_end_to_end():
                            "confidence": "high", "checkable_form": "42"})
     row = mb.verify_claim(CLAIM, ctx="ctx", pool=POOL, comparators=["codex/default"], max_iter=1, run=run)
     assert row["converged"] is True and row["verification"] == "cas"
-    assert row["cross_family_confirmations"] == 2
+    assert row["cross_family_confirmations"] == 0
 
 
 # ---------------------------------------------------------------- host-provided native derivations
 def test_parse_native_derivation():
     d = mb.parse_native_derivation({"canonical_answer": "42", "family": "claude", "checkable_form": "42"})
     assert d == {"canonical_answer": "42", "derivation_summary": "", "confidence": "high",
-                 "checkable_form": "42", "family": "claude", "execution_id": "", "method": "unspecified", "derivation": "", "transport": None}
+                 "checkable_form": "42", "family": "unknown", "execution_id": "", "method": "unspecified", "derivation": "", "transport": None}
     assert mb.parse_native_derivation({"canonical_answer": "42"}) is None        # no family
     assert mb.parse_native_derivation({"family": "claude"}) is None              # no answer
     assert mb.parse_native_derivation("nope") is None
@@ -571,7 +571,7 @@ def test_external_native_claim_cannot_suppress_actual_cli_hops():
                           comparators=["codex/default"], max_iter=1, run=run)
     assert row["native_seeded"] == 0 and row["native_unavailable"]
     assert row["converged"] is True and row["verification"] == "cas"
-    assert set(row["families"]) == {"claude", "codex"} and row["cross_family_confirmations"] == 2
+    assert row["families"] == ["unknown"] and row["cross_family_confirmations"] == 0
     deriver_specs = [s for s, t in calls if "compare" not in t]
     assert deriver_specs == ["claude/default", "codex/default"]  # two actual observed executions
 
@@ -587,7 +587,7 @@ def test_external_native_does_not_count_but_two_fresh_single_backend_lanes_do():
     claim = {**CLAIM, "native_derivations": [{"canonical_answer": "42", "family": "claude", "checkable_form": "42", "derivation_summary": SUMMARY, "derivation": SUMMARY, "execution_id": "native-fixture", "transport": transport_for("42", SUMMARY, "native-fixture"), "method": "fresh arithmetic"}]}
     out = mb.run_gate({"context": "", "claims": [claim]}, pool=["codex/default"], comparators=["codex/default"], run=run)
     assert out["converged"] == 1 and out["matrix"][0]["verification"] == "cas"
-    assert out["family_pool"] == ["codex"]
+    assert out["family_pool"] == []
     assert out["matrix"][0]["native_seeded"] == 0 and out["matrix"][0]["independent_confirmations"] == 2
 
 
@@ -602,16 +602,9 @@ def test_verify_claim_invalid_natives_dropped():
     assert row["native_seeded"] == 0 and row["converged"] is True   # falls back to pure CLI path
 
 
-def test_normalize_family():
-    assert mb.normalize_family("Claude") == "claude"
-    assert mb.normalize_family("claude/default") == "claude"   # spec form
-    assert mb.normalize_family("CODEX") == "codex"
-    assert mb.normalize_family("Kimi") == "kimi"               # distinct family, bare tag
-    assert mb.normalize_family("kimi/default") == "kimi"       # spec form
-    assert mb.normalize_family("minimax") == "opencode"        # opencode-class provider -> opencode
-    assert mb.normalize_family("minimax/m2") == "opencode"
-    assert mb.normalize_family("default") == "opencode"
-    assert mb.normalize_family("") == "opencode"
+def test_unregistered_aliases_do_not_establish_family():
+    for spec in ("Claude", "claude/default", "CODEX", "Kimi", "kimi/default", "minimax", "minimax/m2", "default", ""):
+        assert mb.normalize_family(spec) == "unknown"
 
 
 def _native_run(answer="42"):
@@ -628,17 +621,17 @@ def _native_run(answer="42"):
 
 def test_external_native_family_tags_do_not_replace_actual_execution():
     # External native metadata is unavailable; both available CLI families execute normally.
-    for fam, pool, expect_fams in [
-        ("claude/default", ["claude/default", "codex/default"], {"claude", "codex"}),
-        ("Claude", ["claude/default", "codex/default"], {"claude", "codex"}),
-        ("minimax", ["minimax/m2", "codex/default"], {"opencode", "codex"}),
+    for fam, pool in [
+        ("claude/default", ["claude/default", "codex/default"]),
+        ("Claude", ["claude/default", "codex/default"]),
+        ("minimax", ["minimax/m2", "codex/default"]),
     ]:
         run, calls = _native_run()
         claim = {**CLAIM, "native_derivations": [{"canonical_answer": "42", "family": fam, "checkable_form": "42", "derivation_summary": SUMMARY, "derivation": SUMMARY, "execution_id": "native-fixture", "transport": transport_for("42", SUMMARY, "native-fixture"), "method": "fresh arithmetic"}]}
         row = mb.verify_claim(claim, ctx="ctx", pool=pool, comparators=["codex/default"], max_iter=1, run=run)
         deriver_specs = [s for s, t in calls if "compare" not in t]
-        assert set(row["families"]) == expect_fams, (fam, row["families"])   # no phantom/double family
-        assert row["cross_family_confirmations"] == 2
+        assert row["families"] == ["unknown"]
+        assert row["cross_family_confirmations"] == 0
         assert row["native_seeded"] == 0 and row["native_unavailable"]
         assert len(deriver_specs) == 2
 
@@ -677,7 +670,7 @@ def test_external_seed_is_unavailable_while_real_cli_floor_still_converges():
     run, _ = _native_run("42")
     claim = {**CLAIM, "native_derivations": [{"canonical_answer": "42", "family": "claude", "checkable_form": "42", "derivation_summary": SUMMARY, "derivation": SUMMARY, "execution_id": "native-fixture", "transport": transport_for("42", SUMMARY, "native-fixture"), "method": "fresh arithmetic"}]}
     row = mb.verify_claim(claim, ctx="ctx", pool=["codex/default"], comparators=["codex/default"], max_iter=1, run=run)
-    assert row["converged"] is True and row["verification"] == "cas" and set(row["families"]) == {"codex"}
+    assert row["converged"] is True and row["verification"] == "cas" and row["families"] == ["unknown"]
 
 
 def test_natives_alone_llm_path_does_not_converge():
@@ -706,7 +699,7 @@ def test_actual_cli_llm_path_converges_without_external_native_credit():
         return json.dumps({"canonical_answer": "42", "confidence": "high", "derivation_summary": SUMMARY, "derivation": SUMMARY})  # no form
     claim = {**CLAIM, "native_derivations": [{"canonical_answer": "42", "family": "claude", "derivation_summary": SUMMARY, "derivation": SUMMARY, "execution_id": "native-fixture", "transport": transport_for("42", SUMMARY, "native-fixture"), "method": "fresh arithmetic"}]}
     row = mb.verify_claim(claim, ctx="ctx", pool=["codex/default"], comparators=["codex/default"], max_iter=1, run=run)
-    assert row["verification"] == "llm" and row["converged"] is True and set(row["families"]) == {"codex"}
+    assert row["verification"] == "llm" and row["converged"] is True and row["families"] == ["unknown"]
 
 
 def test_external_native_metadata_does_not_disable_actual_judges():
@@ -763,13 +756,12 @@ def test_run_gate_summary_schema_and_invalid_rows():
     assert all(r["status"] == "unavailable" and r["failure_reason"] for r in out["matrix"][1:])
     assert out["converged"] == 1
     assert out["clean_first_pass"] == 1
-    assert out["family_pool"] == ["claude", "codex", "gemini"]  # N4: pool families surfaced
+    assert out["family_pool"] == []
     # No agents file in force: source recorded as none, declaration-relative
-    # independence fields are null, and participating families keep the
-    # backend-namespace labels.
+    # fields are null, and unidentified routes provide no family credit.
     assert out["agents_file"] == {"path": None, "source": "none"}
-    assert out["independence"]["level"] == "cross_family"
-    assert out["independence"]["participating_families"] == ["claude", "codex"]
+    assert out["independence"]["level"] == "none"
+    assert out["independence"]["participating_families"] == []
     assert out["independence"]["absent_families"] is None
     assert out["independence"]["below_minimum"] is None
 
@@ -895,8 +887,11 @@ def test_decimal_and_fraction_agreement_and_veto_reach_published_answer():
     assert not veto['converged'] and veto['agreed_answer'] is None and not veto['cross_family_confirmations']
 
 
-def test_rejected_family_is_never_counted_as_confirming():
-    for pool in (POOL[:2], POOL[:2][::-1]):
+def test_rejected_family_is_never_counted_as_confirming(monkeypatch):
+    monkeypatch.setattr(mb, "_AGENTS_ROSTER", {"families": {
+        name: {"runner": "opencode", "models": {"default": "shared/" + name}} for name in ("first", "second")}})
+    models = ["shared/first", "shared/second"]
+    for pool in (models, models[::-1]):
         for form in ('', '42'):
             def run(spec, system, prompt, tag):
                 if 'compare' not in tag:
@@ -951,7 +946,7 @@ def test_agreeing_forms_cannot_bypass_missing_or_conflicting_adjudication():
             assert row['converged'] is expected
             assert row['agreed_answer'] == ('42' if expected else None)
             assert row['independent_confirmations'] == (2 if expected else 0)
-            assert row['cross_family_confirmations'] == (2 if expected else 0)
+            assert row['cross_family_confirmations'] == 0
             assert row['adjudicated_correct'] in (('42', '6*7') if expected else (None,))
 
 
@@ -1010,8 +1005,9 @@ def test_invalid_scope_retained_without_dispatch():
 def test_cli_repeated_input_and_single_family_label(tmp_path, monkeypatch, capsys):
     from types import SimpleNamespace
     path, out = tmp_path / 'claims.json', tmp_path / 'results.json'
-    args = ['--claims', str(path), '--backends', 'codex/default', '--out', str(out)]
-    monkeypatch.setattr(mb, 'load_agents_file', lambda _: (None, 'none', None))
+    args = ['--claims', str(path), '--backends', 'fixture/example', '--out', str(out)]
+    monkeypatch.setenv('HOME', str(tmp_path))
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(mb, '_resolve_runner', lambda _: Path(__file__))
     monkeypatch.setattr(mb, 'MultiTaskRunner', lambda **_: SimpleNamespace(run=_mk_run([_v([0, 1], True)])))
     raw = json.dumps({'claims': [dict(CLAIM, requires_method_diversity=False)], 'max_iter': 0})
@@ -1021,7 +1017,7 @@ def test_cli_repeated_input_and_single_family_label(tmp_path, monkeypatch, capsy
     path.write_text(raw)
     assert mb.main(args) == 0
     assert '(cross-family)' not in capsys.readouterr().err
-    assert json.loads(out.read_text())['matrix'][0]['cross_family_confirmations'] == 1
+    assert json.loads(out.read_text())['matrix'][0]['cross_family_confirmations'] == 0
 
 
 def test_out_of_range_method_is_not_executed():

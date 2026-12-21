@@ -54,7 +54,18 @@ if [[ ! -f "${SCAFFOLD}" || ! -f "${DEMO}" || ! -f "${RUN_TEAM}" || ! -f "${RUN_
 fi
 
 tmp_root="$(mktemp -d)"
+# The fixture runs only local stubs and must not load a personal roster.
+export HOME="${tmp_root}/home"
+mkdir -p "${HOME}"
 cleanup() {
+  local code=$?
+  if [[ "${code}" -ne 0 ]]; then
+    echo "[fail] contract validation exited ${code}" >&2
+    if [[ -n "${active_log:-}" && -f "${active_log}" ]]; then
+      echo "[fail] last cycle log: ${active_log}" >&2
+      tail -n 80 "${active_log}" >&2
+    fi
+  fi
   if [[ "${KEEP_TMP}" -eq 1 ]]; then
     echo "[info] keeping tmp_root=${tmp_root}"
     return 0
@@ -81,13 +92,14 @@ if [[ "${SKIP_SMOKE}" -ne 1 ]]; then
   else
     report_append "- status: FAIL"
     report_append "- log: ${smoke_log}"
+    active_log="${smoke_log}"
     echo "[fail] smoke suite failed; see ${smoke_log}" >&2
     exit 1
   fi
   report_append ""
 fi
 
-cat >"${tmp_root}/stub_member_a.sh" <<'SH'
+cat >"${tmp_root}/stub_codex_member_a.sh" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
 
@@ -105,7 +117,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 if [[ -z "${out}" ]]; then
-  echo "stub_member_a: missing --out" >&2
+  echo "stub_codex_member_a: missing --out" >&2
   exit 2
 fi
 
@@ -114,7 +126,7 @@ if [[ -n "${marker}" ]]; then
 fi
 
 if [[ "${RESEARCH_TEAM_STUB_FAIL_SIDECAR:-0}" == "1" && "${out}" == *"_member_c.md" ]]; then
-  echo "stub_member_a: intentional sidecar failure (${out})" >&2
+  echo "stub_codex_member_a: intentional sidecar failure (${out})" >&2
   exit 7
 fi
 
@@ -193,9 +205,9 @@ Verdict: ready for next milestone
 MD
 exit 0
 SH
-chmod +x "${tmp_root}/stub_member_a.sh"
+chmod +x "${tmp_root}/stub_codex_member_a.sh"
 
-cat >"${tmp_root}/stub_member_b.sh" <<'SH'
+cat >"${tmp_root}/stub_codex_member_b.sh" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
 
@@ -213,7 +225,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 if [[ -z "${out}" ]]; then
-  echo "stub_member_b: missing --out" >&2
+  echo "stub_codex_member_b: missing --out" >&2
   exit 2
 fi
 
@@ -321,7 +333,7 @@ Verdict: ready for next milestone
 MD
 exit 0
 SH
-chmod +x "${tmp_root}/stub_member_b.sh"
+chmod +x "${tmp_root}/stub_codex_member_b.sh"
 
 cat >"${tmp_root}/stub_draft_claude.sh" <<'SH'
 #!/usr/bin/env bash
@@ -511,6 +523,33 @@ cfg["features"] = features
 # This harness validates preflight/full-cycle/control-flow contracts, not the separate
 # independent-reproduction artifact lane.
 features["independent_reproduction_gate"] = False
+cfg["review_access_mode"] = "packet_only"
+plan = path.with_name("research_plan.md")
+plan.write_text(plan.read_text().replace("## Task Board", """### M0 — Offline review
+- Deliverables:
+  - [research_contract.md](research_contract.md) with the declared checks
+- Acceptance:
+  - Validate [research_contract.md](research_contract.md) against the packet gate with zero missing entries.
+- Toolkit delta:
+  - API specification [TOOLKIT_API.md](TOOLKIT_API.md)
+  - Code snippet index for `bash scripts/run_codex.sh` in [scripts/run_codex.sh](scripts/run_codex.sh)
+  - [Validation trace](knowledge_base/methodology_traces/demo_trace.md)
+
+## Task Board\n\n- [ ] Validate the fixture packet against the declared checks."""))
+cfg["sidecar_review"]["runner"] = "codex"
+path.with_name("research_preflight.md").write_text("""# Offline validation
+
+## Problem Framing Snapshot
+
+- Problem sentence: Does the cycle distinguish compatible and conflicting reports?
+- Inputs: Two local runner scripts, project contract and fixed reports.
+- Outputs: A trajectory and a convergence decision.
+- Scope: Routing and report compatibility in packet-only mode.
+- Anti-scope: Any scientific claim or live reviewer judgment.
+- Falsification / kill criteria: Reject a pass for contradictory reports.
+- P1: The two required reports must agree. | Source: project_brief.md
+- D1: Run the positive fixture and then change one report to a dissenting verdict. Inspect the two trajectory outcomes.
+""")
 path.write_text(json.dumps(cfg, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 PY
 }
@@ -579,36 +618,38 @@ run_profile() {
   approve_project_charter "${root}" "${profile}" >/dev/null 2>&1
   configure_validation_features "${root}"
 
+  active_log="${log_pre}"
   (
     cd "${root}"
     bash "${RUN_TEAM}" \
       --tag "${tag_preflight}" \
       --notes research_contract.md \
-      --out-dir "${out_dir}" \
+      --out-dir artifacts \
       --member-a-system prompts/_system_member_a.txt \
       --member-b-system prompts/_system_member_b.txt \
       --member-a-runner-kind codex \
       --member-b-runner-kind codex \
-      --member-a-runner "${tmp_root}/stub_member_a.sh" \
-      --member-b-runner "${tmp_root}/stub_member_b.sh" \
+      --member-a-runner "${tmp_root}/stub_codex_member_a.sh" \
+      --member-b-runner "${tmp_root}/stub_codex_member_b.sh" \
       --no-sidecar \
       --preflight-only
   ) >"${log_pre}" 2>&1
   assert_traj_stage "${root}/${out_dir}/trajectory_index.json" "${tag_preflight}" "preflight_ok"
   report_append "- preflight-only: PASS (${tag_preflight})"
 
+  active_log="${log_full}"
   (
     cd "${root}"
     bash "${RUN_TEAM}" \
       --tag "${tag_full}" \
       --notes research_contract.md \
-      --out-dir "${out_dir}" \
+      --out-dir artifacts \
       --member-a-system prompts/_system_member_a.txt \
       --member-b-system prompts/_system_member_b.txt \
       --member-a-runner-kind codex \
       --member-b-runner-kind codex \
-      --member-a-runner "${tmp_root}/stub_member_a.sh" \
-      --member-b-runner "${tmp_root}/stub_member_b.sh" \
+      --member-a-runner "${tmp_root}/stub_codex_member_a.sh" \
+      --member-b-runner "${tmp_root}/stub_codex_member_b.sh" \
       --no-sidecar
   ) >"${log_full}" 2>&1
   if ! grep -nF "[gate] running convergence gate" "${log_full}" >/dev/null 2>&1; then
@@ -617,7 +658,19 @@ run_profile() {
   fi
   assert_traj_stage "${root}/${out_dir}/trajectory_index.json" "${tag_full}" "member_reports"
   assert_traj_stage "${root}/${out_dir}/trajectory_index.json" "${tag_full}" "converged"
-  report_append "- full cycle: PASS (${tag_full})"
+  python3 - "${root}/artifacts/runs/${tag_full}/research_team/convergence_gate_result_v1.json" <<'PYTEST'
+import json
+from pathlib import Path
+import sys
+
+receipt = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+meta = receipt["meta"]
+count = meta.get("independent_confirmations")
+if (receipt["status"] != "converged" or meta.get("verification_scope") != "report_consistency_only"
+        or type(count) is not int or count != 0 or meta.get("confirmation_refs") != []):
+    raise SystemExit(f"[fail] expected packet_only consistency and zero confirmations in {sys.argv[1]}")
+PYTEST
+  report_append "- full cycle: PASS (${tag_full}, report consistency only, zero confirmations)"
   report_append ""
 }
 
@@ -637,18 +690,19 @@ run_brake_not_converged() {
   configure_validation_features "${root}"
 
   set +e
+  active_log="${log}"
   (
     cd "${root}"
     RESEARCH_TEAM_STUB_FORCE_NOT_CONVERGED=1 bash "${RUN_TEAM}" \
       --tag "${tag}" \
       --notes research_contract.md \
-      --out-dir "${out_dir}" \
+      --out-dir artifacts \
       --member-a-system prompts/_system_member_a.txt \
       --member-b-system prompts/_system_member_b.txt \
       --member-a-runner-kind codex \
       --member-b-runner-kind codex \
-      --member-a-runner "${tmp_root}/stub_member_a.sh" \
-      --member-b-runner "${tmp_root}/stub_member_b.sh" \
+      --member-a-runner "${tmp_root}/stub_codex_member_a.sh" \
+      --member-b-runner "${tmp_root}/stub_codex_member_b.sh" \
       --no-sidecar
   ) >"${log}" 2>&1
   code=$?
@@ -683,19 +737,21 @@ run_brake_sidecar_warn_only() {
   bash "${DEMO}" --root "${root}" --tag "${tag}" >/dev/null 2>&1
   approve_project_charter "${root}" "mixed" >/dev/null 2>&1
   configure_validation_features "${root}"
+  cp "${tmp_root}/stub_codex_member_a.sh" "${root}/scripts/run_codex.sh"
 
+  active_log="${log}"
   (
     cd "${root}"
     RESEARCH_TEAM_STUB_FAIL_SIDECAR=1 bash "${RUN_TEAM}" \
       --tag "${tag}" \
       --notes research_contract.md \
-      --out-dir "${out_dir}" \
+      --out-dir artifacts \
       --member-a-system prompts/_system_member_a.txt \
       --member-b-system prompts/_system_member_b.txt \
       --member-a-runner-kind codex \
       --member-b-runner-kind codex \
-      --member-a-runner "${tmp_root}/stub_member_a.sh" \
-      --member-b-runner "${tmp_root}/stub_member_b.sh" \
+      --member-a-runner "${tmp_root}/stub_codex_member_a.sh" \
+      --member-b-runner "${tmp_root}/stub_codex_member_b.sh" \
       --sidecar
   ) >"${log}" 2>&1
 
@@ -731,18 +787,19 @@ run_brake_preflight_fail_fast() {
   rm -f "${marker}"
 
   set +e
+  active_log="${log}"
   (
     cd "${root}"
     RESEARCH_TEAM_STUB_MARKER="${marker}" bash "${RUN_TEAM}" \
       --tag "${tag}" \
       --notes research_contract.md \
-      --out-dir "${out_dir}" \
+      --out-dir artifacts \
       --member-a-system prompts/_system_member_a.txt \
       --member-b-system prompts/_system_member_b.txt \
       --member-a-runner-kind codex \
       --member-b-runner-kind codex \
-      --member-a-runner "${tmp_root}/stub_member_a.sh" \
-      --member-b-runner "${tmp_root}/stub_member_b.sh" \
+      --member-a-runner "${tmp_root}/stub_codex_member_a.sh" \
+      --member-b-runner "${tmp_root}/stub_codex_member_b.sh" \
       --no-sidecar
   ) >"${log}" 2>&1
   code=$?
@@ -784,18 +841,19 @@ run_brake_plan_tracking_sentinel() {
   approve_project_charter "${root}" "mixed" >/dev/null 2>&1
   configure_validation_features "${root}"
 
+  active_log="${log_pre}"
   (
     cd "${root}"
     bash "${RUN_TEAM}" \
       --tag "${tag_pre}" \
       --notes research_contract.md \
-      --out-dir "${out_dir}" \
+      --out-dir artifacts \
       --member-a-system prompts/_system_member_a.txt \
       --member-b-system prompts/_system_member_b.txt \
       --member-a-runner-kind codex \
       --member-b-runner-kind codex \
-      --member-a-runner "${tmp_root}/stub_member_a.sh" \
-      --member-b-runner "${tmp_root}/stub_member_b.sh" \
+      --member-a-runner "${tmp_root}/stub_codex_member_a.sh" \
+      --member-b-runner "${tmp_root}/stub_codex_member_b.sh" \
       --no-sidecar \
       --preflight-only
   ) >"${log_pre}" 2>&1
@@ -806,18 +864,19 @@ run_brake_plan_tracking_sentinel() {
   fi
   printf '\n%s\n' "${sentinel}" >>"${plan_path}"
 
+  active_log="${log_full}"
   (
     cd "${root}"
     bash "${RUN_TEAM}" \
       --tag "${tag_full}" \
       --notes research_contract.md \
-      --out-dir "${out_dir}" \
+      --out-dir artifacts \
       --member-a-system prompts/_system_member_a.txt \
       --member-b-system prompts/_system_member_b.txt \
       --member-a-runner-kind codex \
       --member-b-runner-kind codex \
-      --member-a-runner "${tmp_root}/stub_member_a.sh" \
-      --member-b-runner "${tmp_root}/stub_member_b.sh" \
+      --member-a-runner "${tmp_root}/stub_codex_member_a.sh" \
+      --member-b-runner "${tmp_root}/stub_codex_member_b.sh" \
       --no-sidecar
   ) >"${log_full}" 2>&1
 
@@ -825,12 +884,13 @@ run_brake_plan_tracking_sentinel() {
     echo "[fail] plan_tracking sentinel missing after full cycle: ${plan_path}" >&2
     exit 1
   fi
-  if ! grep -nF "tag=${tag_full} status=converged" "${plan_path}" >/dev/null 2>&1; then
-    echo "[fail] expected plan_tracking progress entry missing for tag=${tag_full}: ${plan_path}" >&2
+  if grep -qF "tag=${tag_full} status=converged" "${plan_path}" ||
+     ! grep -qF "fold pending" "${log_full}"; then
+    echo "[fail] unreviewed notebook must withhold automatic plan update for tag=${tag_full}: ${plan_path}" >&2
     exit 1
   fi
 
-  report_append "- status: PASS (sentinel preserved; progress entry appended)"
+  report_append "- status: PASS (sentinel preserved, unreviewed adoption withheld)"
   report_append ""
 }
 
@@ -882,25 +942,27 @@ EOF
   mkdir -p "${root}/figs"
   : > "${root}/figs/plot.png"
 
+  active_log="${log_pre}"
   (
     cd "${root}"
     bash "${RUN_DRAFT}" \
       --tag "${tag_pre}" \
       --tex main.tex \
       --bib references.bib \
-      --out-dir "${out_dir}" \
+      --out-dir artifacts \
       --preflight-only
   ) >"${log_pre}" 2>&1
   assert_traj_stage "${root}/${out_dir}/trajectory_index.json" "${tag_pre}" "draft_preflight_ok"
   report_append "- preflight-only: PASS (${tag_pre})"
 
+  active_log="${log_ok}"
   (
     cd "${root}"
     bash "${RUN_DRAFT}" \
       --tag "${tag_ok}" \
       --tex main.tex \
       --bib references.bib \
-      --out-dir "${out_dir}" \
+      --out-dir artifacts \
       --member-a-system prompts/_system_draft_member_a.txt \
       --member-b-system prompts/_system_draft_member_b.txt \
       --member-c-system prompts/_system_draft_member_c_leader.txt \
@@ -917,13 +979,14 @@ EOF
   report_append "- full cycle (config-driven require_convergence): PASS (${tag_ok})"
 
   set +e
+  active_log="${log_fail}"
   (
     cd "${root}"
     RESEARCH_TEAM_STUB_DRAFT_NEEDS_REVISION=1 bash "${RUN_DRAFT}" \
       --tag "${tag_fail}" \
       --tex main.tex \
       --bib references.bib \
-      --out-dir "${out_dir}" \
+      --out-dir artifacts \
       --member-a-system prompts/_system_draft_member_a.txt \
       --member-b-system prompts/_system_draft_member_b.txt \
       --member-c-system prompts/_system_draft_member_c_leader.txt \
@@ -940,6 +1003,51 @@ EOF
   fi
   assert_traj_stage "${root}/${out_dir}/trajectory_index.json" "${tag_fail}" "draft_not_converged"
   report_append "- brake check (not_converged): PASS (exit=${code}; stage=draft_not_converged recorded)"
+
+  # A fails before B and C have read their temporary prompts. Both readers
+  # must still finish and the leader's exit status must remain visible.
+  local tag_error="20260502T000000Z-d0-draft-runner-error-r1"
+  local prompt
+  cat >"${tmp_root}/draft_failure.sh" <<'SH'
+set -eu
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --prompt-file) prompt="$2"; shift 2 ;;
+    --out) out="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+if [[ "${out}" == *_member_a.md ]]; then exit 9; fi
+sleep 0.25
+grep -q 'USER PACKET:' "${prompt}" || exit 6
+printf '%s\n' "${prompt}" > "${out}.read"
+if [[ "${out}" == *_member_c_leader.md ]]; then exit 8; fi
+SH
+  active_log="${tmp_root}/draft_runner_error.log"
+  code=0
+  (
+    cd "${root}" || exit 1
+    bash "${RUN_DRAFT}" --tag "${tag_error}" --tex main.tex --bib references.bib --out-dir artifacts \
+      --member-a-system prompts/_system_draft_member_a.txt --member-b-system prompts/_system_draft_member_b.txt \
+      --member-c-system prompts/_system_draft_member_c_leader.txt \
+      --member-a-runner-kind codex --member-a-runner "${tmp_root}/draft_failure.sh" \
+      --member-b-runner-kind gemini --member-b-runner "${tmp_root}/draft_failure.sh" \
+      --member-c-runner-kind gemini --member-c-runner "${tmp_root}/draft_failure.sh"
+  ) >"${active_log}" 2>&1 || code=$?
+  if [[ "${code}" -ne 2 ]] || ! grep -qF 'member-a=9, member-b=0, member-c=8' "${active_log}" ||
+      grep -qF '[gate] running draft convergence gate' "${active_log}"; then
+    echo "[fail] expected draft member failures before convergence" >&2
+    exit 1
+  fi
+  for role in b c_leader; do
+    prompt="$(cat "${root}/artifacts/runs/${tag_error}/research_team/${tag_error}_draft_member_${role}.md.read")"
+    if [[ -z "${prompt}" || -e "${prompt}" ]]; then
+      echo "[fail] draft member temporary prompt cleanup" >&2
+      exit 1
+    fi
+  done
+  assert_traj_stage "${root}/${out_dir}/trajectory_index.json" "${tag_error}" "draft_member_failed"
+  report_append "- runner failure: PASS (all exits recorded before cleanup)"
   report_append ""
 }
 

@@ -791,7 +791,7 @@ export async function runNotebookReview(projectRoot: string, options: { model: s
     } else {
     const command = ['python3', script, '--model', options.model, '--role', 'notebook', '--artifact', path.join(projectRoot, 'research_notebook.md'),
       '--context', scopePath, '--out-dir', path.join(runDir, 'review'), '--timeout-secs', String(options.timeoutSecs), '--max-attempts', '1', '--max-prompt-bytes', String(budgets.contextBytes), '--context-tokens', String(budgets.contextTokens)];
-    if (options.model.startsWith('claude/')) command.push('--claude-live-capture');
+    if (options.model.startsWith('claude/') || options.model.startsWith('family:')) command.push('--claude-live-capture');
     for (const dep of scope.dependencies) command.push('--context', path.join(projectRoot, dep.path));
     for (const input of scope.opaque_links ?? []) command.push('--locator', path.join(projectRoot, input.path));
     const stdoutPath = path.join(runDir, 'review.stdout.txt'); const stderrPath = path.join(runDir, 'review.stderr.txt');

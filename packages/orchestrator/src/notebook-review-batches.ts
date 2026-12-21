@@ -187,7 +187,7 @@ function liveMaterial(root: string, scope: NotebookReviewScope): boolean {
     } catch { return false; }
   });
 }
-function assessReceipt(root: string, originDir: string, originId: string, receipt: BatchReceipt, plan: BatchPlan): { report: Record<string, any>; fresh: boolean; family: unknown; token_evidence: unknown } {
+function assessReceipt(root: string, originDir: string, originId: string, receipt: BatchReceipt, plan: BatchPlan): { report: Record<string, any>; fresh: boolean; family: unknown; destination: string; token_evidence: unknown } {
   if (receipt.schema_version !== 1 || receipt.run_id !== originId || !['source', 'cross_section'].includes(receipt.phase)
     || receipt.exit_status !== 0 || !Array.isArray(receipt.captured_refs) || !receipt.report_ref || !receipt.manifest_ref || !receipt.meta_ref
     || !receipt.trace_ref || !receipt.pre_freshness_ref || !receipt.post_freshness_ref || !Array.isArray(receipt.command)
@@ -199,8 +199,17 @@ function assessReceipt(root: string, originDir: string, originId: string, receip
   const post = loadVerifiedRunJson<any>(originDir, originId, receipt.post_freshness_ref, 'batch post freshness');
   const role = receipt.phase === 'source' ? 'notebook-batch' : 'notebook-crosscheck';
   if (manifest.role !== role || manifest.target_diff !== null || !Array.isArray(manifest.file_inputs) || typeof manifest.working_directory !== 'string'
-    || manifest.schema_version !== 1 || meta.n_agents !== 1 || !Array.isArray(meta.agents) || meta.agents.length !== 1 || meta.agents[0].success !== true || meta.agents[0].contract_ok !== true || meta.agents[0].model !== plan.model
+    || manifest.schema_version !== 1 || meta.n_agents !== 1 || !Array.isArray(meta.agents) || meta.agents.length !== 1 || meta.agents[0].success !== true || meta.agents[0].contract_ok !== true
     || meta.agents[0].partial || meta.agents[0].execution_tool_mode !== 'none') throw new Error('batch was not an admissible original-text reviewer execution');
+  const agent = meta.agents[0];
+  if (plan.model.startsWith('family:')) {
+    const backend = agent.resolved?.backend;
+    const model = agent.resolved?.model;
+    if (agent.family_spec !== plan.model || typeof backend !== 'string' || !backend || typeof model !== 'string' || !model
+      || agent.model !== (backend === 'opencode' ? model : `${backend}/${model}`)) {
+      throw new Error('batch selector lacks a matching explicit reviewer destination');
+    }
+  } else if (agent.model !== plan.model) throw new Error('batch reviewer model differs from its plan');
   if (receipt.command[receipt.command.indexOf('--role') + 1] !== role) throw new Error('batch role does not match its executed command');
   if (meta.independence?.non_independent_lanes?.some((lane: any) => lane.reason !== 'family_unknown')) throw new Error('contaminated batch review');
   for (const ref of [receipt.payload_ref, receipt.inventory_ref]) {
@@ -225,6 +234,7 @@ function assessReceipt(root: string, originDir: string, originId: string, receip
   try { freshness = checked.status === 0 ? JSON.parse(checked.stdout) : null; }
   catch { throw new NotebookRequestCapacityError('Current batch input freshness evidence is unavailable.'); }
   return { report, fresh: manifest.working_directory === root && freshness?.status === 'FRESH' && freshness.manifest_sha256 === receipt.manifest_ref.sha256, family: meta.agents[0].family_evidence,
+    destination: agent.model,
     token_evidence: tokenEvidence };
 }
 type OpenCodeStepUsage = { input_tokens: number; output_tokens: number; window_tokens: number };
@@ -652,7 +662,7 @@ async function executeBatch(root: string, runDir: string, runId: string, plan: B
   const script = path.join(installedRuntimeRoot(), 'skills/review-swarm/scripts/bin/review_one.py');
   const command = ['python3', script, '--model', plan.model, '--role', phase === 'source' ? 'notebook-batch' : 'notebook-crosscheck',
     '--artifact', payloadPath, '--context', inventoryPath, '--out-dir', path.join(dir, 'review'), '--timeout-secs', String(seconds), '--max-attempts', '1', '--max-prompt-bytes', String(plan.budgets.contextBytes), '--context-tokens', String(plan.budgets.contextTokens)];
-  if (plan.model.startsWith('claude/')) command.push('--claude-live-capture');
+  if (plan.model.startsWith('claude/') || plan.model.startsWith('family:')) command.push('--claude-live-capture');
   const stdoutPath = path.join(dir, 'stdout.txt'); const stderrPath = path.join(dir, 'stderr.txt');
   const stdout = fs.openSync(stdoutPath, 'wx'); const stderr = fs.openSync(stderrPath, 'wx');
   const started = new Date().toISOString();
@@ -811,6 +821,7 @@ export function assessNotebookBatches(root: string, runDir: string, runId: strin
   if (execution.schema_version !== 1 || !Array.isArray(execution.entries)) throw new Error('invalid batch execution set');
   const seen = new Set<string>(); const covered = new Set<string>(); const findings: unknown[] = []; const families: unknown[] = []; const tokenEvidence: unknown[] = []; let complete = true; let passes = true; let fresh = liveMaterial(root, scope); let cross: Record<string, any> | undefined; let invalid = false;
   const outputRefs: ArtifactRefV1[] = [];
+  let destination: string | undefined;
   for (const entry of execution.entries) {
     const { dir, receipt } = readEntry(root, entry);
     if (seen.has(receipt.key)) throw new Error('duplicate source/cross batch execution'); seen.add(receipt.key);
@@ -824,6 +835,11 @@ export function assessNotebookBatches(root: string, runDir: string, runId: strin
         assertSourcePacket(dir, entry.origin_run_id, receipt, plan, sources, scope);
       }
 
+      // A family selector can resolve differently across a resumed run.
+      destination ??= checked.destination;
+      if (checked.destination !== destination) {
+        throw new Error('Batch receipts require one resolved reviewer model. Start a fresh review after changing the roster.');
+      }
       fresh &&= checked.fresh; families.push(checked.family); tokenEvidence.push(checked.token_evidence); findings.push(...report.blocking_issues);
       complete &&= report.coverage_status === 'complete' && !report.missing_dependencies.length; passes &&= report.verdict === 'PASS' && !report.blocking_issues.length;
       if (receipt.phase === 'source') {

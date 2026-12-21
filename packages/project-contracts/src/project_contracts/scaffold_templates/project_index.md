@@ -19,6 +19,7 @@ The session-start, reconnect, recovery, and approval-boundary protocol lives in 
 
 ## Core working surfaces
 
+- [project_charter.md](project_charter.md) defines the scope and constraints.
 - Human status entry: [research_plan.md#Current Status](research_plan.md#current-status)
 - Human notebook: [research_notebook.md](research_notebook.md)
 - Main research report entry point: [Main research report](#main-research-report)

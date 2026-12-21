@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -377,6 +378,9 @@ def _find_project_root(start: Path) -> Path:
     markers = (".git", "pyproject.toml", "Project.toml", "environment.yml")
     cur = start.resolve()
     while True:
+        if (cur / ".nullius").is_dir() or (
+                (cur / "project_charter.md").is_file() and (cur / "research_contract.md").is_file()):
+            return cur
         for m in markers:
             if (cur / m).exists():
                 return cur
@@ -500,7 +504,10 @@ def load_config_object(path: Path) -> dict:
     must have no duplicate keys (and a YAML config without an importable
     yaml module is an error, not "no config"); the top level must be a
     mapping."""
-    raw = _read_regular_file_bytes(path)
+    return _parse_config_bytes(path, _read_regular_file_bytes(path))
+
+
+def _parse_config_bytes(path: Path, raw: bytes) -> dict:
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError as e:
@@ -569,12 +576,23 @@ def find_config_path(seed_path: Path) -> Path | None:
 class TeamConfig:
     path: Path | None
     data: dict
+    source_identity: tuple[str, str] | None = None
 
     def feature_enabled(self, name: str, default: bool = True) -> bool:
         feats = self.data.get("features", {})
         if isinstance(feats, dict) and name in feats:
             return bool(feats.get(name))
         return default
+
+
+def review_config_identity(cfg: TeamConfig) -> str:
+    """Identify the same strict byte snapshot used to select the review route."""
+    if cfg.path is not None and cfg.source_identity is None:
+        raise ValueError("review configuration identity requires a strict snapshot")
+    target, digest = cfg.source_identity or (None, None)
+    return json.dumps({"mode": cfg.data["review_access_mode"],
+                       "path": str(cfg.path.absolute()) if cfg.path is not None else None,
+                       "target": target, "sha256": digest}, sort_keys=True, separators=(",", ":"))
 
 
 def load_team_config(seed_path: Path) -> TeamConfig:
@@ -597,7 +615,12 @@ def load_strict_team_config(seed_path: Path, *, project_root: Path | None = None
     # supply a missing project default but cannot override a nearer selection.
     if path is None and project_root is not None and seed_path.resolve() != project_root.resolve():
         return load_strict_team_config(project_root)
-    raw = load_config_object(path) if path is not None else None
+    raw, identity = None, None
+    if path is not None:
+        target = path.resolve(strict=True)
+        data = _read_regular_file_bytes(target)
+        raw = _parse_config_bytes(path, data)
+        identity = (str(target), hashlib.sha256(data).hexdigest())
     if raw is not None:
         mode = raw.get("review_access_mode", "packet_only")
         if mode not in ("packet_only", "full_access"):
@@ -625,7 +648,8 @@ def load_strict_team_config(seed_path: Path, *, project_root: Path | None = None
         if "allowed_local_import_roots" in isolation and (not isinstance(isolation["allowed_local_import_roots"], list)
                 or any(not isinstance(item, str) or not item.strip() for item in isolation["allowed_local_import_roots"])):
             raise ValueError("logic_isolation.allowed_local_import_roots must be a list of nonempty strings")
-    return build_team_config(path, raw)
+    cfg = build_team_config(path, raw)
+    return TeamConfig(cfg.path, cfg.data, identity)
 
 
 def build_team_config(path: Path | None, raw: dict | None) -> TeamConfig:

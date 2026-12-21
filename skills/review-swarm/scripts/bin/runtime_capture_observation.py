@@ -20,6 +20,7 @@ import sys
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
+from subprocess import Popen
 
 _LIVE: dict[int, tuple[object, subprocess.Popen]] = {}
 from complete_assistant_text import capture_profile, kimi_capture_files, validate_stream_report
@@ -82,7 +83,7 @@ def _member_prepare_process(token: object, kind: str, cmd: list[str], inputs: li
 def _member_bind_process(token: object, pending: object, proc: subprocess.Popen) -> None:
     state = _member_state(token)
     record = state["pending"].get(id(pending))
-    if record is None or record["token"] is not pending or not isinstance(proc, subprocess.Popen) or proc.pid <= 0:
+    if record is None or record["token"] is not pending or not isinstance(proc, Popen) or proc.pid <= 0:
         raise ValueError("unavailable: no actual member subprocess")
     record["proc"] = proc
 
@@ -270,8 +271,14 @@ def _prepare(cmd: list[str], *, context_tokens: int | None = None, backend: str 
     """Before Popen, freeze request bytes, caller policy and prior captures."""
     _validate_context_tokens(context_tokens)
     try:
-        system, prompt, output = (_flag(cmd, name) for name in ("--system-prompt-file", "--prompt-file", "--out"))
-        inputs = {"system": _identity(system), "prompt": _identity(prompt)}
+        # A backend may explicitly omit the system prompt. The remaining
+        # request still owns a report, a capture and a possible session ID.
+        paths = {}
+        if "--system-prompt-file" in cmd:
+            paths["system"] = _flag(cmd, "--system-prompt-file")
+        paths["prompt"] = _flag(cmd, "--prompt-file")
+        output = _flag(cmd, "--out")
+        inputs = {label: _identity(path) for label, path in paths.items()}
         # A successful no-op must not certify an author's preseeded report.
         # Fresh invocation directories are the current contract; an empty
         # failed-attempt output may still receive the existing empty retry.
@@ -279,7 +286,7 @@ def _prepare(cmd: list[str], *, context_tokens: int | None = None, backend: str 
             return None
         return {"nonce": object(), "cmd": list(cmd), "inputs": inputs, "backend": backend,
                 "capacity_policy": {"context_tokens": context_tokens} if context_tokens is not None else None,
-                "input_paths": [system, prompt], "output": output,
+                "input_paths": list(paths.values()), "output": output,
                 "working_directory": str(Path.cwd().resolve()),
                 "prior": set(Path(str(output) + ".attempts").glob("run.*")),
                 "runner": _identity(Path(cmd[1]).resolve())}
@@ -288,7 +295,7 @@ def _prepare(cmd: list[str], *, context_tokens: int | None = None, backend: str 
 
 
 def _bind(state: dict | None, proc: subprocess.Popen) -> None:
-    if state is not None and isinstance(proc, subprocess.Popen) and proc.pid > 0:
+    if state is not None and isinstance(proc, Popen) and proc.pid > 0:
         _LIVE[id(state)] = (state["nonce"], proc)
 
 
@@ -313,6 +320,25 @@ def _successful_budget(budget: dict, hashes: list[str]) -> None:
 def _unchanged_original_request(state: dict) -> None:
     if [_identity(p) for p in state["input_paths"]] != list(state["inputs"].values()):
         raise ValueError("unavailable: original request changed during invocation")
+
+
+def captured_session_id(root: Path, complete: dict) -> str | None:
+    """Read the session, when reported, from the validated capture protocol."""
+    session = None
+    if complete.get("protocol") == "opencode_review_stream_json":
+        session = complete.get("session_id")
+    elif complete.get("protocol") == "complete_assistant_text_v1":
+        session = json.loads((root / complete["terminal"]).read_text(encoding="utf-8")).get("session_id")
+    elif complete.get("protocol") == "kimi_prompt_stream_json":
+        records = (root / complete["stdout"]).read_text(encoding="utf-8").split("\n")
+        terminal = json.loads(next(line for line in reversed(records) if line.strip()))
+        if terminal.get("type") == "session.resume_hint":
+            session = terminal["session_id"]
+    if session is not None:
+        if not isinstance(session, str) or not session.strip():
+            raise ValueError("unavailable: malformed observed session identity")
+        return session.strip()
+    return None
 
 
 def _finish(state: dict | None, proc: subprocess.Popen) -> dict | None:
@@ -361,7 +387,8 @@ def _finish(state: dict | None, proc: subprocess.Popen) -> dict | None:
                 raise ValueError("unavailable: capture format does not match the invoked runner backend")
             files = _capture_files(root)
             complete_output = validate_stream_report(root, report)
-        capture = {"budget_relative": str(receipt.relative_to(state["output"].parent)),
+        capture = {"session_id": captured_session_id(root, complete_output),
+                   "budget_relative": str(receipt.relative_to(state["output"].parent)),
                    "budget_sha256": hashlib.sha256(_canonical(budget)).hexdigest(), "files": files,
                    "complete_output": complete_output}
     payload = {"kind": "runtime_capture_observation", "observation_id": str(uuid.uuid4()),
@@ -394,7 +421,7 @@ def _discard(state: dict | None) -> None:
 
 def verify_capture_observation(budget_path: Path | None, report_path: Path, input_sha256: list[str], expected_working_directory: str | None = None, expected_context_tokens: int | None = None, expected_backend: str | None = None) -> dict:
     _validate_context_tokens(expected_context_tokens)
-    if not isinstance(input_sha256, list) or len(input_sha256) != 2 or any(not isinstance(h, str) or len(h) != 64 or any(c not in "0123456789abcdef" for c in h) for h in input_sha256):
+    if not isinstance(input_sha256, list) or len(input_sha256) not in (1, 2) or any(not isinstance(h, str) or len(h) != 64 or any(c not in "0123456789abcdef" for c in h) for h in input_sha256):
         raise ValueError("unavailable: invalid complete original request hashes")
     sidecar = Path(str(report_path) + ".runtime-observation.json")
     try:
@@ -420,8 +447,11 @@ def verify_capture_observation(budget_path: Path | None, report_path: Path, inpu
             raise ValueError("unavailable: invalid runtime capacity policy")
     if expected_context_tokens is not None and policy != {"context_tokens": expected_context_tokens}:
         raise ValueError("unavailable: runtime observation capacity policy absent or mismatched")
+    fields = {"system", "prompt"} if len(input_sha256) == 2 else {"prompt"}
+    if set(payload["request"]) != fields:
+        raise ValueError("unavailable: runtime observation request mismatch")
     signed_hashes = sorted(v["sha256"] for v in payload["request"].values())
-    if not isinstance(input_sha256, list) or len(input_sha256) != 2 or sorted(input_sha256) != signed_hashes:
+    if sorted(input_sha256) != signed_hashes:
         raise ValueError("unavailable: runtime observation request mismatch")
     if expected_working_directory is not None and str(Path(expected_working_directory).resolve()) != payload.get("working_directory"):
         raise ValueError("unavailable: runtime observation working directory mismatch")

@@ -2,9 +2,9 @@
 
 Flags:
 
-- `--model SPEC` — **required, exactly one**, no default (`codex/default`,
-  `gemini/default`, `kimi/default`, `claude/<model>`, or an OpenCode
-  `provider/model`).
+- `--model SPEC` — **required, exactly one**. Prefer `family:<name>[:<tier>]`
+  with `--use-project-config` after checking [model selection](model-selection.md).
+  Authorized explicit routes are also accepted. This entry disables outer fallback.
 - `--artifact PATH` (repeatable), `--diff BASE..HEAD`, **or**
   `--extraction-request PATH` — mutually exclusive packet inputs. The first two
   are review targets. The last is a neutral locator/question list accepted only
@@ -97,18 +97,18 @@ Flags:
   primary source, correction source, correction-search record, source-provenance
   record, context, neutral extraction request, persisted system prompt, and
   persisted packet, plus the exact diff hash when applicable.
-- `--host-family FAMILY` — pass your own family to make the entry refuse when
-  `--model` resolves to it, pointing you to host-native sub-agent review instead
-  (mirrors "Host-aware execution" above).
+- `--host-family FAMILY` — conservatively reject matching primary routes after
+  resolving selectors. Passing this guard cannot establish model diversity.
 - `--max-prompt-bytes N` / `--max-prompt-chars N` — the launcher's prompt-size
   guard applied to the assembled inputs; an oversize packet is refused with the
   guard's message (no silent truncation).
-- `--use-project-config` — opt back into `.nullius/review-swarm.json`
-  auto-discovery; by default the entry sets `REVIEW_SWARM_NO_AUTO_CONFIG=1` so
-  runs are hermetic. With the flag, `REVIEW_SWARM_NO_AUTO_CONFIG` is removed for
+- `--use-project-config` — opt into `.nullius/review-swarm.json`
+  auto-discovery. User and project roster restrictions apply with or without
+  this flag. An assembled review rejects prompt or system replacement and
+  truncation. With the flag, `REVIEW_SWARM_NO_AUTO_CONFIG` is removed for
   the delegated run even when the caller's environment already sets it (the
   prior value is restored afterward), so the opt-in works under a suppressing
   environment too.
-- `--timeout-secs`, `--claude-live-capture`, `--expected-secs`, `--inactivity-secs`,
+- `--timeout-secs`, `--max-attempts`, `--context-tokens`, `--claude-live-capture`, `--expected-secs`, `--inactivity-secs`,
   `--inactivity-grace-secs`, `--backend-tool-mode`, `--<backend>-runner` — forwarded
   to the launcher unchanged. No implicit hard deadline is added by this entry.

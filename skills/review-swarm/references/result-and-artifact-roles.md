@@ -62,9 +62,13 @@ verification: its "confirm" can sit entirely inside the claimant's blind spot, b
 evidence may probe the wrong axis altogether. The reference-reproduction reviewer above is the special
 case where a published number anchors the check; the general contract covers any **load-bearing
 structural claim** — a claim about what a computed object *is* (its shape, degeneracy structure, scaling,
-sign structure, convergence behavior) on which downstream conclusions rest. For such a claim, at least
+sign structure, convergence behavior) on which downstream conclusions rest. For such a claim,
 at least two evidence lanes must independently construct or derive and execute the check,
-receiving **only the problem statement and the raw inputs** — never the claimant's answer, evidence selection, or initial judgment. Same or similar sound methods may count; method diversity, model-family diversity, execution independence and input independence are separate dimensions. An explicit project shared-failure risk may require a different mechanism that tests that risk. Record in `meta.json`
+receiving **only the problem statement, raw inputs and verified upstream inputs in scope** under
+[reviewer isolation](reviewer-isolation.md), never the claimant's answer, evidence selection, or initial judgment.
+Same or similar sound methods may count. Record their shared dependencies because
+method diversity, model-family diversity, execution independence and input independence are separate dimensions.
+An explicit project shared-failure risk may require a different mechanism that tests that risk. Record in `meta.json`
 **which axis the independent recomputation actually probed** (what it could have falsified); a
 recomputation whose probed axis does not intersect the claim's load-bearing axis leaves the swarm
 static-only for that claim, and it must be labeled as such rather than counted as a verification pass.

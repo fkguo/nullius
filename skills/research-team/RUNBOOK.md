@@ -13,7 +13,8 @@ Where to start:
 Portable installed-skill path for the commands below:
 
 ```bash
-export SKILL_DIR="${SKILL_DIR:-$(for r in "${CLAUDE_CONFIG_DIR:-$HOME/.claude}" "${CODEX_HOME:-$HOME/.codex}" "$HOME/.config/opencode" "$HOME/.kimi-code"; do [ -d "$r/skills/research-team" ] && echo "$r/skills/research-team" && break; done || true)}"
+export SKILL_DIR="${SKILL_DIR:-$(for r in "${CLAUDE_PLUGIN_ROOT:-}" "${CODEX_PLUGIN_ROOT:-}" "${CLAUDE_CONFIG_DIR:-$HOME/.claude}" "${CODEX_HOME:-$HOME/.codex}" "$HOME/.config/opencode" "$HOME/.kimi-code"; do if [ -n "$r" ] && [ -f "$r/skills/research-team/SKILL.md" ]; then echo "$r/skills/research-team"; exit 0; fi; done; root="$(nullius runtime path 2>/dev/null)" && echo "$root/skills/research-team" || true)}"
+: "${SKILL_DIR:?Set SKILL_DIR to the research-team skill directory}"
 ```
 
 ## Quick rerun commands
@@ -83,10 +84,15 @@ bash "${SKILL_DIR}/scripts/bin/run_draft_cycle.sh" \
   --member-a-system prompts/_system_draft_member_a.txt \
   --member-b-system prompts/_system_draft_member_b.txt \
   --member-c-system prompts/_system_draft_member_c_leader.txt \
+  --member-a-runner scripts/run_codex.sh \
+  --member-b-runner scripts/run_codex.sh \
+  --member-c-runner scripts/run_codex.sh \
   --require-convergence
 ```
 
 Notes:
+- The example assumes an authorized Codex CLI. For other approved runners, provide the corresponding paths and set the runner kinds explicitly for custom filenames.
+- If a draft member fails, check the per-member exits recorded at `draft_member_failed`. The cycle waits for all launched reviewers and skips convergence.
 - The draft packet includes a deterministic (heuristic) **Provenance / Uncertainty Risk Scan** section. Use it to quickly locate candidate statements about data provenance/sampling/uncertainties/weighting and enforce evidence-gating (do not infer missing details).
 
 ## Project stage (exploration vs development)
@@ -99,7 +105,7 @@ Notes:
 ## Review access mode (packet_only vs full_access)
 
 - Configure in `research_team_config.json`:
-  - `review_access_mode=packet_only`: reviewers use only the team packet (legacy/offline mode).
+  - `review_access_mode=packet_only`: the gate checks report consistency only. For the same inputs and tag, use `--resume` to recover missing seats. The runner checks both inputs and prior reports against `packet_review.json`. Preserve unbound reports and use a fresh tag if a review must start over.
   - `review_access_mode=full_access`: reviewers request file reads / command runs / network fetches via a leader proxy; every access is logged and gated.
   - `isolation_strategy=separate_worktrees|sequential_with_acl`: best-effort isolation for `full_access` runs (audited via evidence + gates).
 - Evidence files (full_access):
@@ -276,7 +282,7 @@ In projects scaffolded by `research-team`, use the navigation front door instead
   notebook. From the external project root:
 
   ```bash
-  nullius notebook review --model claude/opus --dependency <project-relative-path>
+  nullius notebook review --model <authorized-model-spec> --dependency <project-relative-path>
   nullius notebook check --json
   ```
 
@@ -571,7 +577,8 @@ cd /path/to/project
 BACKUP_DIR=".nullius/backups/prompts-$(date +%Y%m%d)"
 mkdir -p "$BACKUP_DIR"
 cp prompts/_system_member_a.txt prompts/_system_member_b.txt "$BACKUP_DIR/"
-SKILL_DIR="${SKILL_DIR:-$(for r in "${CLAUDE_CONFIG_DIR:-$HOME/.claude}" "${CODEX_HOME:-$HOME/.codex}" "$HOME/.config/opencode" "$HOME/.kimi-code"; do [ -d "$r/skills/research-team" ] && echo "$r/skills/research-team" && break; done || true)}"
+SKILL_DIR="${SKILL_DIR:-$(for r in "${CLAUDE_PLUGIN_ROOT:-}" "${CODEX_PLUGIN_ROOT:-}" "${CLAUDE_CONFIG_DIR:-$HOME/.claude}" "${CODEX_HOME:-$HOME/.codex}" "$HOME/.config/opencode" "$HOME/.kimi-code"; do if [ -n "$r" ] && [ -f "$r/skills/research-team/SKILL.md" ]; then echo "$r/skills/research-team"; exit 0; fi; done; root="$(nullius runtime path 2>/dev/null)" && echo "$root/skills/research-team" || true)}"
+: "${SKILL_DIR:?Set SKILL_DIR to the research-team skill directory}"
 cp "${SKILL_DIR}/assets/system_member_a.txt" prompts/_system_member_a.txt
 cp "${SKILL_DIR}/assets/system_member_b.txt" prompts/_system_member_b.txt
 diff -u "$BACKUP_DIR/_system_member_a.txt" prompts/_system_member_a.txt | head -40

@@ -16,10 +16,11 @@ Use this skill when you need to invoke `opencode` from shell scripts (review, dr
 ## Preconditions
 
 - `opencode` is installed: `command -v opencode`
+- Run `bash scripts/run_opencode.sh --check-client` offline to check that the selected client's `run` help lists `--format`, `--dir`, `--pure` and `-s`. Add `--start-server` to check the corresponding `serve` options without starting a server.
 - `python3` is version 3.10 or newer. Older runtimes are rejected before model invocation because the shared monotonic deadline must use the same reference across processes.
 - You are authenticated/configured for your target model provider in OpenCode.
 
-The runner uses the first `opencode` on `PATH`. Its `run` and `serve` options were checked with OpenCode 1.18.18 and 1.19.5. Model aliases can change their upstream routing; preserve the requested alias and require provider evidence for an exact executed-model claim. [OpenCode CLI reference](https://opencode.ai/docs/cli/)
+The runner uses the first `opencode` on `PATH`. Its `run` and `serve` help was checked with OpenCode 1.18.18 and 1.19.6. Model aliases can change their upstream routing. Preserve the requested alias and require provider evidence for an exact executed-model claim. [OpenCode CLI reference](https://opencode.ai/docs/cli/)
 
 ## Recommended: runner script (JSON parsing + fallback + retries)
 
@@ -52,7 +53,7 @@ bash "${SKILL_DIR}/scripts/run_opencode.sh" \
   - `--start-server` starts a local `opencode serve` process and attaches the run to it
 - If `--system-prompt-file` is provided, it is prepended to stdin before `--prompt-file` (separated by a blank line).
 - Workspace visibility is now explicit:
-  - Default is `--tool-mode none`, which runs OpenCode in an isolated temp directory.
+  - Default is `--tool-mode none`, which uses an empty working directory and configuration home, denies tools, and disables external plugins on requests and continuations. Use a compatible client. This is a client policy, not an operating-system sandbox. External `--attach`, custom agents and permission bypass require workspace mode.
   - Use `--tool-mode workspace` to expose a workspace via `--workspace-dir DIR` (defaults to the current cwd). This sets `opencode run --dir DIR`. Keep required inputs inside that directory; external-directory access can be rejected by the configured permissions. Permission refusal is distinct from a provider failure and must not trigger an identical retry.
   - `--skip-permissions` adds the current exposed `opencode run --auto` flag. Use it only for actions already explicitly authorized; workspace selection alone is not an authorization grant.
   - For a file deliverable: have the agent WRITE it to a file in DIR and read that file back (do not rely on stdout capture), and prefer INCREMENTAL writes (append each finding as it is established) so a token-cut run still leaves partial results on disk.
@@ -75,6 +76,8 @@ bash "${SKILL_DIR}/scripts/run_opencode.sh" \
 - `1`: Run failed after retry/fallback policy
 - `2`: Invalid arguments or missing prerequisites/files
 - `15`: Observed per-response token limit remains unresolved after the allowed continuation path
+- `124`: The runner's total deadline expired
+- `125`: The total call cap prevented another attempt, including a continuation
 
 Quota exhaustion, usage/auth failures and deterministic permission refusals stop without an identical retry. Preserve their diagnostics separately from transient rate limiting, empty output, length truncation and timeout.
 

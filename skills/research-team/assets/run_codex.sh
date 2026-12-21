@@ -21,6 +21,7 @@ MODEL=""
 REASONING_EFFORT=""
 MAX_RETRIES=6
 SLEEP_SECS=10
+BLIND_REPRODUCTION=0
 
 usage() {
   cat <<'EOF'
@@ -37,6 +38,7 @@ Options:
   --out PATH                 Required
   --max-retries N            Optional retry cap on failure / empty output (default: 6).
   --sleep-secs SECONDS       Optional base backoff seconds, exponential (default: 10).
+  --blind-reproduction       Suppress automatic project context and direct tools for proxy-only work.
 EOF
 }
 
@@ -49,6 +51,7 @@ while [[ $# -gt 0 ]]; do
     --out) OUT="$2"; shift 2;;
     --max-retries) MAX_RETRIES="$2"; shift 2;;
     --sleep-secs) SLEEP_SECS="$2"; shift 2;;
+    --blind-reproduction) BLIND_REPRODUCTION=1; shift;;
     -h|--help) usage; exit 0;;
     *) echo "Unknown arg: $1" >&2; usage; exit 2;;
   esac
@@ -92,7 +95,8 @@ fi
 tmp_stdin="$(mktemp)"
 tmp_stdout="$(mktemp)"
 tmp_stderr="$(mktemp)"
-trap 'rm -f "${tmp_stdin}" "${tmp_stdout}" "${tmp_stderr}"' EXIT
+tmp_last="$(mktemp)"
+trap 'rm -f "${tmp_stdin}" "${tmp_stdout}" "${tmp_stderr}" "${tmp_last}"' EXIT
 
 {
   echo "SYSTEM (follow strictly):"
@@ -104,7 +108,18 @@ trap 'rm -f "${tmp_stdin}" "${tmp_stdout}" "${tmp_stderr}"' EXIT
 
 mkdir -p "$(dirname "${OUT}")"
 
-cmd=( codex exec --sandbox read-only --skip-git-repo-check --output-last-message "${OUT}" )
+cmd=( codex exec --sandbox read-only --skip-git-repo-check )
+if [[ "${BLIND_REPRODUCTION}" == 1 ]]; then
+  # The parent supplies an empty working directory. Do not give the CLI an
+  # absolute project path through its output argument or load project tools.
+  cmd+=( --ephemeral --ignore-user-config --output-last-message "${tmp_last}"
+         -c project_doc_max_bytes=0 -c skills.include_instructions=false
+         -c features.memories=false -c features.shell_tool=false -c features.unified_exec=false
+         -c features.js_repl=false -c features.multi_agent=false -c features.apps=false
+         -c features.plugins=false -c 'mcp_servers={}' -c 'web_search="disabled"' )
+else
+  cmd+=( --output-last-message "${OUT}" )
+fi
 if [[ -n "${MODEL}" ]]; then
   cmd+=( --model "${MODEL}" )
 fi
@@ -120,6 +135,7 @@ attempt=1
 while true; do
   : >"${tmp_stdout}"
   : >"${tmp_stderr}"
+  : >"${tmp_last}"
   rm -f "${OUT}"
 
   set +e
@@ -127,6 +143,9 @@ while true; do
   code=$?
   set -e
 
+  if [[ "${BLIND_REPRODUCTION}" == 1 && ${code} -eq 0 && -s "${tmp_last}" ]]; then
+    cat "${tmp_last}" >"${OUT}"
+  fi
   if [[ ${code} -eq 0 && -s "${OUT}" ]]; then
     exit 0
   fi

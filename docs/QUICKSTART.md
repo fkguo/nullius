@@ -349,7 +349,7 @@ and limits. Link its registered artifact directly from the relevant human `##`
 section, then review the finished notebook:
 
 ```bash
-nullius notebook review --model claude/opus --dependency <project-relative-path>
+nullius notebook review --model <authorized-model-spec> --dependency <project-relative-path>
 nullius notebook check --json
 ```
 
@@ -421,6 +421,8 @@ the full default check, whose structural scope includes every current result.
 For a project that adopts the formal `research-team` cycle, the shell runner's default `host_native` mode supports `--preflight-only`; the shell cannot launch native host subagents. Actual member execution through this runner requires explicitly configured supported CLI runner kinds and paths. The current authenticated `full_access` execution-observation route is CLI-backed; ordinary native delegation or a successful preflight does not produce its acceptance evidence.
 
 For an enabled full-access independent reproduction gate, supply `--reproduction-packet <neutral-input-file>` to the team cycle or set `independent_reproduction.blind_packet` to its project-relative path in `research_team_config.json`. Put the question, conventions and complete original inputs there; omit candidate answers and candidate implementation. The cycle freezes it for both member stages with reproduction instructions, while other review steps retain the full candidate packet. Missing neutral input refuses dispatch. Every subsequent actual file read and command input still needs the fresh source assessor's blindness and method checks; selecting this route does not prove independence. Each member supplies complete source through `files_written`, then requests its execution. At least two accepted independent constructions are required, including when their sound method or family is shared.
+
+Set `independent_reproduction.comparison` to the project-relative comparison plan and select `INDEPENDENCE_ASSESSOR_SPEC` explicitly. Freeze the candidate and criteria before dispatch. Both original blind results must match every criterion and pass a fresh source assessment. See the [comparison format](../skills/research-team/references/member_transport.md).
 
 Capacity evidence requires an adjacent runtime observation of the actual successful invocation, including requests that fit the conservative byte bound. The local runtime binds the complete original request, actual report locator, working directory and captured bytes using its host authority; recalculating project artifact hashes cannot create that observation. Verification trusts the runtime and owning OS account, and does not authenticate provider truth or scientific correctness. Historical unsigned records remain readable, but cannot supply new capacity acceptance; they are never retrospectively signed.
 

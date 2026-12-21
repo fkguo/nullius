@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import sys
 import tempfile
 import textwrap
@@ -25,6 +26,15 @@ paper_reviser_edit = _load_module()
 
 
 class PaperReviserEditTests(unittest.TestCase):
+    def setUp(self) -> None:
+        # unittest discovery and standalone smoke runs may not load the suite's
+        # pytest fixtures. Keep all simulated identities local to each test.
+        home = tempfile.TemporaryDirectory()
+        self.addCleanup(home.cleanup)
+        env = mock.patch.dict(os.environ, {"HOME": home.name})
+        env.start()
+        self.addCleanup(env.stop)
+
     def _write_stub_runner(self, path: Path) -> None:
         path.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
         path.chmod(0o755)
@@ -423,10 +433,12 @@ class PaperReviserEditTests(unittest.TestCase):
             draft.write_text("A repeated sentence. " * 5 + "\n")
             runner = root / "unused.sh"
             self._write_stub_runner(runner)
-            for name, exit_code, expected in (("reviewed", 0, 0), ("unreviewed", 0, 1), ("failed", 1, 2)):
+            for name, exit_code, expected in (("reviewed", 0, 0), ("unreviewed", 0, 1), ("failed", 1, 2),
+                                               ("missing", 0, 1), ("duplicate", 0, 1), ("incomplete", 0, 1)):
                 out = root / name
                 argv = ["reviser", "--in", str(draft), "--out-dir", str(out), "--run-models", "--mode", "fast",
-                        "--max-rounds", "1", "--writer-model", "mock", "--auditor-model", "mock",
+                        "--max-rounds", "1", "--writer-backend", "claude", "--writer-model", "mock-writer",
+                        "--auditor-backend", "gemini", "--auditor-model", "mock-auditor",
                         "--claude-runner", str(runner), "--gemini-runner", str(runner)]
 
                 def backend(*, stage, out_file, **kwargs):
@@ -440,6 +452,10 @@ class PaperReviserEditTests(unittest.TestCase):
                         if name != "unreviewed":
                             audit += "\nCONTENT_PRESERVED: PASS\nREMOVAL_REVIEW: Removed four identical copies of the first sentence."
                         body = block("AUDIT_MD", audit) + block("VERIFICATION_REQUESTS_MD", "None")
+                        if name != "missing":
+                            requests = {"duplicate": '{"schema_version":1,"items":[{}],"items":[]}',
+                                        "incomplete": '{"schema_version":1,"items":[{}]}'}
+                            body += block("VERIFICATION_REQUESTS_JSON", requests.get(name, '{"schema_version":1,"items":[]}'))
                     out_file.write_text(body)
                     return exit_code if stage.startswith("auditor") else 0
 
@@ -449,6 +465,11 @@ class PaperReviserEditTests(unittest.TestCase):
                 if expected != 2:
                     self.assertEqual(run["deep_verifier_verdict"], "SKIPPED")
                     self.assertEqual(run["converged"], expected == 0)
+                    self.assertFalse(run["scientific_review_eligible"])
+                if name in {"missing", "duplicate", "incomplete"}:
+                    requests = json.loads((out / "verification_requests.json").read_text())
+                    self.assertEqual(requests["status"], "unavailable")
+                    self.assertNotIn("items", requests)
 
     def test_main_marks_full_document_latexdiff_missing_as_not_ready(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -682,7 +703,7 @@ class PaperReviserEditTests(unittest.TestCase):
                 captured["cmd"] = cmd
                 return 0
 
-            for family in ("codex", "opencode", "kimi"):
+            for family in paper_reviser_edit.BACKEND_FAMILIES:
                 runner = tmp / f"run_{family}.sh"
                 runner.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
                 sys_f = tmp / "sys.txt"
@@ -692,6 +713,7 @@ class PaperReviserEditTests(unittest.TestCase):
                 usr_f.write_text("usr", encoding="utf-8")
                 with mock.patch.object(paper_reviser_edit, "_run_cmd", side_effect=fake_run_cmd):
                     code = paper_reviser_edit._run_backend(
+                        project_root=tmp,
                         backend=family,
                         runners={family: runner},
                         model="some-model",
@@ -704,6 +726,7 @@ class PaperReviserEditTests(unittest.TestCase):
                 self.assertEqual(code, 0)
                 cmd = captured["cmd"]
                 self.assertEqual(cmd[:2], ["bash", str(runner)])
+                self.assertEqual("--no-fallback" in cmd, family in {"opencode", "kimi", "gemini"})
                 # Uniform four core flags for every family.
                 self.assertIn("--model", cmd)
                 self.assertEqual(cmd[cmd.index("--model") + 1], "some-model")
@@ -714,6 +737,7 @@ class PaperReviserEditTests(unittest.TestCase):
     def test_run_backend_rejects_unresolved_backend(self) -> None:
         with self.assertRaises(ValueError):
             paper_reviser_edit._run_backend(
+                project_root=Path.cwd(),
                 backend="codex",
                 runners={"claude": Path("/nope")},
                 model="m",
@@ -724,43 +748,83 @@ class PaperReviserEditTests(unittest.TestCase):
                 stage="stage",
             )
 
-    def test_main_accepts_cross_family_writer_and_auditor(self) -> None:
-        # A genuinely cross-family writer/auditor pair (codex writer, kimi auditor)
-        # runs end-to-end in stub mode once their runners are resolvable.
+    def test_stub_and_dry_runs_do_not_resolve_runners_or_issue_verdicts(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            tmp = Path(td)
-            input_tex = tmp / "fragment.tex"
-            input_tex.write_text("\\section{Intro}\nOld.\n", encoding="utf-8")
-            out_dir = tmp / "out"
-            # codex + kimi runners resolved via the generic sibling-skills probe.
-            codex_runner = tmp / "run_codex.sh"
-            kimi_runner = tmp / "run_kimi.sh"
-            self._write_stub_runner(codex_runner)
-            self._write_stub_runner(kimi_runner)
+            root = Path(td)
+            draft = root / "input.tex"
+            draft.write_text("A simple passage.\n")
+            for flag, mode in (("--stub-models", "stub"), ("--dry-run", "dry_run")):
+                out = root / mode
+                argv = ["reviser", "--in", str(draft), "--out-dir", str(out), flag]
+                with mock.patch.object(sys, "argv", argv), mock.patch.object(
+                        paper_reviser_edit, "_resolve_family_runner", side_effect=AssertionError):
+                    self.assertEqual(paper_reviser_edit.main(), 0)
+                run = json.loads((out / "run.json").read_text())
+                self.assertEqual(run["execution_mode"], mode)
+                self.assertEqual(run["stub"], mode == "stub")
+                self.assertFalse(run["scientific_review_eligible"])
+                self.assertFalse(run["converged"])
+                if mode == "stub":
+                    self.assertTrue(run["simulation_passed"])
+                    self.assertFalse(run["correction_convergence"]["converged"])
+                    self.assertEqual(run["auditor_verdict"], "SIMULATED")
+                    self.assertEqual(run["deep_verifier_verdict"], "SIMULATED")
+                    for artifact in ("audit.md", "deep_verification.md"):
+                        self.assertNotIn("VERDICT: READY", (out / artifact).read_text())
 
-            def fake_resolve(family: str) -> Path | None:
-                return {"codex": codex_runner, "kimi": kimi_runner}.get(family)
+    def test_deep_verification_rejects_route_replacement_and_model_reuse(self):
+        from argparse import Namespace
+        with tempfile.TemporaryDirectory() as td:
+            args = Namespace(writer_backend="opencode", writer_model="provider/write",
+                             auditor_backend="opencode", auditor_model="provider/check",
+                             fallback_auditor="off", secondary_deep_verify_backend="opencode",
+                             secondary_deep_verify_model="provider/deep", codex_verify=True,
+                             codex_model="deep", codex_config=["model=other"])
+            with self.assertRaisesRegex(ValueError, "route overrides"):
+                paper_reviser_edit._authorize_roles(args, Path(td))
+            args.codex_config = []
+            with self.assertRaisesRegex(ValueError, "distinct models"):
+                paper_reviser_edit._authorize_roles(args, Path(td))
+            args.secondary_deep_verify_model = "provider/second"
+            paper_reviser_edit._authorize_roles(args, Path(td))
 
-            argv = [
-                "paper_reviser_edit.py",
-                "--in",
-                str(input_tex),
-                "--out-dir",
-                str(out_dir),
-                "--stub-models",
-                "--writer-backend",
-                "codex",
-                "--auditor-backend",
-                "kimi",
-            ]
-            with mock.patch.object(sys, "argv", argv):
-                with mock.patch.object(paper_reviser_edit, "_resolve_family_runner", side_effect=fake_resolve):
-                    rc = paper_reviser_edit.main()
-
-            self.assertEqual(rc, 0)
-            run = json.loads((out_dir / "run.json").read_text(encoding="utf-8"))
-            self.assertEqual(run["models"]["writer"]["backend"], "codex")
-            self.assertEqual(run["models"]["auditor"]["backend"], "kimi")
+    def test_live_routes_require_explicit_distinct_authorized_models_before_dispatch(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            draft = root / "input.tex"
+            draft.write_text("A simple passage.\n")
+            policy = root / ".nullius" / "agents.json"
+            policy.parent.mkdir()
+            policy.write_text(json.dumps({"version": 1, "families": {
+                "disabled": {"runner": "opencode", "models": {"default": "provider/disabled"}, "available": False},
+                "blocked": {"runner": "codex", "models": {"default": "deep"}, "available": False},
+            }}))
+            routes = ["--writer-backend", "opencode", "--writer-model", "provider/write",
+                      "--auditor-backend", "opencode", "--auditor-model", "provider/audit"]
+            blocked = "provider/disabled"
+            cases = [[], routes, routes + ["--codex-model", "deep"],
+                     routes + ["--mode", "fast", "--fallback-auditor", "opencode"],
+                     routes + ["--mode", "fast", "--fallback-auditor", "opencode",
+                               "--fallback-auditor-model", "other/write"],
+                     routes + ["--mode", "fast", "--fallback-auditor", "opencode",
+                               "--fallback-auditor-model", blocked],
+                     routes + ["--no-codex-verify", "--secondary-deep-verify-backend", "opencode",
+                               "--secondary-deep-verify-model", blocked],
+                     routes + ["--mode", "fast", "--writer-model", blocked],
+                     routes + ["--mode", "fast", "--auditor-model", "family:disabled"],
+                     routes + ["--mode", "fast", "--auditor-model", "provider/write"],
+                     routes + ["--codex-model", "deep", "--codex-config", "model=other"]]
+            for index, case in enumerate(cases):
+                out = root / str(index)
+                argv = ["reviser", "--in", str(draft), "--out-dir", str(out), "--run-models", *case]
+                with self.subTest(args=case), mock.patch.object(sys, "argv", argv), mock.patch.object(
+                        paper_reviser_edit, "_resolve_family_runner", side_effect=AssertionError):
+                    self.assertEqual(paper_reviser_edit.main(), 2)
+                    run = json.loads((out / "run.json").read_text())
+                    self.assertEqual(run["execution_mode"], "live")
+                    self.assertFalse(run["scientific_review_eligible"])
+                    self.assertFalse(run["converged"])
+                    self.assertFalse(run["audit_routes"])
 
     def test_main_errors_when_selected_family_runner_missing(self) -> None:
         # Selecting a family whose runner cannot be resolved fails closed.
@@ -780,7 +844,9 @@ class PaperReviserEditTests(unittest.TestCase):
                 str(input_tex),
                 "--out-dir",
                 str(out_dir),
-                "--stub-models",
+                "--run-models", "--mode", "fast",
+                "--writer-backend", "codex", "--writer-model", "mock-writer",
+                "--auditor-model", "provider/mock-check",
                 "--auditor-backend",
                 "opencode",
                 "--claude-runner",
@@ -792,6 +858,129 @@ class PaperReviserEditTests(unittest.TestCase):
                 with mock.patch.object(paper_reviser_edit, "_resolve_family_runner", return_value=None):
                     rc = paper_reviser_edit.main()
             self.assertEqual(rc, 2)
+
+    def test_fallback_rechecks_authorization_and_records_the_actual_route(self) -> None:
+        def block(name, text):
+            return f"%%__CODEX_BLOCK__{name}__BEGIN__\n{text}\n%%__CODEX_BLOCK__{name}__END__\n"
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            draft = root / "fragment.tex"
+            draft.write_text("An example sentence.\n")
+            runner = root / "offline.sh"
+            self._write_stub_runner(runner)
+            policy = root / ".nullius" / "agents.json"
+            policy.parent.mkdir()
+
+            def set_policy(enabled):
+                policy.write_text(json.dumps({"version": 1, "families": {
+                    "backup": {"runner": "opencode", "models": {"default": "provider/backup"}, "available": enabled}
+                }}))
+
+            for revoke in (False, True):
+                set_policy(True)
+                out = root / f"run-{revoke}"
+                argv = ["reviser", "--in", str(draft), "--out-dir", str(out), "--mode", "fast", "--run-models",
+                        "--writer-backend", "opencode", "--writer-model", "provider/write",
+                        "--auditor-backend", "opencode", "--auditor-model", "provider/primary",
+                        "--fallback-auditor", "opencode", "--fallback-auditor-model", "family:backup"]
+                calls = []
+
+                def offline(cmd, *, stage, **kwargs):
+                    self.assertIn("--no-fallback", cmd)
+                    route = cmd[cmd.index("--model") + 1]
+                    calls.append(route)
+                    target = Path(cmd[cmd.index("--out") + 1])
+                    if stage == "readthrough":
+                        body = (block("READTHROUGH_MD", "DOCUMENT_MODE: paper_revision")
+                                + block("RISK_FLAGS_MD", "None") + block("GLOBAL_STYLE_NOTES_MD", "None"))
+                    elif stage == "writer":
+                        body = (block("CHANGES_MD", "No changes.") + block("OPEN_QUESTIONS_MD", "None")
+                                + block("CLEAN_TEX", draft.read_text()))
+                    elif route == "provider/primary":
+                        if revoke:
+                            set_policy(False)
+                        return 1
+                    else:
+                        self.assertEqual(route, "provider/backup")
+                        body = (block("AUDIT_MD", "VERDICT: READY\nCLAIM_STRENGTH: PASS\nNOVELTY_SUPPORT: NA\nCORRECTION_CONVERGENCE: PASS")
+                                + block("VERIFICATION_REQUESTS_MD", "None")
+                                + block("VERIFICATION_REQUESTS_JSON", '{"schema_version":1,"items":[]}'))
+                    target.write_text(body)
+                    return 0
+
+                with mock.patch.object(sys, "argv", argv), mock.patch.object(
+                        paper_reviser_edit, "_resolve_family_runner", return_value=runner), mock.patch.object(
+                        paper_reviser_edit, "_run_cmd", side_effect=offline):
+                    self.assertEqual(paper_reviser_edit.main(), 2 if revoke else 0)
+                run = json.loads((out / "run.json").read_text())
+                self.assertEqual(run["converged"], not revoke)
+                self.assertEqual(calls[:4], ["provider/write"] * 2 + ["provider/primary"] * 2)
+                self.assertEqual(calls[4:], [] if revoke else ["provider/backup"])
+                self.assertEqual([a["model"] for a in run["audit_routes"]], calls[2:])
+
+    def test_explicit_deep_and_secondary_models_and_timeout_scope(self) -> None:
+        def block(name, text):
+            return f"%%__CODEX_BLOCK__{name}__BEGIN__\n{text}\n%%__CODEX_BLOCK__{name}__END__\n"
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            draft = root / "fragment.tex"
+            draft.write_text("An example sentence.\n")
+            runner = root / "offline.sh"
+            self._write_stub_runner(runner)
+            policy = root / ".nullius" / "agents.json"
+            policy.parent.mkdir()
+            policy.write_text(json.dumps({"version": 1, "families": {
+                "checker": {"runner": "codex", "models": {"default": "local-check"}},
+                "secondary": {"runner": "opencode", "models": {"default": "provider/secondary"}},
+            }}))
+            for timeout in (False, True):
+                out = root / f"run-{timeout}"
+                argv = ["reviser", "--in", str(draft), "--out-dir", str(out), "--run-models",
+                        "--writer-backend", "opencode", "--writer-model", "provider/write",
+                        "--auditor-backend", "opencode", "--auditor-model", "provider/audit",
+                        "--codex-model", "family:checker", "--codex-timeout-policy", "allow-secondary",
+                        "--secondary-deep-verify-backend", "opencode",
+                        "--secondary-deep-verify-model", "family:secondary"]
+                calls = []
+
+                def offline(cmd, **kwargs):
+                    route = cmd[cmd.index("--model") + 1]
+                    calls.append(route)
+                    if cmd[0] == "mock-codex":
+                        self.assertEqual(route, "local-check")
+                        if timeout:
+                            raise paper_reviser_edit.subprocess.TimeoutExpired(cmd, 1)
+                        target = Path(cmd[cmd.index("--output-last-message") + 1])
+                        body = block("DEEP_VERIFICATION_MD", "VERDICT: READY")
+                    else:
+                        self.assertIn("--no-fallback", cmd)
+                        target = Path(cmd[cmd.index("--out") + 1])
+                        if route == "provider/write" and "readthrough" in target.name:
+                            body = (block("READTHROUGH_MD", "DOCUMENT_MODE: paper_revision")
+                                    + block("RISK_FLAGS_MD", "None") + block("GLOBAL_STYLE_NOTES_MD", "None"))
+                        elif route == "provider/write":
+                            body = (block("CHANGES_MD", "No changes.") + block("OPEN_QUESTIONS_MD", "None")
+                                    + block("CLEAN_TEX", draft.read_text()))
+                        elif route == "provider/secondary":
+                            body = block("DEEP_VERIFICATION_SECONDARY_MD", "VERDICT: READY")
+                        else:
+                            body = (block("AUDIT_MD", "VERDICT: READY\nCLAIM_STRENGTH: PASS\nNOVELTY_SUPPORT: NA\nCORRECTION_CONVERGENCE: PASS")
+                                    + block("VERIFICATION_REQUESTS_MD", "None")
+                                    + block("VERIFICATION_REQUESTS_JSON", '{"schema_version":1,"items":[]}'))
+                    target.write_text(body)
+                    return paper_reviser_edit.subprocess.CompletedProcess(cmd, 0, "", "")
+
+                with mock.patch.object(sys, "argv", argv), mock.patch.object(
+                        paper_reviser_edit, "_resolve_family_runner", return_value=runner), mock.patch.object(
+                        paper_reviser_edit.shutil, "which", return_value="mock-codex"), mock.patch.object(
+                        paper_reviser_edit.subprocess, "run", side_effect=offline):
+                    self.assertEqual(paper_reviser_edit.main(), 0)
+                run = json.loads((out / "run.json").read_text())
+                self.assertEqual(run["scientific_review_eligible"], not timeout)
+                self.assertEqual(run["deep_verifier_verdict"], "NOT_READY" if timeout else "READY")
+                self.assertEqual(calls, ["provider/write"] * 2 + ["provider/audit", "local-check", "provider/secondary"])
 
     def test_skill_docs_and_marketplace_describe_new_contracts(self) -> None:
         skill_dir = Path(__file__).resolve().parents[2]

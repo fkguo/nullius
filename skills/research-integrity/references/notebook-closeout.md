@@ -3,14 +3,11 @@ Command, script and asset paths in this reference are relative to the `research-
 ## Human-notebook closeout
 
 In both file and engine mode, structural notebook links and current full-text
-content review are separate requirements. After rewriting the scientific account
-and refreshing its automatic block, execute `nullius notebook review --model claude/opus`
+content review are separate requirements. Finish the user-maintained scientific account, then execute `nullius notebook review --model <authorized-model-spec>`
 with repeated `--dependency <project-relative-path>` for required supporting files.
 It runs a real reviewer through the existing review-swarm launcher in bounded calls, with a
 default hard 1200-second timeout and no automatic reviewer retry. `--timeout-secs <N>`
-sets a different hard limit. Freeze the complete UTF-8 notebook, including the
-automatic block, and declared dependency SHA-256 from actual bytes, including
-uncommitted edits; commit and section stamps do not bind those edits.
+sets a different hard limit. Freeze the complete UTF-8 notebook, including any historical blocks, and hash all declared dependencies from their actual bytes, including uncommitted edits. Lifecycle commands leave notebook text untouched.
 
 Before notebook closeout, require source-anchored reasons on derivation
 completeness, logical consistency, symbols, definitions, assumptions and

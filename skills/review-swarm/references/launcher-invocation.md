@@ -2,26 +2,29 @@ Command, script and asset paths in this reference are relative to the `review-sw
 
 ## Quick start (reviewer selection and family evidence)
 
-Select the intended models explicitly and map their exact model identifiers in an agents file when
-family attribution is required. Same-family native reviews stay separate unless deliberately executed
-as CLI seats for aggregation (see [Host-aware execution](execution-and-identity.md)). Wired routes are `claude/...`,
-`codex/...`, `gemini/...`, `kimi/...`, and any OpenCode `provider/model`. The examples below suggest
-routes from each host; the route labels alone do not prove the executed families:
-
-- From a **Claude** host → `codex/...`, `gemini/...`, `zhipuai-coding-plan/glm-5.2` (not `claude/...`).
-- From a **Codex** host → `claude/...`, `gemini/...`, `zhipuai-coding-plan/glm-5.2` (not `codex/...`).
-- From an **OpenCode/GLM** host → `claude/...`, `codex/...`, `gemini/...` (not the OpenCode lane).
-
-Example, driven from a Claude host (three non-Claude reviewers):
+Check [model selection](model-selection.md) and [host-aware execution](execution-and-identity.md).
+Set `REVIEW_MODELS` to a comma-separated list of permitted `family:<name>` selectors from the
+active roster, sufficient for the required quorum. Use a fresh directory for every review.
+Reserve unused output names, including any backend overrides, phase outputs and
+capture paths. A single assembled review cannot redirect the generated output.
+A command-line model selection replaces the configured model selection.
+A prompt limit in either unit replaces the configured limit. Specify one
+unit per invocation. Empty selectors, duplicate configuration keys and
+empty review inputs stop dispatch.
+Each reported backend session may belong to only one seat across phases and retries.
+An unobserved session supplies no evidence of separation. A modified report,
+runtime observation or captured original invalidates its seat before aggregation.
+The packet must supply the evidence or authorized access needed to assess the actual source.
+`--review-target` binds bytes for freshness without adding material to any prompt.
 
 ```bash
 python3 scripts/bin/run_multi_task.py \
-  --out-dir /tmp/cross_family_review \
+  --out-dir /path/to/review \
   --system /path/to/reviewer_system.md \
   --prompt /path/to/packet.md \
-  --models codex/default,gemini/default,zhipuai-coding-plan/glm-5.2 \
-  --agents-file /path/to/agents.json \
-  --check-review-contract
+  --review-target /path/to/artifact \
+  --models "${REVIEW_MODELS:?}" \
+  --check-review-contract --check-convergence
 ```
 
 Choose the intended reviewer models explicitly. Verify actual identity and input/method independence
@@ -29,7 +32,9 @@ before crediting the review; there is no automatic family rotation to rely on.
 
 ## Observe long verification calls
 
-For an independent derivation or recomputation of comparable scope, start with
+Before dispatch, define the exact acceptance conditions or tolerance justified by the
+intended use, exclusions, expected duration, observation interval, retry and resource
+limits. Stop once those conditions are met. For a recomputation of comparable scope, start with
 at least the main execution's elapsed time. Allow extra time for a slower
 model, full source reading, and the required output. Use the same seat across
 observation intervals. The launcher defaults to `--timeout-secs 0`. Supply a
@@ -46,7 +51,9 @@ Keep partial output for diagnosis and use the terminal receipt for acceptance.
 continuations after an observed `reason: "length"`. These share the seat's
 deadline and stay within one launcher invocation. The runner publishes the
 complete final response and preserves earlier material and continuation inputs
-as diagnostics. An exhausted continuation path reports `response_token_limit`.
+as diagnostics. A response still truncated after the allowed continuations
+reports `response_token_limit`. A deadline or total call cap that prevents
+continuation has a separate [budget failure](fallback-and-outages.md).
 Use a model with a confirmed larger response budget, or split a complex task
 into independently checkable parts with their own full premises and receipts.
 Reassemble and check the result on the original domain. A resumed seat counts
@@ -55,24 +62,19 @@ cause of an incomplete result unknown.
 
 ## Convergence check
 
-```bash
-python3 scripts/bin/run_multi_task.py \
-  --out-dir /tmp/multi_review \
-  --system /path/to/system.md \
-  --prompt /path/to/task.md \
-  --models codex/default,gemini/default,zhipuai-coding-plan/glm-5.2 \
-  --check-convergence \
-  --check-review-contract \
-  --agents-file /path/to/agents.json \
-  --convergence-threshold 0.8
-```
+`--check-convergence` records the following fields under `meta.json` → `convergence`.
 
-`--check-convergence` reports lexical similarity (Jaccard) for eligible, completed reviews.
-The `converged` flag needs at least two such reviews, the declared family quorum
-(`quorum_satisfied`), agreement on their explicit verdicts (`verdict_agreement`) and the
-configured similarity threshold. Opposing verdicts remain visible even when the reports use
-nearly identical wording. Two negative reviews may agree. The score cannot decide acceptance
-or justify rerunning a reviewer solely for a different choice of words.
+| Field | Interpretation |
+| --- | --- |
+| `panel_complete` | At least two requested seats and a distinct eligible report for every seat. One unavailable or excluded seat makes the requested panel incomplete even if the family count is sufficient. |
+| `quorum_satisfied` | Completed eligible family count meets the configured minimum. |
+| `review_consensus` | `approved`, `rejected`, `disagreement` or `incomplete` from explicit checked verdicts. A unanimous rejection has `verdict_agreement: true` and `converged: false`. |
+| `converged` | Complete panel, family quorum and unanimous READY or PASS. This describes reviewer approval on the bound inputs only. |
+| `similarity`, `lexical_threshold_met` | Diagnostic Jaccard overlap and comparison with `--convergence-threshold`. Neither changes approval or justifies another call. |
+| `scientific_acceptance` | Always `not_assessed`. Verify claims, coverage, method and input independence separately. |
+
+Exit zero records successful delivery, including negative verdicts. Check the current
+[freshness report](gate-loop-and-freshness.md) and whether it covers the actual target.
 
 Apply the [gate-loop discipline](gate-loop-and-freshness.md) to the actual evidence, blockers
 and dispositions. Unknown identities, unchecked contracts and unavailable roster entries

@@ -61,7 +61,7 @@ the check inline in the response or notebook entry, in the order:
 For the *machine* record that gates `nullius approve` (see below),
 run `nullius integrity-record` after the narrative is written:
 
-The current v1 machine receipt accepts M1–M7 only. Record M8 in the
+The current machine receipt (`schema_version: 2`) binds `approval_id`, `project_identity_sha256`, `run_id`, `gate_id` and `packet_sha256`. Only M1–M7 enter the receipt. Record M8 in the
 narrative at its pre-computation trigger; do not pass M8 to `--modes`
 or `--skip` until the receipt schema explicitly supports it.
 
@@ -87,16 +87,19 @@ fail-closed pattern as the `HARNESS_INVOCATION_REQUIRED` anchor gate —
 the *existence* of the receipt is machine-enforced, the *content* of
 your check is your judgment.
 
-Skip semantics for environments that need to bypass the gate (e.g.
-historical project replay): `NULLIUS_INTEGRITY_VERIFY=skip`.
-`NODE_ENV=test` skips by default to keep existing test suites green.
+For A1–A4, `NULLIUS_INTEGRITY_VERIFY=skip` disables the receipt check.
+Test mode also skips it unless `NULLIUS_INTEGRITY_VERIFY=on` forces verification.
+Skipping the check creates no durable receipt.
+
+A5 always requires a matching receipt, including under `NODE_ENV=test` or
+`NULLIUS_INTEGRITY_VERIFY=skip`. A historical or differently bound receipt cannot satisfy it.
 
 ## Recovery from a caught failure
 
 If a check surfaces a failure, do not cross the boundary. Fix it,
 then re-walk the affected modes only. Re-run `nullius
-integrity-record` for the same `approval_id` — the latest receipt
-wins, the prior entry stays in the JSONL for audit. The fix gets a
+integrity-record` for the same `approval_id` — the latest valid receipt matching the current binding
+applies, the prior entry stays in the JSONL for audit. The fix gets a
 brief note in the narrative record so the next reader can see what
 was caught and what was changed.
 

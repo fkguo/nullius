@@ -41,3 +41,20 @@ if a.models=="claude/failure":sys.exit(1)
         "--project-root", str(proj), "--tag", tag, "--member-a", str(ev_a), "--member-b", str(ev_b),
         "--runner", str(launcher), "--model", model, "--context-tokens", "1000000", "--context-bytes", "800000", "--out", str(out)], cwd=proj, capture_output=True, text=True)
     return proc, out
+
+
+def blind_report(results='{"aggregate":"42","estimate":"42.0001"}'):
+    from test_convergence_gate_json import _team_report
+    text = _team_report(deriv_comp="unavailable", comp_comp="unavailable")
+    return text.replace("## Verdict", f"Blind results: {results}\n\n## Verdict")
+
+
+def prepare_comparison(project):
+    config = project / "research_team_config.json"
+    cfg = json.loads(config.read_text())
+    cfg.setdefault("independent_reproduction", {})["comparison"] = "comparison.json"
+    config.write_text(json.dumps(cfg))
+    (project / "comparison.json").write_text(json.dumps({
+        "candidate": "withheld.json", "criteria": {"aggregate": {"mode": "exact"},
+            "estimate": {"mode": "absolute", "tolerance": "0.0001", "error_scale": "0.001"}}}))
+    (project / "withheld.json").write_text('{"aggregate":"42","estimate":"42.0000"}')

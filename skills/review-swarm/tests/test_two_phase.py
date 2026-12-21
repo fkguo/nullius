@@ -571,6 +571,27 @@ class TwoPhaseFlowTests(unittest.TestCase):
             *extra,
         ]
 
+    def test_empty_second_phase_retries_with_frozen_criteria(self):
+        with tempfile.TemporaryDirectory() as td:
+            out, system, prompt, scope, runner = self._base_paths(Path(td))
+            _write_two_phase_stub(runner)
+            script = runner.read_text().replace(
+                "if grep -q", 'echo "$prompt" >> "$0.calls"\nif grep -q'
+            ).replace(
+                "  cat >\"$" + "{out}\" <<'PHASE2_PAYLOAD'",
+                '  if [[ ! -f "$0.once" ]]; then touch "$0.once"; : > "$out"; exit 0; fi\n'
+                '  cat >"$out" <<\'PHASE2_PAYLOAD\''
+            )
+            runner.write_text(script)
+            argv = self._argv(out, system, prompt, scope, runner, "--retry-empty-output", "1")
+            self.assertEqual(_run_main_with_argv(self.mod, argv), 0)
+            first, second, retry = Path(str(runner) + ".calls").read_text().splitlines()
+            self.assertNotEqual(first, second)
+            self.assertEqual(second, retry)
+            meta = json.loads((out / "meta.json").read_text())
+            self.assertTrue(meta["agents"][0]["success"])
+            self.assertEqual(meta["review_input_freshness"]["status"], "FRESH")
+
     def test_two_phase_happy_path(self):
         with tempfile.TemporaryDirectory() as td:
             td_path = Path(td)
@@ -600,7 +621,7 @@ class TwoPhaseFlowTests(unittest.TestCase):
 
             meta = json.loads((out_dir / "meta.json").read_text(encoding="utf-8"))
             self.assertEqual(meta["success_count"], 1)
-            self.assertEqual(meta["two_phase"], {"enabled": True, "scope_prompt": str(scope.resolve())})
+            self.assertEqual(meta["two_phase"], {"enabled": True, "scope_prompt": str(scope.absolute())})
             agent = meta["agents"][0]
             self.assertTrue(agent["success"])
             self.assertTrue(agent["contract_ok"])
@@ -837,6 +858,11 @@ TXT
 
             meta = json.loads((out_dir / "meta.json").read_text(encoding="utf-8"))
             self.assertEqual(meta["success_count"], 2)
+            self.assertEqual(meta["review_input_freshness"]["status"], "FRESH")
+            entries = json.loads((out_dir / "inputs/review_input_manifest.json").read_text())["file_inputs"]
+            for kind in ("phase1_prompt", "phase1_criteria", "phase2_prompt"):
+                self.assertEqual({e["index"] for e in entries if e["kind"] == kind}, {0, 1})
+            self.assertIn(str(scope.absolute()), {e["path"] for e in entries if e["kind"] == "scope_prompt"})
             for agent in meta["agents"]:
                 info = agent["two_phase"]
                 self.assertTrue(info["criteria_ok"])
@@ -929,8 +955,7 @@ TXT
             self.assertTrue(input_errors)
             self.assertIn("--fallback-mode", input_errors[-1].get("error", ""))
 
-    def test_two_phase_stale_final_output_is_removed_on_phase1_failure(self):
-        """A reused out-dir must not leak a stale phase-2 output into the result."""
+    def test_two_phase_rejects_prior_outputs_without_overwriting_them(self):
         with tempfile.TemporaryDirectory() as td:
             td_path = Path(td)
             out_dir, system, prompt, scope, runner = self._base_paths(td_path)
@@ -945,13 +970,11 @@ TXT
             code = _run_main_with_argv(self.mod, self._argv(out_dir, system, prompt, scope, runner))
             self.assertEqual(code, 2)
 
-            self.assertFalse(stale_final.exists())
-            self.assertFalse(stale_phase1.exists())
+            self.assertEqual(stale_final.read_text(), _PHASE2_COMPLIANT)
+            self.assertEqual(stale_phase1.read_text(), _PHASE1_VALID)
             meta = json.loads((out_dir / "meta.json").read_text(encoding="utf-8"))
-            agent = meta["agents"][0]
-            self.assertEqual(agent["failure_reason"], "phase1_command_failed")
-            self.assertIsNone(agent["verdict"])
-            self.assertTrue(agent["blank_output"])
+            self.assertEqual(meta["status"], "input_error")
+            self.assertIn("already exists", meta["error"])
 
     def test_project_config_cannot_enable_two_phase(self):
         """two_phase/scope_prompt in review-swarm.json are ignored: CLI-flag-only opt-in."""

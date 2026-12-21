@@ -4,7 +4,9 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 const source = readFileSync(new URL('../workflows/derivation_verify.js', import.meta.url), 'utf8')
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor
-const execute = new AsyncFunction('args', 'agent', 'parallel', 'phase', 'log', source.replace('export const meta =', 'const meta ='))
+const executeHost = new AsyncFunction('args', 'agent', 'parallel', 'phase', 'log', source.replace('export const meta =', 'const meta ='))
+// This injected test callback returns objects only and never exposes tools.
+const execute = (args, agent, ...rest) => executeHost(args, Object.assign(agent, { blind: agent }), ...rest)
 const axes = ['input','execution','construction','applicability','diagnostic']
 async function check(kind, requireRisk = false) {
   let calls = []
@@ -27,6 +29,8 @@ async function check(kind, requireRisk = false) {
     if (kind !== 'missing') assert(packet.every(d => d.derivation === complete && d.derivation.includes('FULL_FINAL_ANCHOR')))
     assert(packet.every(d => d.transport.request.prompt.includes(claim.statement)))
     assert(packet.every(d => JSON.parse(d.transport.raw_output).canonical_answer === '42'))
+    if (kind === 'judge-outage') return null
+    if (kind === 'no-majority') return { majority_answer: '', majority_size: 0, majority_indices: [], adjudicated_matches_majority: false }
     const assessment = packet.map((d, index) => ({ index, observed_method: 'exact addition from raw operands',
       input_independent: kind !== 'polluted', execution_independent: true, construction_independent: true,
       method_applicable: true, diagnostic: true, unresolved_defects: [],
@@ -57,6 +61,11 @@ async function check(kind, requireRisk = false) {
   }
   const result = await execute({context:'Neutral raw inputs only.',max_iter:0,claims:[claim]},agent,fs=>Promise.all(fs.map(f=>f())),()=>{},()=>{})
   assert.equal(result.matrix[0].converged, ['accepted','risk-accepted','transport-anchors-allowed','crlf-accepted'].includes(kind))
+  if (kind === 'judge-outage') {
+    assert.equal(result.matrix[0].status, 'unavailable')
+    assert.match(result.matrix[0].failure_reason, /no complete object/)
+    return result
+  }
   if (!result.matrix[0].converged) {
     assert.equal(result.matrix[0].agreed_answer, null)
     assert.equal(result.matrix[0].adjudicated_correct, null)
@@ -65,11 +74,13 @@ async function check(kind, requireRisk = false) {
   assert.equal(calls.filter(x=>x.options.label.startsWith('verify:')).length,2)
   return result
 }
+await check('judge-outage')
 await check('accepted')
 await check('different-hints-same-method',true)
 await check('risk-accepted',true)
 await check('polluted')
-await check('failed')
+assert.equal((await check('failed')).matrix[0].status, 'unavailable')
+assert.equal((await check('no-majority')).matrix[0].status, 'unconverged')
 await check('missing')
 console.log('6 Native script host-protocol behavior cases passed; installed Workflow platform unavailable.')
 await check('blank-reason')
@@ -93,6 +104,11 @@ async function checkOriginalClaimRetention(failure) {
       outer = false
       const rows = await Promise.all(tasks.map(task => task()))
       if (failure === 'host-null') rows[1] = null
+      if (failure === 'changed-row') rows[1].derivation_records[0].transport.raw_output = 'changed'
+      if (failure === 'changed-claim') claims[1].statement = 'Changed question.'
+      if (failure === 'changed-verdict') saved.get('compare:failed-original').majority_answer = 'different'
+      if (failure === 'changed-lane') saved.get('verify:failed-original#0').derivation = 'changed'
+      if (failure === 'circular-verdict') saved.get('compare:failed-original').outliers = saved.get('compare:failed-original')
       return rows
     }
     return Promise.all(tasks.map(task => task()))
@@ -111,7 +127,18 @@ async function checkOriginalClaimRetention(failure) {
           source_span: d.derivation, reason: 'Mock examiner inspects the actual complete raw-operand construction and successful invocation for ' + axis,
         }])) })) }
   }
-  const result = await execute({context:'Neutral raw inputs only.',max_iter:0,claims},agent,hostParallel,()=>{},()=>{})
+  const saved = new Map()
+  const hostAgent = async (...args) => {
+    const d = await agent(...args)
+    saved.set(args[1].label, d)
+    return d
+  }
+  const result = await execute({context:'Neutral raw inputs only.',max_iter:0,claims},hostAgent,hostParallel,()=>{},()=>{})
+  if (failure === 'changed-claim') {
+    assert.equal(result.converged, 0)
+    assert(result.matrix.every(r => r.status === 'unavailable' && !r.independent_confirmations))
+    return result
+  }
   assert.equal(result.total_claims, 2)
   assert.equal(result.matrix.length, 2)
   assert.deepEqual(result.matrix.map(row => row.claim), claims.map(c => c.id))
@@ -131,6 +158,8 @@ async function checkOriginalClaimRetention(failure) {
 }
 await checkOriginalClaimRetention('throw')
 await checkOriginalClaimRetention('host-null')
+for (const mutation of ['changed-row','changed-claim','changed-verdict','changed-lane','circular-verdict'])
+  await checkOriginalClaimRetention(mutation)
 console.log('2 original-claim failure-retention behavior cases passed; no failed original claim omitted or accepted.')
 
 await check('metadata-construction')
@@ -277,7 +306,7 @@ async function checkNativeCapturedRecords() {
   const { row, packet } = await packetRun(() => ({}), { transport: { captured_records: { 'attempt_1.events.jsonl': '{"type":"result"}' } } })
   assert.equal(row.converged, true)
   for (const record of packet.records) {
-    assert.deepEqual(Object.keys(record.transport).sort(), ['execution_id', 'exit_code', 'raw_output', 'request'])
+    assert.deepEqual(Object.keys(record.transport).sort(), ['execution_id', 'exit_code', 'raw_output', 'request', 'tool_exposure'])
     assert.deepEqual(Object.fromEntries(Object.entries(record).map(([k, v]) => [k, JSON.stringify(v).split(PACKET_ANCHOR).length - 1]).filter(([, n]) => n > 0)), { derivation: 1, transport: 1 })
   }
 }
@@ -320,7 +349,7 @@ for (const decimal_semantics of ['exact', 'approximate']) {
   const { row, packet } = await packetRun(() => ({}), {}, v => {v.adjudication_reason = 'Regroup the two exact inputs.'}, { decimal_semantics })
   assert.equal(row.converged, true)
   assert.equal(row.adjudication_reason, 'Regroup the two exact inputs.')
-  assert.equal(row.cross_family_confirmations, 1)
+  assert.equal(row.cross_family_confirmations, 0)
   assert(packet.text.includes(`Decimal literals in this claim are ${decimal_semantics}.`))
   assert(packet.records.every(d => d.transport.request.prompt.includes(`Decimal literals in this claim are ${decimal_semantics}.`)))
 }
@@ -381,3 +410,32 @@ console.log('Missing and blank required risks rejected before Native dispatch.')
   assert.equal(failed.matrix[0].total_derivations, 2)
 }
 console.log('Native claim identity, duplicate keys, unavailable diagnostics and executed methods passed.')
+
+{
+  let calls = 0
+  const invoke = async () => { calls++ }
+  const claim = { id: 'neutral', statement: 'Compute the sum.', report_format: 'integer' }
+  const parallel = fs => Promise.all(fs.map(f => f()))
+  const missing = await executeHost({claims:[claim], blind:true}, invoke, parallel, ()=>{}, ()=>{})
+  assert.match(missing.matrix[0].failure_reason, /agent.blind/)
+  const files = await execute({claims:[{...claim, verified_inputs:[]}]}, invoke, parallel, ()=>{}, ()=>{})
+  assert.match(files.matrix[0].failure_reason, /verified_inputs/)
+  assert.equal(calls, 0)
+  const accepted = (await check('accepted')).matrix[0]
+  assert.equal(accepted.cross_family_confirmations, 0)
+  assert.deepEqual(accepted.independence_evidence.model_family_diversity, [])
+  assert(accepted.derivation_records.every(d => d.transport.tool_exposure === 'host_prompt_only'))
+}
+console.log('Native non-browsing capability and unknown family checks passed.')
+
+for (const supports of [false, null, 'true', true]) {
+  const { row } = await packetRun(() => ({}), {}, v => {
+    v.independence_assessments[0].answer_support = {
+      supports_canonical_answer: supports, reason: 'The concluding step agrees with the stated integer.',
+      source_span: '37+5=42',
+    }
+  })
+  assert.equal(row.converged, supports === true)
+  assert.equal(row.independent_confirmations, supports === true ? 2 : 0)
+}
+console.log('Native matrix freshness and contradictory answer support controls passed.')

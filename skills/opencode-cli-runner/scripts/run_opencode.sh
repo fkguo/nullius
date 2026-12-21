@@ -411,7 +411,14 @@ while [[ $# -gt 0 ]]; do
 done
 
 if [[ "$CHECK_CLIENT" == 1 ]]; then
-  exec python3 "$(dirname "${BASH_SOURCE[0]}")/client_compat.py" check opencode "run" --format --dir
+  check_client=(python3 "${PROCESS_BUDGET%/*}/client_compat.py" check opencode)
+  "${check_client[@]}" run --format --dir --pure -s
+  if [[ "${START_SERVER}" -eq 1 ]]; then
+    server_flags=(--hostname --port)
+    if [[ "${TOOL_MODE}" == "none" ]]; then server_flags+=(--pure); fi
+    "${check_client[@]}" serve "${server_flags[@]}"
+  fi
+  exit 0
 fi
 
 if [[ -z "${PROMPT_FILE}" || -z "${OUT}" ]]; then
@@ -554,6 +561,7 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
   echo "continue_on_length: ${CONTINUE_ON_LENGTH}"
 
   cmd=(opencode run --format json)
+  if [[ "${TOOL_MODE}" == "none" ]]; then cmd+=(--pure); fi
   if [[ -n "${MODEL}" ]]; then
     cmd+=(-m "${MODEL}")
   fi
@@ -586,6 +594,7 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
   echo -n "command: "; print_shell_cmd "${cmd[@]}"; echo
   if [[ -n "${MODEL}" && "${NO_FALLBACK}" -ne 1 ]]; then
     fallback_cmd=(opencode run --format json)
+    if [[ "${TOOL_MODE}" == "none" ]]; then fallback_cmd+=(--pure); fi
     if [[ -n "${AGENT}" ]]; then
       fallback_cmd+=(--agent "${AGENT}")
     fi
@@ -684,6 +693,19 @@ if [[ "${TOOL_MODE}" == "workspace" ]]; then
 else
   run_dir="${tmp_dir}/isolated_workspace"
   mkdir -p "${run_dir}"
+  # Deny tools on the actual client and its continuations. A remote server
+  # would read its own policy, so it cannot attest to this local restriction.
+  if [[ -n "${ATTACH_URL}" || -n "${AGENT}" || "${SKIP_PERMS}" -eq 1 ]]; then
+    echo "External --attach, --agent and --skip-permissions require --tool-mode workspace" >&2
+    exit 2
+  fi
+  unset OPENCODE_CONFIG OPENCODE_CONFIG_DIR
+  export XDG_CONFIG_HOME="${tmp_dir}/isolated_config"
+  mkdir -p "${XDG_CONFIG_HOME}"
+  export OPENCODE_DISABLE_PROJECT_CONFIG=1 OPENCODE_DISABLE_CLAUDE_CODE=1
+  export OPENCODE_DISABLE_EXTERNAL_SKILLS=1 OPENCODE_DISABLE_CLAUDE_CODE_PROMPT=1
+  export OPENCODE_CONFIG_CONTENT='{"permission":{"*":"deny"},"instructions":[],"share":"disabled"}'
+  export OPENCODE_PERMISSION='{"*":"deny"}'
 fi
 
 if [[ "${START_SERVER}" -eq 1 ]]; then
@@ -692,9 +714,11 @@ if [[ "${START_SERVER}" -eq 1 ]]; then
   fi
   server_stdout="${tmp_dir}/opencode_server.stdout.log"
   server_stderr="${tmp_dir}/opencode_server.stderr.log"
-  python3 "${PROCESS_BUDGET}" run --state "${BUDGET_STATE}" --unmetered \
+  server_cmd=(opencode serve --hostname "${SERVER_HOSTNAME}" --port "${SERVER_PORT}")
+  if [[ "${TOOL_MODE}" == "none" ]]; then server_cmd+=(--pure); fi
+  python3 "${PROCESS_BUDGET}" run --state "${BUDGET_STATE}" --unmetered --cwd "${run_dir}" \
     --stdout "${server_stdout}" --stderr "${server_stderr}" -- \
-    opencode serve --hostname "${SERVER_HOSTNAME}" --port "${SERVER_PORT}" &
+    "${server_cmd[@]}" &
   server_pid=$!
   set +e
   wait_for_tcp_port "${SERVER_HOSTNAME}" "${SERVER_PORT}" "30" "${server_pid}"
@@ -790,6 +814,7 @@ run_once() {
   local continued_session=""
 
   cmd=(opencode run --format json)
+  if [[ "${TOOL_MODE}" == "none" ]]; then cmd+=(--pure); fi
   if [[ "${use_model}" -eq 1 && -n "${MODEL}" ]]; then
     cmd+=(-m "${MODEL}")
   fi
@@ -835,6 +860,7 @@ run_once() {
       fi
       continued_session="${sid}"
       local -a cont_cmd=(opencode run --format json -s "${sid}")
+      if [[ "${TOOL_MODE}" == "none" ]]; then cont_cmd+=(--pure); fi
       if [[ "${use_model}" -eq 1 && -n "${MODEL}" ]]; then
         cont_cmd+=(-m "${MODEL}")
       fi
@@ -860,11 +886,6 @@ run_once() {
       next_offset="$(file_size_bytes "${raw_file}")"
       run_process "${raw_file}" "${stderr_file}" "${continuation_prompt}" 1 "${cont_cmd[@]}" || cmd_code=$?
       cont=$((cont + 1))
-      if [[ "${cmd_code}" -eq 125 ]]; then
-        # No further call can run. Classify the last observed length cut.
-        cmd_code=0
-        break
-      fi
       response_offset="${next_offset}"
       [[ "${cmd_code}" -eq 0 ]] || break
       local continuation_parse=0
@@ -1071,6 +1092,10 @@ if [[ -n "${MODEL}" ]]; then
     print_failure "OpenCode response token limit exhausted for model '${MODEL}'."
     exit "${RESPONSE_LIMIT_EXIT}"
   fi
+  if [[ "${primary_rc}" -eq 124 || "${primary_rc}" -eq 125 ]]; then
+    print_failure "OpenCode runner budget exhausted for model '${MODEL}'."
+    exit "${primary_rc}"
+  fi
 
   if [[ "${NO_FALLBACK}" -eq 1 ]]; then
     print_failure "OpenCode run failed with model '${MODEL}' and fallback is disabled."
@@ -1089,7 +1114,9 @@ if [[ -n "${MODEL}" ]]; then
   fi
 
   print_failure "OpenCode fallback run (default model) failed."
-  if [[ "${fallback_rc}" -eq "${RESPONSE_LIMIT_EXIT}" ]]; then exit "${RESPONSE_LIMIT_EXIT}"; fi
+  case "${fallback_rc}" in
+    "${RESPONSE_LIMIT_EXIT}"|124|125) exit "${fallback_rc}" ;;
+  esac
   exit 1
 fi
 
@@ -1100,5 +1127,7 @@ if [[ "${single_rc}" -eq 0 ]]; then
 fi
 
 print_failure "OpenCode run failed."
-if [[ "${single_rc}" -eq "${RESPONSE_LIMIT_EXIT}" ]]; then exit "${RESPONSE_LIMIT_EXIT}"; fi
+case "${single_rc}" in
+  "${RESPONSE_LIMIT_EXIT}"|124|125) exit "${single_rc}" ;;
+esac
 exit 1

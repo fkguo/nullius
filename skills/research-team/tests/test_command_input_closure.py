@@ -165,3 +165,12 @@ def test_member_packet_rejects_current_helper_or_data_after_real_offline_proxy(t
         validate_original_transport(evidence, project)
     with pytest.raises(ValueError, match='stale|changed|mismatch'):
         assessment_packet(sources, {'member_a': a, 'member_b': b}, project)
+
+
+@pytest.mark.parametrize('source', ['import os\nos.fork()', 'import os\nos.execv(program, args)',
+                                    'import os\nos.posix_spawn(program, args, env)', 'import ctypes',
+                                    'from ctypes import CDLL'])
+def test_unobserved_process_and_native_operations_are_unavailable(tmp_path, source):
+    entry = write(tmp_path, 'entry.py', source)
+    with pytest.raises(ValueError, match="unavailable"):
+        local_source_closure([entry], tmp_path)

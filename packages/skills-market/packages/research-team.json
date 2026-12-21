@@ -13,6 +13,8 @@
   ],
   "source_path": "skills/research-team/SKILL.md",
   "depends_on": {
+    "derivation-verify": ">=0.1.0 <0.2.0",
+    "review-swarm": ">=0.1.0 <0.2.0",
     "citation-triangulation": ">=0.1.0 <0.2.0",
     "literature-workflows": ">=0.1.0 <0.2.0"
   },

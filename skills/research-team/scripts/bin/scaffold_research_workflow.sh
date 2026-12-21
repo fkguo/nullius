@@ -120,6 +120,11 @@ else
     $([[ "${FORCE}" -eq 1 ]] && printf '%s' -- '--force')
 fi
 
+if [[ "${WITH_HEP_PROVIDER}" -eq 1 ]]; then
+  copy_template "${ASSETS_DIR}/hep_workspace_template.json" "${ROOT}/.hep/workspace.json"
+  copy_template "${ASSETS_DIR}/hep_mappings_template.json" "${ROOT}/.hep/mappings.json"
+fi
+
 if [[ "${VARIANT}" != "full" ]]; then
   echo "[done] minimal scaffold created in: ${ROOT}"
   exit 0
@@ -136,10 +141,6 @@ mkdir -p "${ROOT}/knowledge_graph" "${ROOT}/mechanisms"
 # it must not re-render or override those baseline documents. See
 # scripts/check-scaffold-authority.mjs, which locks this single authority.
 
-if [[ "${WITH_HEP_PROVIDER}" -eq 1 ]]; then
-  copy_template "${ASSETS_DIR}/hep_workspace_template.json" "${ROOT}/.hep/workspace.json"
-  copy_template "${ASSETS_DIR}/hep_mappings_template.json" "${ROOT}/.hep/mappings.json"
-fi
 copy_template "${ASSETS_DIR}/team_packet_template.txt" "${ROOT}/prompts/_team_packet.txt"
 copy_template "${ASSETS_DIR}/system_member_a.txt" "${ROOT}/prompts/_system_member_a.txt"
 copy_template "${ASSETS_DIR}/system_member_b.txt" "${ROOT}/prompts/_system_member_b.txt"
@@ -149,6 +150,10 @@ copy_template "${ASSETS_DIR}/system_draft_member_c_leader.txt" "${ROOT}/prompts/
 copy_template "${ASSETS_DIR}/prompts_readme_template.md" "${ROOT}/prompts/README.md"
 copy_template "${ASSETS_DIR}/system_member_c_numerics.txt" "${ROOT}/prompts/_system_member_c_numerics.txt"
 copy_template "${ASSETS_DIR}/scan_dependency_rules_template.json" "${ROOT}/scan_dependency_rules.json"
+refresh_team_config=0
+if [[ ! -e "${ROOT}/research_team_config.json" || "${FORCE}" -eq 1 ]]; then
+  refresh_team_config=1
+fi
 copy_template "${ASSETS_DIR}/research_team_config_template.json" "${ROOT}/research_team_config.json"
 copy_template "${ASSETS_DIR}/run_full_cycle.sh" "${ROOT}/scripts/run_full_cycle.sh"
 copy_template "${ASSETS_DIR}/run_autopilot.sh" "${ROOT}/scripts/run_autopilot.sh"
@@ -185,6 +190,7 @@ do
   fi
 done
 
+if [[ "${refresh_team_config}" -eq 1 ]]; then
 python3 - "${ROOT}/research_team_config.json" "${WITH_HEP_PROVIDER}" <<'PY'
 from __future__ import annotations
 import json
@@ -203,8 +209,9 @@ if isinstance(data, dict):
     data["scaffold_variant"] = "full"
 path.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 PY
+fi
 
-if [[ "${SKIP_PREFLIGHT}" -eq 1 && -f "${ROOT}/research_team_config.json" ]]; then
+if [[ "${refresh_team_config}" -eq 1 && "${SKIP_PREFLIGHT}" -eq 1 && -f "${ROOT}/research_team_config.json" ]]; then
   python3 - "${ROOT}/research_team_config.json" <<'PY'
 from __future__ import annotations
 import json

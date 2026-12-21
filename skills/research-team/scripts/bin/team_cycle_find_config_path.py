@@ -13,16 +13,11 @@ def main() -> int:
 
     try:
         sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
-        from team_config import find_config_path  # type: ignore
-    except Exception:
-        # Fallback: no config discovery (warn-only by omission).
-        return 0
-
-    try:
-        notes = args.notes.resolve()
-        p = find_config_path(notes)
-    except Exception:
-        return 0
+        from team_config import load_strict_team_config
+        p = load_strict_team_config(args.notes.resolve()).path
+    except Exception as error:
+        print(f"unavailable review configuration: {error}", file=sys.stderr)
+        return 2
 
     if p is not None and p.is_file():
         # Resolve ONCE at discovery: the runner exports this path

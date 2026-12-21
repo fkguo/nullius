@@ -14,7 +14,7 @@ def _runner_kind(value: object, default: str, allowed: set[str]) -> str:
     if kind == "subagent":
         kind = "host_native"
     if kind not in allowed:
-        kind = default
+        raise ValueError(f"unsupported member runner {kind!r}")
     return kind
 
 
@@ -62,12 +62,14 @@ def main() -> int:
         claude_system = str(mb.get("claude_system_prompt", "")).strip()
         member_a_effort = _reasoning_effort(ma, data)
         member_b_effort = _reasoning_effort(mb, data)
-        # Tab-separated so downstream can safely parse empty values.
-        print(f"{member_a_kind}\t{member_b_kind}\t{claude_system}\t{member_a_effort}\t{member_b_effort}")
+        # A non-whitespace delimiter preserves the empty prompt column in Bash.
+        if any(char in claude_system for char in "\x1f\r\n"):
+            raise ValueError("invalid member system prompt path")
+        print("\x1f".join((member_a_kind, member_b_kind, claude_system, member_a_effort, member_b_effort)))
         return 0
-    except Exception:
-        print("host_native\thost_native\t\thigh\thigh")
-        return 0
+    except Exception as exc:
+        print(f"Invalid member settings: {exc}", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":

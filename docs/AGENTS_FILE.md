@@ -4,7 +4,7 @@ Cross-family review and verification skills (`review-swarm`, `derivation-verify`
 
 The agents file is that single update point. It is a plain JSON file describing the family → runner → model-string mapping plus a policy block for honest degradation when too few families are available.
 
-Three consumers read it today, each with its own self-contained parser (deliberately no shared library; the example template below is the shared parsing fixture that keeps the parsers aligned):
+Review and derivation share the review launcher’s parser. The idea panel validates the same fixture separately. The following entry points accept an explicit file.
 
 - `skills/review-swarm/scripts/bin/run_multi_task.py` (`--agents-file`)
 - `skills/derivation-verify/scripts/run_multi_backend.py` (`--agents-file`)
@@ -14,23 +14,17 @@ The five CLI runner skills (`claude-cli-runner`, `codex-cli-runner`, `gemini-cli
 
 ## Discovery Order
 
-Each consumer resolves the agents file in this order; the first hit wins:
+For review-swarm and derivation-verify, the first available source supplies model tiers.
 
-1. An explicit CLI flag (`--agents-file PATH` for review-swarm and derivation-verify; `--roster PATH` for idea-pairwise-match). Highest priority; also the only source honored when auto-discovery is disabled (see below).
-2. Project level: `<project>/.nullius/agents.json`, where `<project>` is found by walking up to the first directory containing `.git` — review-swarm and derivation-verify walk up from the current working directory (the same walk `review-swarm` already uses for `review-swarm.json`); idea-pairwise-match walks up from its materials directory, so the roster follows the campaign the materials belong to rather than wherever the command happened to be invoked from.
-3. User level: `~/.nullius/agents.json`.
-4. Nothing found: the run proceeds with the built-in default, which is equivalent to a pure-native configuration.
+1. An explicit `--agents-file PATH`.
+2. The project’s `.nullius/agents.json`. Search upward from the working directory to the nearest roster, harness or Git root. This works for projects initialized without Git. A worktree without a roster at or below its Git boundary uses the user file, even if its parent checkout has a project roster.
+3. The user’s `~/.nullius/agents.json`.
 
-**A missing discovered file is never an error.** (An explicit `--agents-file` / `--roster` path that does not exist is an input error in all three consumers.) Every consumer must behave exactly as it did before the agents file existed: explicit model specs keep working, and nothing degrades or warns. Only `family:` specs (which cannot be resolved without a file) are rejected in that case.
+Without a roster, explicit CLI models remain usable but earn no declared family identity. A family selector requires a roster. A missing explicit file or malformed applicable roster stops dispatch. The idea panel selects its roster from `--roster PATH`, then the project containing its materials, then the user directory.
 
-**A malformed file IS an error.** If a discovered or explicitly named file exists but fails to parse or violates the schema, the run stops with an input error rather than silently continuing with a partial or empty configuration.
+**Disabling a family applies across layers.** The review launcher checks unavailable families in the user, project and explicitly selected files before dispatch, including direct models, dedicated routes, configured aliases and automatic fallback. A higher-priority mapping cannot re-enable a disabled family. Unknown provider aliases cannot be authenticated from names alone. Choose a configured model and check its actual execution record.
 
-Auto-discovery (steps 2 and 3) is disabled by environment variable so that tests and child launcher processes stay hermetic:
-
-- `review-swarm`: `REVIEW_SWARM_NO_AUTO_CONFIG=1` (the same switch that already disables `review-swarm.json` auto-discovery).
-- `derivation-verify`: `DERIVATION_VERIFY_NO_AUTO_CONFIG=1`.
-
-An explicit `--agents-file` flag still works when auto-discovery is disabled.
+`REVIEW_SWARM_NO_AUTO_CONFIG=1` suppresses optional review settings only. It leaves identity and authorization active for single reviews, notebook checks and reproduction assessors. Use an isolated home and project for tests. For a single configured review, use `review_one.py --use-project-config --model family:<name>` with the review inputs. A declared `--host-family` also excludes matching selectors and mapped destinations.
 
 ## Schema (version 1)
 
@@ -101,7 +95,7 @@ Resolution uses the agents file: the family's runner picks the execution route, 
 
 An agent requested through a `family:` spec never participates in `run_multi_task.py`'s optional backend fallback (`--fallback-mode`): the caller asked for that specific family, and an unusable family is honestly absent, never substituted. Such a skipped fallback is recorded in the trace as `fallback_skipped_family_spec`; rerun the same family or drop it explicitly instead.
 
-Explicit model specs (`codex/gpt-5.6-terra`, `zhipuai-coding-plan/glm-5.2`, ...) always keep working and always take priority over anything the agents file says: the file only supplies mappings, it never overrides an explicit argument.
+Explicit IDs select the requested model subject to the same dispatch permissions.
 
 ## Availability and Honest Degradation
 
@@ -114,14 +108,14 @@ When the number of usable families is below `cross_family_minimum`, the run itse
 - `independence.participating_families`: the distinct families that actually produced output.
 - `independence.declared_available_families`: the families usable on this machine (declared available in the file AND runner executable present).
 - `independence.absent_families`: declared families that did not participate in this run (including those declared `available: false`).
-- `independence.below_minimum` (participating families below the minimum in review-swarm; usable families below the minimum in derivation-verify) plus the policy fields, so a reader can see that a degraded round was known to be degraded when it ran.
+- `independence.below_minimum` (participating families below the minimum in either launcher, with machine availability separately recorded) plus the policy fields, so a reader can see that a degraded round was known to be degraded when it ran.
 
 The independence field set is identical on every path, including the pure-native missing-file path. Without an agents file, the declaration-relative fields (`declared_available_families`, `absent_families`, `cross_family_minimum`, `below_minimum`, `when_below_minimum`) are `null`: "nothing was declared", which is deliberately distinct from an empty list ("everything declared participated").
 
 This is the configuration form of an existing principle (stated in `review-swarm`; `numerical-reliability-gate` has the analogous independent-evidence floor and cross-LLM ceiling): single-model agreement is the floor, cross-family agreement is the ceiling — a degraded round is allowed, but it must be labeled as what it is.
 
-Family attribution for the independence record works on the resolved execution, not on wording: a spec resolved from `family:gpt` and an explicit `codex/gpt-5.6-terra` count as the same family when the model string matches an agents-file tier. Beyond that, derivation-verify maps runners used by exactly one declared family to that family, matches opencode model strings by their `provider/` prefix, and lets anything the file cannot attribute keep its runner label as the family name (the pre-agents-file behavior); review-swarm credits only exact model-string matches against a declared tier and treats every other lane as unattributed (recorded as `family_unknown`, no independence credit). In `derivation-verify`, a host-declared native family tag goes through the same mapping: a host tagging its own derivations `codex` and a CLI derivation attributed to the `gpt` family are one physical family, so they can never count as two independent families in the cross-family gate. A native tag the file cannot attribute at all (for example the gateway alias `opencode`, which several declared families may sit behind) is dropped from the gate visibly (`native_dropped` in the matrix row) rather than kept under an unattributed label, where it could sit beside a roster-attributed CLI family and count one physical family twice.
+Both verification launchers require an exact configured runner and model match for CLI family credit. A provider prefix, an unmatched ID or an arbitrary label cannot establish independence. Count a family once across its tiers and keep family, construction method and input independence separate. Native evidence requires the host’s own observation. A submitted JSON report alone cannot establish execution.
 
 ## Example Template
 
-An annotated, copyable template lives at [`docs/examples/agents.example.json`](examples/agents.example.json). It is also the shared parsing fixture across the consumers' test suites, which is what keeps the self-contained parsers behaviorally aligned. Copy it to `~/.nullius/agents.json`, replace the model strings with the ones your locally installed CLIs accept, and delete or adjust the `available: false` entries to match your machine.
+An annotated, copyable template lives at [`docs/examples/agents.example.json`](examples/agents.example.json). It is also the shared parsing fixture across the consumers' test suites, which is what keeps the shared launcher and separate panel parser behaviorally aligned. Copy it to `~/.nullius/agents.json`, replace the model strings with the ones your locally installed CLIs accept, and delete or adjust the `available: false` entries to match your machine.

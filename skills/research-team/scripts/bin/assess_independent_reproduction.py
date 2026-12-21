@@ -11,18 +11,28 @@ from pathlib import Path
 SKILLS = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(SKILLS / "research-team/scripts/gates"))
 sys.path.insert(0, str(SKILLS / "derivation-verify/scripts"))
-from check_independent_reproduction import MEMBERS, _collect_member_sources, _safe_tag, assessment_packet
+sys.path.insert(0, str(SKILLS / "review-swarm/scripts/bin"))
+from check_independent_reproduction import MEMBERS, _collect_member_sources, _safe_tag, assessment_packet, assessment_request
 from run_multi_backend import MultiTaskRunner, comparison_object, _DEFAULT_RUNNER
 from request_capacity import request_budgets, validate_request_bytes, validate_request_capacity
+from run_multi_task import authorize_model
 
 
 ASSESSOR_SYSTEM = (
         "You are a fresh independent source reviewer, separate from both reproduction authors. "
         "Read the exact evidence, source, input visibility and execution records. Evaluate whether each "
         "member actually constructed/derived and executed a check from the neutral problem and raw inputs. "
-        "Same/similar method names, model families, hashes and legitimate libraries do not disqualify. "
+        "Repository readability alone neither proves nor defeats input independence. Check actual "
+        "exposure, including commands, inferred answers, undeclared file access and injected context. "
+        "Reject indirect discovery of the target even if a computation also prints the right result. "
+        "An exact copy pointing to transport.final.prompt denotes the text at zero-based Unicode "
+        "offsets [start,end) in that lane plus suffix. Read it there. Same/similar method names, model families, "
+        "hashes and legitimate libraries do not disqualify. "
         "Copied implementations/answers, original-code reruns, contaminated input framing, known relevant "
-        "defects and non-diagnostic checks do. Check method preconditions and diagnostic power substantively; "
+        "defects and non-diagnostic checks do. Verify each Blind results value follows from the original "
+        "execution or complete derivation. Check that the declared fields cover the target and tolerances "
+        "resolve the relevant error. Reject omissions and unsupported values. "
+        "Check method preconditions and diagnostic power substantively. "
         "author assertions and no-defect checkboxes are insufficient. Missing evidence means unavailable. "
         "Return ONLY JSON with methods (array of method descriptions), families (array, unknown if absent), "
         "independence_assessments (one record for index 0 and 1). Each record: index, input_independent, "
@@ -38,6 +48,12 @@ ASSESSOR_SYSTEM = (
         "evidence:[{index:0,source_span:exact construction_body excerpt,reason:substantive analysis}, "
         "{index:1,source_span:exact construction_body excerpt,reason:substantive analysis}]}]. Distinguish a legitimate "
         "library from reuse of the claimant computation; unaddressed shared code prevents confirmation. "
+        "For every external project source locator include dependency_verification inside its record. "
+        "Supply source_sha256 from sources, exact source_span from the external_source_inputs transport "
+        "entry, verification (current proof or exact prior evidence and its validity for these bytes), "
+        "scope (actual task, conditions and limits), shared_risk (remaining common failures and how they "
+        "are addressed), outside_target (boolean), unresolved_defects (array). Approval is specific to "
+        "this use. Reject a target implementation or an unverified, inapplicable or stale dependency. "
         "Also read the exact project requirements. "
         "If requires_method_diversity is true, return exactly one assessment of the member pair. "
         "Copy method_diversity_risk verbatim into risk and explain the mechanisms in method_analysis. Return "
@@ -57,10 +73,9 @@ def main() -> int:
     p.add_argument("--tag", required=True)
     p.add_argument("--member-a", type=Path, required=True)
     p.add_argument("--member-b", type=Path, required=True)
-    p.add_argument("--model", default="claude/opus")
+    p.add_argument("--model", required=True, help="One authorized model or family selector.")
     p.add_argument("--runner", type=Path, default=_DEFAULT_RUNNER, help="Explicit launcher path, including deterministic offline witnesses.")
     p.add_argument("--timeout-secs", type=int, default=0, help="Hard deadline in seconds (0: no hard deadline).")
-    p.add_argument("--live-capture", action="store_true", help="Preserve actual Claude events, terminal result and usage receipt.")
     p.add_argument("--context-bytes", type=int, default=None)
     p.add_argument("--context-tokens", type=int, default=200000)
     p.add_argument("--out", type=Path, required=True)
@@ -70,6 +85,7 @@ def main() -> int:
     from team_config import load_strict_team_config
     try:
         cfg = load_strict_team_config(a.notes, project_root=a.project_root)
+        a.model = authorize_model(a.model, start=a.project_root.resolve())
     except (ValueError, OSError, UnicodeError) as error:
         print(f"UNAVAILABLE: review configuration invalid: {error}", file=sys.stderr)
         return 1
@@ -88,7 +104,7 @@ def main() -> int:
         print(f"UNAVAILABLE: cannot read complete assessment inputs: {e}", file=sys.stderr)
         return 1
 
-    prompt = json.dumps(packet, ensure_ascii=False)
+    prompt = json.dumps(assessment_request(packet), ensure_ascii=False, separators=(",", ":"))
     try:
         budgets = request_budgets(a.context_tokens, a.context_bytes)
         validate_request_bytes(ASSESSOR_SYSTEM, prompt, budgets)
@@ -97,7 +113,7 @@ def main() -> int:
         return 1
     runner = MultiTaskRunner(runner_path=a.runner, work_dir=a.out.parent / "independence_assessor",
                              timeout=a.timeout_secs, tools=False, config=None,
-                             live_capture=a.live_capture or a.model.startswith("claude/"),
+                             live_capture=True,
                              context_tokens=budgets["context_tokens"], context_bytes=budgets["context_bytes"])
     result = comparison_object(runner.run(a.model, ASSESSOR_SYSTEM, prompt, "source-assessment"))
     if not result:

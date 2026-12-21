@@ -128,3 +128,39 @@ def test_behaviour_recovers_on_later_attempt(tmp_path: Path) -> None:
     assert proc.returncode == 0, proc.stderr
     assert state.read_text().strip() == "2", "should stop retrying once output is non-empty"
     assert (tmp_path / "out.md").read_text() == "ok"
+
+
+def test_blind_route_keeps_project_paths_out_of_cli_arguments(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    scratch = tmp_path / "empty"
+    project.mkdir()
+    scratch.mkdir()
+    cli = tmp_path / "codex"
+    cli.write_text(
+        '#!/usr/bin/env bash\nset -eu\n'
+        'printf "%s\\n" "$@" >argv.txt\n'
+        'cat >stdin.txt\n'
+        'while [[ "$1" != --output-last-message ]]; do shift; done\n'
+        'printf "anonymous report\\n" >"$2"\n')
+    cli.chmod(0o755)
+    env = {**os.environ, "TMPDIR": str(scratch), "PATH": str(tmp_path) + os.pathsep + os.environ["PATH"]}
+    for role in ("system", "prompt"):
+        (project / role).write_text(role + "\n")
+    output = project / "member_report.md"
+    cmd = ["bash", str(RUN_CODEX), "--system-prompt-file", str(project / "system"),
+           "--prompt-file", str(project / "prompt"), "--out", str(output), "--model", "offline",
+           "--max-retries", "1", "--sleep-secs", "0"]
+    for blind in (False, True):
+        result = subprocess.run(cmd + (["--blind-reproduction"] if blind else []),
+                                cwd=scratch, env=env, capture_output=True, text=True)
+        assert result.returncode == 0, result.stderr
+        argv = (scratch / "argv.txt").read_text().splitlines()
+        assert output.read_text() == "anonymous report\n"
+        assert ("--ephemeral" in argv) == blind
+        if blind:
+            assert str(project) not in " ".join(argv) + (scratch / "stdin.txt").read_text()
+            assert {"--ignore-user-config", "project_doc_max_bytes=0", "features.shell_tool=false",
+                    "features.unified_exec=false", "features.memories=false", "mcp_servers={}",
+                    "features.plugins=false", "skills.include_instructions=false"} <= set(argv)
+        else:
+            assert str(output) in argv

@@ -609,3 +609,63 @@ def test_leader_cannot_pick_first_verdict_or_count_a_step_twice(tmp_path: Path):
         b = _write(tmp_path / "b.md", _team_report(extra="## Step 1: Setup\nStep verdict: CONFIRMED\n" + second))
         proc, payload = _run_gate(TEAM_GATE, ["--member-a", str(a), "--member-b", str(b), "--workflow-mode", "leader"])
         assert proc.returncode == code, payload
+
+
+@pytest.mark.parametrize("mutation", ["changed_bytes", "repointed", "downgrade", "removed", "appeared", "absent", "unchanged"])
+def test_bound_review_identity_blocks_midcycle_route_changes(tmp_path, monkeypatch, mutation):
+    monkeypatch.delenv("RESEARCH_TEAM_CONFIG", raising=False)
+    root = tmp_path / "project with spaces"
+    root.mkdir()
+    notes = _write(root / "notes.md", "# Anonymous acceptance fixture\n")
+    config = root / "research_team_config.json"
+    if mutation not in {"appeared", "absent"}:
+        mode = "full_access" if mutation == "downgrade" else "packet_only"
+        config.write_text(json.dumps({"review_access_mode": mode}))
+    settings = ROOT / "scripts/bin/team_cycle_get_review_settings.py"
+    controls = subprocess.check_output([sys.executable, str(settings), "--notes", str(notes)], text=True).strip()
+    identity = controls[controls.index("{"):]
+    frozen = json.loads(identity)
+    if mutation in {"absent", "appeared"}:
+        assert frozen["path"] is None and frozen["sha256"] is None
+    if mutation == "changed_bytes":
+        config.write_text(config.read_text() + "\n")
+    elif mutation == "repointed":
+        other = _write(root / "different.json", config.read_text())
+        monkeypatch.setenv("RESEARCH_TEAM_CONFIG", str(other))
+    elif mutation == "removed":
+        config.unlink()
+    elif mutation in {"appeared", "downgrade"}:
+        config.write_text('{"review_access_mode":"packet_only"}')
+    a, b = (_write(root / name, _team_report()) for name in ("a.md", "b.md"))
+    process, result = _run_gate(TEAM_GATE, ["--member-a", str(a), "--member-b", str(b), "--notes", str(notes),
+                                           "--project-root", str(root), "--expected-review-config", identity])
+    assert result["meta"]["independent_confirmations"] == 0
+    if mutation in {"absent", "unchanged"}:
+        assert process.returncode == 0
+    else:
+        assert process.returncode == 2
+        assert any("review configuration changed" in reason for reason in result["reasons"])
+
+
+@pytest.mark.parametrize("expected,code", [("converged", 0), ("not_converged", 1), ("parse_error", 2), ("early_stop", 3)])
+def test_publish_packet_only_preserves_actual_gate_outcome(tmp_path, expected, code):
+    a = _write(tmp_path / "a.md", _team_report())
+    reports = {
+        "converged": _team_report(),
+        "not_converged": _team_report(verdict="needs revision"),
+        "parse_error": "No verdict here.",
+        "early_stop": _team_report(extra="## Step 1: Setup\nStep verdict: CHALLENGED\n\n"
+                                         "## Step 2: Integration\nStep verdict: CHALLENGED\n"),
+    }
+    b = _write(tmp_path / "b.md", reports[expected])
+    raw, out = tmp_path / "raw", tmp_path / "published.json"
+    gate, result = _run_gate(TEAM_GATE, ["--member-a", str(a), "--member-b", str(b), "--out-json", str(raw),
+                                         "--workflow-mode", "leader" if expected == "early_stop" else "peer"])
+    assert gate.returncode == code and result["status"] == expected
+    assert result["meta"]["independent_confirmations"] == 0 and not result["meta"]["confirmation_refs"]
+    original = raw.read_bytes()
+    command = [sys.executable, str(ROOT / "scripts/bin/team_cycle_publish_verdict.py"),
+               str(raw), str(out), "packet_only", str(gate.returncode)]
+    published = subprocess.run(command, capture_output=True, text=True, check=True)
+    assert published.stdout.strip() == expected and not published.stderr
+    assert out.read_bytes() == original and json.loads(original) == result

@@ -10,10 +10,10 @@ import hashlib
 import sys
 from pathlib import Path
 
-_CAPTURE_BIN = Path(__file__).resolve().parents[3] / "review-swarm/scripts/bin"
+_CAPTURE_BIN = Path(__file__).resolve().parent
 if str(_CAPTURE_BIN) not in sys.path:
     sys.path.insert(0, str(_CAPTURE_BIN))
-from runtime_capture_observation import verify_capture_observation
+from runtime_capture_observation import captured_session_id, verify_capture_observation
 from complete_assistant_text import validate_stream_report
 
 PROTOCOL_RESERVE = 8192
@@ -120,6 +120,7 @@ def validate_request_capacity(system: str, prompt: str, invocation: dict, budget
     event_files = list(capture_root.glob("*.events.jsonl")) if capture_root else []
     result_files = []
     stream = None
+    session_id = None
     open_code_usage = None
     open_code_missing_usage = False
     if capture_root is not None:
@@ -129,6 +130,7 @@ def validate_request_capacity(system: str, prompt: str, invocation: dict, budget
             raise ValueError("unavailable: missing complete report observation")
         if observation.get("complete_output") != complete:
             raise ValueError("unavailable: complete output is not bound by the original runtime observation")
+        session_id = captured_session_id(capture_root, complete)
         if complete.get("protocol") == "complete_assistant_text_v1":
             result_files = [capture_root / complete["terminal"]]
             stream = capture_root / complete["events"]
@@ -171,7 +173,10 @@ def validate_request_capacity(system: str, prompt: str, invocation: dict, budget
         raise ValueError("unavailable: request above the byte budget has no observed token usage witness")
     if not observations and bound + OUTPUT_RESERVE > budgets["context_tokens"]:
         raise ValueError("unavailable: larger original request has no observed token capacity witness")
-    return {**budgets, "conservative_input_bound": bound, "observed_usage": observations,
+    session = {}
+    if session_id is not None:
+        session["session_identity"] = [expected_backend, session_id]
+    return {**budgets, **session, "conservative_input_bound": bound, "observed_usage": observations,
             "capacity_evidence": "observed_usage" if observations else "conservative_configured_bound",
             "compaction_witness": "captured_claude_events" if event_files else "unavailable",
             "usage_scope": "per_call" if observations and (open_code_usage is not None or usage_per_call and stream is not None) else "result" if result_files else "unavailable",

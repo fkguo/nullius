@@ -9,9 +9,9 @@ Read the section relevant to the current operation. Commands and script paths ar
   and independent verification. Do not delegate merely to satisfy a role count
   or ask the user to manage routine tool selection and record keeping.
 - Clarify the current question and the next useful action in the existing plan.
-  Use a durable brainstorming recipe when comparing research directions needs it:
+  To compare research directions, create a plan:
   ```bash
-  nullius workflow-plan --recipe research_brainstorm
+  nullius workflow-plan --recipe research_brainstorm --topic "Research question" --run-id plan-01
   ```
 - Use host-native bounded delegation when it helps the current question. Invoke
   `research-team` when the project adopts its formal independent-member milestone

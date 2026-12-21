@@ -47,8 +47,7 @@ Given `draft.tex`, the tool writes a run directory containing:
 1) **Read-through (no rewriting)**: understand the draft globally and identify risk points.
 2) **Writer line edit**: produce an evidence-calibrated rewrite with global coherence.
 3) **Auditor pass** (independent): critique correctness/evidence/LaTeX safety; run claim-strength audit, literature/novelty gate, and response-localization checks; emit verification requests.
-4) **Deep verification (Codex CLI by default; pluggable backend)**: step-by-step derivation/maths checks based on `verification_requests.md`. The `codex` CLI is the default backend; switch it with `--secondary-deep-verify-backend gemini` (or the `claude` fallback).
-   - Optional: run a **secondary** deep verifier (Gemini/Claude) for redundancy via `--secondary-deep-verify-*`.
+4) **Deep verification** checks the requested steps with an explicitly selected Codex model. An optional secondary verifier adds a separate check. Both read candidate excerpts. For independent blind reconstruction, use [derivation-verify](../derivation-verify/SKILL.md) with a neutral problem and raw inputs.
 5) **Optional repair loop**: apply reviewer feedback (audit + deep verification), re-audit and re-verify (bounded by `--max-rounds`).
 
 ## Input Modes: Full Document vs Fragment
@@ -81,36 +80,41 @@ python3 "$PAPER_REVISER/scripts/bin/paper_reviser_edit.py" \
   --stub-models
 ```
 
-### 2) Real run (opus writer + independent Gemini auditor)
+A smoke test needs no model runners. In `run.json`, `execution_mode=stub` and `stub=true` identify the simulation. A successful test records `simulation_passed=true`, `SIMULATED` for the simulated checks, `converged=false` and `scientific_review_eligible=false`. Dry runs have `execution_mode=dry_run` and cannot qualify either.
+
+### 2) Live revision
+
+Set the variables below to the authorized backends and model identifiers for this project.
 
 ```bash
 python3 "$PAPER_REVISER/scripts/bin/paper_reviser_edit.py" \
   --in /path/to/draft.tex \
   --out-dir /tmp/paper_reviser_out \
   --run-models \
-  --writer-backend claude --writer-model opus \
-  --auditor-backend gemini --auditor-model <GEMINI_MODEL>
+  --writer-backend "$WRITER_BACKEND" --writer-model "$WRITER_MODEL" \
+  --auditor-backend "$AUDITOR_BACKEND" --auditor-model "$AUDITOR_MODEL" \
+  --codex-model "$DEEP_MODEL"
 ```
 
-Writer/auditor backends: `--writer-backend` / `--auditor-backend` accept any of `{claude, gemini, codex, opencode, kimi}` (defaults writer=`claude`, auditor=`gemini`). The auditor pass is independent — prefer a family OTHER than the writer's for genuine cross-family review. `--fallback-auditor` and `--secondary-deep-verify-backend` accept the same set. Each backend auto-resolves its `<family>-cli-runner` beside this skill.
+Each enabled role requires an explicit model. Choose the writer and auditor backends from `claude`, `gemini`, `codex`, `opencode`, or `kimi`. Install [review-swarm](../review-swarm/SKILL.md) and the relevant sibling CLI runners. Each model may be an explicit ID or a `family:<name>[:<tier>]` selector resolving to the specified backend. The script checks project and user `agents.json` restrictions before writing and again at each call. Lookup starts from the input directory unless `--project-root` is supplied. Disabled destinations remain unavailable on retries and fallback.
 
-With `--run-models` (and no `--dry-run`), both `--writer-model` and `--auditor-model` are required: the script exits with status 2 if either is missing or empty. `<GEMINI_MODEL>` above is a placeholder; replace every `<MODEL>`-style placeholder with a real model name or alias before running. Install the runner skills for the selected writer, auditor and any configured fallback or secondary auditor. For Claude and Gemini, `--claude-runner` and `--gemini-runner` can specify their paths.
+Choose different writer and reviewer models. A different backend alone cannot establish model family, method or input independence. Use `audit_routes` to check which auditor actually ran. `converged` describes the revision workflow. Only a converged live run with a completed primary deep check can set `scientific_review_eligible=true`. The host must still assess evidence, scope and independence.
 
 Common optional flags:
-- `--max-rounds 2` (allow one repair cycle after the first audit)
+- `--max-rounds 2` (allow up to two repair cycles after the first audit)
 - `--context-file evidence.md` (append extra notes/citations for the writer to use; see Verification Loop)
 - `--context-dir evidence/` (append multiple evidence files (*.md/*.txt), name-sorted; good for orchestration)
 - `--mode fast` (quick revision mode: skip deep derivation/maths verification; still runs writer + auditor; also disables secondary deep verification)
 - `--no-codex-verify` (skip deep derivation verification; not recommended if you care about physics/maths correctness)
-- `--fallback-auditor claude --fallback-auditor-model <MODEL>` (fallback when Gemini auditor output is empty/malformed)
-- `--secondary-deep-verify-backend gemini --secondary-deep-verify-model <MODEL>` (optional redundancy: a second step-by-step checker)
+- Use `--fallback-auditor BACKEND --fallback-auditor-model MODEL` for an explicitly authorized alternate auditor.
+- Use `--secondary-deep-verify-backend BACKEND --secondary-deep-verify-model MODEL` for another step-by-step check. Use distinct model names for the two deep verifiers. The launcher treats identical final model names across providers as possible aliases when separating writer and reviewer roles and when comparing the two deep verifiers.
 - `--codex-timeout-seconds 900` (hard timeout for `codex exec` deep verification)
 - `--codex-timeout-policy stub|allow-secondary|fail` (timeout handling policy)
 - `--force` (overwrite an existing `--out-dir`)
 
 Robustness notes:
 - Auditor END-only marker recovery: if `AUDIT_MD` has END but misses BEGIN, the tool can recover it as an implicit BEGIN case.
-- Gemini auditor malformed/empty output: the tool retries once with a stricter marker reminder; if still bad and `--fallback-auditor=claude` is enabled, it falls back automatically.
+- Failed, empty or unparseable auditor responses get one retry on the same model. Only the configured alternate can take over. OpenCode, Kimi and Gemini receive `--no-fallback`. Missing or malformed verification request JSON blocks convergence. An empty task list must be explicit.
 - When the raw length and estimated non-comment byte ratios both fall below `--min-clean-size-ratio`, the auditor must check the removed passages and give `CONTENT_PRESERVED: PASS` with a specific `REMOVAL_REVIEW`. Empty TeX, missing document boundaries and changes to protected blocks still fail directly.
 - Deep verifier timeout is auditable: on timeout (policy `stub` / `allow-secondary`), `deep_verification.md` is written as `VERDICT: NOT_READY` with timeout cause.
 - Latexdiff delivery is fail-closed for full documents: if `latexdiff` is missing, fails, or returns empty output, the run records `tracked_delivery.status = not_ready`, forces `audit.md` to `NOT_READY`, and does not write a fake `tracked.tex`.
@@ -134,8 +138,9 @@ python3 "$PAPER_REVISER/scripts/bin/paper_reviser_edit.py" \
   --in /path/to/draft.tex \
   --out-dir /tmp/paper_reviser_out_r2 \
   --run-models \
-  --writer-backend claude --writer-model opus \
-  --auditor-backend gemini --auditor-model <GEMINI_MODEL> \
+  --writer-backend "$WRITER_BACKEND" --writer-model "$WRITER_MODEL" \
+  --auditor-backend "$AUDITOR_BACKEND" --auditor-model "$AUDITOR_MODEL" \
+  --codex-model "$DEEP_MODEL" \
   --context-file /path/to/evidence.md \
   --max-rounds 1
 ```

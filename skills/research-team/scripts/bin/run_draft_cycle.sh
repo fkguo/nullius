@@ -22,8 +22,11 @@ MEMBER_C_TOOLS=""
 MEMBER_B_OUTPUT_FORMAT="text"
 MEMBER_C_OUTPUT_FORMAT="text"
 MEMBER_A_RUNNER_PATH=""
+MEMBER_A_KIND=""
 MEMBER_B_RUNNER_PATH=""
+MEMBER_B_KIND=""
 MEMBER_C_RUNNER_PATH=""
+MEMBER_C_KIND=""
 
 # -1: auto (from config). 0/1: explicit CLI override.
 REQUIRE_CONVERGENCE="-1"
@@ -49,11 +52,13 @@ Usage:
 
   # With A/B reviewers (optional)
   run_draft_cycle.sh --tag TAG --tex main.tex --bib refs.bib [--out-dir artifacts] \
-    --member-a-system SYS_A.txt --member-b-system SYS_B.txt
+    --member-a-system SYS_A.txt --member-b-system SYS_B.txt \
+    --member-a-runner scripts/run_codex.sh --member-b-runner scripts/run_codex.sh
 
   # With A/B + Team Leader audit (Member C) + mandatory convergence gate
   run_draft_cycle.sh --tag TAG --tex main.tex --bib refs.bib [--out-dir artifacts] \
     --member-a-system SYS_A.txt --member-b-system SYS_B.txt --member-c-system SYS_C.txt \
+    --member-a-runner scripts/run_codex.sh --member-b-runner scripts/run_codex.sh --member-c-runner scripts/run_codex.sh \
     --require-convergence
 
 Options:
@@ -63,8 +68,11 @@ Options:
   --member-a-system PATH      Member A system prompt file (optional unless running A/B).
   --member-b-system PATH      Member B system prompt file (optional unless running A/B).
   --member-c-system PATH      Member C system prompt file (Team Leader audit; optional unless requiring convergence).
+  --member-a-runner-kind K    Set the CLI for a custom runner (codex|claude).
   --member-a-runner PATH      Required when running Member A through this shell script.
+  --member-b-runner-kind K    Set the CLI for a custom runner (codex|claude|gemini).
   --member-b-runner PATH      Required when running Member B through this shell script.
+  --member-c-runner-kind K    Set the CLI for a custom runner (codex|claude|gemini).
   --member-c-runner PATH      Required when running Member C through this shell script.
   --member-a-model MODEL      Optional (runner default if omitted)
   --member-b-model MODEL      Optional
@@ -108,8 +116,11 @@ while [[ $# -gt 0 ]]; do
     --member-c-tools) MEMBER_C_TOOLS="${2:-}"; shift 2 ;;
     --member-b-output-format) MEMBER_B_OUTPUT_FORMAT="${2:-}"; shift 2 ;;
     --member-c-output-format) MEMBER_C_OUTPUT_FORMAT="${2:-}"; shift 2 ;;
+    --member-a-runner-kind) MEMBER_A_KIND="${2:-}"; shift 2 ;;
     --member-a-runner) MEMBER_A_RUNNER_PATH="${2:-}"; shift 2 ;;
+    --member-b-runner-kind) MEMBER_B_KIND="${2:-}"; shift 2 ;;
     --member-b-runner) MEMBER_B_RUNNER_PATH="${2:-}"; shift 2 ;;
+    --member-c-runner-kind) MEMBER_C_KIND="${2:-}"; shift 2 ;;
     --member-c-runner) MEMBER_C_RUNNER_PATH="${2:-}"; shift 2 ;;
     --require-convergence) REQUIRE_CONVERGENCE="1"; shift ;;
     --no-require-convergence) REQUIRE_CONVERGENCE="0"; shift ;;
@@ -347,17 +358,16 @@ member_b_out="${run_dir}/${safe_tag}_draft_member_b.md"
 member_c_out="${run_dir}/${safe_tag}_draft_member_c_leader.md"
 
 echo "[member-a] ${member_a_out}"
-is_codex_runner() {
-  local runner_base_l
-  runner_base_l="$(basename "${1:-}" | tr '[:upper:]' '[:lower:]')"
-  [[ "${runner_base_l}" == *codex* ]]
-}
-
-is_gemini_runner() {
-  local runner_base_l
-  runner_base_l="$(basename "${1:-}" | tr '[:upper:]' '[:lower:]')"
-  [[ "${runner_base_l}" == *gemini* ]]
-}
+# Resolve once. Authorization and argument construction must agree.
+draft_routes="$(python3 "${SCRIPT_DIR}/authorize_review_routes.py" --root "${PROJECT_ROOT}" \
+  --draft "${MEMBER_A_RUNNER}" "${MEMBER_A_MODEL}" "${MEMBER_A_KIND}" \
+  --draft "${MEMBER_B_RUNNER}" "${MEMBER_B_MODEL}" "${MEMBER_B_KIND}" \
+  --draft "${MEMBER_C_RUNNER}" "${MEMBER_C_MODEL}" "${MEMBER_C_KIND}" </dev/null)"
+read -r MEMBER_A_KIND MEMBER_B_KIND MEMBER_C_KIND <<<"${draft_routes}"
+if [[ "${MEMBER_A_KIND}" == gemini ]]; then
+  echo "ERROR: draft member A requires a runner with separate system and user inputs" >&2
+  exit 2
+fi
 
 run_member_a() {
   local -a cmd
@@ -365,7 +375,7 @@ run_member_a() {
   local -a tools_args
   extra=()
   tools_args=()
-  if is_codex_runner "${MEMBER_A_RUNNER}"; then
+  if [[ "${MEMBER_A_KIND}" == codex ]]; then
     extra+=( --reasoning-effort "${MEMBER_A_REASONING_EFFORT}" )
   elif [[ -n "${MEMBER_A_TOOLS}" ]]; then
     tools_args+=( --tools "${MEMBER_A_TOOLS}" )
@@ -404,7 +414,7 @@ trap cleanup EXIT
 
 echo "[member-b] ${member_b_out}"
 run_member_b() {
-  if is_gemini_runner "${MEMBER_B_RUNNER}"; then
+  if [[ "${MEMBER_B_KIND}" == gemini ]]; then
     if [[ -n "${MEMBER_B_MODEL}" ]]; then
       bash "${MEMBER_B_RUNNER}" --model "${MEMBER_B_MODEL}" --output-format "${MEMBER_B_OUTPUT_FORMAT}" \
         --prompt-file "${tmp_gemini_prompt}" --out "${member_b_out}"
@@ -416,7 +426,7 @@ run_member_b() {
   local -a cmd
   local -a extra
   extra=()
-  if is_codex_runner "${MEMBER_B_RUNNER}"; then
+  if [[ "${MEMBER_B_KIND}" == codex ]]; then
     extra+=( --reasoning-effort "${MEMBER_B_REASONING_EFFORT}" )
   fi
   cmd=( bash "${MEMBER_B_RUNNER}" )
@@ -435,15 +445,7 @@ run_member_c() {
     return 0
   fi
 
-  if is_gemini_runner "${MEMBER_C_RUNNER}"; then
-    tmp_gemini_prompt_c="$(mktemp)"
-    {
-      echo "SYSTEM (follow strictly):"
-      cat "${MEMBER_C_SYSTEM}"
-      echo
-      echo "USER PACKET:"
-      cat "${packet_path}"
-    } >"${tmp_gemini_prompt_c}"
+  if [[ "${MEMBER_C_KIND}" == gemini ]]; then
     if [[ -n "${MEMBER_C_MODEL}" ]]; then
       bash "${MEMBER_C_RUNNER}" --model "${MEMBER_C_MODEL}" --output-format "${MEMBER_C_OUTPUT_FORMAT}" \
         --prompt-file "${tmp_gemini_prompt_c}" --out "${member_c_out}"
@@ -458,7 +460,7 @@ run_member_c() {
   local -a tools_args
   extra=()
   tools_args=()
-  if is_codex_runner "${MEMBER_C_RUNNER}"; then
+  if [[ "${MEMBER_C_KIND}" == codex ]]; then
     extra+=( --reasoning-effort "${MEMBER_C_REASONING_EFFORT}" )
   elif [[ -n "${MEMBER_C_TOOLS}" ]]; then
     tools_args+=( --tools "${MEMBER_C_TOOLS}" )
@@ -477,6 +479,18 @@ run_member_c() {
   "${cmd[@]}"
 }
 
+# Create temporary prompts in the parent that owns the cleanup trap.
+if [[ -n "${MEMBER_C_SYSTEM}" && "${MEMBER_C_KIND}" == gemini ]]; then
+    tmp_gemini_prompt_c="$(mktemp)"
+    {
+      echo "SYSTEM (follow strictly):"
+      cat "${MEMBER_C_SYSTEM}"
+      echo
+      echo "USER PACKET:"
+      cat "${packet_path}"
+    } >"${tmp_gemini_prompt_c}"
+fi
+
 run_member_a &
 pid_a=$!
 run_member_b &
@@ -489,10 +503,26 @@ if [[ -n "${MEMBER_C_SYSTEM}" ]]; then
   pid_c=$!
 fi
 
-wait $pid_a
-wait $pid_b
+# Wait for every launched runner before the EXIT trap removes its inputs.
+code_a=0
+code_b=0
+code_c=0
+wait "${pid_a}" || code_a=$?
+wait "${pid_b}" || code_b=$?
 if [[ -n "${pid_c}" ]]; then
-  wait $pid_c
+  wait "${pid_c}" || code_c=$?
+fi
+if (( code_a || code_b || code_c )); then
+  failure="member-a=${code_a}, member-b=${code_b}"
+  if [[ -n "${pid_c}" ]]; then failure+=", member-c=${code_c}"; fi
+  echo "[error] draft member runner failed (${failure})" >&2
+  echo "[traj] stage=draft_member_failed"
+  python3 "${TRAJ}" --notes "${TEX}" --out-dir "${TEAM_DIR}" --tag "${TAG}" --stage draft_member_failed \
+    --packet "${packet_path}" --gate "${failure}" || echo "[warn] could not record draft failure" >&2
+  if [[ -f "${PROJECT_INDEX_UPDATE_SCRIPT}" ]]; then
+    python3 "${PROJECT_INDEX_UPDATE_SCRIPT}" --notes "${TEX}" --team-dir "${TEAM_DIR}" --latest-kind draft --tag "${safe_tag}" --status draft_member_failed --run-dir "${run_dir}" >/dev/null 2>&1 || true
+  fi
+  exit 2
 fi
 
 echo "[traj] stage=draft_member_reports"

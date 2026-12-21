@@ -28,11 +28,11 @@ def test_safeguard_text_from_a_host_runner_is_a_recorded_refusal_not_a_family():
     claims = {'claims': [CLAIM, {**CLAIM, 'id': 'second'}], 'max_iter': 0}
     out = mb.run_gate(claims, pool=['claude/opus', 'codex/some-model'], comparators=['codex/some-model'], run=host_run)
     for row in out['matrix']:
-        assert row['families'] == ['codex'] and row['total_derivations'] == 1
+        assert row['families'] == ['unknown'] and row['total_derivations'] == 1
         assert not row['converged'] and row['cross_family_confirmations'] == 0
         [refusal] = row['provider_refusals']
         assert refusal['stop_reason'] == 'provider_refusal' and refusal['details'] == ['reasoning_extraction']
-        assert refusal['family'] == 'claude' and refusal['model'] == 'claude/opus'
+        assert refusal['family'] == 'unknown' and refusal['model'] == 'claude/opus'
         assert refusal['message'].startswith('API Error:')
     assert [r['claim'] for r in out['provider_refusals']] == ['neutral', 'second']
 
@@ -51,6 +51,8 @@ def stream_lines(stop_reason):
 
 
 def adapter_for(tmp_path, monkeypatch, stop_reason):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
     def invoke(cmd, **kwargs):
         out = Path(cmd[cmd.index('--backend-output') + 1].split('=', 1)[1])
         out.write_text(VERDICT, encoding='utf-8')
@@ -66,16 +68,18 @@ def test_stream_refusal_is_recorded_even_when_the_cli_exits_zero(tmp_path, monke
     adapter = adapter_for(tmp_path, monkeypatch, 'refusal')
     refusals = []
     assert mb._execute_derivation(adapter.run, 'claude/opus', 'system', 'raw input', 'lane', refusals) is None
-    assert refusals == [{'execution_id': 'lane', 'model': 'claude/opus', 'family': 'claude',
+    assert refusals == [{'execution_id': 'lane', 'model': 'claude/opus', 'family': 'unknown',
                          'stop_reason': 'provider_refusal', 'details': ['reasoning_extraction'], 'message': None}]
     assert adapter.invocations['lane']['provider_stop']['stop_reason'] == 'provider_refusal'
 
 
-def test_unstopped_stream_with_the_same_output_is_a_derivation(tmp_path, monkeypatch):
+def test_unstopped_stream_without_verified_invocation_is_unavailable(tmp_path, monkeypatch):
     adapter = adapter_for(tmp_path, monkeypatch, 'end_turn')
     refusals = []
+    # A clean stream without a signed successful invocation still grants no blind credit.
     lane = mb._execute_derivation(adapter.run, 'claude/opus', 'system', 'raw input', 'lane', refusals)
-    assert lane is not None and lane['canonical_answer'] == '42' and refusals == []
+    assert lane is None and refusals == []
+    assert 'unavailable' in adapter.invocations['lane']
     assert 'provider_stop' not in adapter.invocations['lane']
 
 
@@ -115,6 +119,7 @@ def test_response_limit_preserves_but_never_accepts_partial_derivations(tmp_path
     assert len(adapter.invocations) == 4  # Two original seats per claim, no identical tie-break.
     assert result['unavailable_backends'] == [] and result['provider_refusals'] == []
     assert len(result['response_token_limits']) == 4
+    assert not result['needed_iteration'] and all(row['iterate_rounds'] == 0 for row in result['matrix'])
     for row in result['matrix']:
         assert not row['converged'] and row['independent_confirmations'] == 0
         assert row['total_derivations'] == 0 and row['families'] == []

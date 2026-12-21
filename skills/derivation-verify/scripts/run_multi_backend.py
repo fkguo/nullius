@@ -2,10 +2,8 @@
 """
 derivation-verify — Executor 2 (CLI multi-backend) — cross-model convergence gate.
 
-Satisfies the SAME backend-agnostic contract as the Claude/Workflow-native executor
-(../workflows/derivation_verify.js; see ../references/contract.md), but runs the >=2 INDEPENDENT
-blind re-derivations across SEPARATE model CLIs (Claude / Codex / Gemini / OpenCode / Kimi) for TRUE
-cross-model independence — the reliability ceiling per the SOTA on multi-agent verification.
+Use the same evidence requirements as the host executor (../references/contract.md).
+The CLI can additionally bind verified upstream inputs to their current bytes.
 
 At least two independently constructed/executed blind evidence lanes must agree after a
 fresh source-grounded applicability/provenance assessment. Method diversity and model-family
@@ -17,15 +15,14 @@ It reuses review-swarm's multi-backend runner (skills/review-swarm/scripts/bin/r
 as the per-backend launcher: each deriver/comparator is one runner invocation pinned to one model
 spec, writing its raw text to a known path which we parse into the JSON verdict contract.
 
-INPUT (identical to Executor 1; a caller's claims.json ports verbatim):
+INPUT (see the contract for optional claim-local verified_inputs):
   { "context": str, "max_iter": int?, "claims": [ {id, statement, report_format, method0, method1, decimal_semantics?} ] }
 
 OUTPUT: the verification matrix (Executor 1 schema + cross-model fields). See _summarize().
 
 Usage:
     python3 run_multi_backend.py --claims claims.json \
-        --backends claude/default,codex/default,gemini/default,opencode/default \
-        --comparator codex/default --out matrix.json
+        --backends "family:$DERIVER" --comparator "family:$COMPARATOR" --out matrix.json
 """
 from __future__ import annotations
 
@@ -37,7 +34,6 @@ import io
 import tokenize
 import os
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -48,7 +44,8 @@ from pathlib import Path
 from typing import Callable, Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from read_coverage import NOT_READ, WRAP_CHARS, freeze_material, read_coverage
+from verified_inputs import REVIEW, blind_material, check_output_location, freeze_inputs, meaningful, reviewed_inputs
+from read_coverage import NOT_READ, WRAP_CHARS, freeze_material, read_coverage, unchanged
 from independence import (
     assessed_indices, derivation_body, exact_scalar, independence_record, invalid_scalar,
     method_risk_passes, observe_runtime_derivation,
@@ -59,9 +56,10 @@ _THIS = Path(__file__).resolve()
 _SKILLS_ROOT = _THIS.parents[2]  # skills/derivation-verify/scripts/run_multi_backend.py -> skills/
 _DEFAULT_RUNNER = _SKILLS_ROOT / "review-swarm" / "scripts" / "bin" / "run_multi_task.py"
 _REVIEW_BIN = _DEFAULT_RUNNER.parent
-_REQUEST_LIB = _SKILLS_ROOT / "research-team" / "scripts" / "lib"
-if str(_REQUEST_LIB) not in sys.path:
-    sys.path.insert(0, str(_REQUEST_LIB))
+if str(_REVIEW_BIN) not in sys.path:
+    sys.path.insert(0, str(_REVIEW_BIN))
+import run_multi_task as launcher
+from review_contract import normalize_newlines, strip_markdown_fences
 from request_capacity import OUTPUT_RESERVE, request_budgets, validate_request_bytes, validate_request_capacity
 
 
@@ -78,64 +76,19 @@ def _resolve_runner(explicit):
                 return p.resolve()
     return None
 
-# Reuse review-swarm's generic output cleanup; request capacity is validated
-# separately and does not import the review-specific output contract.
-if str(_REVIEW_BIN) not in sys.path:
-    sys.path.insert(0, str(_REVIEW_BIN))
-try:
-    from review_contract import normalize_newlines, strip_markdown_fences  # type: ignore
-except Exception:  # pragma: no cover - fallback keeps the gate usable if review-swarm moves
-    def normalize_newlines(text: str) -> str:
-        return text.replace("\r\n", "\n").replace("\r", "\n")
-
-    def strip_markdown_fences(text: str) -> str:
-        s = text.strip()
-        if s.startswith("```"):
-            s = s[s.index("\n") + 1:] if "\n" in s else ""
-        if s.rstrip().endswith("```"):
-            s = s.rstrip()[:-3]
-        return s.strip()
-
-_DEFAULT_BACKENDS = "claude/default,codex/default,gemini/default,opencode/default"
+# Only runners with a non-browsing mode and verifiable request/output capture.
+_BLIND_BACKENDS = {"kimi", "opencode", "claude"}
 # No hard deadline by default, matching the review-swarm launcher: a long blind derivation that
 # is still producing output is not killed by a fixed wall clock. The launcher's soft expected
 # duration is recorded instead; pass --timeout-secs only for a cap sized from earlier runs.
 _DEFAULT_TIMEOUT = 0
 _CONFIDENCE = {"high", "medium", "low"}
-_TOOL_MODES = {"claude": "review", "gemini": "review", "opencode": "workspace"}  # codex always execs
 
 
 # --------------------------------------------------------------------------------------
-# Third-party agents file (family -> runner -> model-string mapping).
-#
-# Single update point for which model families exist on this machine, which execution
-# route serves each family, and which model string each route takes. Schema, discovery
-# order, and degradation semantics: docs/AGENTS_FILE.md. Deliberately self-contained
-# (same shape as review-swarm's parser but no shared library); the checked-in template
-# docs/examples/agents.example.json is the shared parsing fixture keeping both aligned.
-# --------------------------------------------------------------------------------------
-_AGENTS_FILENAME = "agents.json"
-_AGENTS_RUNNERS = {"native", "codex", "opencode", "kimi", "gemini", "claude-cli"}
-# Runner label -> the launcher backend namespace family_of() uses. `native` maps to no
-# backend: the host runs its own family in-process (native_derivations), never via CLI.
-_AGENTS_RUNNER_BACKEND = {
-    "codex": "codex",
-    "opencode": "opencode",
-    "kimi": "kimi",
-    "gemini": "gemini",
-    "claude-cli": "claude",
-}
-_AGENTS_RUNNER_BINARY = {
-    "codex": "codex",
-    "opencode": "opencode",
-    "kimi": "kimi",
-    "gemini": "gemini",
-    "claude-cli": "claude",
-}
-_FAMILY_SPEC_PREFIX = "family:"
-
+# Use the review-swarm launcher for roster discovery, authorization, routing and identity.
 # Module-level roster set once by main() (or tests via set_agents_roster); when None,
-# every roster-aware helper degrades to the exact pre-agents-file behavior.
+# routing still works but model-family identity remains unknown.
 _AGENTS_ROSTER: Optional[dict] = None
 _AGENTS_SOURCE: str = "none"
 _AGENTS_PATH: Optional[Path] = None
@@ -148,293 +101,26 @@ def set_agents_roster(roster: Optional[dict], *, source: str = "none", path: Opt
     _AGENTS_PATH = path
 
 
-def validate_agents_roster(obj, *, source) -> dict:
-    if not isinstance(obj, dict):
-        raise ValueError(f"{source}: agents file root must be a JSON object")
-    # Unknown keys at any level are rejected, matching the other two
-    # self-contained parsers of this contract (review-swarm,
-    # idea-pairwise-match): a misspelled field would otherwise be silently
-    # treated as absent and change the run's semantics. Top-level "_notes"
-    # is the one sanctioned comment carrier.
-    unknown_top = sorted(set(obj) - {"version", "families", "policy", "_notes"})
-    if unknown_top:
-        raise ValueError(
-            f"{source}: unknown top-level keys: {', '.join(unknown_top)} "
-            "(expected only: version, families, policy, _notes)"
-        )
-    version = obj.get("version")
-    if not isinstance(version, int) or isinstance(version, bool) or version != 1:
-        raise ValueError(f"{source}: unsupported agents file version: {version!r} (expected the integer 1)")
-    families = obj.get("families")
-    if not isinstance(families, dict):
-        raise ValueError(f"{source}: 'families' must be a JSON object")
-    # One non-opencode CLI runner serves ONE model family (opencode is a multi-provider
-    # gateway and may serve several). Two families on one dedicated runner, or two
-    # families declaring the same (runner, model string), would make family attribution
-    # ambiguous and could count one physical family twice in the cross-family gate — that
-    # is a configuration contradiction, rejected here rather than guessed at later.
-    runner_owner: dict = {}
-    seen_models: dict = {}
-    for name, fam in families.items():
-        if not isinstance(name, str) or not name.strip():
-            raise ValueError(f"{source}: family names must be non-empty strings")
-        if name != name.strip().lower():
-            # Family names travel through case-normalized channels (family: specs,
-            # native family tags); a non-lowercase name would compare unequal to its
-            # own normalized form and could label one physical family two ways.
-            raise ValueError(f"{source}: family names must be lowercase: {name!r}")
-        if not isinstance(fam, dict):
-            raise ValueError(f"{source}: family {name!r} must be a JSON object")
-        unknown_fam = sorted(set(fam) - {"runner", "models", "available", "notes"})
-        if unknown_fam:
-            raise ValueError(
-                f"{source}: family {name!r} has unknown keys: {', '.join(unknown_fam)} "
-                "(expected only: runner, models, available, notes)"
-            )
-        runner = fam.get("runner")
-        if runner not in _AGENTS_RUNNERS:
-            raise ValueError(
-                f"{source}: family {name!r} has unknown runner {runner!r} "
-                f"(expected one of: {', '.join(sorted(_AGENTS_RUNNERS))})"
-            )
-        if runner not in ("native", "opencode"):
-            other = runner_owner.get(runner)
-            if other is not None:
-                raise ValueError(
-                    f"{source}: families {other!r} and {name!r} both declare runner {runner!r}: "
-                    "one dedicated execution route is one model family; merge them into one "
-                    "family with multiple model tiers"
-                )
-            runner_owner[runner] = name
-        models = fam.get("models", {})
-        if not isinstance(models, dict):
-            raise ValueError(f"{source}: family {name!r} 'models' must be a JSON object")
-        for tier, value in models.items():
-            if not isinstance(tier, str) or not tier.strip() or not isinstance(value, str) or not value.strip():
-                raise ValueError(
-                    f"{source}: family {name!r} model tiers must map non-empty strings to non-empty strings"
-                )
-            key = (str(runner), value.strip())
-            other = seen_models.get(key)
-            if other is not None and other != name:
-                raise ValueError(
-                    f"{source}: families {other!r} and {name!r} both declare model {value!r} "
-                    f"on runner {runner!r}: one model string is one family"
-                )
-            seen_models[key] = name
-        if "available" in fam and not isinstance(fam["available"], bool):
-            raise ValueError(f"{source}: family {name!r} 'available' must be a boolean")
-        if "notes" in fam and not isinstance(fam["notes"], str):
-            raise ValueError(f"{source}: family {name!r} 'notes' must be a string")
-    if "policy" in obj and not isinstance(obj["policy"], dict):
-        raise ValueError(f"{source}: 'policy' must be a JSON object")
-    policy = obj.get("policy") or {}
-    unknown_policy = sorted(set(policy) - {"cross_family_minimum", "when_below_minimum"})
-    if unknown_policy:
-        raise ValueError(
-            f"{source}: policy has unknown keys: {', '.join(unknown_policy)} "
-            "(expected only: cross_family_minimum, when_below_minimum)"
-        )
-    minimum = policy.get("cross_family_minimum", 3)
-    if isinstance(minimum, bool) or not isinstance(minimum, int) or minimum < 1:
-        raise ValueError(f"{source}: policy.cross_family_minimum must be a positive integer")
-    when_below = policy.get("when_below_minimum", "native_subagents")
-    if when_below != "native_subagents":
-        raise ValueError(
-            f"{source}: policy.when_below_minimum must be \"native_subagents\" "
-            "(the only value defined by schema version 1)"
-        )
-    return obj
-
-
-def find_agents_file(start: Optional[Path] = None) -> tuple:
-    """Auto-discover the agents file: project level <git-root>/.nullius/agents.json
-    (upward walk from CWD to the first directory containing .git) first, then user
-    level ~/.nullius/agents.json. Disabled when DERIVATION_VERIFY_NO_AUTO_CONFIG=1
-    (an explicit --agents-file bypasses this switch entirely)."""
-    if os.environ.get("DERIVATION_VERIFY_NO_AUTO_CONFIG"):
-        return None, "none"
-    cur = (start or Path.cwd()).resolve()
-    while True:
-        if (cur / ".git").exists():
-            candidate = cur / ".nullius" / _AGENTS_FILENAME
-            if candidate.is_file():
-                return candidate, "project"
-            break
-        parent = cur.parent
-        if parent == cur:
-            break
-        cur = parent
-    user_candidate = Path.home() / ".nullius" / _AGENTS_FILENAME
-    if user_candidate.is_file():
-        return user_candidate, "user"
-    return None, "none"
-
-
-def load_agents_file(explicit: Optional[str]) -> tuple:
-    """Load the agents file. Returns (roster or None, source, path or None).
-
-    A missing file (no explicit path, nothing discovered) is the pure-native
-    configuration and never an error. An explicit path that does not exist, or any
-    file that fails to parse or validate, IS an input error: the gate stops rather
-    than silently continuing without the declared configuration."""
-    if explicit:
-        p = Path(explicit).expanduser().resolve()
-        if not p.is_file():
-            raise FileNotFoundError(f"--agents-file not found: {p}")
-        roster = validate_agents_roster(json.loads(p.read_text(encoding="utf-8")), source=p)
-        return roster, "explicit", p
-    found, source = find_agents_file()
-    if found is None:
-        return None, "none", None
-    roster = validate_agents_roster(json.loads(found.read_text(encoding="utf-8")), source=found)
-    return roster, source, found
-
-
-def resolve_family_spec(spec: str, roster: Optional[dict]) -> str:
-    """Resolve a family:<name>[:<tier>] spec into an explicit model spec via the agents
-    file. Every failure is an explicit input error; a family spec is never silently
-    reinterpreted, and an unusable family is never substituted."""
-    body = spec[len(_FAMILY_SPEC_PREFIX):].strip()
-    name, _, tier = body.partition(":")
-    # Family names are lowercase by schema; normalize the request the same way.
-    name = name.strip().lower()
-    tier = tier.strip() or "default"
-    if not name:
-        raise ValueError(f"empty family spec: {spec!r}")
-    if not roster:
-        raise ValueError(
-            f"model spec {spec!r} needs an agents file and none was found "
-            "(pass --agents-file or create .nullius/agents.json; see docs/AGENTS_FILE.md)"
-        )
-    families = roster.get("families") or {}
-    fam = families.get(name)
-    if not isinstance(fam, dict):
-        raise ValueError(
-            f"agents file has no family {name!r} (declared: {', '.join(sorted(families)) or 'none'})"
-        )
-    if fam.get("available") is False:
-        notes = str(fam.get("notes") or "").strip()
-        raise ValueError(
-            f"family {name!r} is declared unavailable in the agents file"
-            + (f" ({notes})" if notes else "")
-        )
-    runner = str(fam.get("runner") or "")
-    if runner == "native":
-        raise ValueError(
-            f"family {name!r} is declared native: use the in-host Workflow executor; "
-            "external native_derivations JSON has no validated invocation authority in this CLI"
-        )
-    if not agents_runner_available(runner):
-        raise ValueError(
-            f"family {name!r} is declared available but its runner executable is not present "
-            f"on this machine (runner {runner!r}); the family is honestly absent, never substituted"
-        )
-    models = fam.get("models") or {}
-    model = models.get(tier)
-    if not isinstance(model, str) or not model.strip():
-        raise ValueError(
-            f"family {name!r} has no model tier {tier!r} "
-            f"(declared tiers: {', '.join(sorted(models)) or 'none'})"
-        )
-    model = model.strip()
-    backend = _AGENTS_RUNNER_BACKEND[runner]
-    if backend == "opencode":
-        # OpenCode model strings already carry their provider/model prefix. A provider
-        # segment that collides with a reserved launcher prefix would make the spec
-        # classifier re-route the agent to a DIFFERENT runner than the file declares —
-        # reject the collision instead of silently overriding the declared runner.
-        head = model.split("/", 1)[0].strip().lower()
-        if head in ("claude", "codex", "gemini", "kimi") or model.lower().startswith(_FAMILY_SPEC_PREFIX):
-            raise ValueError(
-                f"family {name!r} declares opencode model {model!r} whose leading segment "
-                "collides with a reserved launcher prefix (claude/, codex/, gemini/, kimi/, family:)"
-            )
-        return model
-    return f"{backend}/{model}"
-
-
 def roster_family(backend: str, model: str, roster: Optional[dict]) -> str:
-    """Family label for one (backend, model) execution. Attribution works on the
-    resolved execution: an exact model-string match against a declared tier wins; a
-    runner used by exactly one declared family maps to that family; opencode model
-    strings match by their provider/ prefix; anything the file cannot attribute keeps
-    the backend name as its family label (the pre-agents-file behavior)."""
-    if not roster:
-        return backend
-    families = roster.get("families") or {}
-    m = (model or "").strip()
-    if backend != "opencode" and m.startswith(backend + "/"):
-        m = m.split("/", 1)[1]
-    runner_families = []
-    for fam_name in sorted(families):
-        fam = families[fam_name]
-        if not isinstance(fam, dict):
-            continue
-        if _AGENTS_RUNNER_BACKEND.get(str(fam.get("runner") or "")) != backend:
-            continue
-        runner_families.append(fam_name)
-        tiers = fam.get("models") or {}
-        if m and isinstance(tiers, dict) and m in {str(v).strip() for v in tiers.values()}:
-            return fam_name
-    if backend != "opencode":
-        if len(runner_families) == 1:
-            return runner_families[0]
-        return backend
-    provider = m.split("/", 1)[0] if "/" in m else ""
-    if provider:
-        hits = [
-            fam_name
-            for fam_name in runner_families
-            if any(
-                "/" in str(v) and str(v).strip().split("/", 1)[0] == provider
-                for v in (families[fam_name].get("models") or {}).values()
-            )
-        ]
-        if len(hits) == 1:
-            return hits[0]
-    return backend
+    """The launcher owns identity normalization and exact, unambiguous attribution."""
+    return launcher._roster_family(backend, model, roster)
 
 
 def roster_family_of(spec: str) -> str:
-    """Roster-aware family of a model spec: family_of() refined by the agents file
-    when one is in force. Used everywhere the GATE reasons about family identity
-    (cross-family counting, diversity tie-break, native auto-exclusion, reports);
-    the launcher-backend routing in MultiTaskRunner keeps plain family_of()."""
-    backend = family_of(spec)
-    if _AGENTS_ROSTER is None:
-        return backend
-    return roster_family(backend, (spec or "").strip(), _AGENTS_ROSTER)
+    backend, model = launcher._classify_model(spec)
+    return roster_family(backend, model or "", _AGENTS_ROSTER)
 
 
-def agents_runner_available(runner: str) -> bool:
-    if runner == "native":
-        return True
-    binary = _AGENTS_RUNNER_BINARY.get(runner)
-    return bool(binary and shutil.which(binary))
-
-
-def usable_families(roster: dict) -> list:
-    """Families that count as usable on this machine: declared available (`available`
-    absent or true) AND the runner's executable actually exists (`native` always
-    passes). Everything else is honestly absent — never substituted."""
-    out = []
-    for name in sorted(roster.get("families") or {}):
-        fam = roster["families"][name]
-        if not isinstance(fam, dict) or fam.get("available") is False:
-            continue
-        if agents_runner_available(str(fam.get("runner") or "")):
-            out.append(name)
-    return out
+def known_families(families):
+    return sorted(set(families) - {"unknown", "", None})
 
 
 def independence_summary(participating: list) -> dict:
     """Independence record for the matrix: which families actually produced usable
     derivations, at which level, and — when an agents file is in force — how that
     compares to declared availability and the cross-family minimum. A degraded gate
-    run must be visible as degraded; falling back to the host's native subagent panel
-    is the calling skill's move, per policy.when_below_minimum."""
-    participating = sorted(set(participating))
+    run remains visible. A native host requires a separate prompt-only capability."""
+    participating = known_families(participating)
     if len(participating) >= 2:
         level = "cross_family"
     elif len(participating) == 1:
@@ -451,11 +137,12 @@ def independence_summary(participating: list) -> dict:
         "absent_families": None,
         "cross_family_minimum": None,
         "below_minimum": None,
+        "machine_below_minimum": None,
         "when_below_minimum": None,
     }
     if _AGENTS_ROSTER:
         declared = sorted(_AGENTS_ROSTER.get("families") or {})
-        usable = usable_families(_AGENTS_ROSTER)
+        usable = launcher._usable_families(_AGENTS_ROSTER)
         policy = _AGENTS_ROSTER.get("policy") or {}
         minimum = policy.get("cross_family_minimum", 3)
         info.update(
@@ -463,7 +150,8 @@ def independence_summary(participating: list) -> dict:
                 "declared_available_families": usable,
                 "absent_families": [f for f in declared if f not in participating],
                 "cross_family_minimum": int(minimum),
-                "below_minimum": len(usable) < int(minimum),
+                "below_minimum": len(participating) < int(minimum),
+                "machine_below_minimum": len(usable) < int(minimum),
                 "when_below_minimum": str(policy.get("when_below_minimum", "native_subagents")),
             }
         )
@@ -474,37 +162,17 @@ def independence_summary(participating: list) -> dict:
 # Pure helpers (no I/O, no subprocess) — unit-tested directly.
 # --------------------------------------------------------------------------------------
 def family_of(spec: str) -> str:
-    """Model FAMILY (== review-swarm backend) of a model spec. Mirrors run_multi_task._classify_model."""
-    m = (spec or "").strip()
-    if not m or m == "default":
-        return "opencode"
-    for fam in ("claude", "codex", "gemini", "kimi"):
-        if m.startswith(fam + "/"):
-            return fam
-    return "opencode"
+    """Launcher route only. A route alone never identifies a model family."""
+    return launcher._classify_model(spec or "")[0]
 
 
 def normalize_family(tag: str) -> str:
-    """Canonicalize a host-declared native `family` tag into the SAME namespace as the gate's family
-    labels so native and CLI families compare correctly (auto-exclusion + cross-family counting).
-    Accepts a bare family name (`claude`/`Claude`), a full spec (`claude/default`), or any
-    opencode-class provider. With an agents file in force, a declared family name is kept verbatim
-    and a backend-namespace alias is mapped through the roster (a host tagging itself `codex` and a
-    CLI derivation labeled `gpt` are ONE physical family — leaving the alias unmapped would count it
-    twice and fake a cross-family confirmation). Everything else non-{claude,codex,gemini,kimi}
-    folds to `opencode` exactly as `family_of` does for CLI specs."""
-    t = (tag or "").strip().lower()
-    if not t or t == "default":
-        return "opencode"
-    if "/" in t:
-        return roster_family_of(t)
-    if _AGENTS_ROSTER is not None:
-        families = _AGENTS_ROSTER.get("families") or {}
-        if t in families:
-            return t
-        if t in ("claude", "codex", "gemini", "kimi", "opencode"):
-            return roster_family(t, "", _AGENTS_ROSTER)
-    return t if t in ("claude", "codex", "gemini", "kimi") else "opencode"
+    """Native labels are descriptive only. Never infer an identity from a CLI alias."""
+    value = (tag or "").strip()
+    if "/" in value:
+        return roster_family_of(value)
+    name = value.lower()
+    return name if name in (_AGENTS_ROSTER or {}).get("families", {}) else "unknown"
 
 
 _FENCE_RE = re.compile(r"```(?:json)?\s*\n?(.*?)```", re.DOTALL)
@@ -702,7 +370,7 @@ def answer_supported(d: dict, assessment: dict) -> bool:
     if not isinstance(support, dict) or support.get("supports_canonical_answer") is not True:
         return False
     span, reason = support.get("source_span"), support.get("reason")
-    return (isinstance(span, str) and bool(span.strip()) and isinstance(reason, str) and bool(reason.strip())
+    return (meaningful(span) and meaningful(reason) and support.get("unresolved_defects", []) == []
             and quoted_in_derivation(span, d))
 
 
@@ -731,7 +399,7 @@ SAFE_CMP = {
 def cross_family_confirmations(cmp: dict, families: list[str]) -> int:
     """# of DISTINCT model families in the final accepted evidence."""
     fams = {families[i] for i in cmp.get("accepted_indices", []) if type(i) is int and 0 <= i < len(families)}
-    return len(fams)
+    return len(known_families(fams))
 
 
 def decide_converged(cmp: dict, families: list[str], native_count: int = 0,
@@ -745,14 +413,12 @@ def pick_next_spec(pool: list[str], used: list[str]) -> Optional[str]:
     Family identity is roster-aware, so two specs the agents file attributes to one family never count
     as diversity."""
     used_fams = [roster_family_of(s) for s in used]
-    for spec in pool:
-        if roster_family_of(spec) not in used_fams:
-            return spec
-    # all families already used at least once -> reuse the least-used family's spec (still adds a derivation)
-    if pool:
-        counts = {spec: used_fams.count(roster_family_of(spec)) for spec in pool}
-        return min(pool, key=lambda s: counts[s])
-    return None
+    def priority(spec):
+        family = roster_family_of(spec)
+        known = family != "unknown"
+        return (not (known and family not in used_fams), used_fams.count(family) if known else used.count(spec),
+                used.count(spec))
+    return min(pool, key=priority, default=None)
 
 
 # --------------------------------------------------------------------------------------
@@ -899,7 +565,7 @@ def verified_cross_family(forms: list[str], families: list[str], native_count: i
     xfam = 0
     for idxs in members.values():
         if any(i >= native_count for i in idxs):  # require >=1 independent CLI member in the cluster
-            xfam = max(xfam, len({families[i] for i in idxs}))
+            xfam = max(xfam, len(known_families(families[i] for i in idxs)))
     return xfam, decidable
 
 
@@ -910,7 +576,9 @@ def _eligible_indices(derivations, assessments):
         return []
     assessed = assessed_indices(derivations, assessments)
     methods = {a["index"] for a in assessments if isinstance(a, dict) and type(a.get("index")) is int
-               and isinstance(a.get("observed_method"), str) and a["observed_method"].strip()}
+               and isinstance(a.get("observed_method"), str) and a["observed_method"].strip()
+               and 0 <= a["index"] < len(derivations) and reviewed_inputs(derivations[a["index"]], a)
+               and ("answer_support" not in a or answer_supported(derivations[a["index"]], a))}
     return [i for i in assessed if i in methods and valid_derivation_transport(derivations[i])]
 
 
@@ -976,7 +644,7 @@ def claim_status(cmp: dict, derivations: list[dict], families: list[str],
     verified = bool(checks) and all(checks) and all(bindings)
     accepted = idx if adjudicated and representative and not conflict else []
     cmp["accepted_indices"] = accepted
-    return bool(accepted), "cas" if verified or conflict else "llm", len({families[i] for i in accepted})
+    return bool(accepted), "cas" if verified or conflict else "llm", len(known_families(families[i] for i in accepted))
 
 
 # --------------------------------------------------------------------------------------
@@ -1033,8 +701,7 @@ def _derive_prompt(ctx: str, c: dict, method: str) -> str:
         f"{ctx}\n\nBLIND TASK (derive from scratch; the answer is NOT given):\n{c['statement']}\n\n"
         f"Suggested route: {method or '(choose any rigorous route)'}\n\n"
         f"Report canonical_answer in EXACTLY this format: {c['report_format']}\n"
-        "If your CLI exposes a code-execution / CAS tool (python sympy/mpmath, julia), you MAY use it to "
-        "verify integrals/algebra/numerics and show the output; otherwise derive analytically and say so."
+        "Use only these inputs. No browsing, other sessions, tools or original implementation reruns."
     )
 
 
@@ -1116,7 +783,7 @@ def _assess_prompt(ctx: str, c: dict, entry: dict, frozen: Optional[dict] = None
         f"{ctx}\n\nClaim:\n{c['statement']}\nExpected canonical format: {c['report_format']}\n\n"
         f"This request holds the complete material of ONE candidate derivation, lane #{i} (recorded model family {entry['family']}). "
         "Each lane is assessed in its own request holding that lane's complete material; equivalence and adjudication are decided separately.\n\n"
-        + _material_section([entry], frozen) + _MATERIAL_RULES +
+        + _material_section([entry], frozen) + _MATERIAL_RULES + (REVIEW if c.get("verified_inputs") else "") +
         f"Provide independence_assessments with exactly one entry, index {i}. "
         "It has booleans input_independent, execution_independent, construction_independent, method_applicable, diagnostic; "
         "unresolved_defects (array); observed_method (source-grounded description, not the hint); evidence with input, execution, "
@@ -1171,6 +838,7 @@ def _combined_prompt(ctx: str, c: dict, derivations: list[dict], families: list[
         "Do not assume all text is a derivation, or that one selected JSON field contains every necessary step. "
         "If the JSON already contains the complete derivation, retain that contract and substantively explain coverage of earlier text. "
         "Summaries, author assertions of freshness and labels cannot substitute for original material. "
+        + (REVIEW if c.get("verified_inputs") else "") +
         "Cluster by mathematical equivalence, independently recompute, and provide independence_assessments for EVERY index. "
         "majority_answer must be an exact canonical_answer representative from its majority_indices; no empty or unenumerated cluster can converge. "
         "Each has booleans input_independent, execution_independent, construction_independent, method_applicable, diagnostic; "
@@ -1254,12 +922,35 @@ def provider_stop(raw: Optional[str] = None, attempts: Optional[Path] = None) ->
             "message": lines[0] if lines else None}
 
 
+def _check_blind_command(directory, output, model):
+    """Match the mode and model to the command in the verified capture, not a label in meta."""
+    payload = json.loads(Path(str(output) + ".runtime-observation.json").read_bytes(),
+                         object_pairs_hook=_unique_keys)["payload"]
+    trace = directory / "trace.jsonl"
+    events = (json.loads(line, object_pairs_hook=_unique_keys)
+              for line in trace.read_text(encoding="utf-8").split("\n") if line)
+    commands = [event["cmd"] for event in events if isinstance(event, dict) and "cmd" in event]
+    if len(commands) != 1 or not isinstance(commands[0], list):
+        raise ValueError("missing or ambiguous blind runner command")
+    cmd = commands[0]
+    encoded = json.dumps(cmd, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+    if (hashlib.sha256(encoded).hexdigest() != payload["command_sha256"] or payload.get("workspace")
+            or cmd.count("--tool-mode") != 1 or ("--tool-mode", "none") not in zip(cmd, cmd[1:])
+            or cmd.count("--model") != int(bool(model))
+            or (model and ("--model", model) not in zip(cmd, cmd[1:]))
+            or set(cmd) & {"--workspace-dir", "--add-dir", "--tools", "--include-operator-context", "--load-operator-context"}):
+        raise ValueError("observed command does not establish blind delivery on the requested model")
+    return str(trace)
+
+
 class MultiTaskRunner:
     def __init__(self, *, runner_path: Path, work_dir: Path, timeout: int, tools: bool,
                  config: Optional[str], python_exe: str = sys.executable, live_capture: bool = True,
-                 context_tokens: int = 200000, context_bytes: Optional[int] = None):
-        self.runner_path = runner_path
-        self.work_dir = work_dir
+                 context_tokens: int = 200000, context_bytes: Optional[int] = None,
+                 agents_file: Optional[Path] = None):
+        self.agents_file = str(agents_file.resolve()) if agents_file else None
+        self.runner_path = runner_path.resolve()
+        self.work_dir = work_dir.resolve()
         self.timeout = timeout
         self.tools = tools
         self.config = config
@@ -1267,9 +958,25 @@ class MultiTaskRunner:
         self.live_capture = live_capture
         self.request_budgets = request_budgets(context_tokens, context_bytes)
         self.invocations: dict[str, dict] = {}
+        self._sessions = set()
+        self._session_lock = threading.Lock()
+
+    def register_session(self, capacity: dict) -> None:
+        # An observed continuation belongs to one invocation. A different
+        # invocation must not inherit its context, even across roles or claims.
+        identity = capacity.get("session_identity")
+        if identity:
+            with self._session_lock:
+                key = tuple(identity)
+                if key in self._sessions:
+                    raise ValueError("unavailable: reused reviewer session across independent invocations")
+                self._sessions.add(key)
 
     def run(self, spec: str, system: str, prompt: str, tag: str) -> Optional[str]:
-        return self._invoke(spec, system, prompt, tag)
+        return self._invoke(spec, system, prompt, tag, blind=system == _DERIVE_SYSTEM)
+
+    def run_blind(self, spec, system, prompt, tag):
+        return self._invoke(spec, system, prompt, tag, blind=True)
 
     def run_reading(self, spec: str, system: str, prompt: str, tag: str, material_dir: Path) -> Optional[str]:
         """A comparator call that reads frozen lane material: only read-only file tools (Read, Glob, Grep),
@@ -1278,8 +985,22 @@ class MultiTaskRunner:
         return self._invoke(spec, system, prompt, tag, cwd=Path(material_dir), read_only_tools=True)
 
     def _invoke(self, spec: str, system: str, prompt: str, tag: str, *, cwd: Optional[Path] = None,
-                read_only_tools: bool = False) -> Optional[str]:
-        backend = family_of(spec)
+                read_only_tools: bool = False, blind: bool = False) -> Optional[str]:
+        try:
+            spec = launcher.authorize_model(spec, agents_file=self.agents_file)
+            backend = family_of(spec)
+            if self.config or self.tools:
+                raise ValueError("non-browsing runner disallows tool or config overrides")
+            if blind:
+                if backend not in _BLIND_BACKENDS or read_only_tools:
+                    raise ValueError("blind derivation requires a non-browsing runner without config overrides")
+                bound = validate_request_bytes(system, prompt, self.request_budgets)
+                if bound + OUTPUT_RESERVE > self.request_budgets["context_tokens"]:
+                    raise ValueError("blind input exceeds the complete request budget")
+        except (OSError, ValueError) as exc:
+            self.invocations[tag] = {"exit_code": None, "model": spec, "unavailable": str(exc)}
+            print(f"unavailable: {exc}", file=sys.stderr)
+            return None
         parent = self.work_dir / tag.replace("/", "__")
         parent.mkdir(parents=True, exist_ok=True)
         d = Path(tempfile.mkdtemp(prefix="invocation-", dir=parent))
@@ -1294,23 +1015,36 @@ class MultiTaskRunner:
             "--output-prefix", "d", "--timeout-secs", str(self.timeout), "--max-attempts", "1", "--no-parallel",
             "--context-tokens", str(self.request_budgets["context_tokens"]),
         ]
-        if self.live_capture and backend == "claude":
+        agents_file = self.agents_file
+        if blind:
+            # Preserve the project roster when launching outside its checkout.
+            # The outer call has already checked all applicable policy layers.
+            if not agents_file:
+                roster_path, _ = launcher._find_agents_file()
+                if roster_path:
+                    agents_file = str(roster_path)
+        if agents_file:
+            cmd += ["--agents-file", agents_file]
+        if (blind or self.live_capture) and backend == "claude":
             cmd.append("--claude-live-capture")
-        if self.config:
-            cmd += ["--config", str(Path(self.config).resolve())]
-        if read_only_tools:
+        if blind:
+            cmd += ["--backend-tool-mode", f"{backend}=none"]
+        elif read_only_tools:
             cmd += ["--backend-tool-mode", f"{backend}=review"]
-        elif self.tools and backend in _TOOL_MODES:
-            cmd += ["--backend-tool-mode", f"{backend}={_TOOL_MODES[backend]}"]
         # Hermetic run: the runner otherwise auto-discovers .nullius/review-swarm.json up the git
         # tree (exactly where this skill runs) and would bleed REVIEW config — flipping on the review
         # contract sanitizers + injecting tool modes — into the derivation pass. Disabling auto-config
-        # makes the gate reproducible and config-independent; an explicit --config is still honored.
+        # leaves the user and project model authorization rules active.
         env = {**os.environ, "REVIEW_SWARM_NO_AUTO_CONFIG": "1"}
         try:
             # The launcher owns the deadline and process-group cleanup. A
             # competing timer here can kill it before it stops its children.
-            proc = subprocess.run(cmd, capture_output=True, text=True, check=False, env=env, cwd=cwd)
+            if blind:
+                with tempfile.TemporaryDirectory(prefix="blind-") as scratch:
+                    cwd = Path(scratch).resolve()
+                    proc = subprocess.run(cmd, capture_output=True, text=True, check=False, env=env, cwd=cwd)
+            else:
+                proc = subprocess.run(cmd, capture_output=True, text=True, check=False, env=env, cwd=cwd)
             self.invocations[tag] = {"exit_code": proc.returncode, "model": spec, "stdout": proc.stdout, "stderr": proc.stderr,
                                      "system": str(sysf), "prompt": str(promptf), "output": str(outf),
                                      "work_dir": str(d), "meta": str(d / "meta.json")}
@@ -1328,9 +1062,30 @@ class MultiTaskRunner:
                         agent.get("failure_reason") == "response_token_limit" for agent in agents):
                     self.invocations[tag]["response_token_limit"] = True
                 return None
-        except OSError:
-            self.invocations[tag] = {"exit_code": None, "model": spec, "work_dir": str(d), "meta": str(d / "meta.json")}
+        except (OSError, UnicodeError) as exc:
+            self.invocations[tag] = {"exit_code": None, "model": spec, "work_dir": str(d),
+                                     "meta": str(d / "meta.json"), "unavailable": str(exc)}
             return None
+        if blind:
+            invocation = self.invocations[tag]
+            try:
+                [agent] = json.loads((d / "meta.json").read_text(encoding="utf-8"), object_pairs_hook=_unique_keys)["agents"]
+                expected = launcher._classify_model(spec)
+                if (not isinstance(agent, dict) or agent.get("success") is not True
+                        or agent.get("variant") != "canonical" or agent.get("fallback_reason")
+                        or agent.get("execution_tool_mode") != "none" or agent.get("input_truncated") is not False
+                        or agent.get("resolved") != {"backend": backend, "model": expected[1]}
+                        or agent.get("backend") != backend or not agent.get("capture_receipt")):
+                    raise ValueError("blind lane lacks an untruncated no-tool execution on the requested route")
+                capacity = validate_request_capacity(system, prompt, invocation, self.request_budgets,
+                                                     expected_working_directory=cwd)
+                self.register_session(capacity)
+                trace = _check_blind_command(d, outf, expected[1])
+                invocation.update(execution_tool_mode="none", trace=trace, reported_model=agent.get("reported_model"),
+                                  resolved=agent["resolved"], capacity=capacity)
+            except (OSError, KeyError, ValueError, TypeError) as exc:
+                invocation["unavailable"] = str(exc)
+                return None
         if not outf.exists():
             return None
         try:
@@ -1464,6 +1219,51 @@ def _plan_requests(c, ctx, derivations, families, budgets, material_root, single
     return plans
 
 
+def _reference(path, data):
+    return {"path": str(path), "sha256": hashlib.sha256(data).hexdigest(), "size": len(data)}
+
+
+def _invocation_artifacts(invocation, system, prompt, raw, *, text_suffixes=()):
+    """Freeze originals for both roles when each response first enters the gate.
+
+    Only derivation streams are copied into comparator packets. Comparator
+    captures and the other originals need just their exact byte identities.
+    """
+    artifacts, captured = [], {}
+    output = Path(invocation["output"]) if invocation.get("output") else None
+    expected = {"system": system, "prompt": prompt, "output": raw}
+    for key, filename in (("system", "system.txt"), ("prompt", "prompt.txt"), ("output", "out.txt"),
+                          ("meta", "meta.json"), ("trace", "trace.jsonl")):
+        if invocation.get(key):
+            path = Path(invocation[key])
+        elif output and (output.parent / filename).is_file():
+            path = output.parent / filename
+        else:
+            continue
+        data = path.read_bytes()
+        if key in expected and data != expected[key].encode("utf-8"):
+            raise ValueError(f"unavailable: changed original {key} for {path}")
+        artifacts.append(_reference(path, data))
+    if output:
+        observation = Path(str(output) + ".runtime-observation.json")
+        if observation.is_file() or invocation.get("work_dir"):
+            artifacts.append(_reference(observation, observation.read_bytes()))
+        for path in sorted(Path(str(output) + ".attempts").glob("run.*/*")):
+            if path.is_file():
+                data = path.read_bytes()
+                artifacts.append(_reference(path, data))
+                if path.suffix in text_suffixes:
+                    captured[str(path)] = data.decode("utf-8")
+    return artifacts, captured
+
+
+def _comparison_refs(capacity):
+    for key in ("judges", "single_request_attempt"):
+        for judge in (capacity or {}).get(key, []):
+            for request in judge["requests"]:
+                yield from request.get("artifact_refs", [])
+
+
 def _compare(c, ctx, derivations, families, comparators: list, run: RunFn, *, tag: str, allow_single_observed: bool = True) -> tuple:
     """Run the comparator PANEL (>=1 model families) and meta-aggregate. When every lane fits one request, each
     judge makes that single request holding every lane, as before. Otherwise each judge makes one joint request
@@ -1490,7 +1290,7 @@ def _compare(c, ctx, derivations, families, comparators: list, run: RunFn, *, ta
                            single_observed=allow_single_observed and all(observes_usage(spec) for spec in comparators))
     if material_root is not None and not any(p["mode"] == "files" for p in plans):
         material_root.rmdir()
-    evidence = [{"tag": f"{tag}_j{j}_{roster_family_of(spec)}", "model": spec, "requests": []} for j, spec in enumerate(comparators)]
+    evidence = [{"tag": f"{tag}_j{j}_{family_of(spec)}", "model": spec, "requests": []} for j, spec in enumerate(comparators)]
 
     def _unreadable(spec, plan):
         """Why this judge cannot be shown a request's material completely, decided before dispatch."""
@@ -1587,6 +1387,12 @@ def _compare(c, ctx, derivations, families, comparators: list, run: RunFn, *, ta
                     capacity = {**budgets, "conservative_input_bound": bound,
                         "conservative_output_bound": emitted_bound, "capacity_evidence": "conservative_host_bound",
                         "observed_usage": [], "compaction_witness": "unavailable", "capture_observation": "unavailable"}
+            register = getattr(run, "register_session", getattr(owner, "register_session", None))
+            if register:
+                register(capacity)
+            if receipts is not None:
+                artifacts, _ = _invocation_artifacts(invocation, system, prompt, raw)
+                record["artifact_refs"] = artifacts + plan.get("frozen", [])
             record["raw_response"] = raw
             if plan["kind"] in ("joint", "combined"):
                 parsed = parse_comparison(raw, len(derivations))
@@ -1678,11 +1484,17 @@ def _compare(c, ctx, derivations, families, comparators: list, run: RunFn, *, ta
 
 
 def _execute_derivation(run, spec, system, prompt, tag, refusals: Optional[list] = None,
-                        response_limits: Optional[list] = None):
-    raw = run(spec, system, prompt, tag)
+                        response_limits: Optional[list] = None, verified_inputs=None, failures=None):
     owner = getattr(run, "__self__", None)
+    invoke = getattr(run, "run_blind", getattr(owner, "run_blind", run))
+    raw = invoke(spec, system, prompt, tag)
     invocations = getattr(run, "invocations", getattr(owner, "invocations", None))
     invocation = invocations.get(tag, {}) if isinstance(invocations, dict) else {}
+    if invocation.get("unavailable"):
+        if failures is not None:
+            failures.append({"execution_id": tag, "model": spec, "reason": invocation["unavailable"],
+                             "receipt": invocation.get("meta")})
+        return None
     if invocation.get("response_token_limit"):
         if response_limits is not None:
             response_limits.append({"execution_id": tag, "model": spec, "receipt": invocation.get("meta")})
@@ -1695,29 +1507,29 @@ def _execute_derivation(run, spec, system, prompt, tag, refusals: Optional[list]
         return None
     result = parse_derivation(raw)
     if not result:
+        if failures is not None:
+            code = invocation.get("exit_code")
+            reason = (f"runner exited with code {code}" if code else
+                      "missing or unreadable response" if not raw else "empty or invalid derivation")
+            failures.append({"execution_id": tag, "model": spec, "reason": reason, "receipt": invocation.get("meta")})
         return None
     request = {"system": system, "prompt": prompt}
     # Real adapters must furnish their observed successful process receipt. An injected host RunFn
     # has the documented str=success / None=terminal-failure interface and is tested separately.
     exit_code = invocation.get("exit_code") if invocations is not None else 0
-    artifacts = []
-    captured = {}
-    for key in ("system", "prompt", "output", "meta"):
-        if invocation.get(key) and Path(invocation[key]).is_file():
-            path = Path(invocation[key]); data = path.read_bytes()
-            artifacts.append({"path": str(path), "sha256": hashlib.sha256(data).hexdigest(), "size": len(data)})
-    if invocation.get("output"):
-        text_suffixes = {".json", ".jsonl", ".log"}
-        if family_of(spec) in {"kimi", "opencode"}:
-            text_suffixes.update({".stdout", ".stderr"})
-        for path in Path(invocation["output"] + ".attempts").glob("run.*/*"):
-            if path.is_file():
-                # One read per file: the reference and the captured text describe the same bytes.
-                data = path.read_bytes()
-                artifacts.append({"path": str(path), "sha256": hashlib.sha256(data).hexdigest(), "size": len(data)})
-                if path.suffix in text_suffixes:
-                    captured[str(path)] = data.decode("utf-8")
+    text_suffixes = {".json", ".jsonl", ".log"}
+    if family_of(invocation.get("model") or spec) in {"kimi", "opencode"}:
+        text_suffixes.update({".stdout", ".stderr"})
+    artifacts, captured = _invocation_artifacts(invocation, system, prompt, raw, text_suffixes=text_suffixes)
+    for item in verified_inputs or []:
+        artifacts.extend([item["source"], item["evidence"]])
+    routed = invocation.get("model") or spec
+    model = invocation.get("reported_model") or launcher._classify_model(routed)[1]
+    family = roster_family(family_of(routed), model, _AGENTS_ROSTER) if isinstance(model, str) else "unknown"
     result.update(execution_id=tag, transport={"execution_id": tag, "exit_code": exit_code,
+        "verified_inputs": verified_inputs or [], "tool_exposure": invocation.get("execution_tool_mode", "host_protocol"),
+        "family_evidence": {"family": family, "model": model, "reported_by_cli": bool(invocation.get("reported_model")),
+                            "source": "roster_exact_model" if family != "unknown" else "unknown"},
         "request": request, "raw_output": raw, "request_sha256": hashlib.sha256(json.dumps(request, ensure_ascii=False, sort_keys=True).encode()).hexdigest(),
         "output_sha256": hashlib.sha256(raw.encode()).hexdigest(), "invocation": invocation, "captured_records": captured, "artifact_refs": artifacts})
     return observe_runtime_derivation(result)
@@ -1735,7 +1547,8 @@ def _native_entries(c):
 
 
 def verify_claim(c: dict, *, ctx: str, pool: list[str], comparators: list, max_iter: int, run: RunFn,
-                 unavailable: Optional[Callable[[str], bool]] = None, duplicate_id: bool = False) -> dict:
+                 unavailable: Optional[Callable[[str], bool]] = None, duplicate_id: bool = False,
+                 claims_dir: Optional[Path] = None) -> dict:
     if not isinstance(c, dict):
         c = {}
     required = ["id", "statement", "report_format"]
@@ -1745,18 +1558,20 @@ def verify_claim(c: dict, *, ctx: str, pool: list[str], comparators: list, max_i
     for key, expected in (("requires_method_diversity", bool), ("method_diversity_risk", str), ("native_derivations", list)):
         if key in c and type(c[key]) is not expected and key not in invalid:
             invalid.append(key)
+    for field in ("method0", "method1"):
+        if field in c and not isinstance(c[field], str):
+            invalid.append(field)
+    try:
+        inputs = freeze_inputs(c, ctx, claims_dir)
+    except (ValueError, OSError, RecursionError) as exc:
+        invalid.append(f"verified_inputs ({exc})")
     if duplicate_id:
         invalid.append("duplicate id")
     if "decimal_semantics" in c and c["decimal_semantics"] not in ("exact", "approximate"):
         invalid.append("decimal_semantics")
     if invalid:
-        return {"claim": c.get("id"), "status": "unavailable", "verification": "invalid_claim_controls",
-                "converged": False, "independent_confirmations": 0, "cross_family_confirmations": 0,
-                "judges": 0, "native_seeded": 0, "native_dropped": [], "families": [],
-                "total_derivations": 0, "derivation_records": [], "provider_refusals": [], "iterate_rounds": 0,
-                "agreed_answer": None, "adjudicated_correct": None, "adjudication_reason": None, "adjudicated_matches_majority": False,
-                "independence_evidence": {"accepted_evidence_indices": []},
-                "failure_reason": "Invalid claim controls: " + ", ".join(invalid), "outliers": None}
+        return _unavailable_row(c.get("id"), "invalid_claim_controls", "Invalid claim controls: " + ", ".join(invalid))
+    ctx += blind_material(inputs)
     semantics = c.get("decimal_semantics")
     if semantics:
         ctx += f"\nDecimal literals in this claim are {semantics}."
@@ -1766,67 +1581,38 @@ def verify_claim(c: dict, *, ctx: str, pool: list[str], comparators: list, max_i
     used: list[str] = []
     refusals: list[dict] = []
     response_limits: list[dict] = []
+    failures: list[dict] = []
 
-    # External native records remain readable but cannot supply runtime-owned observation.
-    # Unverifiable records are unavailable and do not suppress available CLI executions.
-    #
-    # With an agents file in force, a native derivation must land in a DECLARED family that is
-    # not declared unavailable: an unattributable tag (e.g. the gateway alias "opencode") could
-    # sit beside a roster-attributed CLI family and count one physical family twice, and a tag
-    # claiming a family the file declares unavailable on this machine is most plausibly a
-    # mislabel — both are dropped VISIBLY (native_dropped in the row), never silently absorbed.
-    native_families: set = set()
-    native_dropped: list = []
-    native_unavailable: list = []
-    roster_families = (_AGENTS_ROSTER.get("families") or {}) if _AGENTS_ROSTER is not None else None
+    # External records remain readable. JSON cannot authorize an execution or suppress a lane.
+    native_dropped, native_unavailable = [], []
     for raw in _native_entries(c):
         nat = parse_native_derivation(raw)
-        if not nat:
-            continue
-        fam = nat.pop("family")
-        if not valid_derivation_transport(nat):
-            native_dropped.append(fam)
-            native_unavailable.append({"family": fam, "reason": "External native seeds lack runtime-owned invocation observation; no validated external capture authority is supported."})
-            continue
-        if roster_families is not None:
-            fam_decl = roster_families.get(fam)
-            if not isinstance(fam_decl, dict) or fam_decl.get("available") is False:
-                native_dropped.append(str((raw or {}).get("family", fam)))
-                continue
-        families.append(fam)
-        derivations.append(nat)
-        native_families.add(fam)
-    native_seeded = len(derivations)
-    # `unavailable` (from run_gate's per-backend failure tracker) drops derivers whose backend has
-    # repeatedly failed at the infrastructure level (blank output / timeout / crash) so later claims
-    # and tie-break rounds stop re-trying a dead CLI. Convergence rules are NOT relaxed: a shrunken
-    # pool still needs >=2 independently executed and assessed lanes; one family can supply both.
+        if nat:
+            native_dropped.append(raw["family"])
+            native_unavailable.append({"family": nat["family"], "reason": "External native seeds lack runtime-owned invocation observation."})
+
     is_down = unavailable or (lambda _spec: False)
-    cli_pool = [s for s in pool if roster_family_of(s) not in native_families and not is_down(s)]
-
-    # Round 0: prefer distinct available CLI families, then fill the two-lane floor with fresh
-    # executions from the available pool. Family diversity is reported separately from independence.
-    need_cli = 2 if native_seeded == 0 else max(1, 2 - len(native_families))
+    cli_pool = [s for s in pool if not is_down(s)]
+    # Prefer distinct identified families, then fresh executions from available routes.
     seed_specs: list[str] = []
-    picked = set(native_families)
+    picked = set()
     for spec in cli_pool:
-        if roster_family_of(spec) not in picked:
+        family = roster_family_of(spec)
+        if family != "unknown" and family not in picked:
             seed_specs.append(spec)
-            picked.add(roster_family_of(spec))
-        if len(seed_specs) >= need_cli:
+            picked.add(family)
+        if len(seed_specs) == 2:
             break
-    if native_seeded == 0 and len(seed_specs) < 2:  # pool lacks 2 families (degraded independence)
-        seed_specs = (cli_pool * 2)[:2]
-
-    # The comparator panel also avoids the host's own family — pick non-native judges when any exist, so
-    # even the judge isn't a self-family CLI hop (falls back to the given panel if all are native-family).
-    judges = [cm for cm in comparators if roster_family_of(cm) not in native_families] or comparators
+    if len(seed_specs) < 2:
+        seed_specs.extend(s for s in cli_pool if s not in seed_specs)
+        seed_specs = (seed_specs * 2)[:2]
+    judges = comparators
 
     def _derive(idx_spec):
         i, spec = idx_spec
-        tag = f"{c['id']}/derive{i}_{roster_family_of(spec)}"
+        tag = f"{c['id']}/derive{i}_{family_of(spec)}"
         result = _execute_derivation(run, spec, _DERIVE_SYSTEM, _derive_prompt(ctx, c, methods[i % 2]), tag,
-                                     refusals, response_limits)
+                                     refusals, response_limits, inputs, failures)
         if result:
             result.update(execution_id=tag, method=methods[i % 2] or "unspecified")
         return spec, result
@@ -1836,32 +1622,34 @@ def verify_claim(c: dict, *, ctx: str, pool: list[str], comparators: list, max_i
             used.append(spec)
             if d:
                 derivations.append(d)
-                families.append(roster_family_of(spec))
+                families.append(d["transport"]["family_evidence"]["family"])
 
     cmp, n_judges = _compare(c, ctx, derivations, families, judges, run, tag=f"{c['id']}/compare0")
-    converged, verification, _ = claim_status(cmp, derivations, families, native_seeded, semantics)
+    converged, verification, _ = claim_status(cmp, derivations, families, 0, semantics)
     converged = converged and _method_risk_satisfied(c, derivations, cmp)
     rounds = 0
+    prior_comparison_refs = []
     while not converged and rounds < max_iter:
-        rounds += 1
         # Re-filter each round: a backend can cross the failure threshold mid-claim, and re-trying
         # it every tie-break round is exactly the waste the tracker exists to stop.
         capacity_limited = {failure["model"] for failure in response_limits}
         spec = pick_next_spec([s for s in cli_pool if not is_down(s) and s not in capacity_limited], used)
-        if spec is None:  # tie-break also never re-runs a host-native family
+        if spec is None:
             break
+        rounds += 1
         used.append(spec)
         method = methods[rounds % 2]
         d = _execute_derivation(run, spec, _DERIVE_SYSTEM,
                                  _tiebreak_prompt(ctx, c, method, derivations),
-                                 tag=f"{c['id']}/tiebreak{rounds}_{roster_family_of(spec)}",
-                                 refusals=refusals, response_limits=response_limits)
+                                 tag=f"{c['id']}/tiebreak{rounds}_{family_of(spec)}",
+                                 refusals=refusals, response_limits=response_limits, verified_inputs=inputs, failures=failures)
         if d:
-            d.update(execution_id=f"{c['id']}/tiebreak{rounds}_{roster_family_of(spec)}", method=method or "unspecified")
+            d.update(execution_id=f"{c['id']}/tiebreak{rounds}_{family_of(spec)}", method=method or "unspecified")
             derivations.append(d)
-            families.append(roster_family_of(spec))
+            families.append(d["transport"]["family_evidence"]["family"])
+        prior_comparison_refs.extend(_comparison_refs(cmp.get("request_capacity")))
         cmp, n_judges = _compare(c, ctx, derivations, families, judges, run, tag=f"{c['id']}/compare{rounds}")
-        converged, verification, _ = claim_status(cmp, derivations, families, native_seeded, semantics)
+        converged, verification, _ = claim_status(cmp, derivations, families, 0, semantics)
         converged = converged and _method_risk_satisfied(c, derivations, cmp)
 
     risk_satisfied = _method_risk_satisfied(c, derivations, cmp)
@@ -1873,25 +1661,30 @@ def verify_claim(c: dict, *, ctx: str, pool: list[str], comparators: list, max_i
     independent_confirmations = len(cmp.get("accepted_indices", []))
     observed = [a for a in cmp.get("independence_assessments", []) if isinstance(a, dict)
                 and type(a.get("index")) is int and 0 <= a["index"] < len(derivations)]
+    incomplete = len(derivations) < 2 or n_judges < len(judges) // 2 + 1
     return {
         "claim": c["id"],
+        "status": "converged" if converged else "unavailable" if incomplete else "unconverged",
+        "failure_reason": "Insufficient completed derivations or comparator responses." if incomplete else None,
         "converged": converged,
         # CAS or comparator clustering establishes agreement; either path still
         # requires source eligibility, adjudication and declared method risks.
         "verification": verification,
         "independent_confirmations": independent_confirmations,
         "independence_evidence": independence_record(derivations, families, cmp.get("accepted_indices", []), observed),
+        "independence_assessments": observed,
         "source_eligible_indices": _eligible_indices(derivations, cmp.get("independence_assessments", [])),
         "method_risk_satisfied": risk_satisfied,
         "method_risk_assessments": cmp.get("method_risk_assessments", []),
         "cross_family_confirmations": xfam,
         "judges": n_judges,  # parseable replies, including vetoes
         "requested_judges": len(judges),
-        "native_seeded": native_seeded,  # host-provided derivations injected (no CLI hop)
-        # native tags dropped because the agents file declares no such family (visible, never silent)
+        "native_seeded": 0,
         "native_dropped": native_dropped,
         "native_unavailable": native_unavailable,
         "families": sorted(set(families)),
+        "unavailable_derivations": sorted(failures, key=lambda r: r["execution_id"]),
+        "verified_inputs": c.get("verified_inputs", []),
         # Lanes the provider refused: their families are absent from `families` unless another
         # lane of the same family produced a derivation.
         "provider_refusals": sorted(refusals, key=lambda r: r["execution_id"]),
@@ -1904,6 +1697,7 @@ def verify_claim(c: dict, *, ctx: str, pool: list[str], comparators: list, max_i
         "adjudication_reason": cmp["adjudication_reason"] if converged else None,
         "decimal_semantics": semantics,
         "comparator_diagnostics": {"majority_answer": cmp["majority_answer"],
+                                   "prior_artifact_refs": prior_comparison_refs,
                                    "adjudication_reason": cmp.get("adjudication_reason"),
                                    "correct_answer_adjudicated": cmp["correct_answer_adjudicated"],
                                    "request_capacity": cmp.get("request_capacity")},
@@ -1947,12 +1741,78 @@ def _summarize(rows: list[dict], n_claims: int, family_pool: list[str],
 _BACKEND_DISABLE_AFTER = 2
 
 
+def _check_row_sources(row, claim, context, claims_dir):
+    """Check all successful calls, including earlier rounds and split judge packets."""
+    if row.get("verified_inputs"):
+        freeze_inputs(claim, context, claims_dir)
+    for lane in row.get("derivation_records", []):
+        if not unchanged(lane["transport"]["artifact_refs"]):
+            raise ValueError(f"stale blind derivation record: {lane['execution_id']}")
+    diagnostics = row.get("comparator_diagnostics", {})
+    if (not unchanged(diagnostics.get("prior_artifact_refs", []))
+            or not unchanged(_comparison_refs(diagnostics.get("request_capacity")))):
+        raise ValueError("stale comparator request, verdict or execution record")
+
+
+def _matrix_records(rows):
+    for row in rows:
+        for lane in row.get("derivation_records", []):
+            transport = lane["transport"]
+            yield from transport["artifact_refs"]
+            for item in transport.get("verified_inputs", []):
+                yield item["source"]
+                yield item["evidence"]
+        diagnostics = row.get("comparator_diagnostics", {})
+        yield from diagnostics.get("prior_artifact_refs", [])
+        yield from _comparison_refs(diagnostics.get("request_capacity"))
+
+
+def _publish_matrix(output, text, claims_file, claims, rows):
+    """Stage locally and replace the directory entry without following a late alias."""
+    staged = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=output.parent,
+                                         prefix=".derivation-matrix-", delete=False) as stream:
+            staged = Path(stream.name)
+            stream.write(text)
+        check_output_location(output, claims_file, claims, records=_matrix_records(rows))
+        os.replace(staged, output)
+    except BaseException:
+        if staged is not None:
+            staged.unlink(missing_ok=True)
+        raise
+
+
+def _unavailable_row(claim, verification, reason):
+    row = {"claim": claim, "judges": 0, "native_seeded": 0, "native_dropped": [], "native_unavailable": [],
+           "total_derivations": 0, "derivation_records": [], "provider_refusals": [], "iterate_rounds": 0,
+           "response_token_limits": [], "unavailable_derivations": [], "independence_assessments": [],
+           "method_risk_assessments": [], "outliers": None}
+    _invalidate_row(row, reason)
+    row["verification"] = verification
+    return row
+
+
+def _invalidate_row(row, reason):
+    row.update(status="unavailable", verification="unavailable", failure_reason=reason, converged=False,
+               independent_confirmations=0, cross_family_confirmations=0, agreed_answer=None, families=[],
+               adjudicated_correct=None, adjudication_reason=None, adjudicated_matches_majority=False,
+               source_eligible_indices=[], method_risk_satisfied=False,
+               independence_evidence=independence_record(row.get("derivation_records", []), [], []))
+
+
 def run_gate(spec: dict, *, pool: list[str], comparators: list, run: RunFn,
-             max_iter_override: Optional[int] = None) -> dict:
+             max_iter_override: Optional[int] = None, claims_dir: Optional[Path] = None,
+             claims_file_ref: Optional[dict] = None) -> dict:
+    # The host may keep a reference to the original object. Run on the initial
+    # immutable input snapshot and reject a changed question before publication.
+    supplied = spec
+    snapshot = _encoded(supplied)
+    spec = json.loads(snapshot)
     ctx = str(spec.get("context", ""))
     claims = spec.get("claims") or []
     mi = spec.get("max_iter")
-    max_iter = max_iter_override if max_iter_override is not None else (mi if isinstance(mi, int) and mi >= 0 else 3)
+    max_iter = max_iter_override if max_iter_override is not None else (mi if type(mi) is int and mi >= 0 else 3)
 
     # Per-backend consecutive-failure tracker. `run` returning None means the backend itself failed
     # (timeout / blank output / crash) — parse failures on non-empty output do NOT go through here.
@@ -1963,8 +1823,8 @@ def run_gate(spec: dict, *, pool: list[str], comparators: list, run: RunFn,
     announced: set = set()
     streak_lock = threading.Lock()
 
-    def tracked_run(model_spec: str, system: str, prompt: str, tag: str) -> Optional[str]:
-        out = run(model_spec, system, prompt, tag)
+    def tracked_run(model_spec: str, system: str, prompt: str, tag: str, *, invoke=run) -> Optional[str]:
+        out = invoke(model_spec, system, prompt, tag)
         receipts = getattr(tracked_run, "invocations", None)
         receipt = receipts.get(tag, {}) if isinstance(receipts, dict) else {}
         with streak_lock:
@@ -1982,12 +1842,15 @@ def run_gate(spec: dict, *, pool: list[str], comparators: list, run: RunFn,
         return out
 
     owner = getattr(run, "__self__", None)
+    run_blind = getattr(run, "run_blind", getattr(owner, "run_blind", None))
+    if run_blind:
+        tracked_run.run_blind = lambda *args: tracked_run(*args, invoke=run_blind)
     if hasattr(run, "invocations") or hasattr(owner, "invocations"):
         tracked_run.invocations = getattr(run, "invocations", getattr(owner, "invocations", {}))
     if hasattr(run, "request_budgets") or hasattr(owner, "request_budgets"):
         tracked_run.request_budgets = getattr(run, "request_budgets", getattr(owner, "request_budgets", {}))
     # Comparators reading frozen lane material keep the runner's file-reading call and record directory.
-    for name in ("run_reading", "work_dir", "live_capture"):
+    for name in ("run_reading", "work_dir", "live_capture", "register_session"):
         if hasattr(run, name) or hasattr(owner, name):
             setattr(tracked_run, name, getattr(run, name, getattr(owner, name, None)))
 
@@ -2002,44 +1865,39 @@ def run_gate(spec: dict, *, pool: list[str], comparators: list, run: RunFn,
         duplicate = isinstance(c.get("id"), str) and ids[c["id"].strip()] > 1
         try:
             rows.append(verify_claim(c, duplicate_id=duplicate, ctx=ctx, pool=pool, comparators=comparators, max_iter=max_iter,
-                                     run=tracked_run, unavailable=unavailable))
+                                     run=tracked_run, unavailable=unavailable, claims_dir=claims_dir))
         except Exception as exc:  # never let one claim crash the whole matrix
-            rows.append({
-                "claim": c.get("id", "?"), "converged": False, "verification": "error",
-                "independent_confirmations": 0,
-                "cross_family_confirmations": 0, "judges": 0, "native_seeded": 0,
-                "native_dropped": [], "families": [], "provider_refusals": [],
-                "total_derivations": 0,
-                "iterate_rounds": 0, "agreed_answer": None, "adjudicated_correct": None, "adjudication_reason": None,
-                "failure_reason": str(exc),
-                "adjudicated_matches_majority": False, "outliers": f"claim crashed: {exc}",
-            })
-    roster_families = (_AGENTS_ROSTER.get("families") or {}) if _AGENTS_ROSTER is not None else None
-
-    def _native_admitted(fam: str) -> bool:
-        if roster_families is None:
-            return True
-        fam_decl = roster_families.get(fam)
-        return isinstance(fam_decl, dict) and fam_decl.get("available") is not False
-
-    native_fams = {nat["family"]
-                   for c in claims if isinstance(c, dict)
-                   for nat in (parse_native_derivation(d) for d in _native_entries(c))
-                   if nat and valid_derivation_transport(nat) and _native_admitted(nat["family"])}
-    family_pool = sorted({roster_family_of(s) for s in pool} | native_fams)
+            rows.append(_unavailable_row(c.get("id", "?"), "error", str(exc)))
+    # A later claim may run for hours. Verify all originals again before
+    # producing any counts. A changed common question invalidates the matrix.
+    for row, claim in zip(rows, claims):
+        try:
+            _check_row_sources(row, claim, ctx, claims_dir)
+        except (ValueError, OSError, RecursionError) as exc:
+            _invalidate_row(row, f"stale or missing original evidence ({exc})")
+    try:
+        question_unchanged = _encoded(supplied) == snapshot
+    except (TypeError, ValueError, RecursionError):
+        question_unchanged = False
+    if not question_unchanged or (claims_file_ref and not unchanged([claims_file_ref])):
+        for row in rows:
+            _invalidate_row(row, "stale or missing original claims input")
+    family_pool = known_families(roster_family_of(s) for s in pool)
     downed = sorted(
         ({"spec": s, "consecutive_failures": n} for s, n in fail_streak.items()
          if n >= _BACKEND_DISABLE_AFTER),
         key=lambda d: str(d["spec"]),
     )
-    return _summarize(rows, len(claims), family_pool, unavailable_backends=downed)
+    result = _summarize(rows, len(claims), family_pool, unavailable_backends=downed)
+    if claims_file_ref:
+        result["claims_file"] = claims_file_ref
+    return result
 
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="derivation-verify Executor 2 — cross-model convergence gate")
     ap.add_argument("--claims", required=True, type=Path, help="claims.json (context, max_iter?, claims[])")
-    ap.add_argument("--backends", default=_DEFAULT_BACKENDS,
-                    help=f"comma model-spec pool for derivers (default: {_DEFAULT_BACKENDS})")
+    ap.add_argument("--backends", default="", help="explicit comma-separated non-browsing model specs, e.g. family:<name>")
     ap.add_argument("--comparator", default="", help="single comparator model spec (default: first backend)")
     ap.add_argument("--comparators", default="",
                     help="comma model-spec PANEL of cross-family judges; consensus de-biases any single "
@@ -2054,14 +1912,13 @@ def main(argv=None) -> int:
     ap.add_argument("--runner", type=Path, default=None,
                     help="path to review-swarm's run_multi_task.py (default: $DERIVATION_VERIFY_RUNNER, "
                          "else the review-swarm skill installed alongside this one)")
-    ap.add_argument("--config", default=None, help="run_multi_task project config (optional)")
-    ap.add_argument("--tools", action="store_true", help="enable best-effort backend tool/compute modes")
+    ap.add_argument("--config", default=None, help="invalid for blind derivation")
+    ap.add_argument("--tools", action="store_true", help="invalid for blind derivation")
     ap.add_argument("--agents-file", default=None,
                     help="third-party agents file (family -> runner -> model mapping; see "
                          "docs/AGENTS_FILE.md). If omitted, auto-discovers .nullius/agents.json from "
                          "the git root, then ~/.nullius/agents.json; a missing file is the pure-native "
-                         "configuration, never an error. DERIVATION_VERIFY_NO_AUTO_CONFIG=1 disables "
-                         "the auto-discovery only.")
+                         "configuration. User restrictions always apply.")
     args = ap.parse_args(argv)
     try:
         request_budgets(args.context_tokens, args.context_bytes)
@@ -2069,39 +1926,45 @@ def main(argv=None) -> int:
         print(str(exc), file=sys.stderr)
         return 2
 
+    if args.tools or args.config or args.timeout_secs < 0:
+        print("blind derivation disallows --tools, --config and negative timeouts", file=sys.stderr)
+        return 2
     if not args.claims.exists():
         print(f"claims file not found: {args.claims}", file=sys.stderr)
         return 2
     try:
-        roster, roster_source, roster_path = load_agents_file(args.agents_file)
+        roster, roster_source, roster_path = launcher._load_agents_file(args.agents_file)
     except Exception as exc:
         print(f"agents file error: {exc}", file=sys.stderr)
         return 2
     set_agents_roster(roster, source=roster_source, path=roster_path)
     try:
-        spec = json.loads(args.claims.read_text(encoding="utf-8"), object_pairs_hook=_unique_keys)
+        original = args.claims.read_bytes()
+        claims_file_ref = _reference(args.claims.absolute(), original)
+        spec = json.loads(original.decode("utf-8"), object_pairs_hook=_unique_keys)
         if not isinstance(spec, dict) or not isinstance(spec.get("claims"), list):
             raise ValueError("expected a claims array")
+        if "verified_inputs" in spec:
+            raise ValueError("verified_inputs belongs to an individual claim")
+        if args.out:
+            check_output_location(args.out, args.claims, spec["claims"])
     except (OSError, ValueError, RecursionError) as exc:
         print(f"invalid claims file: {exc}", file=sys.stderr)
         return 2
-    has_natives = any(nat and valid_derivation_transport(nat)
-                      for c in (spec.get("claims") or []) if isinstance(c, dict)
-                      for nat in (parse_native_derivation(d) for d in _native_entries(c)))
 
     def _resolve_specs(raw: str, *, flag: str) -> Optional[list[str]]:
         out = []
         for s in (x.strip() for x in raw.split(",")):
             if not s:
                 continue
-            if s.startswith(_FAMILY_SPEC_PREFIX):
-                try:
-                    out.append(resolve_family_spec(s, roster))
-                except Exception as exc:
-                    print(f"{flag}: {exc}", file=sys.stderr)
-                    return None
-            else:
-                out.append(s)
+            try:
+                resolved = launcher.authorize_model(s, agents_file=str(roster_path) if roster_path else None)
+                if flag == "--backends" and family_of(resolved) not in _BLIND_BACKENDS:
+                    raise ValueError(f"{s} lacks a non-browsing blind execution mode")
+                out.append(resolved)
+            except (OSError, ValueError) as exc:
+                print(f"{flag}: {exc}", file=sys.stderr)
+                return None
         return out
 
     pool = _resolve_specs(args.backends, flag="--backends")
@@ -2110,7 +1973,7 @@ def main(argv=None) -> int:
     if not pool:
         print("need >=1 backend spec", file=sys.stderr)
         return 2
-    if len({roster_family_of(s) for s in pool}) < 2 and not has_natives:
+    if len(known_families(roster_family_of(s) for s in pool)) < 2:
         print("warning: backend pool has <2 distinct model families; independence is degraded", file=sys.stderr)
     comparators = _resolve_specs(args.comparators, flag="--comparators")
     if comparators is None:
@@ -2141,14 +2004,19 @@ def main(argv=None) -> int:
     work_dir = work_dir.expanduser().resolve()
     work_dir.mkdir(parents=True, exist_ok=True)
     runner = MultiTaskRunner(runner_path=runner_path, work_dir=work_dir, timeout=args.timeout_secs,
-                             tools=args.tools, config=args.config,
+                             tools=False, config=None, agents_file=roster_path,
                              context_tokens=args.context_tokens, context_bytes=args.context_bytes)
     result = run_gate(spec, pool=pool, comparators=comparators, run=runner.run,
-                      max_iter_override=args.max_iter)
+                      max_iter_override=args.max_iter, claims_dir=args.claims.resolve().parent,
+                      claims_file_ref=claims_file_ref)
 
     text = json.dumps(result, indent=2, sort_keys=True) + "\n"
     if args.out:
-        args.out.write_text(text, encoding="utf-8")
+        try:
+            _publish_matrix(args.out, text, args.claims, spec["claims"], result["matrix"])
+        except (OSError, ValueError, RuntimeError) as exc:
+            print(f"cannot publish matrix: {exc}", file=sys.stderr)
+            return 2
         print(f"[ok] {result['converged']}/{result['total_claims']} converged, wrote {args.out}", file=sys.stderr)
     else:
         sys.stdout.write(text)

@@ -14,19 +14,21 @@ subagent 协作使用 [research-harness](../../research-harness/SKILL.md) 主流
 本身不要求 full scaffold、preflight 或 A/B 收敛周期。只有项目采用正式独立成员与
 收敛验收时，才执行以下准备；已有资产和契约应直接复用。
 
+正式执行前，准备中性问题和原始输入，用 `--reproduction-packet inputs/problem.txt` 或 `independent_reproduction.blind_packet` 指定。按[比对契约](member_transport.md)填写 `independent_reproduction.comparison`，显式设置获准的 `INDEPENDENCE_ASSESSOR_SPEC`。预检中出现 `[unavailable]` 时，应先补齐缺件。两份原始盲算结果都须通过逐项比对和独立来源审核。
+
 下面的命令统一通过 `SKILL_DIR` 解析 skill 安装路径，避免绑死到某个本机目录。
 
 1) 检查确定性前置条件；preflight 不要求模型 CLI：
 
 ```bash
-SKILL_DIR="${SKILL_DIR:-$(for r in "${CLAUDE_CONFIG_DIR:-$HOME/.claude}" "${CODEX_HOME:-$HOME/.codex}" "$HOME/.config/opencode" "$HOME/.kimi-code"; do [ -d "$r/skills/research-team" ] && echo "$r/skills/research-team" && break; done || true)}"
+SKILL_DIR="${SKILL_DIR:-$(for r in "${CLAUDE_PLUGIN_ROOT:-}" "${CODEX_PLUGIN_ROOT:-}" "${CLAUDE_CONFIG_DIR:-$HOME/.claude}" "${CODEX_HOME:-$HOME/.codex}" "$HOME/.config/opencode" "$HOME/.kimi-code"; do if [ -n "$r" ] && [ -f "$r/skills/research-team/SKILL.md" ]; then echo "$r/skills/research-team"; exit 0; fi; done; root="$(nullius runtime path 2>/dev/null)" && echo "$root/skills/research-team" || true)}"
 bash "${SKILL_DIR}/scripts/bin/check_environment.sh"
 ```
 
 2) 生成项目脚手架：
 
 ```bash
-SKILL_DIR="${SKILL_DIR:-$(for r in "${CLAUDE_CONFIG_DIR:-$HOME/.claude}" "${CODEX_HOME:-$HOME/.codex}" "$HOME/.config/opencode" "$HOME/.kimi-code"; do [ -d "$r/skills/research-team" ] && echo "$r/skills/research-team" && break; done || true)}"
+SKILL_DIR="${SKILL_DIR:-$(for r in "${CLAUDE_PLUGIN_ROOT:-}" "${CODEX_PLUGIN_ROOT:-}" "${CLAUDE_CONFIG_DIR:-$HOME/.claude}" "${CODEX_HOME:-$HOME/.codex}" "$HOME/.config/opencode" "$HOME/.kimi-code"; do if [ -n "$r" ] && [ -f "$r/skills/research-team/SKILL.md" ]; then echo "$r/skills/research-team"; exit 0; fi; done; root="$(nullius runtime path 2>/dev/null)" && echo "$root/skills/research-team" || true)}"
 bash "${SKILL_DIR}/scripts/bin/scaffold_research_workflow.sh" \
   --root /path/to/project \
   --project "My Project" \
@@ -44,7 +46,7 @@ bash "${SKILL_DIR}/scripts/bin/scaffold_research_workflow.sh" \
 ```bash
 cd /path/to/project
 
-SKILL_DIR="${SKILL_DIR:-$(for r in "${CLAUDE_CONFIG_DIR:-$HOME/.claude}" "${CODEX_HOME:-$HOME/.codex}" "$HOME/.config/opencode" "$HOME/.kimi-code"; do [ -d "$r/skills/research-team" ] && echo "$r/skills/research-team" && break; done || true)}"
+SKILL_DIR="${SKILL_DIR:-$(for r in "${CLAUDE_PLUGIN_ROOT:-}" "${CODEX_PLUGIN_ROOT:-}" "${CLAUDE_CONFIG_DIR:-$HOME/.claude}" "${CODEX_HOME:-$HOME/.codex}" "$HOME/.config/opencode" "$HOME/.kimi-code"; do if [ -n "$r" ] && [ -f "$r/skills/research-team/SKILL.md" ]; then echo "$r/skills/research-team"; exit 0; fi; done; root="$(nullius runtime path 2>/dev/null)" && echo "$root/skills/research-team" || true)}"
 bash "${SKILL_DIR}/scripts/bin/run_team_cycle.sh" \
   --tag 20260502-m0-r001-topic-r1 \
   --notes research_contract.md \
@@ -56,6 +58,8 @@ bash "${SKILL_DIR}/scripts/bin/run_team_cycle.sh" \
 
 preflight 执行已配置的确定性检查、创建父 run 与本轮 packet，然后在 member 执行前返回；
 默认 `host_native` 配置也支持此准备步骤。成功只说明准备完成，不授予 reviewer 判词或结果接受。
+
+预检退出码为零只表示确定性准备已完成。派发条件不满足时，`cycle_state.json` 的状态为 `preflight_only_dispatch_unavailable`。
 
 预检与正式审阅使用同一个 ID。示例中的 `r001` 是实验序号，`r1` 是审阅轮次。
 完整 UTC 名称如 `20260502T023000Z-m0-topic-r1` 也可使用。开启里程碑检查后，
@@ -69,6 +73,10 @@ preflight 执行已配置的确定性检查、创建父 run 与本轮 packet，�
 不要把裸 UUID 或 `run_<uuid>` 当作给人看的研究 tag。
 
 ## 执行已选定的正式周期
+
+通过脚本恢复 `packet_only` 审阅时，用原 tag 加 `--resume`。`packet_review.json` 记录候选包、两份系统提示、实际输入和成功返回的报告的 SHA-256。启用阶段 0 时，两名成员读取同一份 `phase_0/member_packet.txt`，后续咨询单独保存在 `phase_2/`。若输入已变或旧报告缺少绑定，保留原记录并换用新 tag。
+
+默认的 `--collaboration-phases 1` 不调用过滤服务。阶段 0、2、5 可能会把成员材料交给分类器。请设置获准使用的 `MEMBRANE_MODEL` 和 `MEMBRANE_API_BASE_URL`，用 `MEMBRANE_API_KEY_ENV` 指定保存密钥的环境变量名，并用 `--allow-membrane-url` 明确指定完全一致的获准地址。服务须使用 HTTPS 或本机回环 HTTP，不接受重定向。
 
 若已在 `research_team_config.json` 中配置好两位成员的 CLI，可在新一轮审阅开始时运行
 `bash scripts/run_full_cycle.sh 20260502-m0-r001-topic`。完整脚手架只确定一次轮次，
@@ -91,7 +99,7 @@ preflight 成功都不能宣称整个里程碑已通过。
 ## 只跑确定性 preflight（不调用外部 LLM；适合 CI/无网环境）
 
 ```bash
-SKILL_DIR="${SKILL_DIR:-$(for r in "${CLAUDE_CONFIG_DIR:-$HOME/.claude}" "${CODEX_HOME:-$HOME/.codex}" "$HOME/.config/opencode" "$HOME/.kimi-code"; do [ -d "$r/skills/research-team" ] && echo "$r/skills/research-team" && break; done || true)}"
+SKILL_DIR="${SKILL_DIR:-$(for r in "${CLAUDE_PLUGIN_ROOT:-}" "${CODEX_PLUGIN_ROOT:-}" "${CLAUDE_CONFIG_DIR:-$HOME/.claude}" "${CODEX_HOME:-$HOME/.codex}" "$HOME/.config/opencode" "$HOME/.kimi-code"; do if [ -n "$r" ] && [ -f "$r/skills/research-team/SKILL.md" ]; then echo "$r/skills/research-team"; exit 0; fi; done; root="$(nullius runtime path 2>/dev/null)" && echo "$root/skills/research-team" || true)}"
 bash "${SKILL_DIR}/scripts/bin/run_team_cycle.sh" \
   --tag 20260502-m0-r001-topic-r1 \
   --notes research_contract.md \
@@ -111,7 +119,7 @@ bash "${SKILL_DIR}/scripts/bin/run_team_cycle.sh" \
 - `review_access_mode=full_access`：审阅者通过 leader proxy 申请文件读取 / 命令执行 / 网络抓取，访问记录在 `artifacts/runs/<tag>/research_team/member_{a,b}_evidence.json`；正式接受还要求原始执行观测、新鲜来源评估及适用的收敛检查。
 
 第三方可离线复核：
-- `python3 "${SKILL_DIR:-$(for r in "${CLAUDE_CONFIG_DIR:-$HOME/.claude}" "${CODEX_HOME:-$HOME/.codex}" "$HOME/.config/opencode" "$HOME/.kimi-code"; do [ -d "$r/skills/research-team" ] && echo "$r/skills/research-team" && break; done || true)}/scripts/bin/validate_evidence.py" artifacts/runs/<tag>/research_team/member_a_evidence.json`
+- `python3 "${SKILL_DIR:-$(for r in "${CLAUDE_PLUGIN_ROOT:-}" "${CODEX_PLUGIN_ROOT:-}" "${CLAUDE_CONFIG_DIR:-$HOME/.claude}" "${CODEX_HOME:-$HOME/.codex}" "$HOME/.config/opencode" "$HOME/.kimi-code"; do if [ -n "$r" ] && [ -f "$r/skills/research-team/SKILL.md" ]; then echo "$r/skills/research-team"; exit 0; fi; done; root="$(nullius runtime path 2>/dev/null)" && echo "$root/skills/research-team" || true)}/scripts/bin/validate_evidence.py" artifacts/runs/<tag>/research_team/member_a_evidence.json`
 
 这个离线检查不能补造运行观测，也不单独授予科学结果接受。
 

@@ -8,6 +8,7 @@ from pathlib import Path
 
 def assessor_capacity_flags(data: dict) -> list[str]:
     """Forward configured whole-request budgets; never infer provider capacity."""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "review-swarm/scripts/bin"))
     from request_capacity import request_budgets
     block = data.get("independent_reproduction", {})
     if not isinstance(block, dict):
@@ -32,7 +33,7 @@ def main() -> int:
 
     try:
         sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
-        from team_config import load_strict_team_config  # type: ignore
+        from team_config import load_strict_team_config, review_config_identity
         cfg = load_strict_team_config(args.notes)
         if args.assessor_capacity:
             print("\n".join(assessor_capacity_flags(cfg.data)))
@@ -45,8 +46,8 @@ def main() -> int:
             strat = "separate_worktrees"
         wf = str(cfg.data.get("workflow_mode", "")).strip().lower()
         if wf not in ("peer", "leader", "asymmetric"):
-            wf = ""  # empty = not set in config, shell script uses its own default
-        print(f"{mode} {strat} {wf}")
+            wf = "-"  # preserve the next field in whitespace-delimited shell reads
+        print(f"{mode} {strat} {wf} {review_config_identity(cfg)}")
         return 0
     except Exception as error:
         label = "assessor capacity configuration" if args.assessor_capacity else "review configuration"

@@ -19,6 +19,7 @@ Exit codes:
 from __future__ import annotations
 
 import argparse
+import shlex
 import sys
 from pathlib import Path
 
@@ -55,7 +56,8 @@ def main() -> int:
         print("[fail] agents anchor gate failed")
         print(f"[error] Missing `{agents}`")
         print("[fix] Re-run scaffold (no --force) or create AGENTS.md from the template, then re-run the team cycle.")
-        print('      scaffold: bash "${SKILL_DIR:-$(for r in "${CLAUDE_CONFIG_DIR:-$HOME/.claude}" "${CODEX_HOME:-$HOME/.codex}" "$HOME/.config/opencode" "$HOME/.kimi-code"; do [ -d "$r/skills/research-team" ] && echo "$r/skills/research-team" && break; done || true)}/scripts/bin/scaffold_research_workflow.sh" --root <root> --project <name> --profile mixed')
+        scaffold = Path(__file__).resolve().parents[1] / "bin/scaffold_research_workflow.sh"
+        print(f'      scaffold: bash {shlex.quote(str(scaffold))} --root {shlex.quote(str(root))} --project "Project name" --profile mixed')
         return 1
 
     txt = agents.read_text(encoding="utf-8", errors="replace")
@@ -77,13 +79,15 @@ def main() -> int:
             ]
         )
     missing_all = [t for t in required_all if t not in txt]
-    has_any = any(t in txt for t in required_any)
+    has_any = any(t in txt for t in required_any) or all(
+        token in txt for token in ("research-harness", "research-team", "nullius status --json")
+    )
     if missing_all or not has_any:
         print("[fail] agents anchor gate failed")
         if missing_all:
             print(f"[error] `{agents}` is missing required token(s): {', '.join(missing_all)}")
         if not has_any:
-            print(f"[error] `{agents}` must include at least one trigger command token: {', '.join(required_any)}")
+            print(f"[error] `{agents}` must describe harness status and team routing or include a team trigger: {', '.join(required_any)}")
         print("[fix] Add the resume checklist + team cycle trigger commands from the template.")
         return 1
 

@@ -181,7 +181,7 @@ class ReviewOneTests(unittest.TestCase):
             packet = (out_dir / "inputs" / "packet.md").read_text(encoding="utf-8")
             self.assertTrue(packet.startswith(self.mod.ADVISORY_BANNER))
             self.assertIn("ARTIFACT MARKER alpha-beta-gamma", packet)
-            self.assertIn(f"=== ARTIFACT: {artifact.resolve()} ===", packet)
+            self.assertIn(f"=== ARTIFACT: {artifact.absolute()} ===", packet)
 
             # Default role: the delegated system prompt is templates/generic.md verbatim.
             system_text = (out_dir / "inputs" / "system.md").read_text(encoding="utf-8")
@@ -348,7 +348,7 @@ class ReviewOneTests(unittest.TestCase):
             self.assertEqual(rc, 0)
             packet = (out_dir / "inputs" / "packet.md").read_text(encoding="utf-8")
             self.assertIn("SOURCE_TEXT_ORIGIN: visually-verified-transcription", packet)
-            self.assertIn(f"=== SOURCE PROVENANCE EVIDENCE: {evidence.resolve()} ===", packet)
+            self.assertIn(f"=== SOURCE PROVENANCE EVIDENCE: {evidence.absolute()} ===", packet)
             manifest = json.loads(
                 (out_dir / "inputs" / "source_fidelity_manifest.json").read_text(
                     encoding="utf-8"
@@ -361,7 +361,7 @@ class ReviewOneTests(unittest.TestCase):
             )
             self.assertEqual(
                 manifest["source_provenance_evidence"][0]["path"],
-                str(evidence.resolve()),
+                str(evidence.absolute()),
             )
 
     def test_source_fidelity_packet_separates_source_and_target_and_records_hash(self):
@@ -392,8 +392,8 @@ class ReviewOneTests(unittest.TestCase):
                 )
             self.assertEqual(rc, 0)
             packet = (out_dir / "inputs" / "packet.md").read_text(encoding="utf-8")
-            self.assertIn(f"=== PRIMARY SOURCE: {source.resolve()} ===", packet)
-            self.assertIn(f"=== ARTIFACT UNDER REVIEW: {artifact.resolve()} ===", packet)
+            self.assertIn(f"=== PRIMARY SOURCE: {source.absolute()} ===", packet)
+            self.assertIn(f"=== ARTIFACT UNDER REVIEW: {artifact.absolute()} ===", packet)
             self.assertLess(packet.index("=== PRIMARY SOURCE:"), packet.index("=== ARTIFACT UNDER REVIEW:"))
             self.assertIn("this run is a comparison pass, not a candidate-withheld independent extraction", packet)
             self.assertIn(source_payload + "=== END PRIMARY SOURCE ===", packet)
@@ -412,18 +412,18 @@ class ReviewOneTests(unittest.TestCase):
                 "direct_original_text_claim_not_machine_verified",
             )
             self.assertEqual(manifest["correction_sources"], [])
-            self.assertEqual(manifest["primary_sources"][0]["path"], str(source.resolve()))
+            self.assertEqual(manifest["primary_sources"][0]["path"], str(source.absolute()))
             self.assertEqual(len(manifest["primary_sources"][0]["sha256"]), 64)
             self.assertEqual(
                 manifest["primary_sources"][0]["sha256"],
                 manifest["primary_sources"][0]["embedded_text_sha256"],
             )
-            self.assertEqual(manifest["target_artifacts"][0]["path"], str(artifact.resolve()))
+            self.assertEqual(manifest["target_artifacts"][0]["path"], str(artifact.absolute()))
             self.assertEqual(len(manifest["target_artifacts"][0]["sha256"]), 64)
-            self.assertEqual(manifest["additional_context"]["path"], str(context.resolve()))
+            self.assertEqual(manifest["additional_context"]["path"], str(context.absolute()))
             self.assertEqual(manifest["additional_context_count"], 1)
             self.assertEqual(
-                manifest["additional_contexts"][0]["path"], str(context.resolve())
+                manifest["additional_contexts"][0]["path"], str(context.absolute())
             )
             self.assertEqual(
                 manifest["additional_context_content_classification"], "not_machine_verified"
@@ -460,8 +460,8 @@ class ReviewOneTests(unittest.TestCase):
                 )
             self.assertEqual(rc, 0)
             packet = (out_dir / "inputs" / "packet.md").read_text(encoding="utf-8")
-            marker_a = f"=== ADDITIONAL CONTEXT: {context_a.resolve()} ==="
-            marker_b = f"=== ADDITIONAL CONTEXT: {context_b.resolve()} ==="
+            marker_a = f"=== ADDITIONAL CONTEXT: {context_a.absolute()} ==="
+            marker_b = f"=== ADDITIONAL CONTEXT: {context_b.absolute()} ==="
             self.assertIn(marker_a, packet)
             self.assertIn(marker_b, packet)
             self.assertLess(packet.index(marker_a), packet.index(marker_b))
@@ -476,7 +476,7 @@ class ReviewOneTests(unittest.TestCase):
             self.assertEqual(manifest["additional_context_count"], 2)
             self.assertEqual(
                 [entry["path"] for entry in manifest["additional_contexts"]],
-                [str(context_a.resolve()), str(context_b.resolve())],
+                [str(context_a.absolute()), str(context_b.absolute())],
             )
 
     def test_duplicate_context_paths_are_rejected(self):
@@ -849,9 +849,9 @@ class ReviewOneTests(unittest.TestCase):
             self.assertEqual(rc, 0)
             packet = (out_dir / "inputs" / "packet.md").read_text(encoding="utf-8")
             self.assertIn("CORRECTION_STATUS: checked-corrections-included", packet)
-            self.assertIn(f"=== CORRECTION SOURCE: {correction.resolve()} ===", packet)
+            self.assertIn(f"=== CORRECTION SOURCE: {correction.absolute()} ===", packet)
             self.assertIn(
-                f"=== CORRECTION SEARCH EVIDENCE: {search_evidence.resolve()} ===",
+                f"=== CORRECTION SEARCH EVIDENCE: {search_evidence.absolute()} ===",
                 packet,
             )
             manifest = json.loads(
@@ -860,11 +860,11 @@ class ReviewOneTests(unittest.TestCase):
                 )
             )
             self.assertEqual(manifest["correction_status"], "checked-corrections-included")
-            self.assertEqual(manifest["correction_sources"][0]["path"], str(correction.resolve()))
+            self.assertEqual(manifest["correction_sources"][0]["path"], str(correction.absolute()))
             self.assertEqual(len(manifest["correction_sources"][0]["sha256"]), 64)
             self.assertEqual(
                 manifest["correction_search_evidence"][0]["path"],
-                str(search_evidence.resolve()),
+                str(search_evidence.absolute()),
             )
             self.assertEqual(
                 manifest["correction_search_evidence"][0]["content_classification"],
@@ -1026,7 +1026,7 @@ class ReviewOneTests(unittest.TestCase):
             self.assertEqual(manifest["correction_sources"], [])
             self.assertEqual(
                 manifest["correction_search_evidence"][0]["path"],
-                str(search_evidence.resolve()),
+                str(search_evidence.absolute()),
             )
 
     def test_corrections_included_requires_correction_search_evidence(self):
@@ -1122,7 +1122,7 @@ class ReviewOneTests(unittest.TestCase):
             self.assertEqual(rc, 0)
             packet = (out_dir / "inputs" / "packet.md").read_text(encoding="utf-8")
             self.assertIn("=== SOURCE-EXTRACTION SCOPE ===", packet)
-            self.assertIn(f"=== NEUTRAL EXTRACTION REQUEST: {request.resolve()} ===", packet)
+            self.assertIn(f"=== NEUTRAL EXTRACTION REQUEST: {request.absolute()} ===", packet)
             self.assertNotIn("ARTIFACT UNDER REVIEW", packet)
             system_text = (out_dir / "inputs" / "system.md").read_text(encoding="utf-8")
             self.assertIn("keep it AMBIGUOUS", system_text)
@@ -1142,7 +1142,7 @@ class ReviewOneTests(unittest.TestCase):
             self.assertEqual(manifest["extraction_request_neutrality"], "not_machine_verified")
             self.assertEqual(manifest["source_dependency_closure"], "not_machine_verified")
             self.assertEqual(
-                manifest["neutral_extraction_request"]["path"], str(request.resolve())
+                manifest["neutral_extraction_request"]["path"], str(request.absolute())
             )
 
     def test_source_extraction_requires_extraction_request_when_artifact_is_given(self):

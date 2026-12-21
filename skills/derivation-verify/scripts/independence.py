@@ -538,9 +538,10 @@ def valid_method_risks(derivations: list[dict], eligible: list[int], records, *,
 def independence_record(derivations: list[dict], families: list[str], eligible: list[int], assessments=None) -> dict:
     return {
         "accepted_evidence_indices": eligible,
-        "method_diversity": sorted({str(a["observed_method"]) for a in (assessments or []) if isinstance(a, dict) and isinstance(a.get("observed_method"), str) and a["observed_method"].strip()}),
+        "method_diversity": sorted({str(a["observed_method"]) for a in (assessments or []) if isinstance(a, dict) and a.get("index") in eligible and isinstance(a.get("observed_method"), str) and a["observed_method"].strip()}),
         "method_hints": [d.get("method", "unspecified") for d in derivations],
-        "model_family_diversity": sorted(set(families)),
+        "model_family_diversity": sorted({families[i] for i in eligible if families[i] != "unknown"}),
+        "construction_independence": "assessed" if eligible else "unavailable",
         "execution_independence": "assessed" if eligible else "unavailable",
         "input_independence": "assessed" if eligible else "unavailable",
         "limitations": ["Method and model diversity do not establish independent construction or scientific truth."],

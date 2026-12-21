@@ -39,14 +39,14 @@ Use these steps only after selecting a formal cycle. Reuse an existing project's
 1) Environment check:
 
 ```bash
-SKILL_DIR="${SKILL_DIR:-$(for r in "${CLAUDE_CONFIG_DIR:-$HOME/.claude}" "${CODEX_HOME:-$HOME/.codex}" "$HOME/.config/opencode" "$HOME/.kimi-code"; do [ -d "$r/skills/research-team" ] && echo "$r/skills/research-team" && break; done || true)}"
+SKILL_DIR="${SKILL_DIR:-$(for r in "${CLAUDE_PLUGIN_ROOT:-}" "${CODEX_PLUGIN_ROOT:-}" "${CLAUDE_CONFIG_DIR:-$HOME/.claude}" "${CODEX_HOME:-$HOME/.codex}" "$HOME/.config/opencode" "$HOME/.kimi-code"; do if [ -n "$r" ] && [ -f "$r/skills/research-team/SKILL.md" ]; then echo "$r/skills/research-team"; exit 0; fi; done; root="$(nullius runtime path 2>/dev/null)" && echo "$root/skills/research-team" || true)}"
 bash "${SKILL_DIR}/scripts/bin/check_environment.sh"
 ```
 
 2) Scaffold a project:
 
 ```bash
-SKILL_DIR="${SKILL_DIR:-$(for r in "${CLAUDE_CONFIG_DIR:-$HOME/.claude}" "${CODEX_HOME:-$HOME/.codex}" "$HOME/.config/opencode" "$HOME/.kimi-code"; do [ -d "$r/skills/research-team" ] && echo "$r/skills/research-team" && break; done || true)}"
+SKILL_DIR="${SKILL_DIR:-$(for r in "${CLAUDE_PLUGIN_ROOT:-}" "${CODEX_PLUGIN_ROOT:-}" "${CLAUDE_CONFIG_DIR:-$HOME/.claude}" "${CODEX_HOME:-$HOME/.codex}" "$HOME/.config/opencode" "$HOME/.kimi-code"; do if [ -n "$r" ] && [ -f "$r/skills/research-team/SKILL.md" ]; then echo "$r/skills/research-team"; exit 0; fi; done; root="$(nullius runtime path 2>/dev/null)" && echo "$root/skills/research-team" || true)}"
 bash "${SKILL_DIR}/scripts/bin/scaffold_research_workflow.sh" \
   --root /path/to/project \
   --project "My Project" \
@@ -63,7 +63,7 @@ The full scaffold supplies `prompts/_system_member_a.txt`, `prompts/_system_memb
 ```bash
 cd /path/to/project
 
-SKILL_DIR="${SKILL_DIR:-$(for r in "${CLAUDE_CONFIG_DIR:-$HOME/.claude}" "${CODEX_HOME:-$HOME/.codex}" "$HOME/.config/opencode" "$HOME/.kimi-code"; do [ -d "$r/skills/research-team" ] && echo "$r/skills/research-team" && break; done || true)}"
+SKILL_DIR="${SKILL_DIR:-$(for r in "${CLAUDE_PLUGIN_ROOT:-}" "${CODEX_PLUGIN_ROOT:-}" "${CLAUDE_CONFIG_DIR:-$HOME/.claude}" "${CODEX_HOME:-$HOME/.codex}" "$HOME/.config/opencode" "$HOME/.kimi-code"; do if [ -n "$r" ] && [ -f "$r/skills/research-team/SKILL.md" ]; then echo "$r/skills/research-team"; exit 0; fi; done; root="$(nullius runtime path 2>/dev/null)" && echo "$root/skills/research-team" || true)}"
 bash "${SKILL_DIR}/scripts/bin/run_team_cycle.sh" \
   --tag 20260502-m0-r001-topic-r1 \
   --notes research_contract.md \
@@ -98,9 +98,10 @@ output paths, and passes the resolved ID to `LOCAL_RUNNER` or an executable
 admission and before preflight checks its outputs. Existing project copies
 of `scripts/run_full_cycle.sh` need a separate update from the skill asset.
 
-For formal `full_access` acceptance, use the existing runtime-observed member producer with supported CLI runners. The default config's `host_native` assignment does not give the shell script a native subagent API. For example, after explicitly choosing Codex CLI for both members:
+For formal `full_access` acceptance, use the existing runtime-observed member producer with supported CLI runners. The default config's `host_native` assignment does not give the shell script a native subagent API. Set `independent_reproduction.comparison` as in [member transport](member_transport.md), prepare `inputs/problem.txt` with the neutral question and raw inputs, and choose an authorized assessor. This example assumes two explicitly chosen Codex routes. They do not grant cross-family credit.
 
 ```bash
+export INDEPENDENCE_ASSESSOR_SPEC="${INDEPENDENCE_ASSESSOR_SPEC:?select a configured assessor}"
 bash "${SKILL_DIR}/scripts/bin/check_environment.sh" --require-codex
 bash "${SKILL_DIR}/scripts/bin/run_team_cycle.sh" \
   --tag 20260502-m0-r001-topic-r1 \
@@ -108,22 +109,29 @@ bash "${SKILL_DIR}/scripts/bin/run_team_cycle.sh" \
   --out-dir artifacts \
   --member-a-system prompts/_system_member_a.txt \
   --member-b-system prompts/_system_member_b.txt \
+  --reproduction-packet inputs/problem.txt \
   --member-a-runner-kind codex \
   --member-b-runner-kind codex
 ```
 
-Member A supports `codex|claude`; Member B supports `codex|claude|gemini`. Choose available configured runners explicitly; the script does not switch providers automatically. Select an available source assessor through `INDEPENDENCE_ASSESSOR_SPEC` (default `claude/opus`) and its configured request budgets before a `full_access` cycle. Original member construction, execution and report binding remain required; see [member_transport.md](member_transport.md). Native Markdown reports or reconstructed evidence JSON cannot substitute for those observations, and lowering an existing `full_access` requirement to `packet_only` cannot satisfy it.
+Member A supports `codex|claude`; Member B supports `codex|claude|gemini`. Choose available configured runners explicitly; the script does not switch providers automatically. Select an available source assessor through `INDEPENDENCE_ASSESSOR_SPEC` (required, no default) and its configured request budgets before a `full_access` cycle. Original member construction, execution and report binding remain required; see [member_transport.md](member_transport.md). Native Markdown reports or reconstructed evidence JSON cannot substitute for those observations, and lowering an existing `full_access` requirement to `packet_only` cannot satisfy it.
 
 For a cycle whose actual scope and configuration already use `packet_only`, native A/B reviewers can follow the scaffolded member prompts and prepared packet. Preserve their original reports as `<tag>_member_a.md` and `<tag>_member_b.md` in `artifacts/runs/<tag>/research_team/`. The existing `scripts/gates/check_team_convergence.py` accepts `--member-a`, `--member-b`, `--workflow-mode`, `--notes`, `--tag`, `--project-root` and `--out-json`; use the cycle's actual sweep requirement (`--require-sweep` or `--no-require-sweep`). Packet-only convergence is report consistency, with `independent_confirmations=0`, not independent executing reproduction.
 
 After the members return, apply the existing [convergence and registration](convergence-registration.md) and [notebook acceptance](notebook-content-acceptance.md) requirements before adopting the milestone's results. If a required execution route is unavailable, retain the work, state which acceptance is pending, and continue only work that does not depend on it. Do not present bounded native assistance or a preflight-only run as formal milestone acceptance.
 
+For a shell `packet_only` retry, use the resolved tag and `--resume`. Keep the packet and system prompts unchanged. The runner checks the SHA-256 values in `packet_review.json` before reusing completed member reports. With Phase 0 enabled, both reviewers receive the same `phase_0/member_packet.txt`. Later consultation stays in `phase_2/`. Preserve older unbound reports and start a fresh tag for a new review.
+
+The default `--collaboration-phases 1` uses no membrane service. Phases 0, 2 and 5 can send member material to a classifier. Select an authorized `MEMBRANE_MODEL`, set `MEMBRANE_API_KEY_ENV` to the variable name holding its credential, and set `MEMBRANE_API_BASE_URL`. Pass `--allow-membrane-url` with the exact approved base URL. Use HTTPS or local loopback HTTP. Redirects are refused.
+
 ## Deterministic preflight-only (no external LLM calls)
+
+Exit zero covers deterministic preparation. Inspect `cycle_state.json` for `stages.dispatch` before execution. An unavailable route records `preflight_only_dispatch_unavailable` and grants no verdict.
 
 To run all deterministic gates without calling any external LLMs (this mode also does not require network access):
 
 ```bash
-SKILL_DIR="${SKILL_DIR:-$(for r in "${CLAUDE_CONFIG_DIR:-$HOME/.claude}" "${CODEX_HOME:-$HOME/.codex}" "$HOME/.config/opencode" "$HOME/.kimi-code"; do [ -d "$r/skills/research-team" ] && echo "$r/skills/research-team" && break; done || true)}"
+SKILL_DIR="${SKILL_DIR:-$(for r in "${CLAUDE_PLUGIN_ROOT:-}" "${CODEX_PLUGIN_ROOT:-}" "${CLAUDE_CONFIG_DIR:-$HOME/.claude}" "${CODEX_HOME:-$HOME/.codex}" "$HOME/.config/opencode" "$HOME/.kimi-code"; do if [ -n "$r" ] && [ -f "$r/skills/research-team/SKILL.md" ]; then echo "$r/skills/research-team"; exit 0; fi; done; root="$(nullius runtime path 2>/dev/null)" && echo "$root/skills/research-team" || true)}"
 bash "${SKILL_DIR}/scripts/bin/run_team_cycle.sh" \
   --tag 20260502-m0-r001-topic-r1 \
   --notes research_contract.md \
@@ -140,7 +148,7 @@ Keep `--out-dir` on the real-project side as well; do not route real-project out
 
 Configured in `research_team_config.json`:
 - `review_access_mode=packet_only`: reviewers must use only the team packet (offline/portable review; legacy mode).
-- `review_access_mode=full_access`: reviewers still have no direct tools; they request file reads / command runs / network fetches via a leader-run proxy. Every access is logged to `artifacts/runs/<tag>/research_team/member_{a,b}_evidence.json` and enforced by deterministic gates.
+- `review_access_mode=full_access`: route file reads, commands and network fetches through the leader proxy. The gates check requests recorded in `artifacts/runs/<tag>/research_team/member_{a,b}_evidence.json`. Disable direct tools and isolate unapproved files at the host. A clean proxy log cannot rule out unobserved access.
 
 Independent confirmation requires at least two evidence lanes independently constructed or derived and executed from a neutral question and raw inputs. Record method diversity, model-family diversity, execution independence and input independence separately. Same or similar methods, the same algorithm name, matching hashes or shared legitimate libraries do not by themselves disqualify a lane. Agent names, seeds, reworded prompts, copied answers and simple reruns of the original implementation do not establish independence. Different methods with contaminated input framing still fail. A fresh assessor must substantively inspect the actual steps, method preconditions, known defects and diagnostic power with exact source spans and reasons; a self-filled no-defect checkbox is insufficient. Missing, rejected, stale or non-diagnostic evidence does not count. Keep an explicit project-specific different-method risk requirement when that requirement tests a known shared failure mode. In full_access mode, the final convergence consumer invokes the reproduction gate once with `--assessor-model MODEL`; the gate observes a fresh successful source-assessor invocation bound to the complete original source/input/execution closure. Calling the reproduction gate separately still requires its own fresh invocation. Each invocation preserves a distinct `assessments/<id>/assessment.json`. Imported JSON cannot supply current execution authority. The gate requires two accepted lanes and emits `independent_confirmations` plus `confirmation_refs`; explicit `independent_reproduction.requires_method_diversity` and `method_diversity_risk` remain additional assessed conditions. Declared tested-kernel call-through fails; shared utilities alone require assessment rather than automatic rejection.
 
@@ -156,7 +164,18 @@ Configure complete source-assessor request budgets in `research_team_config.json
 }
 ```
 
-Choose a context window supported by the selected executor and provider. Defaults are 200,000 tokens, a conservative derived byte allowance (`null`), and `0` for a monitored call without a hard deadline. A positive integer sets an explicit deadline. Estimate the call from the full evidence and the selected model's speed, and observe it during execution. The complete source/input/execution originals remain required; insufficient capacity, unavailable capture or compaction refuses acceptance without truncation. Existing projects keep any explicitly configured deadline. Adjust it in their own configuration when a longer call is needed.
+Choose a context window supported by the selected executor and provider. Defaults are 200,000 tokens, a conservative derived byte allowance of 159,040 bytes (`null`), and `0` for a monitored call without a hard deadline. A positive integer sets an explicit deadline. Estimate the call from the full evidence and the selected model's speed, and observe it during execution. Inspect `assessments/<id>/invocation.stderr` for launch diagnostics. The complete source/input/execution originals remain required; insufficient capacity, unavailable capture or compaction refuses acceptance without truncation. Existing projects keep any explicitly configured deadline. Adjust it in their own configuration when a longer call is needed.
+
+A full source assessment can exceed the default byte budget even for a small
+problem. Check the exact diagnostic before selecting a larger supported window.
+Supply the entire evidence set on a fresh attempt. Do not drop records to fit.
+
+In `full_access`, the method landscape and consultation remain separate from
+the sealed candidate. An unchanged automatic packet keeps its original
+generation time on reentry. A change to the candidate requires a new run ID.
+Draft reviews with custom wrappers can specify `--member-a-runner-kind`,
+`--member-b-runner-kind` or `--member-c-runner-kind`. Resolve conflicting
+wrapper names before sending material.
 
 A successful enabled `full_access` cycle dispatches one fresh source-assessor invocation at the final convergence consumer with these budgets. Postflight retains deterministic evidence, clean-room and isolation checks; consultation is advisory until final acceptance. Report failure or early stop grants no independent confirmation and spends no assessor call. Each later eligible acceptance attempt executes a fresh assessor and retains its original evidence; no prior verdict is reused. Reserve time for the assessor in addition to member execution. The final consumer preserves the complete diagnostic `independent_reproduction_gate.json` when it invokes the gate, but accepts only the current subprocess output and exit status, never an imported diagnostic file.
 
@@ -167,7 +186,7 @@ In `full_access`, submit complete independently constructed source through `file
 Select neutral reproduction input with the team-cycle `--reproduction-packet` option or `independent_reproduction.blind_packet` configuration. The selected route becomes the member writer’s ordinary `--packet` input. A route name does not prove blindness: the source assessor must examine the complete original packet, every actual read, command input and final-stage input for prior answers or author judgments.
 
 Third-party validation (offline):
-- `python3 "${SKILL_DIR:-$(for r in "${CLAUDE_CONFIG_DIR:-$HOME/.claude}" "${CODEX_HOME:-$HOME/.codex}" "$HOME/.config/opencode" "$HOME/.kimi-code"; do [ -d "$r/skills/research-team" ] && echo "$r/skills/research-team" && break; done || true)}/scripts/bin/validate_evidence.py" artifacts/runs/<tag>/research_team/member_a_evidence.json`
+- `python3 "${SKILL_DIR:-$(for r in "${CLAUDE_PLUGIN_ROOT:-}" "${CODEX_PLUGIN_ROOT:-}" "${CLAUDE_CONFIG_DIR:-$HOME/.claude}" "${CODEX_HOME:-$HOME/.codex}" "$HOME/.config/opencode" "$HOME/.kimi-code"; do if [ -n "$r" ] && [ -f "$r/skills/research-team/SKILL.md" ]; then echo "$r/skills/research-team"; exit 0; fi; done; root="$(nullius runtime path 2>/dev/null)" && echo "$root/skills/research-team" || true)}/scripts/bin/validate_evidence.py" artifacts/runs/<tag>/research_team/member_a_evidence.json`
 
 ## Knowledge base (3 layers)
 
@@ -189,4 +208,4 @@ For a deterministic, offline JSON index over the 3 KB layers (for downstream ret
 - Skill entrypoint (short): `SKILL.md`
 - Chinese extended manual: `references/usage_guide.zh.md`
 
-The canonical team cycle selects its source assessor with `INDEPENDENCE_ASSESSOR_SPEC` (default `claude/opus`); direct gates accept `--assessor-model`. Shared project-source locators require explicit assessment using each member's own constructed source. Invalid or ambiguous configuration cannot downgrade the final consumer to report-only comparison.
+The canonical team cycle selects its source assessor with `INDEPENDENCE_ASSESSOR_SPEC` (required, no default); direct gates accept `--assessor-model`. Shared project-source locators require explicit assessment using each member's own constructed source. Invalid or ambiguous configuration cannot downgrade the final consumer to report-only comparison.

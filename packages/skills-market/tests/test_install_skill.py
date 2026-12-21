@@ -230,8 +230,13 @@ def test_posterior_copy_loads_ledger_and_citation_checks(platform, tmp_path, mon
         "--target-root", str(root), "--package", "idea-posterior",
     ]) == 0
     assert {file.parent.name for file in root.glob("*/SKILL.md")} == {
-        "idea-posterior", "research-team", "citation-triangulation",
+        "idea-posterior", "research-team", "citation-triangulation", "derivation-verify", "review-swarm",
     }
+    for script in ("research-team/scripts/bin/authorize_review_routes.py",
+                   "research-team/scripts/bin/assess_independent_reproduction.py",
+                   "derivation-verify/scripts/run_multi_backend.py"):
+        subprocess.run([sys.executable, "-I", "-B", str(root / script), "--help"],
+                       cwd=tmp_path, capture_output=True, check=True, timeout=10)
     # Load only the installed copies and exercise the dynamically loaded comparator.
     subprocess.run([
         sys.executable, "-I", "-B", "-c",

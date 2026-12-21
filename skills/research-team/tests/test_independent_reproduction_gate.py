@@ -76,6 +76,19 @@ def _seed_member(proj: Path, member: str, sources: dict[str, str] | None = None,
     runner = _write(fixture / "runner.sh", 'while [ "$#" -gt 0 ]; do case "$1" in --prompt-file) prompt="$2"; shift 2;; --out) out="$2"; shift 2;; *) shift;; esac; done\nif head -n 1 "$prompt" | grep -q REQUESTS_ONLY; then cat "'+str(fixture / "requests.json")+'" > "$out"; else cat "'+str(fixture / "report.md")+'" > "$out"; fi\n')
     packet = _write(fixture / "packet.txt", "Compute the exact aggregate of the supplied anonymous integer list using your own construction.\n")
     system = _write(fixture / "system.txt", "Read neutral raw inputs and document your own complete derivation and execution.\n")
+    if (proj / "research_team_config.json").is_file() and (proj / "comparison.json").exists():
+        neutral, base_system = proj / "question.txt", system.rename(fixture / "base.txt")
+        if not neutral.exists():
+            neutral.write_bytes(packet.read_bytes())
+        packet.unlink()
+        original = _write(proj / "author-packet.txt", "Unpatched private author packet and original construction.\n")
+        prepared = subprocess.run([sys.executable, str(ROOT / "scripts/bin/team_cycle_prepare_reproduction_packet.py"),
+            "--notes", str(proj / "notes.md"), "--project-root", str(proj),
+            "--packet", str(proj / "notes.md"), "--source", str(neutral), "--out", str(packet),
+            "--original-packet", str(original),
+            "--system-a", str(base_system), "--system-b", str(base_system), "--system-a-out", str(system),
+            "--system-b-out", str(fixture / "other-system.txt")], capture_output=True, text=True)
+        assert prepared.returncode == 0, prepared.stderr
     report = proj / f"artifacts/runs/{TAG}/research_team/{member}/member_report.md"
     ev_path = proj / f"{member}_evidence.json"
     observed = subprocess.run([sys.executable, str(ROOT / "scripts/bin/run_member_review.py"),
@@ -196,7 +209,10 @@ def test_declared_kernel_import_python_is_not_independent(tmp_path: Path):
     _assert_valid(payload)
     assert any("SHARED_KERNEL_INHERITANCE" in r and "mykernel" in r for r in payload["reasons"])
     assert payload["report_status"]["member_a"]["independence"] == "not_independent"
-    assert payload["report_status"]["member_b"]["independence"] == "independent"
+    # The second member has no declared-kernel finding, but its closure
+    # never passed the pair assessment.
+    assert payload["report_status"]["member_b"]["independence"] == "unknown"
+    assert payload["report_status"]["member_b"]["verdict"] == "needs_revision"
 
 
 def test_declared_kernel_using_julia_via_cli_flag(tmp_path: Path):

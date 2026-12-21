@@ -1,9 +1,6 @@
 # FULL_VALIDATION_CONTRACT — `research-team` skill
 
-Status: APPROVED (A/B/C reviewed)
-Last updated: 2026-01-19
-
-This document defines what “full validation” means for the `research-team` skill: scope, acceptance criteria, test matrix, and evidence requirements.
+Run `bash scripts/validation/run_full_contract_validation.sh` from the source skill directory. This offline check uses fresh external projects, deterministic runner fixtures, and the source test suite. The three control-flow profiles use `packet_only`. Their positive verdicts establish report compatibility and must show zero independent execution confirmations. The separate reproduction tests cover sealed comparisons, missing or altered inputs and fresh source assessment. Neither fixture provides scientific acceptance.
 
 ## 0) Scope and goals
 
@@ -42,11 +39,11 @@ To run “full validation” you must pin a baseline:
 - Record the test project git commit SHA (or the scaffold command + archived scaffold output).
 - Use isolated output locations to avoid cross-run interference:
   - Prefer a dedicated test repo, or
-  - Use a dedicated `--out-dir` such as `team_skill_validation/`.
+  - Select a unique run ID in an external project with `--out-dir artifacts`.
 
 Naming conventions (recommended):
 - Tags: `V1-mixed-r1`, `V1-methodology-r1`, `V1-toolkit-r1` (avoid reusing tags).
-- Adjudications: `team/<tag>_adjudication.md` in the test project.
+- Adjudications: `artifacts/runs/<tag>/research_team/<tag>_adjudication.md` in the test project.
 
 Tag safety (required for validation):
 - Validation runs must use unique tags. Prefer `--auto-tag`.
@@ -64,16 +61,14 @@ Handling LLM non-determinism (required):
 - Command: `bash scripts/dev/run_all_smoke_tests.sh`
 - Pass condition: exit code 0.
 
-2) **Legacy entrypoints functional check**
-- Run the deterministic wrapper regression:
-  - `bash scripts/dev/smoke/smoke_test_run_team_cycle_convergence_gate.sh`
-- Pass condition: exit code 0.
-  - This exercises legacy `scripts/run_team_cycle.sh` and `scripts/check_team_convergence.py` end-to-end.
+2) **Published entrypoints**
+- Run `bash scripts/validation/run_full_contract_validation.sh --skip-smoke` to exercise the scaffold, `scripts/bin/run_team_cycle.sh` and `scripts/gates/check_team_convergence.py`.
+- Check the exit status, recorded verdicts and trajectory entries. Without current notebook acceptance, preserve human plan edits and withhold adoption.
 
 3) **Mandatory convergence gate is unskippable once A/B exist**
 - For any full cycle run that successfully writes:
-  - `team/<tag>_member_a.md`
-  - `team/<tag>_member_b.md`
+  - `artifacts/runs/<tag>/research_team/<tag>_member_a.md`
+  - `artifacts/runs/<tag>/research_team/<tag>_member_b.md`
 - The script must:
   - invoke `scripts/gates/check_team_convergence.py` and capture its exit code, and
   - print an observable log line containing `[gate] running convergence gate`, and
@@ -87,11 +82,9 @@ Verification hint (machine-checkable):
 
 4) **Sidecar is warn-only**
 - If Member C is enabled and fails/times out, the full cycle must still satisfy P0.3 (convergence gate execution + trajectory stage update).
-- Deterministic injection (required):
-  - `bash scripts/dev/smoke/smoke_test_run_team_cycle_convergence_gate.sh`
-  - `bash scripts/dev/smoke/smoke_test_convergence_gate_sidecar.sh`
+- The validation command above selects a local sidecar explicitly and verifies that a failed sidecar is visible. A disabled sidecar must stay off regardless of filenames. Invalid or unauthorized routes stop before dispatch.
 
-5) **Three-profile end-to-end validation (at least 1 real run each)**
+5) **Three-profile end-to-end validation (one isolated fixture per profile)**
 For each profile in:
 - `mixed`
 - `methodology_dev`
@@ -102,8 +95,9 @@ Run:
 2) full cycle
 
 Pass conditions:
-- preflight-only exits 0.
+- preflight-only exits 0. An unavailable dispatch has a distinct status in `cycle_state.json` and supplies no verdict.
 - full cycle reaches convergence gate.
+- Each offline `packet_only` fixture records `verification_scope=report_consistency_only`, zero independent confirmations and an empty `confirmation_refs` list in `convergence_gate_result_v1.json`.
 - trajectory records `member_reports` and then `converged/not_converged`.
 - At least one of the three profile runs must result in `stage=converged` (proves the workflow can accept work).
 
@@ -168,11 +162,11 @@ Notes:
 ## 5) Evidence and reporting (required artifacts)
 
 For each validation run (tag):
-- `team/team_packet_<tag>.txt` (or equivalent packet snapshot)
-- `team/<tag>_member_a.md`
-- `team/<tag>_member_b.md`
-- optional: `team/<tag>_member_c*.md`
-- `team/<tag>_adjudication.md` (human-readable closed-loop record)
+- `artifacts/runs/<tag>/research_team/team_packet_<tag>.txt` (or equivalent packet snapshot)
+- `artifacts/runs/<tag>/research_team/<tag>_member_a.md`
+- `artifacts/runs/<tag>/research_team/<tag>_member_b.md`
+- optional: `artifacts/runs/<tag>/research_team/<tag>_member_c*.md`
+- `artifacts/runs/<tag>/research_team/<tag>_adjudication.md` (human-readable closed-loop record)
 - `team/trajectory_index.json` contains stage entries for the tag, including at minimum:
   - `{"stage":"preflight_ok","tag":"<tag>",...}`
   - `{"stage":"member_reports","tag":"<tag>",...}`

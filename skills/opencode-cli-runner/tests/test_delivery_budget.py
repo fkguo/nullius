@@ -6,6 +6,7 @@ import json
 import os
 import signal
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -125,7 +126,9 @@ def test_fallback_consumes_same_call_budget(tmp_path, provider):
 
 def test_final_length_is_partial_and_continuation_consumes_budget(tmp_path):
     proc, out, calls, _ = run_probe(tmp_path, "opencode", "length", ["--max-attempts", "2", "--continue-on-length", "5"])
-    assert proc.returncode == 15
+    assert proc.returncode == 125 and "total call budget exhausted" in proc.stderr
+    receipt = next(Path(str(out) + ".attempts").glob("run.*/budget.json"))
+    assert json.loads(receipt.read_text())["runner_exit_code"] == 125
     assert not out.exists()
     assert len(calls) == 2
     assert "partial" in Path(str(out)+".partial").read_text()
@@ -138,15 +141,31 @@ def test_length_continuation_can_complete_within_budget(tmp_path):
     assert out.read_text().strip() == "partialcontinuation"
 
 
-def run_swarm_probe(tmp_path, case, usage=None):
+def run_swarm_probe(tmp_path, monkeypatch, case, usage=None):
     direct, env, out, log, _ = setup_invocation(tmp_path, "opencode", case, [])
     env["REVIEW_SWARM_NO_AUTO_CONFIG"] = "1"
+    env["HOME"] = str(tmp_path)
     launcher = SKILLS / "review-swarm/scripts/bin/run_multi_task.py"
+    # The signing subprocess and local verifier must use the same disposable
+    # authority. Changing HOME alone leaves the OS account's key in use.
+    monkeypatch.syspath_prepend(str(launcher.parent))
+    import runtime_capture_observation as runtime
+    authority = tmp_path / "authority"
+    monkeypatch.setattr(runtime, "_authority_dir", lambda: authority)
+    bootstrap = f"""import runpy, sys
+from pathlib import Path
+sys.argv.pop(0)
+sys.path.insert(0, str(Path(sys.argv[0]).parent))
+import runtime_capture_observation as runtime
+runtime._authority_dir = lambda: Path({str(authority)!r})
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
     report_dir = tmp_path / "launcher"
     system = tmp_path / "system.txt"
     system.write_text("This is a generic offline runner fixture.")
     prompt = Path(direct[direct.index("--prompt-file") + 1])
-    args = ["python3", str(launcher), "--out-dir", str(report_dir), "--models", "fixture/model", "--system", str(system),
+    args = [sys.executable, "-c", bootstrap, str(launcher), "--out-dir", str(report_dir),
+            "--models", "fixture/model", "--system", str(system),
             "--prompt", str(prompt), "--backend-output", f"opencode={out}", "--opencode-runner", direct[1],
             "--max-attempts", "1", "--retry-empty-output", "2"]
     if usage is not None:
@@ -179,12 +198,13 @@ def run_swarm_probe(tmp_path, case, usage=None):
     ("length_then_trailing_step", False, "exit_code_1", 2),
     ("transient", False, "transient_transport", 1),
 ])
-def test_swarm_seat_uses_bounded_same_session_continuation(tmp_path, case, success, reason, count):
-    result, agent, calls, out, _, _ = run_swarm_probe(tmp_path, case)
+def test_swarm_seat_uses_bounded_same_session_continuation(tmp_path, monkeypatch, case, success, reason, count):
+    result, agent, calls, out, _, _ = run_swarm_probe(tmp_path, monkeypatch, case)
     assert agent["success"] is success, result.stderr
     assert agent["failure_reason"] == reason
     assert agent["seat_budget"]["runner_invocations"] == 1
     assert len(calls) == count and "-s" not in calls[0]
+    assert all("--pure" in call for call in calls)
     for call in calls[1:]:
         assert call[call.index("-s") + 1] == "generic-session"
         assert call[call.index("-m") + 1] == "fixture/model"
@@ -207,7 +227,7 @@ def test_swarm_seat_uses_bounded_same_session_continuation(tmp_path, case, succe
     ("missing", "no complete per-step token usage"),
 ])
 def test_resumed_opencode_capacity_uses_each_signed_step(tmp_path, monkeypatch, change, failure):
-    monkeypatch.syspath_prepend(str(SKILLS / "research-team/scripts/lib"))
+    monkeypatch.syspath_prepend(str(SKILLS / "review-swarm/scripts/bin"))
     from request_capacity import request_budgets, validate_request_capacity
 
     first = {"input": 37000, "output": 1200, "reasoning": 3800, "cache": {"read": 8000, "write": 0}}
@@ -218,7 +238,7 @@ def test_resumed_opencode_capacity_uses_each_signed_step(tmp_path, monkeypatch, 
         first["total"] = 60001
     elif change == "missing":
         final = None
-    result, agent, _, out, system, prompt = run_swarm_probe(tmp_path, "length_then_stop", [first, final])
+    result, agent, _, out, system, prompt = run_swarm_probe(tmp_path, monkeypatch, "length_then_stop", [first, final])
     assert agent["success"] is True, result.stderr
     args = (system, prompt, {"exit_code": 0, "output": str(out)}, request_budgets(60000))
     if failure:
@@ -255,6 +275,8 @@ def test_permanent_refusal_is_not_retried(tmp_path, provider, case):
 def test_deadline_stops_descendants_and_retry(tmp_path, provider):
     proc, out, calls, marker = run_probe(tmp_path, provider, "timeout_child", ["--max-attempts", "3", "--timeout-secs", "1"])
     assert proc.returncode != 0
+    if provider == "opencode":
+        assert proc.returncode == 124
     assert len(calls) == 1
     time.sleep(2.1)
     assert not marker.exists()
@@ -331,7 +353,7 @@ def test_kimi_conflicting_headless_flag_is_rejected_before_call(tmp_path):
 
 
 def test_opencode_explicit_auto_flag_matches_current_help(tmp_path):
-    proc, out, calls, _ = run_probe(tmp_path, 'opencode', 'complete', ['--skip-permissions','--max-attempts','1'])
+    proc, out, calls, _ = run_probe(tmp_path, 'opencode', 'complete', ['--tool-mode','workspace','--skip-permissions','--max-attempts','1'])
     assert proc.returncode == 0, proc.stderr
     assert '--auto' in json.loads(calls[0])
     assert '--dangerously-skip-permissions' not in json.loads(calls[0])

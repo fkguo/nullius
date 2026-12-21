@@ -9,7 +9,7 @@ N=10 (default) mixed-mode workflow helper for `research-writer`:
    using `scripts/bin/fetch_prl_style_corpus.py`.
 2) Prepare per-paper "reading packs" (excerpt + evidence pointers) to enable
    clean-room LLM extraction of *general physics discussion logic*.
-3) (Optional) Run a dual-model pass (Claude + Gemini) to produce argument maps,
+3) (Optional) Run the selected models to produce argument maps,
    writing outputs + trace logs under the chosen out dir.
 
 Each run also updates `PROGRESS.md` and `PROGRESS.json` in `--out-dir` so long
@@ -22,6 +22,7 @@ That merge step remains an agent/human task for stability and auditability.
 from __future__ import annotations
 
 import argparse
+import shlex
 import json
 import os
 import re
@@ -670,6 +671,25 @@ def _stub_output_for_family(family: str) -> str:
     )
 
 
+def _authorized_model(family: str, value: str, roots: tuple[Path, ...]) -> str:
+    """Resolve at the corpus, enforcing both input and caller/output policies."""
+    from run_multi_task import authorize_model, _classify_model
+
+    value = value.strip()
+    if not value or value == "default":
+        raise ValueError(f"explicit --{family}-model required")
+    spec = value
+    if family != "opencode" and not value.startswith(("family:", family + "/")):
+        spec = f"{family}/{value}"
+    resolved = authorize_model(spec, start=roots[0])
+    route, model = _classify_model(resolved)
+    if route != family or not model or model.startswith("-") or (family == "opencode" and "/" not in model):
+        raise ValueError(f"--{family}-model must resolve to an explicit {family} destination")
+    for root in roots[1:]:
+        authorize_model(resolved, start=root)
+    return model
+
+
 def _run_models_for_pack(
     *,
     out_dir: Path,
@@ -677,8 +697,8 @@ def _run_models_for_pack(
     system_prompt_path: Path,
     run_claude: bool,
     run_gemini: bool,
-    claude_model: str,
-    gemini_model: str,
+    models: dict[str, str],
+    policy_roots: tuple[Path, ...],
     claude_timeout_s: int,
     gemini_timeout_s: int,
     stub_models: bool,
@@ -771,6 +791,12 @@ def _run_models_for_pack(
             out[f"{family}_ok"] = True
         return out
 
+    def selected(family: str) -> str:
+        model = models[family]
+        # Recheck the actual destination immediately before each call.
+        spec = model if family == "opencode" else f"{family}/{model}"
+        return _authorized_model(family, spec, policy_roots)
+
     claude_runner = _find_runner("claude")
     gemini_runner = _find_runner("gemini")
     if run_claude and not claude_runner.is_file():
@@ -796,7 +822,7 @@ def _run_models_for_pack(
             "bash",
             str(claude_runner),
             "--model",
-            claude_model,
+            selected("claude"),
             "--system-prompt-file",
             str(system_prompt_path),
             "--prompt-file",
@@ -819,15 +845,13 @@ def _run_models_for_pack(
         gemini_cmd = [
             "bash",
             str(gemini_runner),
+            "--no-fallback",
             "--prompt-file",
             str(gemini_prompt),
             "--out",
             str(gemini_out),
         ]
-        # Empty model => let run_gemini.sh fall through to the gemini CLI's own
-        # configured default (tracks the latest), instead of pinning a stale version.
-        if gemini_model.strip():
-            gemini_cmd[2:2] = ["--model", gemini_model]
+        gemini_cmd[2:2] = ["--model", selected("gemini")]
         _append_jsonl(trace, {"ts": _utc_now(), "event": "gemini_start", "cmd": gemini_cmd})
         try:
             code_b = subprocess.run(gemini_cmd, check=False, timeout=max(1, int(gemini_timeout_s))).returncode
@@ -837,11 +861,6 @@ def _run_models_for_pack(
         _append_jsonl(trace, {"ts": _utc_now(), "event": "gemini_end", "exit_code": code_b})
         out["gemini_ok"] = finish(gemini_out, "gemini", code_b)
 
-    # Additional cli-runner families (codex / opencode / kimi, and claude/gemini
-    # when requested beyond the default pair) share the same core-flag contract:
-    #   --model / --system-prompt-file / --prompt-file / --out
-    # Each writes <family>.md; an empty model lets the runner use its CLI default
-    # (tracking the latest), matching the gemini default rationale above.
     for family in extra_families or []:
         family_runner = _find_runner(family)
         if not family_runner.is_file():
@@ -857,6 +876,9 @@ def _run_models_for_pack(
             "--out",
             str(family_out),
         ]
+        if family in ("opencode", "kimi"):
+            family_cmd.append("--no-fallback")
+        family_cmd.extend(["--model", selected(family)])
         _append_jsonl(trace, {"ts": _utc_now(), "event": f"{family}_start", "cmd": family_cmd})
         try:
             code_x = subprocess.run(family_cmd, check=False, timeout=max(1, int(extra_timeout_s))).returncode
@@ -965,6 +987,7 @@ def _truncate_one_line(s: str, *, max_chars: int) -> str:
 
 def _write_progress(
     out_dir: Path,
+    resume_options: list[str],
     *,
     corpus_dir: Path,
     run_claude: bool,
@@ -1210,18 +1233,10 @@ def _write_progress(
 
     lines.append("## Continue")
     lines.append("")
-    lines.append("Repair missing model outputs:")
-    lines.append("")
-    lines.append("```bash")
-    lines.append(f"python3 scripts/bin/research_writer_learn_discussion_logic.py --out-dir \"{out_dir}\" --corpus-dir \"{corpus_dir}\" --mode repair --n 10 --resume --run-models")
-    lines.append("```")
-    lines.append("")
-    lines.append("Add the next batch:")
-    lines.append("")
-    lines.append("```bash")
-    lines.append(f"python3 scripts/bin/research_writer_learn_discussion_logic.py --out-dir \"{out_dir}\" --corpus-dir \"{corpus_dir}\" --mode new --n 10 --resume --run-models")
-    lines.append("```")
-    lines.append("")
+    for mode, title in (("repair", "Repair missing outputs"), ("new", "Add the next batch")):
+        cmd = ["python3", str(Path(__file__).resolve()), "--out-dir", str(out_dir),
+               "--corpus-dir", str(corpus_dir), "--mode", mode, "--resume", *resume_options]
+        lines.extend([title, "", "```bash", shlex.join(cmd), "```", ""])
 
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "PROGRESS.md").write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
@@ -1252,7 +1267,7 @@ def main() -> int:
         default=None,
         help="Optional directory of per-paper semantic selection JSON files named <arxiv_id>.json.",
     )
-    ap.add_argument("--run-models", action="store_true", help="Run the default model pair (claude,gemini) on each pack (clean-room, tools disabled). Use --models to pick a different family subset.")
+    ap.add_argument("--run-models", action="store_true", help="Run explicitly selected --models on each pack.")
     ap.add_argument("--stub-models", action="store_true", help="Offline testing: do not call external model CLIs; write deterministic stub outputs.")
     ap.add_argument(
         "--models",
@@ -1260,12 +1275,11 @@ def main() -> int:
         help=(
             "Optional comma-separated subset of cli-runner families to run "
             "(any of: " + ",".join(_RUNNER_FAMILIES) + "). "
-            "Overrides --run-models default. When empty, --run-models runs the "
-            "back-compat default pair claude,gemini."
+            "Selecting a family requests execution unless --stub-models is set."
         ),
     )
-    ap.add_argument("--claude-model", default="opus")
-    ap.add_argument("--gemini-model", default="", help="Gemini model alias; empty (default) uses the gemini CLI's own configured default, tracking the latest instead of pinning a stale version.")
+    for family in _RUNNER_FAMILIES:
+        ap.add_argument(f"--{family}-model", default="", help="Explicit runner model or family selector for live calls.")
     ap.add_argument("--claude-timeout-s", type=int, default=1800, help="Timeout per Claude call (seconds).")
     ap.add_argument("--gemini-timeout-s", type=int, default=1800, help="Timeout per Gemini call (seconds).")
     args = ap.parse_args()
@@ -1325,11 +1339,35 @@ def main() -> int:
         )
         return 2
     model_set = set(requested_families)
-    # Back-compat spine: the claude/gemini slots keep their dedicated dispatch,
-    # stub content, gemini output sanitization, and progress fields. When --models
-    # is empty, --run-models runs the default pair (claude, gemini).
-    run_claude = ("claude" in model_set) if model_set else bool(args.run_models)
-    run_gemini = ("gemini" in model_set) if model_set else bool(args.run_models)
+    if args.run_models and not model_set and not args.stub_models:
+        print("ERROR: live runs require explicit --models", file=sys.stderr)
+        return 2
+    stub_pair = args.stub_models and not model_set
+    run_claude = "claude" in model_set or stub_pair
+    run_gemini = "gemini" in model_set or stub_pair
+    resume_options = ["--n", str(args.n)]
+    for key in ("run_models", "stub_models", "mask_math", "mask_cites"):
+        if getattr(args, key):
+            resume_options.append("--" + key.replace("_", "-"))
+    policy_roots = tuple(dict.fromkeys((corpus_dir, Path.cwd().resolve(), out_dir)))
+    models = {}
+    if model_set and not args.stub_models:
+        policy_dir = _skill_root().parent / "review-swarm/scripts/bin"
+        try:
+            if not (policy_dir / "run_multi_task.py").is_file():
+                raise ImportError("install review-swarm alongside research-writer")
+            if str(policy_dir) not in sys.path:
+                sys.path.insert(0, str(policy_dir))
+            for family in requested_families:
+                models[family] = _authorized_model(family, getattr(args, family + "_model"), policy_roots)
+        except (ImportError, ValueError, OSError) as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
+    for key in ("models", *(f + "_model" for f in _RUNNER_FAMILIES), "claude_timeout_s",
+                "gemini_timeout_s", "semantic_selection_dir"):
+        value = getattr(args, key)
+        if value != ap.get_default(key):
+            resume_options.extend(["--" + key.replace("_", "-"), str(value)])
     # Any selected family beyond the two dedicated slots dispatches generically.
     extra_families = [f for f in requested_families if f not in ("claude", "gemini")]
 
@@ -1347,15 +1385,15 @@ def main() -> int:
         "run_gemini": bool(run_gemini),
         "models": requested_families,
         "extra_families": extra_families,
-        "claude_model": args.claude_model,
-        "gemini_model": args.gemini_model,
+        "resolved_models": models,
         "claude_timeout_s": int(args.claude_timeout_s),
         "gemini_timeout_s": int(args.gemini_timeout_s),
     }
     meta_path = out_dir / "meta.json"
-    if meta_path.is_file() and _read_json(meta_path).get("stub_models") != meta["stub_models"]:
-        if any(p.name != "pack.md" for p in packs_dir.glob("*/*.md")):
-            print("ERROR: use separate output directories for stub and live runs.", file=sys.stderr)
+    if any(p.name != "pack.md" for p in packs_dir.glob("*/*.md")):
+        previous = _read_json(meta_path) if meta_path.is_file() else {}
+        if previous.get("stub_models") != meta["stub_models"] or previous.get("resolved_models") != models:
+            print("ERROR: use separate output directories for different models or modes.", file=sys.stderr)
             return 2
     _write_json(meta_path, meta)
 
@@ -1468,8 +1506,8 @@ def main() -> int:
                     system_prompt_path=system_prompt,
                     run_claude=bool(run_claude_needed),
                     run_gemini=bool(run_gemini_needed),
-                    claude_model=args.claude_model,
-                    gemini_model=args.gemini_model,
+                    models=models,
+                    policy_roots=policy_roots,
                     claude_timeout_s=int(args.claude_timeout_s),
                     gemini_timeout_s=int(args.gemini_timeout_s),
                     stub_models=bool(args.stub_models),
@@ -1501,7 +1539,7 @@ def main() -> int:
     )
     progress_obj: dict[str, Any] | None = None
     try:
-        progress_obj = _write_progress(out_dir, corpus_dir=corpus_dir, run_claude=bool(run_claude), run_gemini=bool(run_gemini), trace=trace, extra_families=extra_families)
+        progress_obj = _write_progress(out_dir, resume_options, corpus_dir=corpus_dir, run_claude=bool(run_claude), run_gemini=bool(run_gemini), trace=trace, extra_families=extra_families)
     except Exception as exc:
         _append_jsonl(trace, {"ts": _utc_now(), "event": "progress_write_error", "error": str(exc)})
     print(f"[incomplete] {errors} paper errors" if errors else "[ok] discussion-logic packs prepared")

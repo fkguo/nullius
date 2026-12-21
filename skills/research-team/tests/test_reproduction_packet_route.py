@@ -116,7 +116,7 @@ def test_exact_assessor_budget_reaches_the_single_final_cycle_route(tmp_path):
     spy.write_text("import json,os,sys\nprint(json.dumps({'argv':sys.argv[1:],'pid':os.getpid()}))\n")
     cycle = SCRIPT.with_name("run_team_cycle.sh").read_text()
     capacity = cycle.split("# Source-assessor capacity settings:", 1)[1].split("\n", 1)[1].split("# Member runner settings", 1)[0]
-    final = '  gate_cmd=(\n' + cycle.split('  gate_cmd=(\n', 1)[1].split('\n  )', 1)[0] + '\n  )\n"${gate_cmd[@]}"\n'
+    final = '  gate_cmd=(\n' + cycle.split('  gate_cmd=(\n', 1)[1].split('  if ((${#gate_rt05_flags', 1)[0] + '"${gate_cmd[@]}"\n'
     script = tmp_path / "route.sh"
     script.write_text("set -euo pipefail\n" + capacity + final)
     import os
@@ -126,7 +126,8 @@ def test_exact_assessor_budget_reaches_the_single_final_cycle_route(tmp_path):
         GATE_SCRIPT=str(spy), RESOLVED_TAG="anonymous",
         member_a_evidence="a.json", member_b_evidence="b.json", PROJECT_ROOT=str(tmp_path),
         run_dir=str(tmp_path), member_a_out="a.md", member_b_out="b.md",
-        WORKFLOW_MODE="peer", gate_sweep_flag="--no-require-sweep", INDEPENDENCE_ASSESSOR_SPEC="claude/opus")
+        WORKFLOW_MODE="peer", REVIEW_ACCESS_MODE="full_access", gate_sweep_flag="--no-require-sweep",
+        INDEPENDENCE_ASSESSOR_SPEC="family:fixture")
     process = subprocess.run(["bash", str(script)], env=env, cwd=tmp_path,
         capture_output=True, text=True, timeout=10)
     assert process.returncode == 0, process.stderr
@@ -134,7 +135,7 @@ def test_exact_assessor_budget_reaches_the_single_final_cycle_route(tmp_path):
     assert len(calls) == 1
     for call in calls:
         argv = call["argv"]
-        for flag, value in (("--assessor-model", "claude/opus"),
+        for flag, value in (("--assessor-model", "family:fixture"),
             ("--assessor-context-tokens", "1000000"), ("--assessor-context-bytes", "800000"),
             ("--assessor-timeout-secs", "7200")):
             assert argv.count(flag) == 1 and argv[argv.index(flag)+1] == value
@@ -208,3 +209,105 @@ def test_cycle_capacity_and_public_config_prose_stay_aligned():
         assert key in guide
     assert "one fresh source-assessor invocation at the final convergence consumer" in guide
     assert "without truncation" in guide
+
+
+@pytest.mark.parametrize("kind", ["absent", "loose", "duplicate", "missing", "symlink", "same_packet"])
+def test_blind_preparation_requires_distinct_inputs_and_diagnostic_comparison(tmp_path, kind):
+    notes, candidate, output = fixture(tmp_path)
+    config = tmp_path / "research_team_config.json"
+    cfg = json.loads(config.read_text())
+    cfg["review_access_mode"] = "full_access"
+    cfg["independent_reproduction"]["comparison"] = "criteria.json"
+    config.write_text(json.dumps(cfg))
+    source = tmp_path / "question.txt"
+    source.write_text(candidate.read_text() if kind == "same_packet" else "A neutral question.")
+    plan = tmp_path / "criteria.json"
+    hidden = tmp_path / "answer.json"
+    hidden.write_text('{"value":"17","value":"42"}' if kind == "duplicate" else '{"value":"42"}')
+    if kind != "absent":
+        plan.write_text(json.dumps({"candidate": hidden.name, "criteria": {"value": {
+            "mode": "absolute", "tolerance": "0.02" if kind == "loose" else "0.001",
+            "error_scale": "0.01"}}}))
+    if kind == "missing":
+        hidden.unlink()
+    if kind == "symlink":
+        hidden.symlink_to(hidden.rename(tmp_path / "answer-target.json"))
+    with pytest.raises(ValueError):
+        route.prepare_packet(notes, tmp_path, candidate, output, source)
+    assert not output.exists()
+
+
+@pytest.mark.parametrize("slot", ["source", "system-a", "system-b"])
+@pytest.mark.parametrize("hidden", ["original", "patched", "candidate", "plan"])
+@pytest.mark.parametrize("copy", [False, True])
+def test_private_originals_and_copies_cannot_enter_visible_member_inputs(tmp_path, slot, hidden, copy):
+    notes, patched, output = fixture(tmp_path)
+    config = tmp_path / "research_team_config.json"
+    cfg = json.loads(config.read_text())
+    cfg["review_access_mode"] = "full_access"
+    cfg["independent_reproduction"]["comparison"] = "criteria.json"
+    config.write_text(json.dumps(cfg))
+    inputs = {"patched": patched, "original": tmp_path / "before-patch.txt",
+              "candidate": tmp_path / "private_result.json", "plan": tmp_path / "criteria.json"}
+    inputs["original"].write_text("Original private report before traceability patches.\n")
+    inputs["candidate"].write_text('{"result":"private"}')
+    inputs["plan"].write_text('{"candidate":"private_result.json","criteria":{"result":{"mode":"exact"}}}')
+    visible = {label: tmp_path / f"{label}.txt" for label in ("system-a", "system-b", "source")}
+    for path in visible.values():
+        path.write_text("Neutral statement and instructions.\n")
+    if copy:
+        visible[slot].write_bytes(inputs[hidden].read_bytes())
+    else:
+        visible[slot] = inputs[hidden]
+    argv = [sys.executable, str(SCRIPT), "--notes", str(notes), "--project-root", str(tmp_path),
+            "--packet", str(patched), "--original-packet", str(inputs["original"]), "--out", str(output),
+            "--source", str(visible["source"]), "--system-a", str(visible["system-a"]),
+            "--system-b", str(visible["system-b"]), "--system-a-out", str(output.parent / "a.txt"),
+            "--system-b-out", str(output.parent / "b.txt")]
+    process = subprocess.run(argv, capture_output=True, text=True, check=False)
+    assert process.returncode == 2 and not process.stdout
+    assert "private" not in process.stderr
+    for path in (output, output.parent / "a.txt", output.parent / "b.txt"):
+        if path.is_file():
+            assert inputs[hidden].read_bytes() not in path.read_bytes()
+
+
+def test_alias_above_root_is_valid_but_links_within_the_project_are_not(tmp_path):
+    root = tmp_path / "real" / "project"
+    root.mkdir(parents=True)
+    alias = tmp_path / "alias"
+    alias.symlink_to(tmp_path / "real", target_is_directory=True)
+    notes, candidate, output = fixture(root)
+    source = alias / "project/question.txt"
+    source.write_text("Neutral question.\n")
+    dest = alias / "project" / output.relative_to(root)
+    assert route.prepare_packet(notes, root, candidate, dest, source) == output
+    linked = root / "linked"
+    linked.symlink_to(root, target_is_directory=True)
+    with pytest.raises(ValueError):
+        route.prepare_packet(notes, root, candidate, dest, linked / "question.txt")
+
+
+@pytest.mark.parametrize("literal", ["42", "42.", "42.0000", "withheld.json"])
+def test_neutral_prompt_rejects_extracted_results_and_private_file_names(tmp_path, literal):
+    from reproduction_comparison import load_comparison
+    from reproduction_assessment_fixture import prepare_comparison
+    fixture(tmp_path)
+    prepare_comparison(tmp_path)
+    plan = load_comparison(tmp_path, "comparison.json")
+    with pytest.raises(ValueError, match="withheld"):
+        plan.check_visible(tmp_path, tmp_path / "neutral.txt", f"Please confirm {literal}".encode())
+    plan.check_visible(tmp_path, tmp_path / "neutral.txt", b"Raw inputs 142 and 42.5")
+
+
+@pytest.mark.parametrize("literal", ["42.00", "42.00000", "17.2", "17.200"])
+def test_result_screen_covers_decimal_trailing_zero_variants(tmp_path, literal):
+    from reproduction_comparison import load_comparison
+    from reproduction_assessment_fixture import prepare_comparison
+    fixture(tmp_path)
+    prepare_comparison(tmp_path)
+    (tmp_path / "withheld.json").write_text('{"aggregate":"42","estimate":"17.20"}')
+    plan = load_comparison(tmp_path, "comparison.json")
+    with pytest.raises(ValueError, match="withheld"):
+        plan.check_visible(tmp_path, tmp_path / "question", literal.encode())
+    plan.check_visible(tmp_path, tmp_path / "question", b"Input measurements 42.005 and 17.202")

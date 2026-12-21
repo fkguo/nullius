@@ -388,6 +388,9 @@ class ReviewFreshnessTests(unittest.TestCase):
             meta = json.loads((out_dir / "meta.json").read_text(encoding="utf-8"))
             self.assertEqual(meta["agents"][0]["verdict"], "VERDICT: READY")
             self.assertEqual(meta["review_input_freshness"]["status"], "STALE")
+            self.assertFalse(meta["agents"][0]["completed_eligible"])
+            self.assertEqual(meta["independence"]["non_independent_lanes"][0]["reason"], "input_freshness:STALE")
+            self.assertEqual(manifest["role"], "generic")
 
     def test_review_one_fails_cleanly_when_manifest_disappears(self):
         with tempfile.TemporaryDirectory() as td:
@@ -421,6 +424,9 @@ class ReviewFreshnessTests(unittest.TestCase):
             self.assertIn("review freshness could not be verified", proc.stderr)
             self.assertNotIn("Traceback", proc.stderr)
             self.assertIn("acceptance_status: UNVERIFIABLE", proc.stdout)
+            meta = json.loads((out_dir / "meta.json").read_text())
+            self.assertEqual(meta["review_input_freshness"]["status"], "UNVERIFIABLE")
+            self.assertFalse(meta["agents"][0]["completed_eligible"])
 
 
 if __name__ == "__main__":

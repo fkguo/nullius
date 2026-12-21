@@ -61,7 +61,7 @@ current entry point and supersession registry in
   adjudication indexes — a hashed status file forces a re-hash cascade on
   every lifecycle advance. When a hash-bound artifact must change, freeze a
   new version and supersede the old one instead of re-hashing in place.
-- Milestone-executor review cycles write payloads to `artifacts/runs/<run_id>/research_team/` within the canonical run directory. Cite the actual payload file; `run_origin.json` belongs to the parent run. Navigation pointers in `team/LATEST*.md` and `artifacts/LATEST.md` do not duplicate evidence.
+- Milestone-executor review cycles write payloads to `artifacts/runs/<run_id>/research_team/` within the canonical run directory. Cite the actual payload file; `run_origin.json` belongs to the parent run. Navigation pointers under `team/` and `artifacts/` do not duplicate evidence.
 - Choose `run_id` as a project-local research identity, not as an opaque machine
   identity. Prefer `<YYYYMMDD>-<milestone>-r<NNN>-<short-topic>[-rK]`.
 - A valid human-facing `run_id` uses only letters, digits, `.`, `_`, and `-`;

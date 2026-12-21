@@ -38,6 +38,11 @@ class _NonRetriableError(RuntimeError):
     """Raised when the LLM API returns a non-retriable error (e.g. 401/403)."""
     pass
 
+
+class _RedirectRefused(_NonRetriableError):
+    """The configured endpoint tried to redirect the request."""
+
+
 # ---------------------------------------------------------------------------
 # Content type enums
 # ---------------------------------------------------------------------------
@@ -148,11 +153,16 @@ class MembraneConfig:
             from urllib.parse import urlparse
             parsed = urlparse(api_base_url)
             host = (parsed.hostname or "").lower()
+            if (not host or parsed.username is not None or parsed.password is not None
+                    or parsed.query or parsed.fragment or parsed.params or "\\" in api_base_url
+                    or any(c.isspace() or ord(c) < 32 for c in api_base_url)
+                    or parsed.port == 0):
+                raise ValueError("MEMBRANE_API_BASE_URL must use HTTPS or local HTTP without credentials or query")
             is_https = parsed.scheme == "https"
             is_local_http = parsed.scheme == "http" and host in {"localhost", "127.0.0.1", "::1"}
             if not (is_https or is_local_http):
                 raise ValueError(
-                    f"MEMBRANE_API_BASE_URL must use HTTPS (got {api_base_url!r}). "
+                    "MEMBRANE_API_BASE_URL must use HTTPS. "
                     "http://localhost, http://127.0.0.1, and http://[::1] are allowed for local development."
                 )
         model = os.environ.get("MEMBRANE_MODEL", "")
@@ -213,7 +223,7 @@ class FilterResult:
     blocked_spans: list[BlockedSpan] = field(default_factory=list)
     audit_entries: list[AuditEntry] = field(default_factory=list)
     # Set to the fail-safe reason (NO_API_KEY / NOT_CONFIGURED / AUTH_ERROR /
-    # LLM_UNAVAILABLE) when the membrane could NOT classify and therefore blocked
+    # REDIRECT_REFUSED / LLM_UNAVAILABLE) when the membrane could NOT classify and therefore blocked
     # EVERY segment. Distinguishes "the membrane failed -> block-all" (a config/runtime
     # error the caller should FAIL FAST on, not silently emit an all-redacted result)
     # from a genuine all-BLOCK classification (fallback_reason is None).
@@ -280,6 +290,18 @@ def _load_system_prompt(config: MembraneConfig) -> str:
     return _INLINE_SYSTEM_PROMPT
 
 
+class _RefuseRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise _RedirectRefused("Membrane redirects are not authorized")
+
+
+def _open_request(req: urllib.request.Request, timeout: int):
+    opener = urllib.request.build_opener(
+        urllib.request.HTTPSHandler(context=ssl.create_default_context()), _RefuseRedirect()
+    )
+    return opener.open(req, timeout=timeout)
+
+
 def _call_llm(
     messages: list[dict[str, str]],
     *,
@@ -317,13 +339,11 @@ def _call_llm(
         "Authorization": f"Bearer {config.api_key}",
     }
 
-    # Create SSL context that works with proxies
-    ctx = ssl.create_default_context()
 
     req = urllib.request.Request(url, data=data, headers=headers, method="POST")
 
     try:
-        with urllib.request.urlopen(req, timeout=config.timeout_secs, context=ctx) as resp:
+        with _open_request(req, timeout=config.timeout_secs) as resp:
             resp_data = json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
         status = e.code
@@ -374,11 +394,10 @@ def _call_llm_tier2(
         "Content-Type": "application/json",
         "Authorization": f"Bearer {config.api_key}",
     }
-    ctx = ssl.create_default_context()
     req = urllib.request.Request(url, data=data, headers=headers, method="POST")
 
     try:
-        with urllib.request.urlopen(req, timeout=config.timeout_secs, context=ctx) as resp:
+        with _open_request(req, timeout=config.timeout_secs) as resp:
             resp_data = json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
         status = e.code
@@ -425,11 +444,10 @@ def _call_llm_tier3(
         "Content-Type": "application/json",
         "Authorization": f"Bearer {config.api_key}",
     }
-    ctx = ssl.create_default_context()
     req = urllib.request.Request(url, data=data, headers=headers, method="POST")
 
     try:
-        with urllib.request.urlopen(req, timeout=config.timeout_secs, context=ctx) as resp:
+        with _open_request(req, timeout=config.timeout_secs) as resp:
             resp_data = json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
         if e.code in _NON_RETRIABLE_STATUS:
@@ -706,6 +724,8 @@ def filter_message(text: str, *, config: MembraneConfig | None = None) -> Filter
     # Attempt LLM classification
     try:
         classifications = _classify_segments(segments, config=config)
+    except _RedirectRefused:
+        return _block_all_fallback(segments, reason="REDIRECT_REFUSED")
     except _NonRetriableError:
         return _block_all_fallback(segments, reason="AUTH_ERROR")
     except Exception:

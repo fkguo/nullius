@@ -258,7 +258,7 @@ def test_single_backend_runs_two_fresh_blind_lanes_and_consumes_assessment():
     c = {"id": "neutral", "statement": "Compute the sum of 17 and 25.", "report_format": "integer", "method0": "add", "method1": "add"}
     row = mb.verify_claim(c, ctx="neutral inputs", pool=["claude/opus"], comparators=["claude/opus"], max_iter=0, run=run)
     assert row["converged"] and row["independent_confirmations"] == 2
-    assert row["cross_family_confirmations"] == 1
+    assert row["cross_family_confirmations"] == 0  # No roster attests a model family.
     assert len({tag for tag, _ in seen if "derive" in tag}) == 2
     assert '"42"' not in mb._tiebreak_prompt("neutral", c, "add", [{"canonical_answer": "42"}])
 

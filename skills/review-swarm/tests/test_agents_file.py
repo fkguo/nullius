@@ -497,7 +497,7 @@ class AgentsFileUnitTests(unittest.TestCase):
                 self.assertEqual((found, source), (project_file, "project"))
 
             with _temp_env(HOME=str(home), REVIEW_SWARM_NO_AUTO_CONFIG="1"):
-                self.assertEqual(self.mod._find_agents_file(start=nested), (None, "none"))
+                self.assertEqual(self.mod._find_agents_file(start=nested), (project_file, "project"))
 
     def test_template_fixture_parses_and_resolves(self):
         if not _TEMPLATE_FIXTURE.is_file():
@@ -624,6 +624,8 @@ class AgentsFileEndToEndTests(unittest.TestCase):
             self.assertEqual(self._read_meta(out_dir)["status"], "input_error")
 
             bad.write_text(json.dumps({"version": 99, "families": {}}), encoding="utf-8")
+            out_dir = td_path / "second"
+            argv[argv.index("--out-dir") + 1] = str(out_dir)
             rc = _run_main_with_argv(self.mod, argv)
             self.assertEqual(rc, 2)
             meta = self._read_meta(out_dir)
@@ -846,9 +848,9 @@ class AgentsFileEndToEndTests(unittest.TestCase):
                 self.assertEqual(meta["models"], ["explicit/model"])
 
             with _temp_env(HOME=str(home), REVIEW_SWARM_NO_AUTO_CONFIG="1"):
-                # The hermetic switch disables discovery only; explicit still works.
+                # Review settings and authorization are separate.
                 meta = run("zed/anything")
-                self.assertEqual(meta["agents_file"], {"path": None, "source": "none"})
+                self.assertEqual(meta["agents_file"]["source"], "project")
                 meta = run("family:glm", extra=["--agents-file", str(explicit)])
                 self.assertEqual(meta["agents_file"]["source"], "explicit")
                 self.assertEqual(meta["models"], ["explicit/model"])

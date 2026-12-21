@@ -442,7 +442,7 @@ The generic scaffold creates `project_index.md`; the team helper updates only ex
 Existing `PROJECT_INDEX_AUTO` blocks are historical, unmaintained observations; the team helper neither parses nor updates them. Current `RUN_INDEX` navigation and curated result/report registries have separate owners. Do not silently rewrite or delete an old block.
 
 At scientific result closeout, update the human notebook, run
-`nullius notebook review --model claude/opus` with its required dependencies, then
+`nullius notebook review --model <authorized-model-spec>` with its required dependencies, then
 `nullius notebook check --json`. The check reports structural
 links and current full-text content review separately; `--result` scopes only
 the links. File and engine mode require the same accepted current review.
@@ -494,6 +494,8 @@ With `--evidence-manifest <project-relative JSON>`, declared evidence uses a dif
 
 
 An enabled full-access team reproduction gate requires a separate neutral question and original inputs through `--reproduction-packet` or `independent_reproduction.blind_packet` in `research_team_config.json`. Both member stages use the frozen neutral packet and reproduction instructions; the full candidate packet remains available to the coordinator. Members construct complete source through audited `files_written` requests. A fresh source assessor checks all actual inputs, construction, execution, applicability and diagnostic limits. Two sound independent constructions may use the same method and model family; diversity is recorded separately. Imported assessments, author checkboxes, polluted inputs and original-code reruns cannot supply current confirmations.
+
+Set `independent_reproduction.comparison` to the project-relative comparison plan and select `INDEPENDENCE_ASSESSOR_SPEC` explicitly. Freeze the candidate and criteria before dispatch. Both original blind results must match every criterion and pass a fresh source assessment. See the [comparison format](skills/research-team/references/member_transport.md).
 
 Capacity evidence requires an adjacent runtime observation of the actual successful invocation, including requests that fit the conservative byte bound. The local runtime binds the complete original request, actual report locator, working directory and captured bytes using its host authority; recalculating project artifact hashes cannot create that observation. Verification trusts the runtime and owning OS account, and does not authenticate provider truth or scientific correctness. The owning account can read the authority key, including code executed by a member under that account; this authenticates against non-executing artifact tampering, not hostile same-account code. No OS sandbox or provider attestation is supplied.
 

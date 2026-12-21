@@ -19,7 +19,8 @@
     "opencode": "Link into ~/.config/opencode/skills for OpenCode discovery."
   },
   "depends_on": {
-    "research-team": ">=0.1.0 <0.2.0"
+    "research-team": ">=0.1.0 <0.2.0",
+    "review-swarm": ">=0.1.0 <0.2.0"
   },
   "source": {
     "repo": "nullius/skills",

@@ -196,6 +196,8 @@ def test_research_team_package_metadata_describes_copy_vs_symlink_install() -> N
         allowed_platforms=platforms,
         package_versions={
             "research-team": str(data["version"]),
+            "derivation-verify": "0.1.0",
+            "review-swarm": "0.1.3",
             "citation-triangulation": "0.1.0",
             "literature-workflows": "0.1.0",
         },

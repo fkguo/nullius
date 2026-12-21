@@ -115,6 +115,8 @@
     "assessor_timeout_secs": 0,
     "_note_assessor_capacity": "Caller-configured complete source-assessor request budgets, forwarded to the final convergence consumer. Complete originals are never truncated. Null bytes uses the conservative token-based default. A timeout of 0 leaves the run under observation without a hard deadline. A positive timeout sets an explicit hard deadline for the fresh assessor. A successful full-access cycle performs one fresh invocation at final acceptance. Each later acceptance attempt requires a fresh invocation; historical JSON cannot replace execution.",
     "blind_packet": null,
+    "comparison": null,
+    "_note_comparison": "Path to the private comparison plan with candidate and criteria. Required for full_access. Keep the candidate outside both member inputs.",
     "_note_blind_packet": "Path relative to the project root containing the neutral question, conventions and complete raw inputs for both member stages. Required by an enabled full-access reproduction gate unless --reproduction-packet is explicit. Full candidate packets and numeric redaction cannot establish blind input; all actual member reads, imports and command inputs remain subject to independent source assessment.",
     "_note": "Names of the kernel-under-test modules/packages. A reproduction that imports/includes/`using`s one of these is a call-through of the tested kernel, not an independent path (verdict not_independent, fail-closed). Declared kernels override allowed_local_import_roots. Shared project-local libraries alone do not reject. A fresh independent source assessment must inspect their role, method applicability, input framing and actual construction; missing/rejected/stale assessment cannot pass.",
     "kernel_modules": [],
@@ -145,7 +147,7 @@
   },
   "markdown_math_portability": {
     "_note": "Warn (default) on renderer-fragile math patterns in Markdown (domain-neutral).",
-    "_note2": "Table policy: avoid literal '|' inside $...$ in Markdown tables; use \\\\lvert/\\\\rvert or \\\\lVert/\\\\rVert. Macro policy: prefer avoiding \\\\slashed in Markdown; use \\\\not\\\\! fallback if needed.",
+    "_note2": "Table policy: avoid literal '|' inside $...$ in Markdown tables; use \\lvert/\\rvert or \\lVert/\\rVert. Macro policy: prefer avoiding \\slashed in Markdown; use \\not\\! fallback if needed.",
     "targets": [
       "research_notebook.md",
       "research_contract.md",
@@ -195,12 +197,12 @@
     ],
     "_note_expansions": "Deterministic macro expansions used by fix_markdown_latex_macros.py.",
     "expansions": {
-      "Rc": "{\\\\mathcal{R}}",
-      "Mc": "{\\\\mathcal{M}}",
-      "Cc": "{\\\\mathcal{C}}",
-      "cK": "{\\\\mathcal{K}}",
-      "re": "{\\\\operatorname{Re}}",
-      "im": "{\\\\operatorname{Im}}"
+      "Rc": "{\\mathcal{R}}",
+      "Mc": "{\\mathcal{M}}",
+      "Cc": "{\\mathcal{C}}",
+      "cK": "{\\mathcal{K}}",
+      "re": "{\\operatorname{Re}}",
+      "im": "{\\operatorname{Im}}"
     }
   },
   "capsule": {
@@ -271,7 +273,7 @@
   "sidecar_review": {
     "_note": "Optional third reviewer for numerics-only audit (non-blocking).",
     "enabled": false,
-    "runner": "claude",
+    "runner": "",
     "model": "",
     "system_prompt": "prompts/_system_member_c_numerics.txt",
     "output_format": "text",

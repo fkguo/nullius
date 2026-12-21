@@ -132,9 +132,50 @@ def _resolve_family_runner(family: str) -> Path | None:
     return runner if runner.is_file() else None
 
 
-def _default_runner_paths() -> tuple[Path | None, Path | None]:
-    # Back-compat helper for the claude/gemini default runners.
-    return (_resolve_family_runner("claude"), _resolve_family_runner("gemini"))
+def _authorize_backend(backend: str, model: str, root: Path) -> str:
+    """Use the same project and user policy for preflight and actual dispatch."""
+    policy_dir = str(_skill_root().parent / "review-swarm/scripts/bin")
+    if policy_dir not in sys.path:
+        sys.path.insert(0, policy_dir)
+    from run_multi_task import _classify_model, authorize_model
+
+    model = model.strip()
+    if not backend or not model or model == "default":
+        raise ValueError("each enabled role requires an explicit backend and model")
+    spec = model
+    if backend != "opencode" and not model.startswith(("family:", backend + "/")):
+        spec = f"{backend}/{model}"
+    route, selected = _classify_model(authorize_model(spec, start=root))
+    if route != backend or not selected or selected.startswith("-"):
+        raise ValueError(f"model {model!r} does not select an explicit {backend} destination")
+    return selected
+
+
+def _authorize_roles(args: argparse.Namespace, root: Path) -> None:
+    """Resolve every potential route before the writer sees the manuscript."""
+    roles = [("writer", args.writer_backend, "writer_model"),
+             ("auditor", args.auditor_backend, "auditor_model"),
+             ("fallback auditor", args.fallback_auditor, "fallback_auditor_model"),
+             ("secondary verifier", args.secondary_deep_verify_backend, "secondary_deep_verify_model")]
+    if args.codex_verify:
+        roles.append(("deep verifier", "codex", "codex_model"))
+        for override in args.codex_config:
+            key = override.partition("=")[0].strip().strip("'\"").split(".")[0].strip("'\" ")
+            if key in {"model", "model_provider", "model_providers", "profiles", "profile", "review_model"}:
+                raise ValueError("route overrides in --codex-config are unavailable, use --codex-model")
+    for role, backend, key in roles:
+        if backend == "off":
+            continue
+        try:
+            model = _authorize_backend(backend, getattr(args, key), root)
+        except ValueError as exc:
+            raise ValueError(f"{role} unavailable: {exc}") from exc
+        if role != "writer" and model.rsplit("/", 1)[-1].casefold() == args.writer_model.rsplit("/", 1)[-1].casefold():
+            raise ValueError(f"{role} cannot review the writer's own model output")
+        if (role == "deep verifier" and args.secondary_deep_verify_backend != "off"
+                and model.rsplit("/", 1)[-1].casefold() == args.secondary_deep_verify_model.rsplit("/", 1)[-1].casefold()):
+            raise ValueError("primary and secondary deep verifiers must use distinct models")
+        setattr(args, key, model)
 
 
 def _estimate_tokens_est(text: str) -> int:
@@ -401,6 +442,7 @@ def _run_cmd_with_stdin_file(cmd: list[str], *, stdin_path: Path, trace_path: Pa
 
 def _run_family_runner(
     *,
+    backend: str,
     runner: Path,
     model: str,
     system_prompt_file: Path,
@@ -428,11 +470,14 @@ def _run_family_runner(
         "--out",
         str(out_file),
     ]
+    if backend in {"opencode", "kimi", "gemini"}:
+        cmd.append("--no-fallback")
     return _run_cmd(cmd, trace_path=trace_path, stage=stage)
 
 
 def _run_backend(
     *,
+    project_root: Path,
     backend: str,
     runners: dict[str, Path],
     model: str,
@@ -446,8 +491,9 @@ def _run_backend(
     if runner is None:
         raise ValueError(f"no resolved runner for backend: {backend!r}")
     return _run_family_runner(
+        backend=backend,
         runner=runner,
-        model=model,
+        model=_authorize_backend(backend, model, project_root),
         system_prompt_file=system_prompt_file,
         prompt_file=prompt_file,
         out_file=out_file,
@@ -1041,6 +1087,36 @@ def _parse_verdict(audit_md: str) -> str:
     return _parse_verdict_line(audit_md, label="audit.md")
 
 
+def _parse_verification_requests(raw: str) -> dict[str, Any]:
+    """An absent or malformed task list cannot stand in for a verified empty list."""
+    def unique(pairs):
+        obj = {}
+        for key, value in pairs:
+            if key in obj:
+                raise ValueError(f"duplicate verification request key {key!r}")
+            obj[key] = value
+        return obj
+
+    text = _extract_block(raw, name="VERIFICATION_REQUESTS_JSON")
+    doc = json.loads(text, object_pairs_hook=unique)
+    if (not isinstance(doc, dict) or type(doc.get("schema_version")) is not int
+            or doc["schema_version"] != 1 or not isinstance(doc.get("items"), list)):
+        raise ValueError("invalid verification request schema")
+    seen = set()
+    for item in doc["items"]:
+        if (not isinstance(item, dict)
+                or item.get("kind") not in ("derivation_math", "literature")
+                or item.get("priority") not in ("high", "medium", "low")
+                or not all(isinstance(item.get(key), str) and item[key].strip()
+                           for key in ("id", "title", "excerpt_tex", "what_to_verify", "failure_condition"))
+                or not all(isinstance(item.get(key), list) and all(isinstance(v, str) for v in item[key])
+                           for key in ("queries", "candidate_refs"))
+                or item["id"] in seen):
+            raise ValueError("incomplete or duplicate verification request")
+        seen.add(item["id"])
+    return doc
+
+
 def _extract_status_value(text: str, key: str) -> str | None:
     """Read one complete field, including the bulleted fields in generated audits."""
     pattern = re.compile(rf"(?:[-*+]\s+)?{re.escape(key)}\s*[:：]\s*(.*)", re.I | re.ASCII)
@@ -1065,6 +1141,7 @@ def _collect_contract_blockers(
     audit_md: str,
     response_revision_audit_md: str,
     tracked_delivery: dict[str, Any],
+    simulation: bool = False,
 ) -> list[str]:
     blockers: list[str] = []
     required_contract_fields = {
@@ -1078,6 +1155,8 @@ def _collect_contract_blockers(
     response_localization = _extract_status_value(response_revision_audit_md, "localization_status")
     if document_mode == "referee_response" and (response_localization or "").upper() != "VERIFIED":
         blockers.append("Response localization audit is not VERIFIED; referee-response runs cannot converge until every revision declaration is localized.")
+    if simulation:
+        return blockers
 
     contract_values: dict[str, str | None] = {}
     for key, legal_values in required_contract_fields.items():
@@ -1158,23 +1237,24 @@ def main() -> int:
         default=None,
         help="Output directory (default: <input_dir>/paper_reviser_edits/<run-id>)",
     )
+    ap.add_argument("--project-root", type=Path, help="Model policy lookup root (default: input directory)")
     ap.add_argument("--run-id", type=str, default=None, help="Run id (default: UTC timestamp)")
     ap.add_argument("--encoding", type=str, default="utf-8", help="Input encoding (default: utf-8)")
 
-    ap.add_argument("--run-models", action="store_true", help="Call local Claude+Gemini CLIs via runner scripts")
+    ap.add_argument("--run-models", action="store_true", help="Call explicitly selected, authorized model routes")
     ap.add_argument("--stub-models", action="store_true", help="Use deterministic stubs (no external model calls)")
     ap.add_argument("--dry-run", action="store_true", help="Write run.json + deterministic checks only; do not call models")
 
-    ap.add_argument("--writer-backend", choices=list(BACKEND_FAMILIES), default="claude", help="Backend for writer/read-through (default: claude)")
+    ap.add_argument("--writer-backend", choices=list(BACKEND_FAMILIES), help="Writer/read-through backend, required for real runs")
     ap.add_argument("--writer-model", type=str, default="", help="Model name/alias for the writer backend (required with --run-models)")
-    ap.add_argument("--auditor-backend", choices=list(BACKEND_FAMILIES), default="gemini", help="Backend for auditor, independent of the writer (default: gemini)")
+    ap.add_argument("--auditor-backend", choices=list(BACKEND_FAMILIES), help="Auditor backend, required for real runs")
     ap.add_argument("--auditor-model", type=str, default="", help="Model name/alias for the auditor backend (required with --run-models)")
     ap.add_argument("--fallback-auditor", choices=["off", *BACKEND_FAMILIES], default="off", help="Optional fallback auditor backend if the primary auditor returns malformed/empty output (default: off)")
     ap.add_argument(
         "--fallback-auditor-model",
         type=str,
         default="",
-        help="Model to use if --fallback-auditor triggers (default: --writer-model when --fallback-auditor matches --writer-backend, e.g. both claude)",
+        help="Required when --fallback-auditor is enabled. Choose a separate reviewer.",
     )
 
     ap.set_defaults(codex_verify=True)
@@ -1189,7 +1269,7 @@ def main() -> int:
             "fast skips deep derivation/maths verification (still runs writer + auditor)."
         ),
     )
-    ap.add_argument("--codex-model", type=str, default="", help="Optional Codex model override (default: Codex CLI config default)")
+    ap.add_argument("--codex-model", type=str, default="", help="Explicit Codex model required for live deep verification")
     ap.add_argument(
         "--codex-config",
         action="append",
@@ -1252,10 +1332,24 @@ def main() -> int:
         print(f"ERROR: --in not found: {input_path}", file=sys.stderr)
         return 2
 
+    project_root = args.project_root.expanduser().resolve() if args.project_root else input_path.parent
+    if not project_root.is_dir() or not input_path.is_relative_to(project_root):
+        print("ERROR: --project-root must contain the input file", file=sys.stderr)
+        return 2
+    if args.run_models and not args.dry_run:
+        for directory in input_path.parents:
+            if directory == project_root:
+                break
+            if (directory / ".nullius/agents.json").exists():
+                print("ERROR: --project-root would skip the input project's model policy", file=sys.stderr)
+                return 2
     run_id = args.run_id or datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     out_dir = args.out_dir.expanduser().resolve() if args.out_dir else (input_path.parent / "paper_reviser_edits" / run_id)
 
     if out_dir.exists():
+        if input_path.is_relative_to(out_dir):
+            print("ERROR: output directory contains the original input", file=sys.stderr)
+            return 2
         if not args.force:
             print(f"ERROR: out dir exists (use --force): {out_dir}", file=sys.stderr)
             return 2
@@ -1268,6 +1362,19 @@ def main() -> int:
 
     fatal_errors: list[str] = []
     warnings: list[str] = []
+    execution_mode = "dry_run" if args.dry_run else ("stub" if args.stub_models else "live")
+    audit_routes: list[dict[str, Any]] = []
+
+    def write_run(payload: dict[str, Any]) -> None:
+        payload.update(execution_mode=execution_mode, stub=execution_mode == "stub",
+                       project_root=str(project_root), audit_routes=audit_routes)
+        payload.setdefault("converged", False)
+        if execution_mode == "stub":
+            payload["simulation_passed"] = payload["exit_status"] == 0
+        payload["scientific_review_eligible"] = (
+            execution_mode == "live" and payload["converged"]
+            and payload.get("deep_verifier_verdict") == "READY")
+        _write_json(run_path, payload)
 
     # Apply mode presets early (before validation / dry-run). In fast mode we
     # intentionally skip derivation/maths verification for speed.
@@ -1276,7 +1383,7 @@ def main() -> int:
         if "--codex-verify" in sys.argv:
             print("ERROR: --mode fast is incompatible with --codex-verify; use --mode full", file=sys.stderr)
             return 2
-        if "--secondary-deep-verify-backend" in sys.argv and str(args.secondary_deep_verify_backend) != "off":
+        if args.secondary_deep_verify_backend != "off":
             print(
                 "ERROR: --mode fast is incompatible with --secondary-deep-verify-backend (must be off); use --mode full",
                 file=sys.stderr,
@@ -1286,10 +1393,6 @@ def main() -> int:
         if args.codex_verify:
             warnings.append("mode=fast: deep derivation/maths verification disabled (--no-codex-verify implied)")
         args.codex_verify = False
-        if str(args.secondary_deep_verify_backend) != "off":
-            warnings.append("mode=fast: overriding --secondary-deep-verify-backend to off")
-            args.secondary_deep_verify_backend = "off"
-            args.secondary_deep_verify_model = ""
 
     input_bytes = input_path.read_bytes()
     input_bytes_sha = _sha256_bytes(input_bytes)
@@ -1298,8 +1401,7 @@ def main() -> int:
         original_tex = _read_text(input_path, encoding=args.encoding)
     except Exception as exc:
         fatal_errors.append(str(exc))
-        _write_json(
-            run_path,
+        write_run(
             {
                 "schema_version": 1,
                 "timestamp_start": timestamp_start,
@@ -1319,8 +1421,7 @@ def main() -> int:
         fatal_errors.append(
             "marker-collision lines found in input: " + repr(collisions[:3]) + (" (more...)" if len(collisions) > 3 else "")
         )
-        _write_json(
-            run_path,
+        write_run(
             {
                 "schema_version": 1,
                 "timestamp_start": timestamp_start,
@@ -1341,8 +1442,7 @@ def main() -> int:
         fatal_errors.append(
             f"input too large: tokens_est={input_tokens_est} exceeds --max-input-tokens-est={args.max_input_tokens_est}"
         )
-        _write_json(
-            run_path,
+        write_run(
             {
                 "schema_version": 1,
                 "timestamp_start": timestamp_start,
@@ -1366,8 +1466,7 @@ def main() -> int:
     _write_text(out_dir / "original.tex", original_tex)
 
     if args.dry_run:
-        _write_json(
-            run_path,
+        write_run(
             {
                 "schema_version": 1,
                 "timestamp_start": timestamp_start,
@@ -1411,17 +1510,13 @@ def main() -> int:
         print("ERROR: pass --run-models or --stub-models (or --dry-run)", file=sys.stderr)
         return 2
     if args.run_models:
-        if not str(args.writer_model).strip():
-            print("ERROR: --writer-model is required with --run-models", file=sys.stderr)
-            return 2
-        if not str(args.auditor_model).strip():
-            print("ERROR: --auditor-model is required with --run-models", file=sys.stderr)
-            return 2
-        if str(args.secondary_deep_verify_backend) != "off" and not str(args.secondary_deep_verify_model).strip():
-            print(
-                "ERROR: --secondary-deep-verify-model is required when --secondary-deep-verify-backend is not off",
-                file=sys.stderr,
-            )
+        try:
+            _authorize_roles(args, project_root)
+            if args.codex_verify and not shutil.which("codex"):
+                raise ValueError("deep verifier unavailable: codex CLI missing")
+        except (ValueError, OSError, ImportError) as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            write_run({"schema_version": 1, "exit_status": 2, "fatal_errors": [str(exc)]})
             return 2
 
     # Only selected backends must have an installed runner.
@@ -1429,10 +1524,10 @@ def main() -> int:
         "claude": args.claude_runner.expanduser().resolve() if args.claude_runner else None,
         "gemini": args.gemini_runner.expanduser().resolve() if args.gemini_runner else None,
     }
-    required_families = {args.writer_backend, args.auditor_backend}
-    if str(args.fallback_auditor) != "off":
+    required_families = {args.writer_backend, args.auditor_backend} if args.run_models else set()
+    if args.run_models and args.fallback_auditor != "off":
         required_families.add(str(args.fallback_auditor))
-    if str(args.secondary_deep_verify_backend) != "off":
+    if args.run_models and args.secondary_deep_verify_backend != "off":
         required_families.add(str(args.secondary_deep_verify_backend))
 
     runners: dict[str, Path] = {}
@@ -1443,13 +1538,14 @@ def main() -> int:
         if resolved is None or not resolved.is_file():
             hint = f"; set --{family}-runner" if family in ("claude", "gemini") else ""
             print(f"ERROR: {family} runner not found{hint}", file=sys.stderr)
+            write_run({"schema_version": 1, "exit_status": 2, "fatal_errors": [f"{family} runner unavailable"]})
             return 2
         runners[family] = resolved
 
     cfg = ModelConfig(
-        writer_backend=str(args.writer_backend),
+        writer_backend=args.writer_backend or "stub",
         writer_model=str(args.writer_model),
-        auditor_backend=str(args.auditor_backend),
+        auditor_backend=args.auditor_backend or "stub",
         auditor_model=str(args.auditor_model),
         runners=runners,
         fallback_auditor=str(args.fallback_auditor),
@@ -1551,6 +1647,7 @@ def main() -> int:
         sys_path, user_path = write_prompt(stage, system=sys_txt, user=user_txt)
         out_raw = raw_dir / f"{stage}_{cfg.writer_backend}.txt"
         code = _run_backend(
+            project_root=project_root,
             backend=cfg.writer_backend,
             runners=cfg.runners,
             model=cfg.writer_model,
@@ -1564,8 +1661,7 @@ def main() -> int:
         if code != 0 or not raw_text.strip():
             fatal_errors.append(f"stage {stage} failed (exit {code})")
             _write_text(out_dir / f"raw_{stage}.txt", raw_text)
-            _write_json(
-                run_path,
+            write_run(
                 {
                     "schema_version": 1,
                     "timestamp_start": timestamp_start,
@@ -1588,8 +1684,7 @@ def main() -> int:
         except Exception as exc:
             fatal_errors.append(f"stage {stage} parse error: {exc}")
             _write_text(out_dir / f"raw_{stage}.txt", raw_text)
-            _write_json(
-                run_path,
+            write_run(
                 {
                     "schema_version": 1,
                     "timestamp_start": timestamp_start,
@@ -1680,6 +1775,7 @@ def main() -> int:
         sys_path, user_path = write_prompt(stage, system=sys_txt, user=user_txt)
         out_raw = raw_dir / f"{stage}_{cfg.writer_backend}.txt"
         code = _run_backend(
+            project_root=project_root,
             backend=cfg.writer_backend,
             runners=cfg.runners,
             model=cfg.writer_model,
@@ -1815,12 +1911,15 @@ def main() -> int:
             audit_md=audit_md,
             response_revision_audit_md=response_audit_md,
             tracked_delivery=tracked_delivery_meta,
+            simulation=args.stub_models,
         )
         if shrinkage_review and (
             (_extract_status_value(audit_md, "CONTENT_PRESERVED") or "").upper() != "PASS"
             or not _extract_status_value(audit_md, "REMOVAL_REVIEW")
         ):
             blockers.append("Review the removed text against the original and explain whether the edit preserves required content.")
+        if args.stub_models and not blockers:
+            return audit_md, "SIMULATED"
         result = _force_audit_not_ready(audit_md, reasons=blockers)
         return result, _parse_verdict(result)
 
@@ -1843,8 +1942,7 @@ def main() -> int:
         )
     except Exception as exc:
         fatal_errors.append(str(exc))
-        _write_json(
-            run_path,
+        write_run(
             {
                 "schema_version": 1,
                 "timestamp_start": timestamp_start,
@@ -1903,8 +2001,7 @@ def main() -> int:
         current_clean_tex, current_input_tex_for_prompt = validate_and_assemble_writer_output(writer_tex)
     except Exception as exc:
         fatal_errors.append(str(exc))
-        _write_json(
-            run_path,
+        write_run(
             {
                 "schema_version": 1,
                 "timestamp_start": timestamp_start,
@@ -1924,8 +2021,7 @@ def main() -> int:
         write_candidate_artifacts(original=original_tex, clean=current_clean_tex, changes_md=changes_md, open_q=open_q)
     except Exception as exc:
         fatal_errors.append(str(exc))
-        _write_json(
-            run_path,
+        write_run(
             {
                 "schema_version": 1,
                 "timestamp_start": timestamp_start,
@@ -1943,15 +2039,8 @@ def main() -> int:
 
     def run_auditor(stage: str, *, previous_audit: str | None) -> tuple[str, str, dict[str, Any], str]:
         if args.stub_models:
-            stub_audit = (
-                "VERDICT: READY\n\n"
-                "CLAIM_STRENGTH: PASS\n"
-                "CLAIM_STRENGTH_REASON: N/A\n"
-                "NOVELTY_SUPPORT: NA\n"
-                "CORRECTION_CONVERGENCE: PASS\n\n"
-                "(stub)\n"
-            )
-            return stub_audit, "", {"schema_version": 1, "items": []}, "READY"
+            stub_audit = "STATUS: SIMULATED\n\nNo auditor ran.\n"
+            return stub_audit, "", {"schema_version": 1, "items": []}, "SIMULATED"
 
         def parse_auditor_payload(raw_text: str) -> tuple[str, str, dict[str, Any], str]:
             end_only_audit = (
@@ -1964,24 +2053,15 @@ def main() -> int:
 
             verif_md = _extract_block(raw_text, name="VERIFICATION_REQUESTS_MD")
 
-            verif_json_obj: dict[str, Any] = {"schema_version": 1, "items": []}
-            try:
-                verif_json_txt = _extract_block(raw_text, name="VERIFICATION_REQUESTS_JSON")
-                try:
-                    parsed = json.loads(verif_json_txt)
-                    if isinstance(parsed, dict) and parsed.get("schema_version") == 1 and isinstance(parsed.get("items"), list):
-                        verif_json_obj = parsed
-                    else:
-                        warnings.append("auditor returned VERIFICATION_REQUESTS_JSON but schema is invalid; using empty items")
-                        verif_json_obj = {"schema_version": 1, "items": [], "meta": {"note": "invalid_schema"}}
-                except Exception as exc:
-                    warnings.append(f"auditor VERIFICATION_REQUESTS_JSON parse error: {exc}; using empty items")
-                    verif_json_obj = {"schema_version": 1, "items": [], "meta": {"note": "json_parse_error"}}
-            except Exception:
-                warnings.append("auditor did not return VERIFICATION_REQUESTS_JSON; using empty items")
-                verif_json_obj = {"schema_version": 1, "items": [], "meta": {"note": "missing"}}
-
             verdict = _parse_verdict(audit_md)
+            try:
+                verif_json_obj = _parse_verification_requests(raw_text)
+            except (ValueError, RuntimeError) as exc:
+                reason = f"Verification requests unavailable: {exc}"
+                warnings.append(reason)
+                verif_json_obj = {"schema_version": 1, "status": "unavailable", "reason": reason}
+                audit_md = _force_audit_not_ready(audit_md, reasons=[reason])
+                verdict = "NOT_READY"
             return audit_md, verif_md, verif_json_obj, verdict
 
         sys_txt = _system_prompt_auditor(document_mode=document_mode)
@@ -2008,6 +2088,7 @@ def main() -> int:
             sys_path_local, user_path_local = write_prompt(stage_name, system=sys_txt, user=user_txt)
             out_raw_local = raw_dir / f"{stage_name}_{backend}.txt"
             code = _run_backend(
+                project_root=project_root,
                 backend=backend,
                 runners=cfg.runners,
                 model=model,
@@ -2018,86 +2099,62 @@ def main() -> int:
                 stage=stage_name,
             )
             raw_text_local = out_raw_local.read_text(encoding="utf-8", errors="replace") if out_raw_local.is_file() else ""
+            audit_routes.append({"stage": stage_name, "backend": backend, "model": model, "exit_code": code})
             return code, raw_text_local
 
-        def resolve_fallback_model() -> str:
-            fallback_model = str(cfg.fallback_auditor_model).strip()
-            if fallback_model:
-                return fallback_model
-            # No explicit fallback model: reuse the writer model only when the
-            # fallback backend matches the writer backend (same family/aliases).
-            if cfg.fallback_auditor != cfg.writer_backend:
-                raise RuntimeError(
-                    "fallback auditor requires --fallback-auditor-model when "
-                    "--fallback-auditor differs from --writer-backend"
-                )
-            return cfg.writer_model
+        # Retries keep the original route. Only a separately authorized
+        # fallback may supply a replacement report.
+        auditor_backend = cfg.auditor_backend
+        last_code = 1
+        last_parse_error: Exception | None = None
 
-        # Non-claude auditor backends get a marker-recovery retry loop (their CLI
-        # output can drop/duplicate the tagged-block markers) plus an optional
-        # cross-family fallback auditor. The claude backend keeps its single-shot path.
-        if cfg.auditor_backend != "claude":
-            auditor_backend = cfg.auditor_backend
-            last_code = 1
-            last_parse_error: Exception | None = None
-
-            for attempt in range(2):
-                retrying = attempt > 0
-                stage_name = stage if not retrying else f"{stage}_marker_retry"
-                user_txt = base_user_txt
-                if retrying:
-                    user_txt += (
-                        "\n\nRETRY (format contract): your previous output had marker issues.\n"
-                        "Return ONLY tagged blocks, include every required BEGIN/END marker exactly once.\n"
-                    )
-                last_code, raw_text = run_auditor_once(
-                    backend=auditor_backend,
-                    model=cfg.auditor_model,
-                    stage_name=stage_name,
-                    user_txt=user_txt,
+        for attempt in range(2):
+            retrying = attempt > 0
+            stage_name = stage if not retrying else f"{stage}_marker_retry"
+            user_txt = base_user_txt
+            if retrying:
+                user_txt += (
+                    "\n\nRETRY (format contract): your previous output had marker issues.\n"
+                    "Return ONLY tagged blocks, include every required BEGIN/END marker exactly once.\n"
                 )
-                if last_code != 0 or not raw_text.strip():
-                    if attempt == 0:
-                        warnings.append(f"{auditor_backend} auditor failed or empty output (exit {last_code}); retrying once")
+            last_code, raw_text = run_auditor_once(
+                backend=auditor_backend,
+                model=cfg.auditor_model,
+                stage_name=stage_name,
+                user_txt=user_txt,
+            )
+            if last_code != 0 or not raw_text.strip():
+                if attempt == 0:
+                    warnings.append(f"{auditor_backend} auditor failed or empty output (exit {last_code}); retrying once")
+                continue
+            try:
+                return parse_auditor_payload(raw_text)
+            except Exception as exc:
+                last_parse_error = exc
+                if attempt == 0:
+                    warnings.append(f"{auditor_backend} auditor returned malformed blocks; retrying once: {exc}")
                     continue
-                try:
-                    return parse_auditor_payload(raw_text)
-                except Exception as exc:
-                    last_parse_error = exc
-                    if attempt == 0:
-                        warnings.append(f"{auditor_backend} auditor returned malformed blocks; retrying once: {exc}")
-                        continue
 
-            if cfg.fallback_auditor != "off":
-                fallback_backend = cfg.fallback_auditor
-                warnings.append(f"{auditor_backend} auditor malformed/empty after retry; falling back to {fallback_backend} auditor")
-                fallback_model = resolve_fallback_model()
-                fb_code, fb_raw = run_auditor_once(
-                    backend=fallback_backend,
-                    model=fallback_model,
-                    stage_name=f"{stage}_fallback_{fallback_backend}",
-                    user_txt=base_user_txt,
-                )
-                if fb_code != 0 or not fb_raw.strip():
-                    raise RuntimeError(f"fallback auditor failed (exit {fb_code})")
-                try:
-                    return parse_auditor_payload(fb_raw)
-                except Exception as exc:
-                    raise RuntimeError(f"fallback auditor parse error: {exc}") from exc
+        if cfg.fallback_auditor != "off":
+            fallback_backend = cfg.fallback_auditor
+            warnings.append(f"{auditor_backend} auditor malformed/empty after retry; falling back to {fallback_backend} auditor")
+            fallback_model = cfg.fallback_auditor_model
+            fb_code, fb_raw = run_auditor_once(
+                backend=fallback_backend,
+                model=fallback_model,
+                stage_name=f"{stage}_fallback_{fallback_backend}",
+                user_txt=base_user_txt,
+            )
+            if fb_code != 0 or not fb_raw.strip():
+                raise RuntimeError(f"fallback auditor failed (exit {fb_code})")
+            try:
+                return parse_auditor_payload(fb_raw)
+            except Exception as exc:
+                raise RuntimeError(f"fallback auditor parse error: {exc}") from exc
 
-            if last_parse_error is not None:
-                raise RuntimeError(f"auditor parse error after retry: {last_parse_error}") from last_parse_error
-            raise RuntimeError(f"auditor failed (exit {last_code})")
-
-        code, raw_text = run_auditor_once(
-            backend=cfg.auditor_backend,
-            model=cfg.auditor_model,
-            stage_name=stage,
-            user_txt=base_user_txt,
-        )
-        if code != 0 or not raw_text.strip():
-            raise RuntimeError(f"auditor failed (exit {code})")
-        return parse_auditor_payload(raw_text)
+        if last_parse_error is not None:
+            raise RuntimeError(f"auditor parse error after retry: {last_parse_error}") from last_parse_error
+        raise RuntimeError(f"auditor failed (exit {last_code})")
 
     def run_deep_verifier(stage: str, *, verif_md: str, previous_report: str | None) -> tuple[str, str]:
         """
@@ -2113,7 +2170,7 @@ def main() -> int:
             return md, "SKIPPED"
         if args.stub_models:
             deep_verifier_timed_out = False
-            return "VERDICT: READY\n\n(stub)\n", "READY"
+            return "STATUS: SIMULATED\n\nNo verifier ran.\n", "SIMULATED"
 
         codex_bin = shutil.which("codex")
         if not codex_bin:
@@ -2163,8 +2220,7 @@ def main() -> int:
             "--output-last-message",
             str(out_last),
         ]
-        if cfg.codex_model.strip():
-            cmd.extend(["--model", cfg.codex_model.strip()])
+        cmd.extend(["--model", _authorize_backend("codex", cfg.codex_model, project_root)])
         for ov in cfg.codex_config_overrides:
             if str(ov).strip():
                 cmd.extend(["-c", str(ov).strip()])
@@ -2255,13 +2311,13 @@ def main() -> int:
 
     def run_secondary_deep_verifier(stage: str, *, verif_md: str, previous_report: str | None) -> tuple[str, str]:
         """
-        Optional secondary deep verifier (Claude or Gemini), for redundancy.
+        Optional secondary deep verifier on its own declared route.
         """
         backend = str(args.secondary_deep_verify_backend)
         if backend == "off":
             return "", "READY"
         if args.stub_models:
-            return "VERDICT: READY\n\n(stub)\n", "READY"
+            return "STATUS: SIMULATED\n\nNo verifier ran.\n", "SIMULATED"
 
         sys_txt = _system_prompt_deep_verifier_secondary()
         parts: list[str] = []
@@ -2286,13 +2342,14 @@ def main() -> int:
         user_txt = "\n".join(parts)
 
         sys_path, user_path = write_prompt(stage, system=sys_txt, user=user_txt)
-        # Retry once on failure for non-claude backends, similar to the auditor path.
+        # Keep the secondary verifier on its declared route.
         last_code = 1
-        attempts = 1 if backend == "claude" else 2
+        attempts = 2
         for attempt in range(attempts):
             attempt_stage = stage if not attempt else f"{stage}_retry"
             out_raw = raw_dir / f"{attempt_stage}_{backend}.txt"
             last_code = _run_backend(
+                project_root=project_root,
                 backend=backend,
                 runners=cfg.runners,
                 model=str(args.secondary_deep_verify_model),
@@ -2319,8 +2376,7 @@ def main() -> int:
         audit_md, verif_md, verif_json_obj, verdict = run_auditor("auditor", previous_audit=None)
     except Exception as exc:
         fatal_errors.append(str(exc))
-        _write_json(
-            run_path,
+        write_run(
             {
                 "schema_version": 1,
                 "timestamp_start": timestamp_start,
@@ -2347,8 +2403,7 @@ def main() -> int:
         deep_verification_md, deep_verdict = run_deep_verifier("deep_verify", verif_md=verif_md, previous_report=None)
     except Exception as exc:
         fatal_errors.append(str(exc))
-        _write_json(
-            run_path,
+        write_run(
             {
                 "schema_version": 1,
                 "timestamp_start": timestamp_start,
@@ -2381,8 +2436,7 @@ def main() -> int:
             )
         except Exception as exc:
             fatal_errors.append(str(exc))
-            _write_json(
-                run_path,
+            write_run(
                 {
                     "schema_version": 1,
                     "timestamp_start": timestamp_start,
@@ -2437,7 +2491,10 @@ def main() -> int:
             return False
         return True
 
-    if is_ready(audit_verdict=verdict, deep_verdict=deep_verdict, secondary_deep_verdict=secondary_deep_verdict):
+    simulation_passed = False
+    if args.stub_models:
+        simulation_passed = verdict == "SIMULATED" and deep_verdict in {"SIMULATED", "SKIPPED"}
+    elif is_ready(audit_verdict=verdict, deep_verdict=deep_verdict, secondary_deep_verdict=secondary_deep_verdict):
         converged = True
     else:
         prev_audit = audit_md
@@ -2527,9 +2584,8 @@ def main() -> int:
 
         converged = not fatal_errors and is_ready(audit_verdict=verdict, deep_verdict=deep_verdict, secondary_deep_verdict=secondary_deep_verdict)
 
-    exit_status = 0 if (converged and not fatal_errors) else (1 if not fatal_errors else 2)
-    _write_json(
-        run_path,
+    exit_status = 2 if fatal_errors else (0 if converged or simulation_passed else 1)
+    write_run(
         {
             "schema_version": 1,
             "timestamp_start": timestamp_start,
@@ -2546,6 +2602,7 @@ def main() -> int:
             "models": {
                 "writer": {"backend": cfg.writer_backend, "model": cfg.writer_model},
                 "auditor": {"backend": cfg.auditor_backend, "model": cfg.auditor_model},
+                "fallback_auditor": {"backend": cfg.fallback_auditor, "model": cfg.fallback_auditor_model or None},
                 "deep_verifier": {
                     "backend": "codex",
                     "enabled": cfg.codex_verify,
@@ -2565,7 +2622,7 @@ def main() -> int:
             "revision_context": revision_context,
             "tracked_delivery": tracked_delivery_meta,
             "correction_convergence": {
-                "enabled": True,
+                "enabled": not args.stub_models,
                 "rounds_completed": rounds_completed,
                 "converged": converged,
             },

@@ -4,6 +4,8 @@ import os
 import subprocess
 from pathlib import Path
 
+import pytest
+
 
 SKILL_DIR = Path(__file__).resolve().parents[1]
 RUNNER = SKILL_DIR / "scripts" / "run_opencode.sh"
@@ -30,6 +32,8 @@ record_call() {
 }
 
 if [[ "${1:-}" == "serve" ]]; then
+  record_call "$*"
+  record_call "server_directory ${PWD}"
   shift
   port=""
   hostname="127.0.0.1"
@@ -54,7 +58,6 @@ if [[ "${1:-}" == "serve" ]]; then
         ;;
     esac
   done
-  record_call "serve --hostname ${hostname} --port ${port}"
   exec python3 -m http.server "${port}" --bind "${hostname}" >/dev/null 2>&1
 fi
 
@@ -214,6 +217,24 @@ def _out_text(out_path: Path) -> str:
     return out_path.read_text(encoding="utf-8")
 
 
+@pytest.mark.parametrize("missing", [None, "--pure", "-s"])
+def test_offline_check_requires_isolated_run_and_continuation_options(tmp_path, missing):
+    client = tmp_path / "opencode"
+    options = ["--dir", "--format", "--pure", "-s, --session"]
+    help_text = "\n".join(option for option in options if not missing or not option.startswith(missing))
+    client.write_text("#!/bin/sh\n"
+                      'if [ "$1" = --version ]; then echo 1.0.0; exit; fi\n'
+                      '[ "$*" = "run --help" ] || exit 9\n'
+                      f"echo '{help_text}'\n")
+    client.chmod(0o700)
+    env = dict(os.environ, PATH=str(tmp_path) + os.pathsep + os.environ["PATH"])
+    result = subprocess.run(["bash", RUNNER, "--check-client"], env=env, text=True, capture_output=True)
+    if missing:
+        assert result.returncode == 1 and missing in result.stderr
+    else:
+        assert result.returncode == 0 and "--pure" in result.stdout and "-s" in result.stdout
+
+
 def test_nonzero_exit_retains_text_without_completed_output(tmp_path: Path) -> None:
     proc, out_path = _run_runner(tmp_path, args=[], fake_mode="nonzero_with_text")
     assert proc.returncode != 0
@@ -312,7 +333,7 @@ def test_dry_run_outputs_key_fields(tmp_path: Path) -> None:
     )
     assert proc.returncode == 0
     assert "dry_run: 1" in proc.stdout
-    assert "command: opencode run --format json -m zhipuglm/glm-5" in proc.stdout
+    assert "command: opencode run --format json --pure -m zhipuglm/glm-5" in proc.stdout
     assert _out_text(out_path) == ""
 
 
@@ -378,6 +399,16 @@ def test_start_server_uses_official_attach_flow(tmp_path: Path) -> None:
     assert "serve --hostname 127.0.0.1 --port " in log_text
     assert "run run --format json --attach http://127.0.0.1:" in log_text
     assert f"--dir {tmp_path}" in log_text
+    assert "--pure" not in log_text
+
+
+def test_prompt_only_local_server_shares_isolated_directory_and_plugin_policy(tmp_path):
+    proc, out = _run_runner(tmp_path, args=["--start-server"], fake_mode="success")
+    assert proc.returncode == 0 and out.exists(), proc.stderr
+    serve, directory, run = (tmp_path / "fake_opencode.log").read_text().splitlines()
+    assert serve.startswith("serve ") and "--pure" in serve and "--pure" in run
+    path = Path(directory.removeprefix("server_directory "))
+    assert path.name == "isolated_workspace" and path.resolve() == Path(run.split("--dir ")[1]).resolve()
 
 
 def test_rejects_attach_plus_start_server(tmp_path: Path) -> None:

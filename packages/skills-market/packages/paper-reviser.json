@@ -13,10 +13,13 @@
   ],
   "source_path": "skills/paper-reviser/SKILL.md",
   "install": {
-    "claude_code": "Link into ~/.claude/skills or install via marketplace when available.",
-    "codex": "Link into ~/.codex/skills for Codex native discovery.",
-    "kimi_code": "Link into ~/.kimi-code/skills for Kimi Code discovery.",
-    "opencode": "Link into ~/.config/opencode/skills for OpenCode discovery."
+    "claude_code": "Link into ~/.claude/skills or install via marketplace when available. Install review-swarm alongside it for live runs.",
+    "codex": "Link into ~/.codex/skills for Codex native discovery. Install review-swarm alongside it for live runs.",
+    "kimi_code": "Link into ~/.kimi-code/skills for Kimi Code discovery. Install review-swarm alongside it for live runs.",
+    "opencode": "Link into ~/.config/opencode/skills for OpenCode discovery. Install review-swarm alongside it for live runs."
+  },
+  "depends_on": {
+    "review-swarm": ">=0.1.0 <0.2.0"
   },
   "source": {
     "repo": "nullius/skills",

@@ -14,8 +14,13 @@ import run_multi_task
 _NATIVE_AUTHORITY_DIR = runtime._authority_dir
 
 
-@pytest.mark.parametrize("last_message", ["intermediate", "fresh"])
-def test_opencode_continuation_terminal_uses_a_new_message(tmp_path, last_message):
+@pytest.mark.parametrize("last_message,first_index,error", [
+    ("intermediate", 1, "replayed OpenCode terminal message"),
+    ("fresh", True, "unsuccessful or mixed OpenCode capture attempts"),
+    ("fresh", 1.0, "unsuccessful or mixed OpenCode capture attempts"),
+    ("fresh", 1, None),
+])
+def test_opencode_continuation_requires_ordered_calls_and_a_new_message(tmp_path, last_message, first_index, error):
     attempts = []
     for index, steps in enumerate([
         [("intermediate", "tool-calls"), ("truncated", "length")],
@@ -35,12 +40,13 @@ def test_opencode_continuation_terminal_uses_a_new_message(tmp_path, last_messag
         (tmp_path / stdout).write_text("".join(json.dumps(event) + "\n" for event in events))
         (tmp_path / stderr).write_text("")
     (tmp_path / "continuation_prompt.log").write_text("Continue")
+    attempts[0]["index"] = first_index
     (tmp_path / "budget.json").write_text(json.dumps({"attempts": attempts}))
-    if last_message == "intermediate":
-        with pytest.raises(ValueError, match="replayed OpenCode terminal message"):
-            runtime.validate_opencode_capture(tmp_path, "Final report")
+    if error:
+        with pytest.raises(ValueError, match=error):
+            runtime.validate_opencode_capture(tmp_path, "Final report", allow_tools=True)
     else:
-        _, observed = runtime.validate_opencode_capture(tmp_path, "Final report")
+        _, observed = runtime.validate_opencode_capture(tmp_path, "Final report", allow_tools=True)
         assert observed["responses"] == 2 and observed["step_usage"] == [None, None, None]
 
 
@@ -384,7 +390,7 @@ def test_native_retry_metadata_cannot_hide_or_replace_an_answer(tmp_path, case):
     assert not (tmp_path / "project/report.runtime-observation.json").exists()
 
 
-@pytest.mark.parametrize("case", ["empty", "workspace", "tool_use", "tool_result", "error", "invalid_text"])
+@pytest.mark.parametrize("case", ["empty", "workspace", "tool_use", "tool_result", "tool_finish", "error", "invalid_text"])
 def test_opencode_retry_preserves_tool_scope_and_step_identity(tmp_path, case):
     def event(kind, **part):
         return {"type": kind, "sessionID": "same", "part": {"messageID": "m", **part}}
@@ -392,6 +398,7 @@ def test_opencode_retry_preserves_tool_scope_and_step_identity(tmp_path, case):
     if case in ("tool_use", "tool_result", "workspace"):
         records += [event("tool_result" if case == "tool_result" else "tool_use"),
                     event("step_finish", reason="tool-calls"), event("step_start")]
+    if case == "tool_finish": records += [event("step_finish", reason="tool-calls"), event("step_start")]
     if case == "error": records += [event("step_finish", reason="error"), event("step_start")]
     if case == "invalid_text": records.append(event("text", text=None))
     records += [event("text", text="answer"), event("step_finish", reason="stop")]

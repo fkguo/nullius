@@ -459,7 +459,7 @@ input as well. The excerpt below shows the comparison fields.
 ```json
 {
   "claim_index": 0,
-  "claim_text": "The reported coefficient is 1.2 with uncertainty 0.1 in the stated units.",
+  "claim_text": "An independent estimate of 1.2 with uncertainty 0.1 is statistically compatible with the cited measurement in the same units.",
   "support_type": "literature",
   "evidence_uris": ["https://doi.org/10.1000/example"],
   "domain": "general",
@@ -479,6 +479,8 @@ input as well. The excerpt below shows the comparison fields.
   }
 }
 ```
+
+Here the source reports 1.19 with uncertainty 0.05. Record the independent estimate and the basis for combining independent uncertainties separately. When transcribing the source, check the central value, uncertainty, units and conventions individually. Even an `exact` central-value comparison can coexist with a miscopied uncertainty. A tolerance test only addresses compatibility.
 
 Do not hand-write `numeric_comparison.verdict` or `details` — supply only the `input` as
 above and let `assembleClaimGroundingReport` derive them. The assembled report then carries

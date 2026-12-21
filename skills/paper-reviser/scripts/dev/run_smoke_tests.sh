@@ -10,8 +10,6 @@ if [[ ! -f "${BIN}" ]]; then
   exit 2
 fi
 
-python3 -m py_compile "${BIN}"
-
 tmp_root="$(mktemp -d /tmp/paper_reviser_smoke.XXXXXX)"
 trap 'rm -rf "${tmp_root}"' EXIT
 
@@ -59,14 +57,18 @@ full_document = sys.argv[3] == "true"
 rc = int(sys.argv[4])
 obj = json.loads(p.read_text(encoding="utf-8"))
 tracked = obj.get("tracked_delivery", {})
+assert obj["execution_mode"] == "stub" and obj["stub"] is True, obj
+assert obj["scientific_review_eligible"] is False, obj
+assert obj["simulation_passed"] == (rc == 0), obj
+assert obj["converged"] is False and obj["correction_convergence"]["converged"] is False, obj
 assert obj.get("models", {}).get("deep_verifier", {}).get("enabled") is True, obj
 assert (out_dir / "response_revision_audit.md").is_file()
 if full_document:
     if tracked.get("status") == "ready":
         assert rc == 0, (rc, obj)
         assert obj.get("exit_status") == 0, obj
-        assert obj.get("converged") is True, obj
-        assert obj.get("auditor_verdict") == "READY", obj
+        assert obj["simulation_passed"] is True, obj
+        assert obj.get("auditor_verdict") == "SIMULATED", obj
         assert (out_dir / "tracked.tex").is_file()
     else:
         assert rc == 1, (rc, obj)
@@ -79,7 +81,7 @@ if full_document:
 else:
     assert rc == 0, (rc, obj)
     assert obj.get("exit_status") == 0, obj
-    assert obj.get("converged") is True, obj
+    assert obj["simulation_passed"] is True, obj
     assert tracked.get("status") == "audit_only", obj
     assert tracked.get("valid_tracked_delivery") is False, obj
     assert tracked.get("delivery_kind") == "fragment_audit_view", obj
@@ -118,6 +120,10 @@ out_dir = Path(sys.argv[3])
 rc = int(sys.argv[4])
 obj = json.loads(run_p.read_text(encoding="utf-8"))
 assert obj.get("mode") == "fast", obj
+assert obj["execution_mode"] == "stub" and obj["stub"] is True, obj
+assert obj["scientific_review_eligible"] is False, obj
+assert obj["simulation_passed"] == (rc == 0), obj
+assert obj["converged"] is False and obj["correction_convergence"]["converged"] is False, obj
 assert obj.get("models", {}).get("deep_verifier", {}).get("enabled") is False, obj
 deep = deep_p.read_text(encoding="utf-8", errors="replace")
 assert "skipped" in deep.lower(), deep
@@ -125,7 +131,7 @@ tracked = obj.get("tracked_delivery", {})
 if tracked.get("status") == "ready":
     assert rc == 0, (rc, obj)
     assert obj.get("exit_status") == 0, obj
-    assert obj.get("converged") is True, obj
+    assert obj["simulation_passed"] is True, obj
     assert (out_dir / "tracked.tex").is_file()
 else:
     assert rc == 1, (rc, obj)

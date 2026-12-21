@@ -131,12 +131,43 @@ beforeEach(async () => {
   git('add', '.');
   write('test-bin/claude', transport); fs.chmodSync(path.join(root, 'test-bin/claude'), 0o755);
   write('test-bin/codex', transport); fs.chmodSync(path.join(root, 'test-bin/codex'), 0o755);
+  // Fixture routes never inherit personal review policy or credentials.
+  vi.stubEnv('HOME', path.join(root, 'test-bin', 'home'));
   vi.stubEnv('PATH', path.join(root, 'test-bin') + path.delimiter + process.env.PATH);
   vi.stubEnv('NOTEBOOK_CONTRACT_ROOT', root);
 }, 30000);
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); fs.rmSync(root, { recursive: true, force: true }); });
 
 describe('whole-notebook execution and current-version contract', () => {
+  it('enforces a disabled family through both notebook selectors and direct routes', async () => {
+    write('.nullius/agents.json', JSON.stringify({version: 1, families: {
+      fixture: {runner: 'claude-cli', available: false, models: {default: 'contract-fixture'}},
+    }}));
+    for (const model of ['family:fixture', 'claude/contract-fixture']) {
+      const result = await cli(['notebook', 'review', '--model', model, '--timeout-secs', '20', '--json']);
+      expect(result.code).not.toBe(0);
+      expect(checkNotebookContentReview(root).status).not.toBe('accepted');
+    }
+    write('.nullius/agents.json', JSON.stringify({version: 1, families: {
+      fixture: {runner: 'claude-cli', models: {default: 'contract-fixture'}},
+    }}));
+    const result = await cli(['notebook', 'review', '--model', 'family:fixture', '--timeout-secs', '20', '--json']);
+    expect(result.code, result.stdout + result.stderr).toBe(0);
+    expect(checkNotebookContentReview(root).status).toBe('accepted');
+  }, 60000);
+
+  it('captures a non-Claude family using only its resolved runner', async () => {
+    write('test-bin/kimi', transport);
+    fs.chmodSync(path.join(root, 'test-bin/kimi'), 0o755);
+    vi.stubEnv('KIMI_BIN', path.join(root, 'test-bin/kimi'));
+    write('.nullius/agents.json', JSON.stringify({version: 1, families: {
+      fixture: {runner: 'kimi', models: {default: 'contract-fixture'}},
+    }}));
+    const result = await cli(['notebook', 'review', '--model', 'family:fixture', '--timeout-secs', '20', '--json']);
+    expect(result.code, result.stdout + result.stderr).toBe(0);
+    expect(checkNotebookContentReview(root).status).toBe('accepted');
+  }, 30000);
+
   it('requires a complete original Kimi text-only review and refuses a tool record', async () => {
     write('test-bin/kimi', transport); fs.chmodSync(path.join(root, 'test-bin/kimi'), 0o755);
     vi.stubEnv('KIMI_BIN', path.join(root, 'test-bin/kimi'));

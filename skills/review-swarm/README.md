@@ -1,8 +1,7 @@
 # review-swarm (agent skill)
 
-Runs clean-room, multi-backend review loops across Claude / Gemini / Codex /
-OpenCode / Kimi with strict review-contract checks, a fallback policy, and
-convergence gates. Choose reviewers with evidenced model-family diversity and
+Runs multi-backend review loops with report validation, input freshness checks
+and explicit verdict aggregation. Choose reviewers with evidenced model-family diversity and
 separately verify method and input independence. Same-family reviews normally
 run natively in-host; the launcher aggregates only the reviewers it executes
 (see the host-aware execution notes in `SKILL.md`).
@@ -22,21 +21,21 @@ runs, and you can run them yourself for reproducibility and debugging.
 
 ## Quick start
 
-Single reviewer, one command — no hand-written prompt files. Its verdict is
-advisory, and its model family remains unknown until supported by identity
-evidence. Cross-family review is preferred, not required: a result-bearing /
-public-surface / irreversible artifact wants a second seat, from another
-model family when the machine has one, otherwise same-family — a
-candidate-withheld route (source-extraction, derivation-verify, independent
-reproduction) where the claim admits one, else a fresh reader without the
-first seat's report, any prior verdict or the author's framing beyond the
-artifact, its input axis recorded as candidate-visible — with the round
-recorded as single-family, a degraded round, never relabeled (scoping in
-SKILL.md; internal implementation variants close single-family either way):
+Check the user and project rosters and [model selection](references/model-selection.md)
+before dispatch. Set `REVIEW_FAMILY` to a permitted family name. Project settings
+cannot override a user-disabled family. Pass `--host-family FAMILY` to exclude a
+matching host route.
+
+One reviewer can assess an internal change alongside local tests. Result-bearing,
+public-facing and irreversible artifacts warrant a second seat. Prefer another
+family where available. Follow [review scope](references/review-scope.md) when a
+degraded single-family panel is permitted. For a blind recomputation, enforce
+[isolation](references/reviewer-isolation.md) around the raw inputs and previously
+verified upstream dependencies, withholding the answer until comparison.
 
 ```bash
 python3 scripts/bin/review_one.py \
-  --model codex/default \
+  --model "family:${REVIEW_FAMILY:?}" --use-project-config \
   --artifact /path/to/notes.md \
   --role correctness
 ```
@@ -47,7 +46,7 @@ separate input:
 
 ```bash
 python3 scripts/bin/review_one.py \
-  --model codex/default \
+  --model "family:${REVIEW_FAMILY:?}" --use-project-config \
   --artifact /path/to/extraction_note.md \
   --source /path/to/primary_source.tex \
   --source-text-origin direct-original-text \
@@ -62,7 +61,7 @@ candidate-withheld extraction:
 
 ```bash
 python3 scripts/bin/review_one.py \
-  --model codex/default \
+  --model "family:${REVIEW_FAMILY:?}" --use-project-config \
   --extraction-request /path/to/neutral_questions.md \
   --source /path/to/visually_transcribed_source.txt \
   --source-text-origin visually-verified-transcription \
@@ -79,21 +78,31 @@ a PDF or scan requires a separate `--source-provenance-evidence` record; its
 presence and hash are enforced, while its scientific accuracy remains a reviewer
 responsibility.
 
-Review with contract checking — choose the intended reviewer models explicitly
-and provide an agents file with exact model mappings when family attribution is
-required. These route examples alone cannot establish cross-family quorum:
+For a panel, set `REVIEW_MODELS` to a comma-separated list of authorized
+`family:<name>` selectors from the active roster. Provide the actual evidence in
+the review packet or through authorized access. Repeat `--review-target` to
+track the current bytes of each source file without adding it to the prompt.
 
 ```bash
 python3 scripts/bin/run_multi_task.py \
-  --out-dir /tmp/cross_family_review \
+  --out-dir /path/to/review \
   --system /path/to/reviewer_system.md \
   --prompt /path/to/packet.md \
-  --models codex/default,gemini/default,zhipuai-coding-plan/glm-5.2 \
-  --agents-file /path/to/agents.json \
-  --check-review-contract
+  --review-target /path/to/artifact \
+  --models "${REVIEW_MODELS:?}" \
+  --check-review-contract --check-convergence
 ```
 
-Per-reviewer outputs, the convergence check, and contract status land under `--out-dir`.
+Use a fresh `--out-dir`. In `meta.json`, `converged` requires an eligible report
+from every requested seat, at least two seats, the configured family quorum and
+unanimous positive verdicts. Unanimous rejection records agreement without
+convergence. Word overlap is diagnostic. Review approval leaves scientific
+acceptance to the evidence checks in [SKILL.md](SKILL.md).
+
+Before relying on a verdict, rerun the [freshness check](references/gate-loop-and-freshness.md).
+A panel without declared target files reports `target_status: UNTRACKED`, even
+if its prompts are unchanged. Stale or unverifiable inputs invalidate current
+review credit while preserving the original reports.
 
 There is no implicit hard review deadline. `--expected-secs` is a soft estimate;
 `--timeout-secs` retains its explicit hard-cap meaning across phases/retries/fallback.
@@ -110,7 +119,7 @@ separate evidence even when model-family evidence is present.
 ## Docs
 
 - `SKILL.md` — canonical entrypoint, host-aware execution, the single-reviewer
-  entry, backend/model selection, fallback + convergence gates, and the opt-in
+  entry, backend/model selection, fallback, verdicts, and the opt-in
   two-phase review protocol.
 
 ## Repository layout

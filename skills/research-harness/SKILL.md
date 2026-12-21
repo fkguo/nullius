@@ -71,10 +71,9 @@ or migration; for context and phase changes, use
 
 ## Route only the work that applies
 
-Use `research-team` for an adopted independent-member milestone and convergence
-cycle. `nullius` owns lifecycle, status, approvals and export. Provider MCPs supply
-research capabilities. Use `nullius workflow-plan --recipe research_brainstorm`
-for durable planning when needed. Check a load-bearing result before dependent work relies on it.
+Use `research-team` for formal team cycles. `nullius` owns lifecycle, status, approvals and export. Provider MCPs supply
+research capabilities. Use `nullius workflow-plan --recipe research_brainstorm --topic "Research question" --run-id plan-01`
+for planning. Check a load-bearing result before dependent work relies on it.
 
 When reviewing a draft, assessing a research approach or adapting one from the literature, use the [research guidance](references/draft-review.md "nullius-guidance").
 

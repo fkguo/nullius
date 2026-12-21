@@ -137,8 +137,8 @@ class TestRedactHeadlineNumbers:
         assert HIDDEN_TAG in result
 
 
-class TestSidecarAutoDetection:
-    """Test _has_numerical_artifacts() in sidecar probe."""
+class TestSidecarSelection:
+    """File types are not dispatch permissions."""
 
     def test_theory_exclusion_uses_the_same_capsule_as_preflight(self, tmp_path, monkeypatch, capsys):
         import team_cycle_sidecar_probe as probe
@@ -148,6 +148,15 @@ class TestSidecarAutoDetection:
         monkeypatch.delenv("SIDECAR_FORCE", raising=False)
         monkeypatch.delenv("RESEARCH_TEAM_CONFIG", raising=False)
         monkeypatch.setenv("SIDECAR_MODE", "auto")
+        from types import SimpleNamespace
+        entry = {"runner": "codex", "enabled": False}
+        monkeypatch.setattr(probe, "load_team_config", lambda _: SimpleNamespace(data={"sidecar_review": entry}))
+        for value in (False, "false", None):
+            entry["enabled"] = value
+            notes.write_text("- control.json\n- data.csv\n")
+            assert probe.main() == 0
+            assert not capsys.readouterr().out
+        entry["enabled"] = True
         for kind, enabled in [
             ("1) **Milestone kind:** theory. # symbolic", False),
             ("Milestone kind: theory (analytic)", False),
@@ -158,41 +167,3 @@ class TestSidecarAutoDetection:
             notes.write_text(f"<!-- REPRO_CAPSULE_START -->\n{kind}\n- data.csv\n<!-- REPRO_CAPSULE_END -->\n")
             assert probe.main() == 0
             assert bool(capsys.readouterr().out) is enabled
-
-    def test_has_numerical_artifacts(self, tmp_path):
-        # Import from sidecar probe
-        sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts" / "bin"))
-        from team_cycle_sidecar_probe import _has_numerical_artifacts
-
-        notes = tmp_path / "Draft.md"
-        notes.write_text(
-            "# Analysis\n"
-            "<!-- REPRO_CAPSULE_START -->\n"
-            "### Expected outputs\n"
-            "- results/data.csv\n"
-            "- results/plot.png\n"
-            "<!-- REPRO_CAPSULE_END -->\n"
-        )
-        assert _has_numerical_artifacts(notes) is True
-
-    def test_no_numerical_artifacts(self, tmp_path):
-        sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts" / "bin"))
-        from team_cycle_sidecar_probe import _has_numerical_artifacts
-
-        notes = tmp_path / "Draft.md"
-        notes.write_text(
-            "# Theory derivation\n"
-            "Pure symbolic analysis, no data files.\n"
-        )
-        assert _has_numerical_artifacts(notes) is False
-
-    def test_numerical_extension_in_prose(self, tmp_path):
-        sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts" / "bin"))
-        from team_cycle_sidecar_probe import _has_numerical_artifacts
-
-        notes = tmp_path / "Draft.md"
-        notes.write_text(
-            "# Analysis\n"
-            "We load data from `output.h5` and process it.\n"
-        )
-        assert _has_numerical_artifacts(notes) is True

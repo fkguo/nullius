@@ -43,7 +43,7 @@ metadata:
 2) **逐句修改**：在全局一致性的约束下做 evidence-calibrated 修订（内容正确性优先，其次是英文，再其次是 LaTeX 排版）。
 3) **独立审核**：指出过度断言、证据不足、缺引用、LaTeX 安全风险，执行 claim-strength audit、literature/novelty gate 与 response localization 检查，并产出查证清单。
 4) **深度核验（Codex）**：根据 `verification_requests.md` 对关键推导/数学步骤做逐步检查（不跳步）。
-   - 可选：通过 `--secondary-deep-verify-*` 再跑一个独立核验（Gemini/Claude）做冗余交叉检查。
+   - 可用 `--secondary-deep-verify-*` 增加第二次检查。两个核验者都会看到候选稿的摘录。需要盲推导时，请把中性问题和原始输入交给 [derivation-verify](../derivation-verify/SKILL.md)。
 5) **可选修复回合**：根据审核意见（audit + deep verification）小步修补并复审（由 `--max-rounds` 控制）。
 
 ## 输入模式：完整文档 vs 片段
@@ -76,36 +76,41 @@ python3 "$PAPER_REVISER/scripts/bin/paper_reviser_edit.py" \
   --stub-models
 ```
 
-### 2) 实际运行（opus 写手 + 独立 Gemini 审核）
+冒烟测试无需安装模型运行器。`run.json` 以 `execution_mode=stub`、`stub=true` 标明模拟运行。模拟成功时写入 `simulation_passed=true`，模拟检查记为 `SIMULATED`，同时保留 `converged=false` 和 `scientific_review_eligible=false`。仅预检的 `execution_mode=dry_run` 也不产生审核证据。
+
+### 2) 实际运行
+
+先把下列变量设为项目允许的后端和模型。
 
 ```bash
 python3 "$PAPER_REVISER/scripts/bin/paper_reviser_edit.py" \
   --in /path/to/draft.tex \
   --out-dir /tmp/paper_reviser_out \
   --run-models \
-  --writer-backend claude --writer-model opus \
-  --auditor-backend gemini --auditor-model <GEMINI_MODEL>
+  --writer-backend "$WRITER_BACKEND" --writer-model "$WRITER_MODEL" \
+  --auditor-backend "$AUDITOR_BACKEND" --auditor-model "$AUDITOR_MODEL" \
+  --codex-model "$DEEP_MODEL"
 ```
 
-写手/审核后端：`--writer-backend` / `--auditor-backend` 可取 `{claude, gemini, codex, opencode, kimi}` 中任一（默认 writer=`claude`、auditor=`gemini`）。审核是独立环节——优先选与写手**不同家族**以获得真正的跨家族评审；`--fallback-auditor`、`--secondary-deep-verify-backend` 同此集合。各后端在本技能旁自动解析对应的 `<family>-cli-runner`。
+每个启用的角色都须显式指定模型。写手和审核者的后端可选 `claude`、`gemini`、`codex`、`opencode` 或 `kimi`。安装 [review-swarm](../review-swarm/SKILL.md) 和所选后端的运行器。模型可直接使用 ID，也可使用解析到指定后端的 `family:<name>[:<tier>]`。脚本在派发前和每次调用时检查项目及用户 `agents.json` 的限制，默认从输入文件所在目录查找，也可指定 `--project-root`。重试与备用审核同样受限。
 
-使用 `--run-models`（且未加 `--dry-run`）时 `--writer-model` 与 `--auditor-model` 都必须给出：任一缺失或为空，脚本以状态码 2 退出。上面的 `<GEMINI_MODEL>` 是占位符；运行前须把所有 `<MODEL>` 类占位符换成真实的模型名或别名。安装所选写手、审核及已配置的备用审核或第二核验后端所需的 runner 技能即可。Claude 和 Gemini 的路径也可用 `--claude-runner` 和 `--gemini-runner` 指定。
+请为写手和复核者选择不同的模型。模型家族、方法和输入是否独立均须另行核实。可查看 `audit_routes` 了解实际调用的审核者。`converged` 只表示修订流程收敛。只有真实运行收敛且主要深度核验完成并通过，才会标记 `scientific_review_eligible=true`。仍须检查证据、适用范围和独立性。
 
 常用参数：
-- `--max-rounds 2`：允许 1 次“审核→修复→复审”的回合
+- `--max-rounds 2`：初审后最多允许两轮修复和复审
 - `--context-file evidence.md`：把外部查证的结论/引用以“只读上下文”提供给写手（见下一节）
 - `--context-dir evidence/`：追加多个证据文件（*.md/*.txt，按文件名排序；便于编排/自动化）
 - `--mode fast`：快速修订模式（跳过推导/数学深度核验；仍会跑写手+审稿人；并关闭 secondary deep verification）
 - `--no-codex-verify`：跳过推导/数学深度核验（如果你在意物理/数学正确性，不建议）
-- `--fallback-auditor claude --fallback-auditor-model <MODEL>`：当 Gemini 审核输出为空或格式损坏时自动回退
-- `--secondary-deep-verify-backend gemini --secondary-deep-verify-model <MODEL>`：可选冗余核验（第二个逐步不跳步核验器）
+- 用 `--fallback-auditor BACKEND --fallback-auditor-model MODEL` 指定备用审核者。
+- 用 `--secondary-deep-verify-backend BACKEND --secondary-deep-verify-model MODEL` 增加一次逐步检查。
 - `--codex-timeout-seconds 900`：`codex exec` 深度核验硬超时（秒）
 - `--codex-timeout-policy stub|allow-secondary|fail`：超时处理策略
 - `--force`：覆盖已存在的输出目录
 
 稳健性说明：
 - 审核器 END-only 容错：若 `AUDIT_MD` 只有 END 缺 BEGIN，工具会按隐式 BEGIN 尝试修复解析。
-- Gemini 审核器异常输出：会先做一次“严格 marker”重试；若仍失败且启用了 `--fallback-auditor=claude`，会自动回退 Claude 审核。
+- 审核调用失败、无输出或无法解析时，先用同一模型重试一次。仍失败时只可启用显式指定的备用审核者。OpenCode、Kimi 和 Gemini 使用 `--no-fallback`。机器可读的核验清单缺失或无效时，修订不能收敛。没有待查事项时须显式给出空列表。
 - 当全文长度和去注释后字节数的保留比例都低于 `--min-clean-size-ratio`，审核者须核查删节，给出 `CONTENT_PRESERVED: PASS` 和具体的 `REMOVAL_REVIEW`。空稿、缺失正文边界或擅改受保护代码块仍直接失败。
 - deep verifier 超时可审计：超时且策略为 `stub` / `allow-secondary` 时，`deep_verification.md` 会写入 `VERDICT: NOT_READY` 和超时原因。
 - full document 的 latexdiff delivery 采用 fail-closed：若 `latexdiff` 缺失、失败或空输出，run metadata 会写出 `tracked_delivery.status = not_ready`，`audit.md` 会被强制为 `NOT_READY`，且不会再伪造 `tracked.tex`。
@@ -127,8 +132,9 @@ python3 "$PAPER_REVISER/scripts/bin/paper_reviser_edit.py" \
   --in /path/to/draft.tex \
   --out-dir /tmp/paper_reviser_out_r2 \
   --run-models \
-  --writer-backend claude --writer-model opus \
-  --auditor-backend gemini --auditor-model <GEMINI_MODEL> \
+  --writer-backend "$WRITER_BACKEND" --writer-model "$WRITER_MODEL" \
+  --auditor-backend "$AUDITOR_BACKEND" --auditor-model "$AUDITOR_MODEL" \
+  --codex-model "$DEEP_MODEL" \
   --context-file /path/to/evidence.md \
   --max-rounds 1
 ```

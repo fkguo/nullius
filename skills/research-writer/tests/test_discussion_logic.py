@@ -53,7 +53,7 @@ def test_failed_model_never_becomes_resume_input(tmp_path, monkeypatch, code, co
         return subprocess.CompletedProcess(cmd, code)
 
     monkeypatch.setattr(logic.subprocess, "run", fake)
-    args = ["writer", "--out-dir", str(out), "--corpus-dir", str(corpus), "--models", "claude", "--resume"]
+    args = ["writer", "--out-dir", str(out), "--corpus-dir", str(corpus), "--models", "claude", "--claude-model", "fixture", "--resume"]
     monkeypatch.setattr(sys, "argv", args)
     success = complete and code == 0
     assert logic.main() == (0 if success else 1)
@@ -64,3 +64,114 @@ def test_failed_model_never_becomes_resume_input(tmp_path, monkeypatch, code, co
         assert len(calls) == 1
         monkeypatch.setattr(sys, "argv", args + ["--stub-models"])
         assert logic.main() == 2
+
+
+@pytest.mark.parametrize("options", [[], ["--stub-models", "--models", "codex,gemini", "--gemini-model", "custom model"]])
+def test_progress_preserves_execution_choice(tmp_path, monkeypatch, options):
+    import shlex
+    corpus = tmp_path / "user's corpus"
+    (corpus / "papers").mkdir(parents=True)
+    out = tmp_path / "out"
+    monkeypatch.setattr(sys, "argv", ["writer", "--out-dir", str(out), "--corpus-dir", str(corpus), *options])
+    assert logic.main() == 0
+    commands = [shlex.split(line) for line in (out / "PROGRESS.md").read_text().splitlines() if line.startswith("python3 ")]
+    assert len(commands) == 2
+    for cmd in commands:
+        assert "--run-models" not in cmd
+        assert ("--stub-models" in cmd) == bool(options)
+        assert cmd[cmd.index("--corpus-dir") + 1] == str(corpus.resolve())
+        assert all(x in cmd for x in options)
+
+
+@pytest.mark.parametrize("family", logic._RUNNER_FAMILIES)
+def test_explicit_model_matches_dispatch(tmp_path, monkeypatch, family):
+    import json
+    corpus = tmp_path / "corpus"
+    out = tmp_path / "out"
+    paper = corpus / "papers" / "example"
+    paper.mkdir(parents=True)
+    (paper / "main.tex").write_text(r"\begin{document}Example.\end{document}")
+    args = ["writer", "--out-dir", str(out), "--corpus-dir", str(corpus), "--models", family]
+    monkeypatch.setattr(sys, "argv", args)
+    monkeypatch.setattr(logic, "_find_runner", lambda family: Path(__file__))
+    calls = []
+
+    def fake(cmd, **kwargs):
+        calls.append(cmd)
+        Path(cmd[cmd.index("--out") + 1]).write_text(logic._stub_output_for_family("example"))
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(logic.subprocess, "run", fake)
+    assert logic.main() == 2
+    assert not calls
+    model = "provider/fixture" if family == "opencode" else "fixture"
+    args.extend([f"--{family}-model", model])
+    assert logic.main() == 0
+    assert len(calls) == 1
+    assert calls[0][calls[0].index("--model") + 1] == model
+    assert json.loads((out / "meta.json").read_text())["resolved_models"] == {family: model}
+    args[-1] += "-different"
+    assert logic.main() == 2
+    assert len(calls) == 1
+
+
+def test_corpus_policy_and_missing_dependency(tmp_path, monkeypatch, capsys):
+    import json
+    corpus = tmp_path / "corpus"
+    (corpus / "papers").mkdir(parents=True)
+    (corpus / ".nullius").mkdir()
+    (corpus / ".nullius/agents.json").write_text(json.dumps({"version": 1, "families": {
+        "restricted": {"runner": "codex", "available": False, "models": {"default": "fixture"}}
+    }}))
+    monkeypatch.setattr(sys, "argv", ["writer", "--out-dir", str(tmp_path / "out"), "--corpus-dir",
+                                     str(corpus), "--models", "codex", "--codex-model", "fixture"])
+    assert logic.main() == 2
+    assert "ERROR:" in capsys.readouterr().err
+    real = logic._skill_root()
+    monkeypatch.setattr(logic, "_skill_root", lambda: tmp_path / "writer")
+    (tmp_path / "writer").mkdir()
+    (tmp_path / "writer/assets").symlink_to(real / "assets", target_is_directory=True)
+    assert logic.main() == 2
+    assert "install review-swarm" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("revoke", [False, True])
+def test_writer_rechecks_pinned_model_at_dispatch(tmp_path, monkeypatch, revoke):
+    import json
+    corpus = tmp_path / "corpus"
+    paper = corpus / "papers" / "example"
+    paper.mkdir(parents=True)
+    (paper / "main.tex").write_text(r"\begin{document}Example.\end{document}")
+    policy = corpus / ".nullius/agents.json"
+    policy.parent.mkdir()
+    out = tmp_path / "out"
+
+    def configure(model, available):
+        policy.write_text(json.dumps({"version": 1, "families": {
+            "selection": {"runner": "codex", "available": available, "models": {"default": model}}
+        }}))
+
+    configure("first", True)
+    monkeypatch.setattr(sys, "argv", ["writer", "--out-dir", str(out), "--corpus-dir", str(corpus),
+                                     "--models", "codex", "--codex-model", "family:selection"])
+    calls = []
+    changes = []
+
+    def locate(family):
+        if family == "codex":
+            changes.append(family)
+            configure("first" if revoke else "second", not revoke)
+        return Path(__file__)
+
+    def fake(cmd, **kwargs):
+        calls.append(cmd[cmd.index("--model") + 1])
+        Path(cmd[cmd.index("--out") + 1]).write_text(logic._stub_output_for_family("example"))
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(logic, "_find_runner", locate)
+    monkeypatch.setattr(logic.subprocess, "run", fake)
+    assert logic.main() == (1 if revoke else 0)
+    assert changes == ["codex"]
+    assert calls == ([] if revoke else ["first"])
+    assert json.loads((out / "meta.json").read_text())["resolved_models"] == {"codex": "first"}
+    assert (out / "packs/example/codex.md").exists() == (not revoke)

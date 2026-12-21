@@ -193,7 +193,7 @@ def main() -> int:
     lines.append("- Supersedes: (fill)")
     lines.append("- Rewritten sections: (fill)")
     lines.append("A declared headline needs its artifact linked in a rewritten human section; this establishes navigation only.")
-    lines.append("Before scientific notebook closeout, in file or engine mode, finish the user's research notes, execute `nullius notebook review --model claude/opus` with required `--dependency` inputs, then run unscoped `nullius notebook check --json`.")
+    lines.append("Before scientific notebook closeout, in file or engine mode, finish the user's research notes, execute `nullius notebook review --model <authorized-model-spec>` with required `--dependency` inputs, then run unscoped `nullius notebook check --json`.")
     lines.append("Require accepted current full-text `notebook.content_review`, bound to actual-byte SHA-256 of the complete UTF-8 notebook (including any historical machine blocks and uncommitted edits) and necessary dependencies. The notebook does not require hidden section stamps; the review binds its current contents.")
     lines.append("The report must cover every section and readable dependency with source-anchored reasons on derivation completeness, logic, symbols, definitions, assumptions and conventions. A member excerpt or delta review cannot supply that coverage.")
     lines.append("Links, formula counts, automatic tables, checklists and writer self-assessment cannot supply a content verdict. Missing, partial, failed, unavailable, invalid or stale review does not pass; changed bytes require a new full-text review while historical reports remain readable.")

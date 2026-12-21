@@ -68,6 +68,19 @@ withhold credit until the reviewer resolves the discrepancy. The leader cannot s
 a verdict by transcription.
 
 The verdict is scoped to the exact hashes in `inputs/review_input_manifest.json`.
+Use a fresh output directory. The panel launcher binds each seat's effective system
+and user prompts, including backend overrides, and the scope packet when present.
+It adds generated two-phase inputs and any fallback prompts before their own calls.
+The single-seat entry preserves its assembled source and diff manifest.
+Both entries check inputs before dispatch and again before granting any completed credit.
+
+For a panel, repeat `--review-target FILE` for every artifact or source file whose
+freshness matters. The flag tracks bytes only. It neither sends those files to the
+reviewer nor establishes that the packet covers them. Check the packet against those
+sources and independently establish what the reviewer read. Without a declared target,
+`target_status: UNTRACKED` limits `FRESH` to the recorded inputs. Undeclared files,
+browsing history and the rest of the workspace remain outside that statement.
+
 Before counting an older run toward a later convergence or closeout, rerun the
 freshness check:
 
@@ -83,10 +96,11 @@ from the reviewed hash. Running the checker once does not authorize later edits;
 post-check mutation invalidates the acceptance state.
 
 The standalone checker returns `0` for `FRESH`, `3` for `STALE`, and `2` for an invalid
-or unreadable manifest. The `review_one.py` entry instead returns `86` when its model run
-succeeded but acceptance is `STALE` or `UNVERIFIABLE`, so it remains distinguishable from
-the delegated model result. Automation should treat the JSON `status` as authoritative
-rather than assuming both entry points share one numeric convention.
+or unreadable manifest. Both launchers return `86` when the preflight freshness check
+prevents dispatch or when all seats delivered and the final check reports `STALE`
+or `UNVERIFIABLE`. Delivery errors retain their own failure codes.
+Read `meta.json` → `review_input_freshness` alongside the verdicts. Stale or unverifiable
+panels retain historical reports and receive zero comparison, quorum or convergence credit.
 
 The manifest is a trusted launch record, not a cryptographic signature over itself.
 This gate catches accidental or uncoordinated post-review drift. If deliberate co-editing

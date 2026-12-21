@@ -94,7 +94,8 @@ def validate_opencode_capture(root: Path, report: str, *, allow_tools: bool = Fa
     text = ""
     for i, attempt in enumerate(attempts, 1):
         stdout, stderr = root / f"attempt_{i}.stdout", root / f"attempt_{i}.stderr"
-        if (not isinstance(attempt, dict) or attempt.get("index") != i or attempt.get("status") != "exited"
+        if (not isinstance(attempt, dict) or type(attempt.get("index")) is not int
+                or attempt["index"] != i or attempt.get("status") != "exited"
                 or type(attempt.get("exit_code")) is not int or attempt["exit_code"] != 0
                 or attempt.get("requested_model") != model or attempt.get("stdout") != stdout.name
                 or attempt.get("stderr") != stderr.name or not stderr.is_file()
@@ -103,7 +104,11 @@ def validate_opencode_capture(root: Path, report: str, *, allow_tools: bool = Fa
         files.extend((stdout, stderr))
         events = _events(stdout)
         activity = [item for item in events if item.get("type") in {"step_start", "step_finish", "text", "reasoning", "tool_use", "tool_result"}]
-        if not allow_tools and any(item["type"] in ("tool_use", "tool_result") for item in activity):
+        if not allow_tools and any(
+            item["type"] in ("tool_use", "tool_result")
+            or (item["type"] == "step_finish" and item["part"].get("reason") == "tool-calls")
+            for item in activity
+        ):
             raise ValueError("unavailable: tool activity in text-only OpenCode response")
         if any(event["type"] == "step_finish" and isinstance(event.get("part"), dict)
                and event["part"].get("reason") in ("stop", "length") for event in activity[:-1]):

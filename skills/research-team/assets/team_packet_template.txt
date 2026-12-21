@@ -79,7 +79,7 @@ Scientific notebook closeout boundary:
 - This packet's excerpt, reproduction-summary table, and selected-claim verdict
   cannot satisfy whole-notebook content acceptance.
 - Before closeout, in file or engine mode, the coordinator must execute
-  `nullius notebook review --model claude/opus` with necessary dependencies, then
+  `nullius notebook review --model <authorized-model-spec>` with necessary dependencies, then
   run unscoped `nullius notebook check --json`. Structural navigation and `content_review` are
   separate requirements. `--result` scopes links alone; `--structure-only`
   establishes navigation alone.

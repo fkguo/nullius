@@ -9,6 +9,7 @@
   "packages": {
     "review-swarm": [
       "scripts/bin/run_multi_task.py",
+      "scripts/bin/verify_review_freshness.py",
       "scripts/bin/review_contract.py",
       "scripts/bin/runtime_capture_observation.py",
       "scripts/bin/complete_assistant_text.py",

@@ -6,6 +6,9 @@
 - `{out-dir}/trace.jsonl`
 - `{out-dir}/meta.json` (per-agent results incl. `failure_class`, plus the
   `unavailable_backends` outage report)
+- `{out-dir}/inputs/review_input_manifest.json`, `pre_review_freshness.json` and
+  `post_review_freshness.json` in the output directory. The two reports cover the
+  inputs bound at their respective stages. See [freshness](gate-loop-and-freshness.md).
 - With `--two-phase`: `{out-dir}/two_phase/` (composite phase prompts) and `*.phase1.*`
   phase-1 outputs next to the final outputs.
 - With `review_one.py`: the assembled inputs persist under `{out-dir}/inputs/`
@@ -38,8 +41,9 @@ Only Claude CLI uses a true system role with elevated priority. The other four r
 
 ### Implications for review weight
 
-- Codex reviews may reference specific files/lines thanks to sandbox access — treat as higher-confidence for implementation details.
+- Verify specific file and line references against the actual source. A browsing capability
+  alone establishes neither coverage nor independence.
 - Gemini reviews now default to standard headless mode unless review-safe tools are explicitly enabled.
 - Claude reviews now default to no built-in tools unless review-safe tools are explicitly enabled.
 - OpenCode reviews default to isolated, prompt-driven runs unless workspace access is explicitly enabled.
-- System prompt parity ensures all backends share the same review criteria (BLOCKING/HIGH/LOW taxonomy, output format).
+- Check the effective prompts and overrides for consistent criteria and role-specific differences.

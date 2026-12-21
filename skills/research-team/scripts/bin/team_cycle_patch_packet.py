@@ -38,6 +38,8 @@ def main() -> int:
     ap.add_argument("--dst", type=Path, required=True, help="Destination patched packet file.")
     ap.add_argument("--tag", required=True, help="Resolved tag to stamp into the packet.")
     ap.add_argument("--pointer-lint-report", type=Path, required=True, help="Pointer lint report path (may be missing).")
+    ap.add_argument("--freeze", action="store_true", help="Preserve an existing candidate and reject any changed content.")
+    ap.add_argument("--generated", action="store_true", help="Retain the generation date of an otherwise identical packet.")
     args = ap.parse_args()
 
     src = args.src
@@ -49,9 +51,12 @@ def main() -> int:
         print(f"ERROR: packet not found: {src}", file=sys.stderr)
         return 2
 
-    text = src.read_text(encoding="utf-8", errors="replace").splitlines(True)
+    try:
+        text = src.read_text(encoding="utf-8").splitlines(True)
+        lint_text = lint.read_text(encoding="utf-8").rstrip() if lint.is_file() else ""
+    except (UnicodeError, OSError) as exc:
+        ap.error(f"cannot read UTF-8 packet inputs: {exc}")
     out: list[str] = []
-    lint_text = lint.read_text(encoding="utf-8", errors="replace").rstrip() if lint.is_file() else ""
 
     text, replaced = _replace_pointer_lint_section(text, lint_text)
     has_appendix_lint = any("Appendix B) Pointer lint preflight (auto)" in ln for ln in text)
@@ -70,7 +75,23 @@ def main() -> int:
         out.append("## Appendix B) Pointer lint preflight (auto)\n\n")
         out.append(lint_text + "\n")
 
-    dst.write_text("".join(out), encoding="utf-8")
+    data = "".join(out).encode("utf-8")
+    if dst.is_symlink() or (dst.exists() and not dst.is_file()):
+        ap.error("unsafe packet destination")
+    if args.freeze and dst.exists():
+        prior = dst.read_bytes()
+        if args.generated:
+            # Only the header emitted by build_team_packet owns this timestamp.
+            # Preserve every other byte, including all dates in the source text.
+            header = rb"\AResearch Team Packet\n\nTag: [^\n]+\nDate: (\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\n"
+            old, current = re.match(header, prior), re.match(header, data)
+            if old and current:
+                data = data[:current.start(1)] + old[1] + data[current.end(1):]
+        if data != prior:
+            ap.error("candidate packet history differs. Use a fresh run.")
+    else:
+        with dst.open("xb" if args.freeze else "wb") as stream:
+            stream.write(data)
     print("Wrote patched packet:", dst)
     return 0
 

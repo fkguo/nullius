@@ -815,3 +815,7 @@ computation completed. A later failed check must preserve the decision and
 remove its current support. Compare the exported `conclusion_events` and
 matching integrity receipt with the recorded decision. A successful offline
 check alone gives no evidence about later changes in the project.
+
+### Reviewer dispatch and reproduction
+
+From the source checkout, run `bash skills/research-team/scripts/validation/run_full_contract_validation.sh` and `python3 -m pytest skills/review-swarm/tests skills/derivation-verify/tests`. The shell scenarios use local stubs. Check report compatibility separately from independent execution. Exercise blocked routes and stale review inputs, agreement and dissent, approved upstream inputs, withheld answers, and both in-tolerance and mismatching sealed results. The plan and input format are documented in [member transport](../skills/research-team/references/member_transport.md).

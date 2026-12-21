@@ -240,6 +240,13 @@ def main() -> int:
     seed = root if root.is_file() else root
     forbidden, expansions = _load_macro_config(seed)
 
+    # An extra backslash before a command inserts a LaTeX line break.
+    # Never silently reinterpret an existing project's configured expansion.
+    for name in forbidden:
+        if re.match(r"^\s*\{?\s*\\\\[a-zA-Z]", expansions.get(name, "")):
+            print(f"ERROR: doubled backslash in latex_macro_hygiene.expansions.{name}. "
+                  "Use one LaTeX backslash (two in a JSON string).", file=sys.stderr)
+            return 2
     missing = [m for m in forbidden if m not in expansions]
     missing_re = _compile_macro_re(missing) if missing else None
     macro_re = _compile_macro_re(forbidden)
@@ -250,7 +257,7 @@ def main() -> int:
 
     for p in files:
         try:
-            orig = p.read_text(encoding="utf-8", errors="replace")
+            orig = p.read_text(encoding="utf-8")
         except Exception as exc:
             print(f"ERROR: failed to read {p}: {exc}", file=sys.stderr)
             return 2

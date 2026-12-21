@@ -2,8 +2,8 @@
 
 Content-first revision for LaTeX papers: a human-like read-through → line edit →
 clean + `latexdiff` + tracked-delivery contract → audit + verification requests.
-Delivery is fail-closed — if `latexdiff` is missing or compile verification did not
-run, the run records `not_ready` rather than emitting a fake tracked document.
+Missing or failed `latexdiff` prevents full-document tracked delivery. PDF compilation
+requires separate verification and remains `not_run` until checked in the paper project.
 
 Designed to be driven by a tool-using agent; the commands below are what the agent
 runs, and you can run them yourself for reproducibility and debugging.
@@ -11,9 +11,9 @@ runs, and you can run them yourself for reproducibility and debugging.
 ## Requirements
 
 - `bash`, `python3`
-- `latexdiff` + a TeX toolchain — for tracked-change delivery and compile verification
-- Writer/auditor model CLIs (e.g. `claude`, `gemini`) only for `--run-models`; the
-  smoke path uses `--stub-models` and needs no model access
+- Install `latexdiff` for tracked changes. Run the TeX toolchain separately in the paper project to verify compilation.
+- For `--run-models`, install `review-swarm`, the selected CLI runner skills, and the
+  Codex CLI if deep verification is enabled. Stub mode needs no model runners.
 
 ## Quick start
 
@@ -27,13 +27,17 @@ python3 "$SKILLS_DIR/paper-reviser/scripts/bin/paper_reviser_edit.py" \
   --stub-models
 ```
 
-A real revision run drives a writer + auditor backend (see `SKILL.md` for the full flag set):
+A successful smoke test records `simulation_passed=true`, `converged=false` and
+`scientific_review_eligible=false`. For live work set the variables below to
+explicitly authorized routes. Choose distinct writer and review models. The
+project and user model policies apply to every selected destination.
 
 ```bash
 python3 "$SKILLS_DIR/paper-reviser/scripts/bin/paper_reviser_edit.py" \
   --in /path/to/draft.tex --out-dir /tmp/paper_reviser_out --run-models \
-  --writer-backend claude --writer-model opus \
-  --auditor-backend gemini --auditor-model <GEMINI_MODEL>
+  --writer-backend "$WRITER_BACKEND" --writer-model "$WRITER_MODEL" \
+  --auditor-backend "$AUDITOR_BACKEND" --auditor-model "$AUDITOR_MODEL" \
+  --codex-model "$DEEP_MODEL"
 ```
 
 Then read `verification_requests.md` and the `audit.md` verdict.

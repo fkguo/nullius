@@ -48,6 +48,24 @@ from information_membrane import (
 # Helper: build a mock LLM response
 # ---------------------------------------------------------------------------
 
+@pytest.fixture(autouse=True)
+def prevent_live_membrane_fallback(request):
+    # A failed mocked first request still exercises both fallback formats.
+    if request.cls is TestGoldenExamples:
+        yield
+        return
+    with patch("information_membrane._open_request", side_effect=OSError("offline fixture")), \
+         patch("information_membrane.time.sleep"):
+        yield
+
+
+def test_membrane_refuses_endpoint_redirect():
+    from information_membrane import _NonRetriableError, _RefuseRedirect
+
+    with pytest.raises(_NonRetriableError, match="redirect"):
+        _RefuseRedirect().redirect_request(None, None, 302, "", {}, "https://other.invalid")
+
+
 def _make_llm_response(classifications: list[dict]) -> dict:
     """Build a well-formed LLM classification response."""
     return {"classifications": classifications}
@@ -287,6 +305,14 @@ class TestBlockAllFallback:
         result = filter_message("Some content here.", config=config)
         assert result.blocked_count > 0
         assert result.blocked_spans[0].block_type == "NO_API_KEY"
+
+    @patch("information_membrane._call_llm")
+    def test_redirect_refusal_is_distinct_from_auth_error(self, mock_llm):
+        from information_membrane import _RedirectRefused
+        mock_llm.side_effect = _RedirectRefused("redirect")
+        result = filter_message("Some content here.", config=_cfg())
+        assert result.blocked_spans[0].block_type == "REDIRECT_REFUSED"
+        assert mock_llm.call_count == 1
 
     @patch("information_membrane._call_llm")
     def test_non_retriable_error_maps_to_auth_error(self, mock_llm):
