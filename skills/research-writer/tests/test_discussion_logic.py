@@ -138,6 +138,11 @@ def test_corpus_policy_and_missing_dependency(tmp_path, monkeypatch, capsys):
 @pytest.mark.parametrize("revoke", [False, True])
 def test_writer_rechecks_pinned_model_at_dispatch(tmp_path, monkeypatch, revoke):
     import json
+    # Exercise real family discovery without requiring a host installation.
+    executable = tmp_path / "codex"
+    executable.write_text("#!/bin/sh\nexit 1\n")
+    executable.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path))
     corpus = tmp_path / "corpus"
     paper = corpus / "papers" / "example"
     paper.mkdir(parents=True)
@@ -173,5 +178,11 @@ def test_writer_rechecks_pinned_model_at_dispatch(tmp_path, monkeypatch, revoke)
     assert logic.main() == (1 if revoke else 0)
     assert changes == ["codex"]
     assert calls == ([] if revoke else ["first"])
+    errors = [e["error"] for e in map(json.loads, (out / "trace.jsonl").read_text().splitlines())
+              if e["event"] == "paper_error"]
+    if revoke:
+        assert len(errors) == 1 and "unavailable family" in errors[0] and "selection" in errors[0]
+    else:
+        assert not errors
     assert json.loads((out / "meta.json").read_text())["resolved_models"] == {"codex": "first"}
     assert (out / "packs/example/codex.md").exists() == (not revoke)

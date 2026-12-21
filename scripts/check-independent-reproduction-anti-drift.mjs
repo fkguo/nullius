@@ -101,7 +101,11 @@ requireAll(RUNNER_FILE, read(RUNNER_FILE), [
 ]);
 requireAll(CONSUMER_FILE, read(CONSUMER_FILE), [
   ['fresh gate execution', 'checked = subprocess.run([sys.executable, str(Path(__file__).with_name("check_independent_reproduction.py"))'],
-  ['original executed report binding', 'validate_original_transport(evidence, args.project_root.resolve())'],
+  ['resolved evidence root', 'root = args.project_root.resolve()'],
+  ['original executed report binding', 'original = validate_original_transport(evidence, root)'],
+  ['original report digest', 'report.source_sha256 != ref["sha256"]'],
+  ['sealed comparison before assessment', 'comparison = _sealed_comparison(args, cfg, reports)'],
+  ['comparison recheck after assessment', '_sealed_comparison(args, current, reports) != comparison'],
   ['persisted diagnostic', '"--out-json", str(reproduction_result)'],
   ['canonical diagnostic location', 'research_team/independent_reproduction_gate.json'],
   ['current process output', 'json.loads(checked.stdout)'],

@@ -867,7 +867,8 @@ class PaperReviserEditTests(unittest.TestCase):
             root = Path(td)
             draft = root / "fragment.tex"
             draft.write_text("An example sentence.\n")
-            runner = root / "offline.sh"
+            # Family selection checks PATH before the mocked runner is invoked.
+            runner = root / "opencode"
             self._write_stub_runner(runner)
             policy = root / ".nullius" / "agents.json"
             policy.parent.mkdir()
@@ -909,7 +910,8 @@ class PaperReviserEditTests(unittest.TestCase):
                     target.write_text(body)
                     return 0
 
-                with mock.patch.object(sys, "argv", argv), mock.patch.object(
+                with mock.patch.dict(os.environ, {"PATH": str(root)}), mock.patch.object(
+                        sys, "argv", argv), mock.patch.object(
                         paper_reviser_edit, "_resolve_family_runner", return_value=runner), mock.patch.object(
                         paper_reviser_edit, "_run_cmd", side_effect=offline):
                     self.assertEqual(paper_reviser_edit.main(), 2 if revoke else 0)

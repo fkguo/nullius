@@ -278,6 +278,8 @@ def test_blind_checks_real_launcher_command_shape(tmp_path, backend):
 
 @pytest.mark.parametrize("mode", ["nonzero", "oserror", "missing"])
 def test_failed_blind_invocations_keep_lane_identity_and_use_fresh_directories(tmp_path, monkeypatch, mode):
+    # Reach the simulated invocation failure even on hosts without a text client.
+    monkeypatch.setattr(mb.launcher, "_agents_runner_available", lambda runner: runner == "kimi")
     directories = []
 
     def invoke(cmd, *, cwd, **kwargs):
