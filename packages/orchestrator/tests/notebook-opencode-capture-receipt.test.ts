@@ -274,12 +274,24 @@ describe('opencode_review_stream_json capture-receipt verification', () => {
     expect(fs.readFileSync(sourceFile)).toEqual(source);
   }, 30000);
 
-  it.each(['multiple-steps', 'multiple-steps-one-message'])('accepts both completed steps and uses the larger for capacity (%s)', async mode => {
+  const largerFirstUsage = JSON.stringify([
+    { input: 46000, output: 2000, reasoning: 0, cache: { read: 0, write: 0 } },
+    { input: 42000, output: 3500, reasoning: 0, cache: { read: 0, write: 0 } },
+  ]);
+
+  it.each(['multiple-steps', 'multiple-steps-one-message'])('rejects a tool-calls finish in a text-only review (%s)', async mode => {
     vi.stubEnv('OPENCODE_TEST_MODE', mode);
-    vi.stubEnv('OPENCODE_TEST_TOKENS', JSON.stringify([
-      { input: 46000, output: 2000, reasoning: 0, cache: { read: 0, write: 0 } },
-      { input: 42000, output: 3500, reasoning: 0, cache: { read: 0, write: 0 } },
-    ]));
+    vi.stubEnv('OPENCODE_TEST_TOKENS', largerFirstUsage);
+    const result = await review();
+    expect(result.code).toBe(2);
+    expect(result.value.status).toBe('unavailable');
+    expect((await cli(['notebook', 'check', '--json'])).code).toBe(2);
+    expect(notebookCloseoutGate(root).decision).toBe('unavailable');
+  }, 30000);
+
+  it('uses the larger first response for capacity after a text-only continuation', async () => {
+    vi.stubEnv('OPENCODE_TEST_MODE', 'length-continue');
+    vi.stubEnv('OPENCODE_TEST_TOKENS', largerFirstUsage);
     const result = await review();
     expect(result.code, result.stdout + result.stderr).toBe(0);
     expect(result.value.progress.capacity_evidence.observed).toEqual({
@@ -490,6 +502,13 @@ describe('opencode_review_stream_json capture-receipt verification', () => {
       return refs;
     }
     const sessionID = validComplete.session_id;
+    for (const reason of ['tool-calls', 'length', 'stop']) {
+      const tokens = { input: 100, output: 2, reasoning: 0, cache: { read: 0, write: 0 } };
+      const extra = { type: 'step_finish', sessionID, part: { sessionID, messageID: 'earlier', reason, tokens } };
+      replayChangedStream(JSON.stringify(extra) + '\n' + originalStdout, {
+        ...validComplete, step_usage: [{ input_tokens: 100, output_tokens: 2, window_tokens: 102 }, ...validComplete.step_usage],
+      }, reason === 'tool-calls' ? 'expected text-only OpenCode review' : 'multiple terminal events');
+    }
     const orphan = { type: 'reasoning', sessionID, part: { sessionID, messageID: 'unclosed', text: 'Examining a premise.' } };
     replayChangedStream(JSON.stringify(orphan) + '\n' + originalStdout, validComplete, 'no matching finish');
 

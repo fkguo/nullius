@@ -278,7 +278,11 @@ function openCodeResponseUsage(activity: Record<string, any>[]): Array<OpenCodeS
       throw new NotebookRequestCapacityError('expected text-only OpenCode review');
     }
     if (event.type === 'step_finish') {
-      if (!['tool-calls', 'length', 'stop'].includes(part.reason)) throw new NotebookRequestCapacityError('incomplete OpenCode step');
+      // A continuation has its own attempt. A tool finish alone signals
+      // activity outside the text-only contract, even without a tool event.
+      if (part.reason === 'tool-calls') throw new NotebookRequestCapacityError('expected text-only OpenCode review');
+      if (!['length', 'stop'].includes(part.reason)) throw new NotebookRequestCapacityError('incomplete OpenCode step');
+      if (index !== activity.length - 1) throw new NotebookRequestCapacityError('multiple terminal events in one OpenCode response');
       usage.push(parseOpenCodeStepUsage(part, emittedOutput));
       openMessage = undefined;
       emittedOutput = false;
